@@ -28,7 +28,7 @@ FROM dependencies AS workflow-runtime
 COPY docker/workflow-runtime/package.json ./docker/workflow-runtime/package.json
 RUN pnpm --filter @reviewduck/workflow-runtime deploy --prod /workflow-runtime
 
-FROM postgres:18-bookworm AS runtime
+FROM postgres:19-bookworm AS runtime
 ARG REVIEWDUCK_VERSION=development
 COPY --from=node-base /usr/local/bin/node /usr/local/bin/node
 ENV NODE_ENV=production
