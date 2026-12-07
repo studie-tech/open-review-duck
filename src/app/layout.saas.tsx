@@ -8,6 +8,7 @@ import { cookies, headers } from "next/headers";
 import { AppToaster } from "~/components/app-toaster";
 import { NavigationProgressProvider } from "~/components/navigation-progress";
 import { ThemePreferenceScript } from "~/components/theme-preference-script";
+import { SITE_URL } from "~/lib/site";
 import { THEME_COOKIE_NAME, themePreference } from "~/lib/theme-preference";
 import { assertDeploymentConfigured } from "~/server/deployment";
 import { TRPCReactProvider } from "~/trpc/react";
@@ -16,7 +17,7 @@ const siteDescription =
   "Review pull requests from the foundations up, remember every sign-off, and focus only on what changed.";
 
 export const metadata: Metadata = {
-  metadataBase: new URL("https://reviewduck.ai"),
+  metadataBase: new URL(SITE_URL),
   applicationName: "ReviewDuck",
   title: { default: "ReviewDuck.ai", template: "%s · ReviewDuck.ai" },
   description: siteDescription,
@@ -27,7 +28,7 @@ export const metadata: Metadata = {
   },
   openGraph: {
     type: "website",
-    url: "https://reviewduck.ai",
+    url: SITE_URL,
     siteName: "ReviewDuck",
     title: "ReviewDuck.ai",
     description: siteDescription,

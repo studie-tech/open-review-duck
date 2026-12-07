@@ -9,6 +9,7 @@ import {
   Send,
   Sparkles,
 } from "lucide-react";
+import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 
@@ -18,6 +19,7 @@ import {
   LinkNavigationStatus,
   LinkPendingSpinner,
 } from "~/components/ui/link-status";
+import { SITE_URL } from "~/lib/site";
 import { applicationAuth } from "~/server/auth";
 import { isLocalDeployment } from "~/server/deployment";
 
@@ -28,6 +30,78 @@ const units = [
   ["fetchPullRequest", "Function · next", "next"],
   ["syncPullRequest", "Function · depth 2", "next"],
 ] as const;
+
+export const metadata: Metadata = {
+  title: { absolute: "ReviewDuck.ai · Human-centric AI pull request review" },
+  alternates: { canonical: "/" },
+};
+
+const reviewSteps = [
+  [
+    "Connect your code host",
+    "Connect GitHub, GitLab, or Azure DevOps with the permissions your provider asks for, then import the repositories your team reviews.",
+  ],
+  [
+    "Open a pull request",
+    "Pick a pull request from your workspace or paste its link. ReviewDuck prepares the latest changes and groups related edits into review units.",
+  ],
+  [
+    "Review in dependency order",
+    "Start with the code other changes rely on. Each unit shows its source, the lines that changed, and optional AI explanations and findings.",
+  ],
+  [
+    "Sign off and merge",
+    "Comment, approve, or request changes while the provider stays in sync. When every unit is reviewed, merge from the completion page.",
+  ],
+] as const;
+
+const questions = [
+  [
+    "Which code hosts does ReviewDuck support?",
+    "GitHub, GitLab (including nested groups), and Azure DevOps. Comments, approvals, and the other review decisions your provider supports are published back to the pull request, and its review state stays in sync from the same screen.",
+  ],
+  [
+    "Do I have to use AI?",
+    "No. The guided review order, sign-offs, and comments all work without it. When you want help, bring your own AI provider or use managed models to explain a unit or look for problems. Every answer stays attached to the code it is about.",
+  ],
+  [
+    "What happens when new commits are pushed?",
+    "Your sign-offs survive. A reviewed unit stays approved until its code, or logic that affects it, changes, so an updated pull request does not send you back to the beginning.",
+  ],
+  [
+    "Can I run ReviewDuck myself?",
+    "Yes. ReviewDuck is open source under the AGPL-3.0 license. The local Docker appliance bundles the app, PostgreSQL, and private file storage, so you do not need an account, an environment file, or a separate database.",
+  ],
+  [
+    "Which programming languages can it analyze?",
+    "More than 60. ReviewDuck parses each change with Tree-sitter grammars to find the functions, types, and constants it touches, then orders them by how they depend on each other.",
+  ],
+] as const;
+
+/** Describes the product and its questions for search engines and AI answers. */
+const structuredData = JSON.stringify([
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    name: "ReviewDuck",
+    url: `${SITE_URL}/`,
+    applicationCategory: "DeveloperApplication",
+    operatingSystem: "Web",
+    description:
+      "A human-centric pull request reviewer that guides you through changes in dependency order and keeps sign-offs across new commits.",
+    license: "https://www.gnu.org/licenses/agpl-3.0.html",
+    codeRepository: "https://github.com/studie-tech/open-review-duck",
+  },
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    mainEntity: questions.map(([question, answer]) => ({
+      "@type": "Question",
+      name: question,
+      acceptedAnswer: { "@type": "Answer", text: answer },
+    })),
+  },
+]).replace(/</g, "\\u003c");
 
 /** Renders the GitHub mark used by repository links. */
 function GithubIcon() {
@@ -233,12 +307,23 @@ function ReviewPreview() {
 
 /** Renders the public ReviewDuck landing page. */
 export default async function Home() {
+  const authentication = await applicationAuth();
   if (isLocalDeployment()) {
-    const authentication = await applicationAuth();
     redirect(authentication.userId ? "/dashboard" : "/local/setup");
   }
+  const signedIn = Boolean(authentication.userId);
+  const workspaceHref = signedIn ? "/dashboard" : "/sign-in";
+  const reviewHref = signedIn
+    ? "/pullrequests"
+    : "/sign-in?redirect_url=%2Fpullrequests";
+  const accountLinkRel = signedIn ? undefined : "nofollow";
   return (
     <main className="relative min-h-screen overflow-hidden">
+      <script
+        type="application/ld+json"
+        // biome-ignore lint/security/noDangerouslySetInnerHtml: JSON-LD is built from the constants above, with "<" escaped.
+        dangerouslySetInnerHTML={{ __html: structuredData }}
+      />
       <div className="studio-glow pointer-events-none absolute inset-0" />
       <div className="bg-lime pointer-events-none absolute -top-72 -right-72 size-[500px] rounded-full opacity-80 dark:opacity-90" />
 
@@ -264,7 +349,8 @@ export default async function Home() {
           <ThemeToggle />
           <Link
             className="bg-cloud text-ink hidden items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition hover:opacity-85 sm:flex"
-            href="/dashboard"
+            href={workspaceHref}
+            rel={accountLinkRel}
           >
             <LinkPendingSpinner />
             Open workspace
@@ -291,7 +377,8 @@ export default async function Home() {
           </p>
           <div className="mt-9 flex flex-col gap-3 sm:flex-row">
             <Link
-              href="/pullrequests"
+              href={reviewHref}
+              rel={accountLinkRel}
               className="bg-lime text-accent-foreground group inline-flex items-center justify-center gap-2 rounded-xl border border-lime px-5 py-3.5 text-sm font-semibold shadow-[0_12px_35px_var(--app-shadow)] transition hover:-translate-y-px hover:bg-accent-hover"
             >
               Review a pull request
@@ -382,6 +469,71 @@ export default async function Home() {
         </div>
       </section>
 
+      <section id="how-it-works" className="border-t border-line">
+        <div className="mx-auto max-w-7xl px-5 py-20 sm:px-8">
+          <div className="max-w-2xl">
+            <p className="text-lime text-xs font-semibold tracking-[.16em] uppercase">
+              From link to merge
+            </p>
+            <h2 className="font-editorial mt-4 text-4xl tracking-[-.04em] sm:text-5xl">
+              One calm pass through every pull request.
+            </h2>
+          </div>
+          <ol className="mt-12 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            {reviewSteps.map(([title, body], index) => (
+              <li
+                key={title}
+                className="rounded-2xl border border-line bg-surface/60 p-6"
+              >
+                <span className="text-accent-foreground bg-lime grid size-8 place-items-center rounded-full font-mono text-xs font-bold">
+                  {index + 1}
+                </span>
+                <h3 className="mt-6 text-base font-semibold tracking-tight">
+                  {title}
+                </h3>
+                <p className="text-mist mt-2 text-sm leading-6">{body}</p>
+              </li>
+            ))}
+          </ol>
+        </div>
+      </section>
+
+      <section
+        id="questions"
+        className="relative border-t border-line bg-panel/55"
+      >
+        <div className="mx-auto grid max-w-7xl gap-10 px-5 py-20 sm:px-8 lg:grid-cols-[.8fr_1.2fr] lg:gap-16">
+          <div className="lg:sticky lg:top-10 lg:self-start">
+            <p className="text-lime text-xs font-semibold tracking-[.16em] uppercase">
+              Questions
+            </p>
+            <h2 className="font-editorial mt-4 text-4xl tracking-[-.04em] sm:text-5xl">
+              What reviewers ask before they start.
+            </h2>
+            <p className="text-mist mt-5 max-w-md text-sm leading-6">
+              Anything else? The full documentation and source live in the{" "}
+              <a
+                href="https://github.com/studie-tech/open-review-duck"
+                className="text-cloud underline decoration-line-strong underline-offset-4 transition hover:decoration-lime"
+              >
+                ReviewDuck repository on GitHub
+              </a>
+              .
+            </p>
+          </div>
+          <div className="divide-y divide-line border-y border-line">
+            {questions.map(([question, answer]) => (
+              <article key={question} className="py-6">
+                <h3 className="text-base font-semibold tracking-tight">
+                  {question}
+                </h3>
+                <p className="text-mist mt-2 text-sm leading-6">{answer}</p>
+              </article>
+            ))}
+          </div>
+        </div>
+      </section>
+
       <section className="border-t border-line">
         <div className="mx-auto flex max-w-4xl flex-col items-center px-5 py-20 text-center sm:px-8">
           <Sparkles className="size-5 text-violet" />
@@ -393,7 +545,8 @@ export default async function Home() {
             optional, transparent, and always anchored to the code under review.
           </p>
           <Link
-            href="/dashboard"
+            href={workspaceHref}
+            rel={accountLinkRel}
             className="bg-lime text-accent-foreground mt-8 inline-flex items-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold"
           >
             Open the workspace{" "}

@@ -1,8 +1,14 @@
 import { SignIn } from "@clerk/nextjs";
+import type { Metadata } from "next";
 import Link from "next/link";
 
 import { BrandMark } from "~/components/brand-mark";
 import { ThemeToggle } from "~/components/theme-toggle";
+
+export const metadata: Metadata = {
+  title: "Sign in",
+  robots: { index: false, follow: false },
+};
 
 /** Renders the sign in page interface. */
 export default function SignInPage() {
@@ -18,7 +24,7 @@ export default function SignInPage() {
       </Link>
       <ThemeToggle className="absolute top-6 right-6 z-10" />
       <div className="relative z-[1]">
-        <SignIn />
+        <SignIn signUpUrl="/sign-up" fallbackRedirectUrl="/dashboard" />
       </div>
     </main>
   );
