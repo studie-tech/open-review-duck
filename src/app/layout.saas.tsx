@@ -1,6 +1,5 @@
 import "~/styles/globals.css";
 
-import { ClerkProvider } from "@clerk/nextjs";
 import type { Metadata } from "next";
 import { Geist, Geist_Mono, Newsreader } from "next/font/google";
 import { cookies, headers } from "next/headers";
@@ -11,7 +10,6 @@ import { ThemePreferenceScript } from "~/components/theme-preference-script";
 import { SITE_URL } from "~/lib/site";
 import { THEME_COOKIE_NAME, themePreference } from "~/lib/theme-preference";
 import { assertDeploymentConfigured } from "~/server/deployment";
-import { TRPCReactProvider } from "~/trpc/react";
 
 const siteDescription =
   "Review pull requests from the foundations up, remember every sign-off, and focus only on what changed.";
@@ -60,14 +58,6 @@ export default async function RootLayout({
     (await cookies()).get(THEME_COOKIE_NAME)?.value,
   );
   assertDeploymentConfigured();
-  const application = (
-    <body className="bg-ink text-cloud antialiased">
-      <TRPCReactProvider localMode={false}>
-        <NavigationProgressProvider>{children}</NavigationProgressProvider>
-      </TRPCReactProvider>
-      <AppToaster />
-    </body>
-  );
   return (
     <html
       lang="en"
@@ -78,21 +68,10 @@ export default async function RootLayout({
       <head>
         <ThemePreferenceScript nonce={nonce} />
       </head>
-      <ClerkProvider
-        dynamic
-        nonce={nonce}
-        appearance={{
-          variables: {
-            colorPrimary: "var(--app-accent)",
-            colorBackground: "var(--app-surface)",
-            colorForeground: "var(--app-text)",
-            colorMutedForeground: "var(--app-text-muted)",
-            borderRadius: "0.75rem",
-          },
-        }}
-      >
-        {application}
-      </ClerkProvider>
+      <body className="bg-ink text-cloud antialiased">
+        <NavigationProgressProvider>{children}</NavigationProgressProvider>
+        <AppToaster />
+      </body>
     </html>
   );
 }

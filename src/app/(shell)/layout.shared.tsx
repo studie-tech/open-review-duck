@@ -1,4 +1,5 @@
 import { AppShell } from "~/components/app-shell";
+import { ApplicationProviders } from "~/components/application-providers";
 import { protectApplicationRoute } from "~/server/auth";
 import { isLocalDeployment } from "~/server/deployment";
 import { api } from "~/trpc/server";
@@ -23,14 +24,16 @@ export default async function ShellLayout({
     api.evaluations.access(),
   ]);
   return (
-    <AppShell
-      canEvaluate={evaluationAccess.allowed}
-      initialGuidance={guidance}
-      initialAiConfiguration={initialAiConfiguration}
-      initialAiPlanUsage={initialAiPlanUsage}
-      deploymentMode={local ? "local" : "saas"}
-    >
-      {children}
-    </AppShell>
+    <ApplicationProviders>
+      <AppShell
+        canEvaluate={evaluationAccess.allowed}
+        initialGuidance={guidance}
+        initialAiConfiguration={initialAiConfiguration}
+        initialAiPlanUsage={initialAiPlanUsage}
+        deploymentMode={local ? "local" : "saas"}
+      >
+        {children}
+      </AppShell>
+    </ApplicationProviders>
   );
 }

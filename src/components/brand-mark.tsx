@@ -1,12 +1,23 @@
 import type { SVGProps } from "react";
 
-/** Renders the brand mark interface. */
-export function BrandMark({ className, ...props }: SVGProps<SVGSVGElement>) {
+/**
+ * Renders the brand mark.
+ *
+ * Pass `decorative` when visible text already names ReviewDuck next to the
+ * mark, so assistive technology does not announce the name twice.
+ */
+export function BrandMark({
+  className,
+  decorative = false,
+  ...props
+}: SVGProps<SVGSVGElement> & { decorative?: boolean }) {
   return (
     <svg
       viewBox="0 0 120 120"
-      role="img"
-      aria-label="ReviewDuck"
+      role={decorative ? undefined : "img"}
+      aria-label={decorative ? undefined : "ReviewDuck"}
+      aria-hidden={decorative || undefined}
+      focusable={decorative ? false : undefined}
       className={className}
       {...props}
     >

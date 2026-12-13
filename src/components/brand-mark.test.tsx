@@ -20,4 +20,18 @@ describe("BrandMark", () => {
       "var(--brand-duck)",
     );
   });
+
+  it("stays out of the accessibility tree when visible text names the brand", () => {
+    const { container } = render(
+      <a href="/">
+        <BrandMark decorative />
+        ReviewDuck.ai
+      </a>,
+    );
+
+    const logo = container.querySelector("svg");
+    expect(logo).toHaveAttribute("aria-hidden", "true");
+    expect(logo).not.toHaveAttribute("role");
+    expect(screen.getByRole("link")).toHaveAccessibleName("ReviewDuck.ai");
+  });
 });
