@@ -201,6 +201,7 @@ export function RepositoryData({
           repository as JSON. Credentials are never included.
         </p>
         <Button
+          type="button"
           size="sm"
           variant="secondary"
           className="mt-4"

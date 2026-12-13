@@ -71,6 +71,7 @@ function RemoveRepositoryDescription({
         affected on the provider, and you can add it again later.
       </p>
       <Button
+        type="button"
         size="sm"
         variant="secondary"
         className="mt-3"

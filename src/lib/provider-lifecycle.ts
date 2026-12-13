@@ -55,7 +55,11 @@ export function providerCheckStateLabel(state: ProviderCheckState) {
 export function providerLifecycleSummaryLabel(
   summary: ProviderCheckSummary,
   checkCount: number,
-  options?: { canMerge?: boolean; optionalPending?: boolean },
+  options?: {
+    canMerge?: boolean;
+    optionalPending?: boolean;
+    checksUnavailable?: boolean;
+  },
 ) {
   if (summary === "failing") {
     return checkCount === 1 ? "1 check failed" : "Checks failed";
@@ -65,9 +69,12 @@ export function providerLifecycleSummaryLabel(
   }
   if (summary === "passing") {
     if (options?.optionalPending) return "Checked & ready";
+    if (options?.checksUnavailable) return "Readable checks passed";
     return checkCount === 1 ? "Check passed" : "All checks passed";
   }
-  return "No checks reported";
+  return options?.checksUnavailable
+    ? "CI status unavailable"
+    : "No checks reported";
 }
 
 /** Refresh cadence for provider status after checks and mergeability settle. */

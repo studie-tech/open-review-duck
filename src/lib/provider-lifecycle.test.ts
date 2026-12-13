@@ -65,6 +65,18 @@ describe("provider lifecycle labels", () => {
       providerLifecycleSummaryLabel("passing", 3, { optionalPending: true }),
     ).toBe("Checked & ready");
   });
+
+  it("does not claim complete CI results when the token was refused some", () => {
+    expect(
+      providerLifecycleSummaryLabel("empty", 0, { checksUnavailable: true }),
+    ).toBe("CI status unavailable");
+    expect(
+      providerLifecycleSummaryLabel("passing", 2, { checksUnavailable: true }),
+    ).toBe("Readable checks passed");
+    expect(
+      providerLifecycleSummaryLabel("failing", 1, { checksUnavailable: true }),
+    ).toBe("1 check failed");
+  });
 });
 
 describe("buildProviderLifecycle", () => {
