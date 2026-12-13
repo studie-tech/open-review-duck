@@ -6,6 +6,7 @@ import { useLiveRepositoryProgress } from "./use-live-repository-progress";
 
 const mocks = vi.hoisted(() => ({
   live: undefined as unknown,
+  dataUpdatedAt: 0,
   cached: undefined as unknown,
   useQuery: vi.fn(),
   invalidate: vi.fn(),
@@ -27,7 +28,7 @@ vi.mock("~/trpc/react", () => ({
       runProgress: {
         useQuery: (input: undefined, options: unknown) => {
           mocks.useQuery(input, options);
-          return { data: mocks.live };
+          return { data: mocks.live, dataUpdatedAt: mocks.dataUpdatedAt };
         },
       },
     },
@@ -52,8 +53,29 @@ beforeEach(() => {
   mocks.invalidate.mockReset();
   mocks.setData.mockReset();
   mocks.live = undefined;
+  mocks.dataUpdatedAt = 0;
   mocks.cached = undefined;
 });
+
+/** Applies the last cache update the hook made to the given cached list. */
+function lastUpdate(cached: unknown) {
+  const updater = mocks.setData.mock.lastCall?.[1] as
+    | ((current: unknown) => unknown)
+    | undefined;
+  if (!updater) throw new Error("The cached list was not updated");
+  return updater(cached) as ReturnType<typeof monitor>[];
+}
+
+/** Builds one progress row for the cached monitor. */
+function progress(activeSync: { progress: number } | null) {
+  return {
+    monitorId: "monitor-1",
+    snapshotId: "snapshot-1",
+    activeSync,
+    latestCodeRun: null,
+    latestComplianceRun: null,
+  };
+}
 
 describe("useLiveRepositoryProgress", () => {
   it("does not poll when no monitor is syncing or running a review", () => {
@@ -69,38 +91,47 @@ describe("useLiveRepositoryProgress", () => {
   it("polls the narrow read while a sync runs and reloads the list once it ends", () => {
     const syncing = [monitor({ progress: 88 })];
     mocks.cached = syncing;
-    mocks.live = [
-      {
-        monitorId: "monitor-1",
-        snapshotId: "snapshot-1",
-        activeSync: null,
-        latestCodeRun: null,
-        latestComplianceRun: null,
-      },
-    ];
+    mocks.live = [progress(null)];
+    mocks.dataUpdatedAt = 1;
     renderHook(() => useLiveRepositoryProgress(syncing as unknown as Monitors));
     expect(mocks.useQuery).toHaveBeenLastCalledWith(undefined, {
       enabled: true,
       refetchInterval: 1_500,
     });
-    expect(mocks.setData).toHaveBeenCalled();
+    // The finished sync stays shown until the reloaded list replaces it.
+    expect(lastUpdate(syncing)[0]?.activeSync).toEqual({ progress: 88 });
     expect(mocks.invalidate).toHaveBeenCalledTimes(1);
+    expect(mocks.invalidate).toHaveBeenCalledWith(undefined, undefined, {
+      cancelRefetch: false,
+    });
+  });
+
+  it("retries the list reload on every read until the list shows the sync ended", () => {
+    const syncing = [monitor({ progress: 88 })];
+    mocks.cached = syncing;
+    mocks.live = [progress(null)];
+    mocks.dataUpdatedAt = 1;
+    const { rerender } = renderHook(() =>
+      useLiveRepositoryProgress(syncing as unknown as Monitors),
+    );
+    // The same payload read again keeps its identity but is a new read.
+    mocks.dataUpdatedAt = 2;
+    rerender();
+    expect(mocks.invalidate).toHaveBeenCalledTimes(2);
+
+    mocks.cached = [monitor(null)];
+    mocks.dataUpdatedAt = 3;
+    rerender();
+    expect(mocks.invalidate).toHaveBeenCalledTimes(2);
   });
 
   it("keeps the list cached while a sync is still running", () => {
     const syncing = [monitor({ progress: 40 })];
     mocks.cached = syncing;
-    mocks.live = [
-      {
-        monitorId: "monitor-1",
-        snapshotId: "snapshot-1",
-        activeSync: { progress: 55 },
-        latestCodeRun: null,
-        latestComplianceRun: null,
-      },
-    ];
+    mocks.live = [progress({ progress: 55 })];
+    mocks.dataUpdatedAt = 1;
     renderHook(() => useLiveRepositoryProgress(syncing as unknown as Monitors));
-    expect(mocks.setData).toHaveBeenCalled();
+    expect(lastUpdate(syncing)[0]?.activeSync).toEqual({ progress: 55 });
     expect(mocks.invalidate).not.toHaveBeenCalled();
   });
 });

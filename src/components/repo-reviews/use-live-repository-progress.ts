@@ -16,30 +16,49 @@ export const REPOSITORY_PROGRESS_POLL_MS = 1_500;
  * `list` aggregates the review progress of every monitored snapshot, so it is
  * read once when work starts or ends. Progress in between comes from the
  * narrow `runProgress` read and is folded into the cached list, and polling
- * stops as soon as that read reports nothing in flight.
+ * stops as soon as the list no longer shows anything in flight.
  */
 export function useLiveRepositoryProgress(monitors: Monitors) {
   const utils = api.useUtils();
   const active = hasActiveRepositoryWork(monitors);
-  const { data: live } = api.repoReviews.runProgress.useQuery(undefined, {
-    enabled: active,
-    refetchInterval: active ? REPOSITORY_PROGRESS_POLL_MS : false,
-  });
+  const { data: live, dataUpdatedAt } = api.repoReviews.runProgress.useQuery(
+    undefined,
+    {
+      enabled: active,
+      refetchInterval: active ? REPOSITORY_PROGRESS_POLL_MS : false,
+    },
+  );
+  // Runs after every successful read, not only when its payload changes: a
+  // sync can finish before any read observed it, leaving an unchanged payload.
   useEffect(() => {
-    if (!live) return;
+    if (!live || !dataUpdatedAt) return;
     const cached = utils.repoReviews.list.getData();
     if (!cached) return;
+    const cachedSyncByMonitor = new Map(
+      cached.map(({ id, activeSync }) => [id, activeSync]),
+    );
     const liveSyncByMonitor = new Map(
       live.map(({ monitorId, activeSync }) => [monitorId, activeSync]),
     );
-    // A sync that ended may have published a snapshot or recorded a failure,
-    // and only the list carries either.
     const syncEnded = cached.some(
       ({ id, activeSync }) => activeSync && !liveSyncByMonitor.get(id),
     );
+    // A sync that ended may have published a snapshot or recorded a failure,
+    // and only the list carries either. Its cached sync stays until the list
+    // is read again, which keeps the read retried until it succeeds.
+    const resolved = live.map((row) => {
+      const cachedSync = cachedSyncByMonitor.get(row.monitorId);
+      return cachedSync && !row.activeSync
+        ? { ...row, activeSync: cachedSync }
+        : row;
+    });
     utils.repoReviews.list.setData(undefined, (current) =>
-      current ? mergeRepositoryRunProgress(current, live) : current,
+      current ? mergeRepositoryRunProgress(current, resolved) : current,
     );
-    if (syncEnded) void utils.repoReviews.list.invalidate();
-  }, [live, utils]);
+    if (syncEnded) {
+      void utils.repoReviews.list.invalidate(undefined, undefined, {
+        cancelRefetch: false,
+      });
+    }
+  }, [live, dataUpdatedAt, utils]);
 }

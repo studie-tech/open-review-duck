@@ -34,6 +34,8 @@ const RECONCILE_PROVIDER_TIMEOUT_MS = 15_000;
  *
  * Without this a dead run keeps its monitor "checking" and its page polling
  * indefinitely, and every later check rejoins it instead of starting anew.
+ * AI runs are recovered for one workspace at a time here; the maintenance
+ * pass recovers them for every workspace on its own.
  */
 async function recoverAbandonedMonitorRuns(
   db: Database,
@@ -42,18 +44,9 @@ async function recoverAbandonedMonitorRuns(
   const recoveredSyncs = await recoverAbandonedRepositorySyncs(db, {
     workspaceId,
   });
-  const monitored = await db
-    .select({ pullRequestId: repositoryBranchMonitors.pullRequestId })
-    .from(repositoryBranchMonitors)
-    .where(
-      workspaceId
-        ? eq(repositoryBranchMonitors.workspaceId, workspaceId)
-        : undefined,
-    );
-  let recoveredReviews = 0;
-  for (const { pullRequestId } of monitored) {
-    recoveredReviews += await recoverAbandonedAiJobs(db, { pullRequestId });
-  }
+  const recoveredReviews = workspaceId
+    ? await recoverAbandonedAiJobs(db, { workspaceId })
+    : 0;
   return recoveredSyncs + recoveredReviews;
 }
 

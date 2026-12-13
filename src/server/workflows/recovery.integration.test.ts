@@ -30,8 +30,10 @@ import {
   ABANDONED_PULL_REQUEST_SYNC_MESSAGE,
   ABANDONED_REPOSITORY_SYNC_MESSAGE,
   recoverAbandonedAiJobs,
+  recoverAbandonedPullRequestSyncs,
   recoverAbandonedRepositorySyncs,
 } from "./recovery";
+import { ensureWorkflowRunLink } from "./run-link";
 import { startPullRequestSync, startRepositoryBranchSync } from "./service";
 
 const mocks = vi.hoisted(() => ({
@@ -303,6 +305,38 @@ describe("abandoned repository synchronization", () => {
     expect(mocks.cancel).not.toHaveBeenCalled();
   });
 
+  it("fences a delayed workflow so it cannot revive a recovered run", async () => {
+    const id = randomUUID();
+    const startToken = randomUUID();
+    await db.insert(repositoryBranchSyncRuns).values({
+      id,
+      workspaceId: fixture.workspaceId,
+      monitorId: fixture.monitorId,
+      workflowStartToken: startToken,
+      workflowStartLeaseExpiresAt: hoursAgo(1),
+      status: "queued",
+      createdAt: hoursAgo(1),
+    });
+
+    await expect(
+      recoverAbandonedRepositorySyncs(db, { monitorId: fixture.monitorId }),
+    ).resolves.toBe(1);
+
+    await expect(
+      ensureWorkflowRunLink(db, {
+        kind: "sync_repository_branch",
+        targetId: id,
+        providerRunId: `wrun_${randomUUID()}`,
+        startToken,
+      }),
+    ).resolves.toBeNull();
+    await expect(
+      db.query.repositoryBranchSyncRuns.findFirst({
+        where: eq(repositoryBranchSyncRuns.id, id),
+      }),
+    ).resolves.toMatchObject({ status: "failed", workflowRunId: null });
+  });
+
   it("starts a fresh run on Check now instead of rejoining a dead one", async () => {
     const { id } = await stuckRepositorySync({
       worldStatus: "failed",
@@ -356,6 +390,46 @@ describe("abandoned pull-request synchronization", () => {
       status: "failed",
       error: ABANDONED_PULL_REQUEST_SYNC_MESSAGE,
     });
+  });
+});
+
+describe("pull-request synchronization silence", () => {
+  it("measures silence from the latest attempt rather than the first start", async () => {
+    const id = randomUUID();
+    const workflow = await linkedWorkflow("sync_pull_request", id, "running");
+    await db
+      .update(workflowRuns)
+      .set({ startedAt: hoursAgo(0.25) })
+      .where(eq(workflowRuns.id, workflow.id));
+    await db.insert(syncRuns).values({
+      id,
+      workspaceId: fixture.workspaceId,
+      repositoryId: fixture.repositoryId,
+      pullRequestNumber: 8,
+      workflowRunId: workflow.id,
+      status: "running",
+      progress: 30,
+      createdAt: hoursAgo(3),
+      startedAt: hoursAgo(3),
+    });
+
+    await expect(
+      recoverAbandonedPullRequestSyncs(db, {
+        repositoryId: fixture.repositoryId,
+        pullRequestNumber: 8,
+      }),
+    ).resolves.toBe(0);
+
+    await db
+      .update(workflowRuns)
+      .set({ startedAt: hoursAgo(2.5) })
+      .where(eq(workflowRuns.id, workflow.id));
+    await expect(
+      recoverAbandonedPullRequestSyncs(db, {
+        repositoryId: fixture.repositoryId,
+        pullRequestNumber: 8,
+      }),
+    ).resolves.toBe(1);
   });
 });
 
