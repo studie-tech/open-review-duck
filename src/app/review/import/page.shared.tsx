@@ -1,5 +1,8 @@
+import type { Metadata } from "next";
 import { PullRequestImport } from "~/components/review/pull-request-import";
 import { protectApplicationRoute } from "~/server/auth";
+
+export const metadata: Metadata = { title: "Import pull request" };
 
 /** Opens a provider PR link through the authenticated import workflow. */
 export default async function PullRequestImportPage({
