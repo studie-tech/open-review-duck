@@ -1016,6 +1016,11 @@ export function ReviewRevisionLoadedNotice({
       onAutoClose: finish,
     });
     return () => {
+      // Unmounting is not the reviewer reading the notice. A newer revision
+      // and React's development remount both unmount it, and Sonner reports
+      // the programmatic dismissal through `onDismiss`, which would otherwise
+      // mark a revision as seen before anyone saw it.
+      acknowledged = true;
       toast.dismiss(id);
     };
   }, []);

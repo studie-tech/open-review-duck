@@ -170,7 +170,16 @@ export function ProviderLifecycle({
         </p>
       ) : closed ? (
         <p className="text-mist text-xs">
-          This pull request is closed on {providerName}.
+          This pull request is closed on {providerName}.{" "}
+          <a
+            href={pullRequestUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="text-cyan inline-flex items-center gap-1 hover:underline"
+          >
+            Open on {providerName}
+            <ExternalLink className="size-3" />
+          </a>
         </p>
       ) : draft && onMarkReady ? (
         <Button
@@ -327,21 +336,23 @@ export function ProviderLifecycle({
                 )}
                 {state.mergeBlockedReason &&
                   !merged &&
+                  !closed &&
                   !missingMergePermission && (
                     <div className="text-mist mt-3 rounded-xl border border-line bg-surface/50 px-3 py-2 text-[10px] leading-4">
                       <p>{state.mergeBlockedReason}</p>
+                      {/* A bypass only applies to a mergeable pull request held
+                          back by unmet rules, not one still being computed. */}
                       {!bypassAvailable &&
-                        state.mergeable !== false &&
+                        state.mergeable === true &&
                         !draft &&
-                        !closed &&
                         !state.canMerge && (
                           <p className="mt-1">
                             {state.mergeBypassPermission === "unsupported"
                               ? `${providerName} does not offer a merge-requirements bypass through its API.`
                               : state.mergeBypassPermission === "denied"
-                                ? "The connected provider credential cannot bypass merge requirements."
+                                ? `Only people allowed to bypass ${providerName}'s merge rules can merge it before they are met.`
                                 : state.mergeBypassPermission === "unknown"
-                                  ? "Bypass permission could not be verified for the connected provider credential."
+                                  ? `ReviewDuck could not check whether your ${providerName} connection may bypass these rules.`
                                   : null}
                           </p>
                         )}

@@ -104,6 +104,24 @@ describe("merged review state", () => {
     expect(onBack).toHaveBeenCalledOnce();
   });
 
+  it("offers the next prepared review beside the exit", () => {
+    const onNextReview = vi.fn();
+    render(
+      <MergedReviewFooter
+        signedCount={3}
+        totalCount={3}
+        navigationPending={false}
+        onBack={vi.fn()}
+        onNextReview={onNextReview}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Review next PR" }));
+    expect(onNextReview).toHaveBeenCalledOnce();
+    expect(
+      screen.getByRole("button", { name: "Back to pull requests" }),
+    ).toBeEnabled();
+  });
+
   it("prevents repeated exits during navigation", () => {
     const onBack = vi.fn();
     render(

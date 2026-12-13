@@ -765,6 +765,56 @@ describe("explicit merge bypass", () => {
     },
   );
 
+  it("explains who may bypass only for a mergeable pull request held back by rules", () => {
+    const { rerender } = render(
+      <ProviderLifecycle
+        {...bypassProps()}
+        state={{
+          ...bypassLifecycle,
+          mergeBypassPermission: "denied",
+          canBypassMergeRequirements: false,
+        }}
+      />,
+    );
+    expect(
+      screen.getByText(/Only people allowed to bypass GitHub's merge rules/),
+    ).toBeVisible();
+
+    rerender(
+      <ProviderLifecycle
+        {...bypassProps()}
+        state={{
+          ...bypassLifecycle,
+          mergeable: null,
+          mergeBypassPermission: "denied",
+          canBypassMergeRequirements: false,
+          mergeBlockedReason: "Mergeability is still being computed",
+        }}
+      />,
+    );
+    expect(
+      screen.getByText("Mergeability is still being computed"),
+    ).toBeVisible();
+    expect(screen.queryByText(/bypass/i)).not.toBeInTheDocument();
+  });
+
+  it("says a closed pull request is closed only once", () => {
+    render(
+      <ProviderLifecycle
+        {...bypassProps()}
+        state={{
+          ...githubLifecycle,
+          canMerge: false,
+          mergeable: false,
+          pullRequestState: "closed",
+          mergeBlockedReason: "This pull request is closed",
+        }}
+      />,
+    );
+    expect(screen.getAllByText(/closed/)).toHaveLength(1);
+    expect(screen.getByRole("link", { name: /Open on GitHub/ })).toBeVisible();
+  });
+
   it("disables an open confirmation if bypass permission is revoked", async () => {
     const props = bypassProps();
     const { rerender } = render(
