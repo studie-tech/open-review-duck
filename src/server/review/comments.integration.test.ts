@@ -249,6 +249,30 @@ describe("published comment ledger across revisions", () => {
     ).rejects.toBeInstanceOf(TRPCError);
   });
 
+  it("names a reply's own author once it leads the conversation", async () => {
+    await db
+      .update(reviewComments)
+      .set({ userId: fixture.otherReviewerId })
+      .where(eq(reviewComments.providerCommentExternalId, "910010"));
+    const withoutRoot = { ...thread, comments: [{ externalId: "910010" }] };
+
+    await expect(
+      publishedCommentLedger(db, github, withoutRoot, "910010"),
+    ).resolves.toEqual({
+      userId: fixture.otherReviewerId,
+      publishedAs: "workspace",
+    });
+    await expect(
+      assertCommentIsTheReviewersToChange(
+        db,
+        fixture.otherReviewerId,
+        github,
+        withoutRoot,
+        "910010",
+      ),
+    ).resolves.toMatchObject({ userId: fixture.otherReviewerId });
+  });
+
   it("forgets a deleted conversation recorded against an earlier revision", async () => {
     await forgetPublishedComments(db, github, thread, {
       conversationIds: [thread.externalId],
