@@ -738,4 +738,131 @@ describe("RepositoryReader", () => {
     expect(mutationSpies.signOffMutate).not.toHaveBeenCalled();
     expect(screen.getByLabelText("Find a file")).toHaveValue("s");
   });
+
+  it("opens on the first unread file in the order the path panel shows", () => {
+    const later = makeUnit({ path: "src/b.ts", snapshotFileId: "file-b" });
+    const read = makeUnit({
+      path: "src/a.ts",
+      snapshotFileId: "file-a",
+      status: "signed_off",
+    });
+    const first = makeUnit({ path: "src/a2.ts", snapshotFileId: "file-a2" });
+    const data = makeData([later, read, first]);
+    data.files = ["file-a", "file-a2", "file-b"].map(
+      (id) => data.files.find((file) => file.id === id) as never,
+    );
+    render(
+      <ShellHarness>
+        <RepositoryReader initialData={data} monitor={monitor as never} />
+      </ShellHarness>,
+    );
+
+    expect(screen.getByText("src/a2.ts", { selector: "div" })).toBeVisible();
+    expect(screen.getByText(/File 2\/3/)).toBeVisible();
+  });
+
+  it("moves on to the next unread file after signing one off", () => {
+    const first = makeUnit({ path: "src/first.ts", snapshotFileId: "file-1" });
+    const read = makeUnit({
+      path: "src/read.ts",
+      snapshotFileId: "file-2",
+      status: "signed_off",
+    });
+    const third = makeUnit({ path: "src/third.ts", snapshotFileId: "file-3" });
+    render(
+      <ShellHarness>
+        <RepositoryReader
+          initialData={makeData([first, read, third])}
+          monitor={monitor as never}
+        />
+      </ShellHarness>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /sign off/i }));
+
+    expect(mutationSpies.signOffMutate).toHaveBeenCalledWith({
+      snapshotFileId: "file-1",
+      durationSeconds: 0,
+    });
+    expect(screen.getByText("src/third.ts", { selector: "div" })).toBeVisible();
+  });
+
+  it("sizes the open file by its lines, not by changed lines", () => {
+    render(
+      <ShellHarness>
+        <RepositoryReader
+          initialData={makeData([makeUnit()])}
+          monitor={monitor as never}
+        />
+      </ShellHarness>,
+    );
+
+    expect(
+      screen.getByText("Reviewing 1 individual unit in this card · 3 lines"),
+    ).toBeVisible();
+    expect(screen.queryByText(/changed line/)).not.toBeInTheDocument();
+  });
+
+  it("is the page's main landmark and keeps the shell behind it out of reach", () => {
+    const { unmount } = render(
+      <div>
+        <nav aria-label="Shell navigation">
+          <a href="/pullrequests">Pull requests</a>
+        </nav>
+        <div>
+          <ShellHarness>
+            <RepositoryReader
+              initialData={makeData([makeUnit()])}
+              monitor={monitor as never}
+            />
+          </ShellHarness>
+        </div>
+      </div>,
+    );
+
+    expect(
+      screen.getByRole("main", { name: "Repository reader" }),
+    ).toBeVisible();
+    const shellNavigation = screen.getByRole("navigation", {
+      hidden: true,
+      name: "Shell navigation",
+    });
+    expect(shellNavigation).toHaveAttribute("inert");
+
+    unmount();
+    expect(shellNavigation).not.toHaveAttribute("inert");
+  });
+
+  it("keeps the review path closed on a phone until asked for", async () => {
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn(() => ({
+        matches: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    );
+    try {
+      const user = userEvent.setup();
+      render(
+        <ShellHarness>
+          <RepositoryReader
+            initialData={makeData([makeUnit()])}
+            monitor={monitor as never}
+          />
+        </ShellHarness>,
+      );
+
+      const toggle = screen.getByRole("button", { name: /Show review path/ });
+      expect(document.querySelector("aside")).toHaveClass("max-md:hidden");
+
+      await user.click(toggle);
+      expect(
+        screen.getByRole("button", { name: /Hide review path/ }),
+      ).toBeVisible();
+      expect(document.querySelector("aside")).not.toHaveClass("max-md:hidden");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

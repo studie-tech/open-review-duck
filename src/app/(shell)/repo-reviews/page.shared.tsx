@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { RepoReviewsContent } from "~/components/repo-reviews/repo-reviews-content";
+import { parseCockpitSection } from "~/lib/cockpit-section";
 import { protectApplicationRoute } from "~/server/auth";
 import { api } from "~/trpc/server";
 
@@ -9,10 +10,13 @@ export const metadata: Metadata = { title: "Repo reviews" };
 export default async function RepoReviewsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ monitor?: string | string[] }>;
+  searchParams: Promise<{
+    monitor?: string | string[];
+    section?: string | string[];
+  }>;
 }) {
   await protectApplicationRoute();
-  const monitor = (await searchParams).monitor;
+  const { monitor, section } = await searchParams;
   const [evaluationAccess, monitors, repositories] = await Promise.all([
     api.evaluations.access(),
     api.repoReviews.list(),
@@ -24,6 +28,7 @@ export default async function RepoReviewsPage({
       initialMonitors={monitors}
       initialRepositories={repositories}
       initialMonitorId={typeof monitor === "string" ? monitor : undefined}
+      initialSection={parseCockpitSection(section)}
       fetchedAt={Date.now()}
     />
   );

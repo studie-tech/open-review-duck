@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  ArchiveX,
   BookOpenCheck,
   CheckCircle2,
   ChevronRight,
@@ -13,6 +14,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -35,13 +37,24 @@ import { useRegisterPageCommands } from "~/components/page-command-center";
 import { PageContainer } from "~/components/page-container";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { ConfirmationDialog } from "~/components/ui/confirmation-dialog";
 import { LinkPendingSpinner } from "~/components/ui/link-status";
+import {
+  type CockpitSection,
+  parseCockpitSection,
+} from "~/lib/cockpit-section";
 import {
   clampToClientClock,
   hydratedQueryOptions,
 } from "~/lib/hydration-clock";
+import { countLabel } from "~/lib/plural";
 import { providerLabel } from "~/lib/provider-labels";
 import { formatRelativeTime, useRelativeClock } from "~/lib/relative-time";
+import {
+  type RepositoryCheckStart,
+  repositoryCheckOutcome,
+  startRepositoryCheck,
+} from "~/lib/repository-check";
 import {
   repositoryReportFilename,
   repositoryReviewReport,
@@ -55,12 +68,17 @@ import {
 import { repositorySyncActivity } from "~/lib/repository-sync-progress";
 import { shortRevision } from "~/lib/review-revision";
 import { cockpitShortcuts } from "~/lib/review-shortcuts";
+import {
+  useSearchParamsHistory,
+  writeSearchParams,
+} from "~/lib/search-param-state";
 import { cn } from "~/lib/utils";
 import { api, type RouterOutputs } from "~/trpc/react";
 
 type Monitors = RouterOutputs["repoReviews"]["list"];
 type Repositories = RouterOutputs["provider"]["listImportedRepositories"];
-type Section = "overview" | "findings" | "rules" | "history";
+type Section = CockpitSection;
+type RunPurpose = "code" | "compliance";
 const EMPTY_UUID = "00000000-0000-4000-8000-000000000000";
 
 const sectionShortcuts = {
@@ -98,12 +116,14 @@ export function RepoReviewsContent({
   initialMonitors,
   initialRepositories,
   initialMonitorId,
+  initialSection = "overview",
   fetchedAt,
 }: {
   canEvaluate?: boolean;
   initialMonitors: Monitors;
   initialRepositories: Repositories;
   initialMonitorId?: string;
+  initialSection?: Section;
   fetchedAt: number;
 }) {
   const utils = api.useUtils();
@@ -136,12 +156,27 @@ export function RepoReviewsContent({
       initialDataUpdatedAt: clampToClientClock(fetchedAt),
     },
   );
-  const [selectedMonitorId, setSelectedMonitorId] = useState(
+  const [selectedMonitorId, setSelectedMonitorIdState] = useState(
     initialMonitors.some(({ id }) => id === initialMonitorId)
       ? initialMonitorId
       : initialMonitors[0]?.id,
   );
-  const [section, setSection] = useState<Section>("overview");
+  const [section, setSectionState] = useState<Section>(initialSection);
+  /** Opens one cockpit section and records it in the address bar. */
+  const setSection = useCallback((next: Section) => {
+    setSectionState(next);
+    writeSearchParams({ section: next === "overview" ? undefined : next });
+  }, []);
+  /** Selects a monitor on its Overview and records both in the address bar. */
+  const selectMonitor = useCallback((monitorId: string | undefined) => {
+    setSelectedMonitorIdState(monitorId);
+    setSectionState("overview");
+    writeSearchParams({ monitor: monitorId, section: undefined });
+  }, []);
+  useSearchParamsHistory((params) => {
+    setSelectedMonitorIdState(params.get("monitor") ?? monitors[0]?.id);
+    setSectionState(parseCockpitSection(params.get("section")));
+  });
   const [search, setSearch] = useState("");
   const [addOpen, setAddOpen] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -149,12 +184,15 @@ export function RepoReviewsContent({
     monitors.find(({ id }) => id === selectedMonitorId) ?? monitors[0];
 
   useEffect(() => {
-    if (!selectedMonitorId && monitors[0]) setSelectedMonitorId(monitors[0].id);
+    if (!selectedMonitorId && monitors[0]) {
+      setSelectedMonitorIdState(monitors[0].id);
+    }
     if (
       selectedMonitorId &&
       !monitors.some(({ id }) => id === selectedMonitorId)
     ) {
-      setSelectedMonitorId(monitors[0]?.id);
+      setSelectedMonitorIdState(monitors[0]?.id);
+      writeSearchParams({ monitor: undefined, section: undefined }, "replace");
     }
   }, [monitors, selectedMonitorId]);
 
@@ -178,12 +216,9 @@ export function RepoReviewsContent({
         visibleMonitors[
           (index + direction + visibleMonitors.length) % visibleMonitors.length
         ];
-      if (next) {
-        setSelectedMonitorId(next.id);
-        setSection("overview");
-      }
+      if (next) selectMonitor(next.id);
     },
-    [selectedMonitor?.id, visibleMonitors],
+    [selectMonitor, selectedMonitor?.id, visibleMonitors],
   );
 
   /** Cockpit-level quick actions; monitor actions live in RepositoryCockpit. */
@@ -249,7 +284,7 @@ export function RepoReviewsContent({
         onSelect: () => setSection(target),
       })),
     ],
-    [selectedMonitor, stepMonitor, visibleMonitors.length],
+    [selectedMonitor, setSection, stepMonitor, visibleMonitors.length],
   );
   useRegisterPageCommands(commands);
 
@@ -327,10 +362,8 @@ export function RepoReviewsContent({
                   <button
                     key={monitor.id}
                     type="button"
-                    onClick={() => {
-                      setSelectedMonitorId(monitor.id);
-                      setSection("overview");
-                    }}
+                    aria-current={selected ? "true" : undefined}
+                    onClick={() => selectMonitor(monitor.id)}
                     className={cn(
                       "group w-full rounded-2xl border px-3.5 py-3 text-left transition",
                       selected
@@ -378,7 +411,7 @@ export function RepoReviewsContent({
               monitor={selectedMonitor}
               section={section}
               onSection={setSection}
-              onRemoved={() => setSelectedMonitorId(undefined)}
+              onRemoved={() => selectMonitor(undefined)}
               now={now}
             />
           )}
@@ -391,7 +424,7 @@ export function RepoReviewsContent({
           monitors={monitors}
           onClose={() => setAddOpen(false)}
           onAdded={(monitorId) => {
-            setSelectedMonitorId(monitorId);
+            selectMonitor(monitorId);
             setAddOpen(false);
             void utils.repoReviews.list.invalidate();
           }}
@@ -456,24 +489,59 @@ function RepositoryCockpit({
   const utils = api.useUtils();
   const { navigate } = usePendingNavigation();
   const [findingJobId, setFindingJobId] = useState<string>();
+  const [confirmingRemoval, setConfirmingRemoval] = useState(false);
+  const [pendingCheck, setPendingCheck] = useState<RepositoryCheckStart>();
+  const aiConfiguration = api.ai.configuration.useQuery();
+  const aiOff = aiConfiguration.data?.mode === "off";
   const sync = api.repoReviews.sync.useMutation({
     onSuccess: () => {
-      toast.success("Repository check queued");
       void utils.repoReviews.list.invalidate();
     },
-    onError: (error) =>
-      toast.error("Could not check repository", { description: error.message }),
+    onError: (error) => {
+      setPendingCheck(undefined);
+      toast.error("Could not check repository", { description: error.message });
+    },
   });
+  const syncStart = sync.mutate;
+  /** Checks the branch now and remembers what to compare the result with. */
+  const checkNow = useCallback(() => {
+    setPendingCheck(startRepositoryCheck(monitor));
+    syncStart({ monitorId: monitor.id });
+  }, [monitor, syncStart]);
+  // A check whose head has not moved finishes without a new snapshot, so the
+  // only visible sign it ran would be the check time: say so explicitly.
+  useEffect(() => {
+    if (!pendingCheck || sync.isPending) return;
+    const outcome = repositoryCheckOutcome(pendingCheck, monitor);
+    if (!outcome) return;
+    setPendingCheck(undefined);
+    if (outcome.kind === "unchanged") {
+      toast.success("Already up to date", {
+        description: monitor.snapshot
+          ? `${monitor.branch} is still at ${shortRevision(monitor.snapshot.headSha)}.`
+          : `${monitor.branch} has not changed.`,
+      });
+    } else if (outcome.kind === "updated") {
+      toast.success("Repository updated", {
+        description: `Snapshot v${outcome.version} is ready to read.`,
+      });
+    } else {
+      toast.error("Repository check failed", { description: outcome.message });
+    }
+  }, [monitor, pendingCheck, sync.isPending]);
   const remove = api.repoReviews.remove.useMutation({
     onSuccess: () => {
+      setConfirmingRemoval(false);
       toast.success("Repository monitor removed");
       onRemoved();
       void utils.repoReviews.list.invalidate();
     },
-    onError: (error) =>
+    onError: (error) => {
+      setConfirmingRemoval(false);
       toast.error("Could not remove repository", {
         description: error.message,
-      }),
+      });
+    },
   });
   const rules = api.repoReviews.rules.useQuery({ monitorId: monitor.id });
   const enabledRuleCount =
@@ -499,16 +567,16 @@ function RepositoryCockpit({
   });
   /** Starts a code audit or compliance run for this monitor. */
   const runStart = run.mutate;
-  const syncStart = sync.mutate;
   const startRun = useCallback(
-    (purpose: "code" | "compliance") => {
+    (purpose: RunPurpose) => {
       if (purpose === "compliance" && enabledRuleCount === 0) {
         onSection("rules");
         return;
       }
+      if (aiOff) return;
       runStart({ monitorId: monitor.id, purpose });
     },
-    [enabledRuleCount, monitor.id, onSection, runStart],
+    [aiOff, enabledRuleCount, monitor.id, onSection, runStart],
   );
 
   /** Monitor-level quick actions; page-wide actions live in RepoReviewsContent. */
@@ -534,7 +602,7 @@ function RepositoryCockpit({
         icon: <RefreshCw className="size-4" />,
         shortcut: cockpitShortcuts.checkNow,
         disabled: Boolean(monitor.activeSync) || sync.isPending,
-        onSelect: () => syncStart({ monitorId: monitor.id }),
+        onSelect: checkNow,
       },
       {
         id: "cockpit-run-code-audit",
@@ -544,6 +612,7 @@ function RepositoryCockpit({
         icon: <Code2 className="size-4" />,
         shortcut: cockpitShortcuts.runCodeAudit,
         disabled:
+          aiOff ||
           !monitor.snapshot ||
           activeRunStatuses.has(monitor.latestCodeRun?.status ?? ""),
         onSelect: () => startRun("code"),
@@ -560,6 +629,7 @@ function RepositoryCockpit({
         icon: <ShieldCheck className="size-4" />,
         shortcut: cockpitShortcuts.runCompliance,
         disabled:
+          (aiOff && enabledRuleCount > 0) ||
           !monitor.snapshot ||
           rules.isLoading ||
           activeRunStatuses.has(monitor.latestComplianceRun?.status ?? ""),
@@ -567,13 +637,14 @@ function RepositoryCockpit({
       },
     ],
     [
+      aiOff,
+      checkNow,
       enabledRuleCount,
       monitor,
       navigate,
       rules.isLoading,
       startRun,
       sync.isPending,
-      syncStart,
     ],
   );
   useRegisterPageCommands(commands);
@@ -623,7 +694,7 @@ function RepositoryCockpit({
               variant="secondary"
               loading={sync.isPending || Boolean(monitor.activeSync)}
               disabled={Boolean(monitor.activeSync)}
-              onClick={() => sync.mutate({ monitorId: monitor.id })}
+              onClick={checkNow}
             >
               <RefreshCw className="size-3.5" />
               {monitor.activeSync || sync.isPending ? "Checking…" : "Check now"}
@@ -638,20 +709,25 @@ function RepositoryCockpit({
               loading={remove.isPending}
               disabled={remove.isPending}
               aria-label="Remove repository monitor"
-              onClick={() => {
-                if (
-                  window.confirm(
-                    `Stop monitoring ${monitor.repositoryName}/${monitor.branch}? Review history for this monitor will be removed.`,
-                  )
-                ) {
-                  remove.mutate({ monitorId: monitor.id });
-                }
-              }}
+              onClick={() => setConfirmingRemoval(true)}
             >
               <Trash2 className="size-4" />
             </Button>
           </div>
         </div>
+        {confirmingRemoval && (
+          <ConfirmationDialog
+            title={`Stop monitoring ${monitor.repositoryOwner}/${monitor.repositoryName} · ${monitor.branch}?`}
+            description="Your reading progress, sign-offs, code audit and compliance reports, and compliance rules for this branch are deleted. The repository itself is not touched, and you can monitor the branch again later, starting from a fresh read."
+            confirmLabel="Stop monitoring"
+            confirmVariant="danger"
+            icon={<Trash2 className="size-5" />}
+            pending={remove.isPending}
+            pendingLabel="Removing…"
+            onCancel={() => setConfirmingRemoval(false)}
+            onConfirm={() => remove.mutate({ monitorId: monitor.id })}
+          />
+        )}
         {monitor.lastError && !monitor.activeSync && (
           <div className="mt-4 rounded-xl border border-red-400/20 bg-red-400/8 px-4 py-3 text-xs text-red-200">
             {monitor.lastError}
@@ -689,6 +765,7 @@ function RepositoryCockpit({
       <div className="p-5 sm:p-7">
         {section === "overview" && (
           <Overview
+            aiOff={aiOff}
             monitor={monitor}
             onSection={onSection}
             rules={rules}
@@ -702,15 +779,23 @@ function RepositoryCockpit({
         )}
         {section === "findings" && (
           <Findings
+            aiOff={aiOff}
             canEvaluate={canEvaluate}
+            enabledRuleCount={enabledRuleCount}
             monitor={monitor}
             requestedJobId={findingJobId}
+            runPending={run.isPending}
+            startRun={startRun}
           />
         )}
         {section === "rules" && <Rules monitor={monitor} />}
         {section === "history" && (
           <History
+            aiOff={aiOff}
+            enabledRuleCount={enabledRuleCount}
             monitor={monitor}
+            runPending={run.isPending}
+            startRun={startRun}
             onOpenFindings={(jobId) => {
               setFindingJobId(jobId);
               onSection("findings");
@@ -724,6 +809,7 @@ function RepositoryCockpit({
 
 /** Presents the three primary repository-review workflows. */
 function Overview({
+  aiOff,
   monitor,
   onSection,
   rules,
@@ -732,14 +818,15 @@ function Overview({
   runPendingPurpose,
   now,
 }: {
+  aiOff: boolean;
   monitor: Monitors[number];
   onSection: (section: Section) => void;
   rules: {
     isLoading: boolean;
   };
   enabledRuleCount: number;
-  startRun: (purpose: "code" | "compliance") => void;
-  runPendingPurpose?: "code" | "compliance";
+  startRun: (purpose: RunPurpose) => void;
+  runPendingPurpose?: RunPurpose;
   now: number;
 }) {
   const total = monitor.progress.total;
@@ -751,13 +838,19 @@ function Overview({
     reviewableFiles: 0,
     nonReviewableFiles: 0,
   };
+  const codeRunning =
+    runPendingPurpose === "code" ||
+    activeRunStatuses.has(monitor.latestCodeRun?.status ?? "");
+  const complianceRunning =
+    runPendingPurpose === "compliance" ||
+    activeRunStatuses.has(monitor.latestComplianceRun?.status ?? "");
   return (
-    <div className="space-y-7">
-      <div className="grid gap-3 sm:grid-cols-3">
+    <div className="@container/overview space-y-7">
+      <div className="grid grid-cols-3 gap-2 @lg/overview:gap-3">
         <Metric
           label="Read"
           value={`${percent}%`}
-          detail={`${monitor.progress.signed} of ${total} units`}
+          detail={`${monitor.progress.signed} of ${countLabel(total, "unit")}`}
         />
         <Metric
           label="Unseen"
@@ -780,8 +873,11 @@ function Overview({
         />
       </div>
 
-      <div className="grid gap-4 xl:grid-cols-3">
+      {aiOff && <AiOffNotice />}
+
+      <div className="grid gap-4 @xl/overview:grid-cols-2 @5xl/overview:grid-cols-3">
         <ActionCard
+          className="@xl/overview:col-span-2 @5xl/overview:col-span-1"
           icon={BookOpenCheck}
           eyebrow="Understand"
           title="Complete repo review"
@@ -825,21 +921,12 @@ function Overview({
             <Button
               variant="secondary"
               className="w-full"
-              loading={
-                runPendingPurpose === "code" ||
-                activeRunStatuses.has(monitor.latestCodeRun?.status ?? "")
-              }
-              disabled={
-                !monitor.snapshot ||
-                activeRunStatuses.has(monitor.latestCodeRun?.status ?? "")
-              }
+              loading={codeRunning}
+              disabled={aiOff || !monitor.snapshot || codeRunning}
               onClick={() => startRun("code")}
             >
               <Code2 className="size-4" />
-              {runPendingPurpose === "code" ||
-              activeRunStatuses.has(monitor.latestCodeRun?.status ?? "")
-                ? "Running…"
-                : "Run code audit"}
+              {codeRunning ? "Running…" : "Run code audit"}
               <ShortcutHint
                 shortcut={cockpitShortcuts.runCodeAudit}
                 className="ml-auto"
@@ -861,27 +948,21 @@ function Overview({
             ) : undefined
           }
           action={
-            <div className="grid grid-cols-[1fr_auto] gap-2">
+            <div className="space-y-2">
               <Button
                 variant="secondary"
-                loading={
-                  runPendingPurpose === "compliance" ||
-                  activeRunStatuses.has(
-                    monitor.latestComplianceRun?.status ?? "",
-                  )
-                }
+                className="w-full"
+                loading={complianceRunning}
                 disabled={
+                  (aiOff && enabledRuleCount > 0) ||
                   !monitor.snapshot ||
                   rules.isLoading ||
-                  activeRunStatuses.has(
-                    monitor.latestComplianceRun?.status ?? "",
-                  )
+                  complianceRunning
                 }
                 onClick={() => startRun("compliance")}
               >
                 <ShieldCheck className="size-4" />
-                {runPendingPurpose === "compliance" ||
-                activeRunStatuses.has(monitor.latestComplianceRun?.status ?? "")
+                {complianceRunning
                   ? "Checking…"
                   : enabledRuleCount === 0
                     ? "Set up rules"
@@ -891,14 +972,15 @@ function Overview({
                   className="ml-auto"
                 />
               </Button>
-              <Button
-                size="icon"
-                variant="ghost"
-                aria-label="Manage compliance rules"
-                onClick={() => onSection("rules")}
-              >
-                <ChevronRight className="size-4" />
-              </Button>
+              {enabledRuleCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onSection("rules")}
+                  className="w-full text-center text-xs text-mist underline-offset-4 transition hover:text-cloud hover:underline"
+                >
+                  Manage {countLabel(enabledRuleCount, "enabled rule")}
+                </button>
+              )}
             </div>
           }
         />
@@ -931,6 +1013,32 @@ function Overview({
   );
 }
 
+/** Explains why AI-backed repository runs are unavailable and where to fix it. */
+function AiOffNotice() {
+  return (
+    <div
+      role="note"
+      className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-2xl border border-line bg-surface-subtle/50 px-4 py-3 text-xs leading-5 text-mist"
+    >
+      <span className="inline-flex min-w-0 items-start gap-2">
+        <Sparkles className="mt-0.5 size-3.5 shrink-0 text-fog" />
+        <span>
+          AI assistance is turned off, so code audits and compliance checks
+          cannot run. Reading and rules still work.
+        </span>
+      </span>
+      <Link
+        href="/settings/ai"
+        className="inline-flex shrink-0 items-center gap-1 font-medium text-lime hover:underline"
+      >
+        Turn on AI in Settings
+        <LinkPendingSpinner className="size-3" />
+        <ChevronRight className="size-3.5" />
+      </Link>
+    </div>
+  );
+}
+
 /** Renders one compact repository metric. */
 function Metric({
   label,
@@ -944,25 +1052,28 @@ function Metric({
   accent?: boolean;
 }) {
   return (
-    <div className="rounded-2xl border border-line bg-surface px-5 py-4">
-      <div className="text-xs font-medium uppercase tracking-[0.14em] text-mist">
+    <div className="min-w-0 rounded-2xl border border-line bg-surface px-3 py-3 @lg/overview:px-5 @lg/overview:py-4">
+      <div className="text-[10px] font-medium uppercase tracking-[0.12em] text-mist @lg/overview:text-xs @lg/overview:tracking-[0.14em]">
         {label}
       </div>
       <div
         className={cn(
-          "mt-2 text-2xl font-semibold",
+          "mt-1.5 text-xl font-semibold tabular-nums @lg/overview:mt-2 @lg/overview:text-2xl",
           accent ? "text-lime" : "text-cloud",
         )}
       >
         {value}
       </div>
-      <div className="mt-1 text-xs text-mist">{detail}</div>
+      <div className="mt-1 text-[11px] leading-4 text-mist @lg/overview:text-xs">
+        {detail}
+      </div>
     </div>
   );
 }
 
 /** Renders one primary cockpit action with optional durable status. */
 function ActionCard({
+  className,
   icon: Icon,
   eyebrow,
   title,
@@ -970,6 +1081,7 @@ function ActionCard({
   action,
   status,
 }: {
+  className?: string;
   icon: typeof Code2;
   eyebrow: string;
   title: string;
@@ -977,33 +1089,58 @@ function ActionCard({
   action: React.ReactNode;
   status?: React.ReactNode;
 }) {
+  // A card given a full row sets its action beside the copy rather than
+  // stretching one button across the whole width.
   return (
-    <article className="flex min-h-64 flex-col rounded-2xl border border-line bg-surface p-5">
-      <div className="flex items-start justify-between gap-3">
-        <span className="flex size-10 items-center justify-center rounded-xl border border-lime/15 bg-lime/8 text-lime">
-          <Icon className="size-5" />
-        </span>
-        {status}
+    <article
+      className={cn(
+        "@container/card rounded-2xl border border-line bg-surface",
+        className,
+      )}
+    >
+      <div className="flex h-full flex-col p-5 @xl/card:grid @xl/card:grid-cols-[minmax(0,1fr)_16rem] @xl/card:items-end @xl/card:gap-x-8">
+        <div className="flex flex-1 flex-col">
+          <div className="flex items-start gap-3">
+            <span className="flex size-10 shrink-0 items-center justify-center rounded-xl border border-lime/15 bg-lime/8 text-lime">
+              <Icon className="size-5" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-[10px] font-semibold uppercase tracking-[0.18em] text-lime">
+                {eyebrow}
+              </div>
+              <h3 className="mt-0.5 text-base font-semibold text-cloud">
+                {title}
+              </h3>
+            </div>
+            {status}
+          </div>
+          <p className="mt-3 flex-1 text-xs leading-5 text-mist">
+            {description}
+          </p>
+        </div>
+        <div className="mt-5 @xl/card:mt-0">{action}</div>
       </div>
-      <div className="mt-5 text-[10px] font-semibold uppercase tracking-[0.18em] text-lime">
-        {eyebrow}
-      </div>
-      <h3 className="mt-1 text-base font-semibold text-cloud">{title}</h3>
-      <p className="mt-2 flex-1 text-xs leading-5 text-mist">{description}</p>
-      <div className="mt-5">{action}</div>
     </article>
   );
 }
 
 /** Renders run findings and composes a selected fixing report. */
 function Findings({
+  aiOff,
   canEvaluate,
+  enabledRuleCount,
   monitor,
   requestedJobId,
+  runPending,
+  startRun,
 }: {
+  aiOff: boolean;
   canEvaluate?: boolean;
+  enabledRuleCount: number;
   monitor: Monitors[number];
   requestedJobId?: string;
+  runPending: boolean;
+  startRun: (purpose: RunPurpose) => void;
 }) {
   const history = api.repoReviews.history.useQuery(
     { monitorId: monitor.id },
@@ -1021,8 +1158,13 @@ function Findings({
     ? jobId
     : runs[0]?.id;
   const selectedRun = runs.find(({ id }) => id === selectedJobId);
+  const [confirmingDelete, setConfirmingDelete] = useState<{
+    jobId: string;
+    purpose: string | null;
+  }>();
   const deleteReport = api.repoReviews.deleteReport.useMutation({
     onSuccess: async ({ deletedId }) => {
+      setConfirmingDelete(undefined);
       let nextJobId: string | undefined;
       utils.repoReviews.history.setData(
         { monitorId: monitor.id },
@@ -1041,7 +1183,10 @@ function Findings({
       ]);
       toast.success("Repository report deleted");
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error) => {
+      setConfirmingDelete(undefined);
+      toast.error(error.message);
+    },
   });
   // This payload carries the decrypted title and body of every finding in the
   // run, so it polls slower than the run status: the `history` read above keeps
@@ -1116,13 +1261,15 @@ function Findings({
 
   if (runs.length === 0 && !history.isLoading) {
     return (
-      <div className="rounded-2xl border border-dashed border-line py-20 text-center">
-        <FileCheck2 className="mx-auto size-8 text-mist" />
-        <h3 className="mt-4 font-semibold text-cloud">No review runs yet</h3>
-        <p className="mt-2 text-sm text-mist">
-          Start a code audit or compliance check from Overview.
-        </p>
-      </div>
+      <NoRunsYet
+        aiOff={aiOff}
+        enabledRuleCount={enabledRuleCount}
+        hasSnapshot={Boolean(monitor.snapshot)}
+        runPending={runPending}
+        startRun={startRun}
+        title="No findings yet"
+        detail="A code audit or compliance check reviews the whole branch. Its findings land here, ready to curate into a fixing brief."
+      />
     );
   }
   return (
@@ -1178,15 +1325,10 @@ function Findings({
                 : "Delete this report and its findings"
             }
             onClick={() => {
-              if (
-                selectedRun &&
-                window.confirm(
-                  "Delete this repository report and all of its findings? This cannot be undone.",
-                )
-              ) {
-                deleteReport.mutate({
-                  monitorId: monitor.id,
+              if (selectedRun) {
+                setConfirmingDelete({
                   jobId: selectedRun.id,
+                  purpose: selectedRun.reviewPurpose,
                 });
               }
             }}
@@ -1195,6 +1337,24 @@ function Findings({
           </Button>
         </div>
       </div>
+      {confirmingDelete && (
+        <ConfirmationDialog
+          title={`Delete this ${confirmingDelete.purpose === "compliance" ? "compliance check" : "code audit"} report?`}
+          description="The report and every finding in it are deleted for good, including findings you selected for a fixing brief. This cannot be undone."
+          confirmLabel="Delete report"
+          confirmVariant="danger"
+          icon={<Trash2 className="size-5" />}
+          pending={deleteReport.isPending}
+          pendingLabel="Deleting…"
+          onCancel={() => setConfirmingDelete(undefined)}
+          onConfirm={() =>
+            deleteReport.mutate({
+              monitorId: monitor.id,
+              jobId: confirmingDelete.jobId,
+            })
+          }
+        />
+      )}
       {selectedRun && activeRunStatuses.has(selectedRun.status) && (
         <div className="rounded-2xl border border-amber-400/20 bg-amber-400/7 p-4">
           <div className="flex items-center justify-between text-xs text-amber-200">
@@ -1370,6 +1530,10 @@ function Rules({ monitor }: { monitor: Monitors[number] }) {
   const rules = api.repoReviews.rules.useQuery({ monitorId: monitor.id });
   const utils = api.useUtils();
   const [editingId, setEditingId] = useState<string>();
+  const [ruleToArchive, setRuleToArchive] = useState<{
+    id: string;
+    title: string;
+  }>();
   const [form, setForm] = useState({
     title: "",
     instruction: "",
@@ -1415,6 +1579,7 @@ function Rules({ monitor }: { monitor: Monitors[number] }) {
     },
   });
   const archive = api.repoReviews.archiveRule.useMutation({
+    onSettled: () => setRuleToArchive(undefined),
     onSuccess: (_result, { ruleId }) => {
       toast.success("Compliance rule archived");
       if (editingId === ruleId) reset();
@@ -1484,14 +1649,9 @@ function Rules({ monitor }: { monitor: Monitors[number] }) {
                     size="icon"
                     variant="ghost"
                     aria-label={`Archive ${rule.title}`}
-                    onClick={() => {
-                      if (window.confirm(`Archive “${rule.title}”?`)) {
-                        archive.mutate({
-                          monitorId: monitor.id,
-                          ruleId: rule.id,
-                        });
-                      }
-                    }}
+                    onClick={() =>
+                      setRuleToArchive({ id: rule.id, title: rule.title })
+                    }
                   >
                     <Trash2 className="size-3.5" />
                   </Button>
@@ -1615,6 +1775,24 @@ function Rules({ monitor }: { monitor: Monitors[number] }) {
           </div>
         </div>
       </aside>
+      {ruleToArchive && (
+        <ConfirmationDialog
+          title={`Archive “${ruleToArchive.title}”?`}
+          description="Future compliance checks stop applying this rule. Reports from earlier checks keep the findings it produced."
+          confirmLabel="Archive rule"
+          confirmVariant="danger"
+          icon={<ArchiveX className="size-5" />}
+          pending={archive.isPending}
+          pendingLabel="Archiving…"
+          onCancel={() => setRuleToArchive(undefined)}
+          onConfirm={() =>
+            archive.mutate({
+              monitorId: monitor.id,
+              ruleId: ruleToArchive.id,
+            })
+          }
+        />
+      )}
     </div>
   );
 }
@@ -1637,11 +1815,19 @@ function Field({
 
 /** Lists repository-scoped audit history newest first. */
 function History({
+  aiOff,
+  enabledRuleCount,
   monitor,
   onOpenFindings,
+  runPending,
+  startRun,
 }: {
+  aiOff: boolean;
+  enabledRuleCount: number;
   monitor: Monitors[number];
   onOpenFindings: (jobId: string) => void;
+  runPending: boolean;
+  startRun: (purpose: RunPurpose) => void;
 }) {
   const history = api.repoReviews.history.useQuery(
     { monitorId: monitor.id },
@@ -1686,8 +1872,67 @@ function History({
         </button>
       ))}
       {!history.isLoading && history.data?.length === 0 && (
-        <div className="rounded-2xl border border-dashed border-line p-12 text-center text-sm text-mist">
-          Review runs will appear here.
+        <NoRunsYet
+          aiOff={aiOff}
+          enabledRuleCount={enabledRuleCount}
+          hasSnapshot={Boolean(monitor.snapshot)}
+          runPending={runPending}
+          startRun={startRun}
+          title="No review runs yet"
+          detail="Every code audit and compliance check on this branch is kept here, newest first, so you can reopen its findings."
+        />
+      )}
+    </div>
+  );
+}
+
+/** Offers the first code audit or compliance check where none has run yet. */
+function NoRunsYet({
+  aiOff,
+  detail,
+  enabledRuleCount,
+  hasSnapshot,
+  runPending,
+  startRun,
+  title,
+}: {
+  aiOff: boolean;
+  detail: string;
+  enabledRuleCount: number;
+  hasSnapshot: boolean;
+  runPending: boolean;
+  startRun: (purpose: RunPurpose) => void;
+  title: string;
+}) {
+  return (
+    <div className="rounded-2xl border border-dashed border-line px-5 py-14 text-center sm:py-16">
+      <FileCheck2 className="mx-auto size-8 text-mist" />
+      <h3 className="mt-4 font-semibold text-cloud">{title}</h3>
+      <p className="mx-auto mt-2 max-w-md text-sm leading-6 text-mist">
+        {detail}
+      </p>
+      {aiOff ? (
+        <div className="mx-auto mt-6 max-w-xl text-left">
+          <AiOffNotice />
+        </div>
+      ) : (
+        <div className="mt-6 flex flex-wrap justify-center gap-2">
+          <Button
+            disabled={!hasSnapshot || runPending}
+            loading={runPending}
+            onClick={() => startRun("code")}
+          >
+            <Code2 className="size-4" />
+            Run code audit
+          </Button>
+          <Button
+            variant="secondary"
+            disabled={!hasSnapshot || runPending}
+            onClick={() => startRun("compliance")}
+          >
+            <ShieldCheck className="size-4" />
+            {enabledRuleCount === 0 ? "Set up rules" : "Check rules"}
+          </Button>
         </div>
       )}
     </div>
@@ -1733,9 +1978,12 @@ function AddRepositoryDialog({
       ) {
         return current;
       }
+      const available = branches.data?.filter(
+        ({ name }) => !monitoredBranches.has(name),
+      );
       return (
-        branches.data?.find(({ name }) => !monitoredBranches.has(name))?.name ??
-        ""
+        (available?.find(({ isDefault }) => isDefault) ?? available?.[0])
+          ?.name ?? ""
       );
     });
   }, [branches.data, monitoredBranches]);
@@ -1860,10 +2108,16 @@ function AddRepositoryDialog({
                 {branches.error.message}
               </span>
             )}
-            {!branches.isLoading &&
-              !branches.isError &&
-              branches.data?.length !== 0 &&
-              !branch && (
+            {branches.data && branches.data.length === 0 && (
+              <span className="mt-2 block text-xs text-mist">
+                The provider returned no branches for this repository.
+              </span>
+            )}
+            {branches.data &&
+              branches.data.length > 0 &&
+              branches.data.every(({ name }) =>
+                monitoredBranches.has(name),
+              ) && (
                 <span className="mt-2 block text-xs text-mist">
                   Every branch in this repository is already monitored.
                 </span>
