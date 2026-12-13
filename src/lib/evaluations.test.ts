@@ -81,9 +81,10 @@ describe("evaluation copy helpers", () => {
       title: "Provider rejected the credentials (HTTP 401)",
       settings: true,
     });
-    expect(describeEvalFailure(undefined).title).toBe(
-      "Provider returned an error",
-    );
+    expect(describeEvalFailure(undefined)).toMatchObject({
+      title: "Execution failed",
+      settings: true,
+    });
   });
   it("names the field that failed validation", () => {
     const result = evalCaseSchema.safeParse({

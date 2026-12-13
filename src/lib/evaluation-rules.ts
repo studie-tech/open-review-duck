@@ -159,9 +159,16 @@ const failureCopy: Record<
   },
 };
 
+/** Copy for a failed case whose result has no recorded category. */
+const unknownFailureCopy = {
+  title: "Execution failed",
+  hint: "The cause was not recorded. Check AI assistant settings and retry in a new run.",
+  settings: true,
+};
+
 /** Describes a stored failure for people inspecting a run. */
 export function describeEvalFailure(failure: EvalFailure | undefined) {
-  const copy = failureCopy[failure?.category ?? "provider"];
+  const copy = failure ? failureCopy[failure.category] : unknownFailureCopy;
   return {
     title: failure?.status
       ? `${copy.title} (HTTP ${failure.status})`

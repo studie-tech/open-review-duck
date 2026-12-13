@@ -151,6 +151,8 @@ export function Evaluations({
   function switchDataset(id: string, next?: EditableCase) {
     guard(() => {
       setDatasetId(id);
+      // The rename form holds the previous dataset's name and description.
+      setDatasetForm((form) => (form === "rename" ? null : form));
       setEditor(next ? { datasetId: id, initial: next, draft: next } : null);
       setRunId("");
       setBaselineId("");
