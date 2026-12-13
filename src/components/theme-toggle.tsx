@@ -1,7 +1,7 @@
 "use client";
 
 import { Moon, Sun } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 import {
   THEME_COOKIE_NAME,
@@ -15,10 +15,30 @@ function getCurrentTheme(): ThemePreference {
   return document.documentElement.classList.contains("dark") ? "dark" : "light";
 }
 
+/** Notifies a listener whenever the document's theme class changes. */
+function subscribeToTheme(onChange: () => void) {
+  const observer = new MutationObserver(onChange);
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["class"],
+  });
+  return () => observer.disconnect();
+}
+
+/** Reports whether the dark theme is active in the browser. */
+function darkThemeSnapshot() {
+  return getCurrentTheme() === "dark";
+}
+
+/** Renders as light on the server; the browser value follows after hydration. */
+function serverThemeSnapshot() {
+  return false;
+}
+
 /** Updates the favicon assets to match the active color theme. */
 function syncFavicon(theme: ThemePreference) {
   for (const icon of document.querySelectorAll<HTMLLinkElement>(
-    'link[rel~="icon"]',
+    'link[rel~="icon"][type="image/svg+xml"]',
   )) {
     icon.href = `/reviewduck.svg#${theme}`;
   }
@@ -52,6 +72,12 @@ export function ThemeToggle({
   "aria-describedby"?: string;
   "aria-keyshortcuts"?: string;
 }) {
+  const dark = useSyncExternalStore(
+    subscribeToTheme,
+    darkThemeSnapshot,
+    serverThemeSnapshot,
+  );
+
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     /** Applies a system theme change when no explicit preference is stored. */
@@ -71,7 +97,8 @@ export function ThemeToggle({
   return (
     <button
       type="button"
-      aria-label="Toggle color theme"
+      aria-label="Dark theme"
+      aria-pressed={dark}
       aria-describedby={describedBy}
       aria-keyshortcuts={keyShortcuts}
       title={describedBy ? undefined : title}

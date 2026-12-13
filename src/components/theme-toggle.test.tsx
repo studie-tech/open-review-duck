@@ -45,16 +45,16 @@ describe("ThemeToggle", () => {
     const user = userEvent.setup();
     render(<ThemeToggle />);
 
-    const toggle = await screen.findByRole("button", {
-      name: "Toggle color theme",
-    });
+    const toggle = await screen.findByRole("button", { name: "Dark theme" });
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
     await user.click(toggle);
 
     expect(document.documentElement).toHaveClass("dark");
     expect(document.documentElement.style.colorScheme).toBe("dark");
     expect(localStorage.getItem("reviewduck-theme")).toBe("dark");
     expect(document.cookie).toContain(`${THEME_COOKIE_NAME}=dark`);
-    expect(toggle).toHaveAccessibleName("Toggle color theme");
+    expect(toggle).toHaveAccessibleName("Dark theme");
+    await waitFor(() => expect(toggle).toHaveAttribute("aria-pressed", "true"));
     expect(
       document.querySelector<HTMLLinkElement>('link[rel~="icon"]')?.href,
     ).toMatch(/\/reviewduck\.svg#dark$/);
@@ -69,5 +69,10 @@ describe("ThemeToggle", () => {
 
     await waitFor(() => expect(document.documentElement).toHaveClass("dark"));
     expect(localStorage.getItem("reviewduck-theme")).toBeNull();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Dark theme" }),
+      ).toHaveAttribute("aria-pressed", "true"),
+    );
   });
 });
