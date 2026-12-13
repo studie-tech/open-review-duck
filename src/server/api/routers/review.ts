@@ -1613,27 +1613,29 @@ export const reviewRouter = createTRPCRouter({
               thread.externalId,
             ),
             comments: thread.comments.map((comment, index) => {
-              // A root comment is recorded against the conversation it
-              // opened; a reply against itself.
+              // A reply is recorded against itself; a root comment against
+              // the conversation it opened. A reply can lead the thread once
+              // the provider drops a deleted root, so its own row wins.
               const publisher =
-                index === 0
-                  ? conversationPublisher.get(thread.externalId)
-                  : (replyPublisher.get(
-                      ledgerReplyId(
-                        providerName,
-                        thread.externalId,
+                replyPublisher.get(
+                  ledgerReplyId(
+                    providerName,
+                    thread.externalId,
+                    comment.externalId,
+                  ),
+                ) ??
+                (providerName === "azure_devops"
+                  ? replyPublisher.get(
+                      lineReplyKey(
+                        thread.path,
+                        thread.line,
                         comment.externalId,
                       ),
-                    ) ??
-                    (providerName === "azure_devops"
-                      ? replyPublisher.get(
-                          lineReplyKey(
-                            thread.path,
-                            thread.line,
-                            comment.externalId,
-                          ),
-                        )
-                      : undefined));
+                    )
+                  : undefined) ??
+                (index === 0
+                  ? conversationPublisher.get(thread.externalId)
+                  : undefined);
               return {
                 ...comment,
                 body: visibleProviderCommentBody(comment.body),
