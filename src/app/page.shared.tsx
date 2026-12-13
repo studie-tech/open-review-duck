@@ -13,12 +13,20 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 
+import { AccountLink } from "~/components/account-link";
 import { BrandMark } from "~/components/brand-mark";
 import { ThemeToggle } from "~/components/theme-toggle";
 import {
   LinkNavigationStatus,
   LinkPendingSpinner,
 } from "~/components/ui/link-status";
+import {
+  LOCAL_SETUP_PATH,
+  SIGN_IN_PATH,
+  SIGN_UP_PATH,
+  WORKSPACE_PATH,
+} from "~/lib/application-routes";
+import { SOCIAL_IMAGE } from "~/lib/brand-image";
 import { SITE_URL } from "~/lib/site";
 import { applicationAuth } from "~/server/auth";
 import { isLocalDeployment } from "~/server/deployment";
@@ -31,10 +39,30 @@ const units = [
   ["syncPullRequest", "Function · depth 2", "next"],
 ] as const;
 
+const pageTitle = "ReviewDuck.ai · Human-centric AI pull request review";
+const pageDescription =
+  "Review pull requests from the foundations up, remember every sign-off, and focus only on what changed.";
+
 export const metadata: Metadata = {
-  title: { absolute: "ReviewDuck.ai · Human-centric AI pull request review" },
+  title: { absolute: pageTitle },
   alternates: { canonical: "/" },
+  openGraph: {
+    type: "website",
+    url: `${SITE_URL}/`,
+    siteName: "ReviewDuck",
+    title: pageTitle,
+    description: pageDescription,
+    images: [SOCIAL_IMAGE],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: pageTitle,
+    description: pageDescription,
+    images: [SOCIAL_IMAGE],
+  },
 };
+
+const REPOSITORY_URL = "https://github.com/studie-tech/open-review-duck";
 
 const reviewSteps = [
   [
@@ -73,6 +101,10 @@ const questions = [
     "Yes. ReviewDuck is open source under the AGPL-3.0 license. The local Docker appliance bundles the app, PostgreSQL, and private file storage, so you do not need an account, an environment file, or a separate database.",
   ],
   [
+    "What does ReviewDuck cost?",
+    "Running it yourself is free. The hosted service has a free plan that includes a monthly allowance of managed AI. Paid plans start at $20 per month, add AI review of the full pull request with automatic publishing of findings, and raise the monthly AI allowance.",
+  ],
+  [
     "Which programming languages can it analyze?",
     "More than 60. ReviewDuck parses each change with Tree-sitter grammars to find the functions, types, and constants it touches, then orders them by how they depend on each other.",
   ],
@@ -90,7 +122,7 @@ const structuredData = JSON.stringify([
     description:
       "A human-centric pull request reviewer that guides you through changes in dependency order and keeps sign-offs across new commits.",
     license: "https://www.gnu.org/licenses/agpl-3.0.html",
-    codeRepository: "https://github.com/studie-tech/open-review-duck",
+    codeRepository: REPOSITORY_URL,
   },
   {
     "@context": "https://schema.org",
@@ -117,10 +149,16 @@ function GithubIcon() {
   );
 }
 
-/** Renders the landing-page preview of the guided review workspace. */
+/**
+ * Renders the landing-page preview of the guided review workspace.
+ *
+ * The preview lays itself out against the width its container gives it: the
+ * review path and the AI panel join the code column only when they fit, so the
+ * mock is never clipped or scrolled sideways.
+ */
 function ReviewPreview() {
   return (
-    <div className="relative min-w-[760px] overflow-hidden rounded-[20px] border border-line-strong bg-panel shadow-[0_32px_90px_var(--app-shadow)] lg:min-w-0">
+    <div className="relative overflow-hidden rounded-[20px] border border-line-strong bg-panel shadow-[0_32px_90px_var(--app-shadow)]">
       <div className="flex h-14 items-center gap-3 border-b border-line px-4">
         <span className="grid size-7 place-items-center rounded-full border border-line text-xs">
           ←
@@ -132,15 +170,15 @@ function ReviewPreview() {
           <p className="text-fog mt-0.5 text-[9px]">acme / payments #284</p>
         </div>
         <div className="text-mist flex items-center gap-2 text-[9px]">
-          <span>40% reviewed</span>
+          <span className="hidden @min-[28rem]:inline">40% reviewed</span>
           <span className="bg-surface-subtle h-1 w-16 overflow-hidden rounded-full">
             <span className="bg-lime block h-full w-2/5 rounded-full" />
           </span>
         </div>
       </div>
 
-      <div className="grid h-[520px] grid-cols-[170px_minmax(0,1fr)_205px]">
-        <aside className="bg-surface-subtle border-r border-line p-3">
+      <div className="grid h-[520px] grid-cols-[minmax(0,1fr)] @min-[36rem]:grid-cols-[170px_minmax(0,1fr)] @min-[47.5rem]:grid-cols-[170px_minmax(0,1fr)_205px]">
+        <aside className="bg-surface-subtle hidden border-r border-line p-3 @min-[36rem]:block">
           <div className="flex items-center justify-between">
             <p className="text-fog text-[9px] font-bold tracking-[.15em] uppercase">
               Review path
@@ -198,7 +236,7 @@ function ReviewPreview() {
               Function
             </span>
           </div>
-          <div className="flex-1 overflow-hidden py-3 font-mono text-[9px] leading-[18px]">
+          <div className="flex-1 overflow-hidden py-3 font-mono text-[8px] leading-[18px] @min-[24rem]:text-[9px]">
             {[
               "export async function withBackoff<T>(",
               "  operation: () => Promise<T>,",
@@ -214,7 +252,7 @@ function ReviewPreview() {
                 className="grid grid-cols-[36px_1fr] px-3 text-cloud"
               >
                 <span className="text-fog text-right">{18 + index}</span>
-                <code className="pl-3">{line}</code>
+                <code className="pl-3 whitespace-pre">{line}</code>
               </div>
             ))}
 
@@ -236,7 +274,9 @@ function ReviewPreview() {
             </div>
             <div className="bg-surface-hover grid grid-cols-[36px_1fr] px-3 text-cloud">
               <span className="text-lime text-right">＋26</span>
-              <code className="pl-3"> await sleep(2 ** attempt * 100);</code>
+              <code className="pl-3 whitespace-pre">
+                {"    await sleep(2 ** attempt * 100);"}
+              </code>
             </div>
             <div className="bg-panel mx-4 mt-2 ml-12 rounded-lg border border-line p-3 font-sans">
               <div className="flex items-center justify-between">
@@ -262,7 +302,7 @@ function ReviewPreview() {
           </div>
         </section>
 
-        <aside className="bg-surface-subtle border-l border-line p-3">
+        <aside className="bg-surface-subtle hidden border-l border-line p-3 @min-[47.5rem]:block">
           <div className="h-11 border-b border-line">
             <span className="text-violet flex w-full items-center justify-between rounded-md border border-line px-2 py-1 text-[8px] font-semibold">
               <span className="flex items-center gap-1.5">
@@ -305,18 +345,18 @@ function ReviewPreview() {
   );
 }
 
-/** Renders the public ReviewDuck landing page. */
+/** Lines up the navigation, hero, sections, and footer on one content edge. */
+const pageContainer = "mx-auto w-full max-w-[1380px] px-5 sm:px-8";
+
+/** Opens an external page in a new tab, as every outbound link here does. */
+const externalLink = { target: "_blank", rel: "noreferrer" } as const;
+
+/** Renders the public ReviewDuck landing page, or routes a local install inward. */
 export default async function Home() {
-  const authentication = await applicationAuth();
   if (isLocalDeployment()) {
-    redirect(authentication.userId ? "/dashboard" : "/local/setup");
+    const authentication = await applicationAuth();
+    redirect(authentication.userId ? WORKSPACE_PATH : LOCAL_SETUP_PATH);
   }
-  const signedIn = Boolean(authentication.userId);
-  const workspaceHref = signedIn ? "/dashboard" : "/sign-in";
-  const reviewHref = signedIn
-    ? "/pullrequests"
-    : "/sign-in?redirect_url=%2Fpullrequests";
-  const accountLinkRel = signedIn ? undefined : "nofollow";
   return (
     <main className="relative min-h-screen overflow-hidden">
       <script
@@ -327,46 +367,46 @@ export default async function Home() {
       <div className="studio-glow pointer-events-none absolute inset-0" />
       <div className="bg-brand pointer-events-none absolute -top-56 -right-56 size-[360px] rounded-full opacity-80 sm:-top-72 sm:-right-72 sm:size-[500px] dark:opacity-90" />
 
-      <nav className="relative z-10 mx-auto flex max-w-[1380px] items-center justify-between border-b border-line px-5 py-5 sm:px-8">
+      <nav
+        aria-label="Main"
+        className={`${pageContainer} relative z-10 flex items-center justify-between gap-3 border-b border-line py-5`}
+      >
         <Link
           href="/"
-          className="flex items-center gap-3 font-semibold tracking-tight"
+          className="flex min-w-0 items-center gap-3 font-semibold tracking-tight"
         >
-          <BrandMark className="size-10" />
-          <span>ReviewDuck.ai</span>
+          <BrandMark decorative className="size-10 shrink-0" />
+          <span className="max-[22rem]:sr-only">ReviewDuck.ai</span>
         </Link>
-        <div className="flex items-center gap-2 sm:gap-3">
+        <div className="flex shrink-0 items-center gap-2 sm:gap-3">
           <Link
             className="text-mist hover:text-cloud hover:bg-surface-hover grid size-10 place-items-center rounded-xl border border-line bg-surface/75 transition"
-            href="https://github.com/studie-tech/open-review-duck"
-            target="_blank"
-            rel="noreferrer"
+            href={REPOSITORY_URL}
+            {...externalLink}
             aria-label="Open ReviewDuck on GitHub"
             title="Open ReviewDuck on GitHub"
           >
             <GithubIcon />
           </Link>
           <ThemeToggle />
-          <Link
-            className="bg-cloud text-ink hidden items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition hover:opacity-85 sm:flex"
-            href={workspaceHref}
-            rel={accountLinkRel}
-          >
-            <LinkPendingSpinner />
-            Open workspace
-          </Link>
+          <AccountLink
+            signedOut={{ href: SIGN_IN_PATH, label: "Sign in" }}
+            signedIn={{ href: WORKSPACE_PATH, label: "Open workspace" }}
+            className="bg-cloud text-ink flex h-10 items-center gap-2 rounded-xl px-3.5 text-sm font-semibold whitespace-nowrap transition hover:opacity-85 sm:px-4"
+            leading={<LinkPendingSpinner />}
+          />
         </div>
       </nav>
 
       <section
         id="product"
-        className="relative z-[1] mx-auto grid max-w-[1380px] items-center gap-12 px-5 pt-16 pb-24 sm:px-8 lg:grid-cols-[.7fr_1.3fr] lg:gap-14 lg:pt-20"
+        className={`${pageContainer} relative z-[1] grid items-center gap-12 pt-14 pb-20 sm:pt-16 sm:pb-24 lg:grid-cols-[26rem_minmax(0,1fr)] lg:gap-14 lg:pt-20 xl:grid-cols-[30rem_minmax(0,1fr)]`}
       >
-        <div className="max-w-xl">
+        <div className="@container max-w-xl">
           <p className="text-fog text-[10px] font-bold tracking-[.18em] uppercase">
             A human-centric pull request reviewer
           </p>
-          <h1 className="font-editorial mt-7 text-5xl leading-[.94] font-medium tracking-[-.055em] text-balance sm:text-7xl lg:text-[4.7rem]">
+          <h1 className="font-editorial mt-7 text-5xl leading-[.94] font-medium tracking-[-.055em] text-balance sm:text-7xl lg:text-[clamp(3rem,14cqi,4.7rem)]">
             Make code review feel like{" "}
             <span className="text-lime italic">working it out together.</span>
           </h1>
@@ -377,8 +417,9 @@ export default async function Home() {
           </p>
           <div className="mt-9 flex flex-col gap-3 sm:flex-row">
             <Link
-              href={reviewHref}
-              rel={accountLinkRel}
+              href="/pullrequests"
+              prefetch={false}
+              rel="nofollow"
               className="bg-lime text-accent-foreground group inline-flex items-center justify-center gap-2 rounded-xl border border-lime px-5 py-3.5 text-sm font-semibold shadow-[0_12px_35px_var(--app-shadow)] transition hover:-translate-y-px hover:bg-accent-hover"
             >
               Review a pull request
@@ -390,7 +431,7 @@ export default async function Home() {
               />
             </Link>
             <Link
-              href="#workflow"
+              href="#how-it-works"
               className="inline-flex items-center justify-center rounded-xl border border-line-strong bg-surface/55 px-5 py-3.5 text-sm font-medium transition hover:bg-surface-hover"
             >
               See how it works
@@ -406,8 +447,14 @@ export default async function Home() {
           </div>
         </div>
 
-        <div className="overflow-x-auto p-1 lg:overflow-visible">
-          <ReviewPreview />
+        <div
+          role="img"
+          aria-label="ReviewDuck review workspace: the review path, the function under review with an AI finding and a draft comment, and the AI assistance panel"
+          className="@container min-w-0"
+        >
+          <div aria-hidden="true">
+            <ReviewPreview />
+          </div>
         </div>
       </section>
 
@@ -415,7 +462,7 @@ export default async function Home() {
         id="workflow"
         className="relative border-t border-line bg-panel/55"
       >
-        <div className="mx-auto max-w-7xl px-5 py-20 sm:px-8">
+        <div className={`${pageContainer} py-20`}>
           <div className="max-w-2xl">
             <p className="text-lime text-xs font-semibold tracking-[.16em] uppercase">
               Review with context
@@ -469,8 +516,8 @@ export default async function Home() {
         </div>
       </section>
 
-      <section id="how-it-works" className="border-t border-line">
-        <div className="mx-auto max-w-7xl px-5 py-20 sm:px-8">
+      <section id="how-it-works" className="scroll-mt-6 border-t border-line">
+        <div className={`${pageContainer} py-20`}>
           <div className="max-w-2xl">
             <p className="text-lime text-xs font-semibold tracking-[.16em] uppercase">
               From link to merge
@@ -502,7 +549,9 @@ export default async function Home() {
         id="questions"
         className="relative border-t border-line bg-panel/55"
       >
-        <div className="mx-auto grid max-w-7xl gap-10 px-5 py-20 sm:px-8 lg:grid-cols-[.8fr_1.2fr] lg:gap-16">
+        <div
+          className={`${pageContainer} grid gap-10 py-20 lg:grid-cols-[.8fr_1.2fr] lg:gap-16`}
+        >
           <div className="lg:sticky lg:top-10 lg:self-start">
             <p className="text-lime text-xs font-semibold tracking-[.16em] uppercase">
               Questions
@@ -513,7 +562,8 @@ export default async function Home() {
             <p className="text-mist mt-5 max-w-md text-sm leading-6">
               Anything else? The full documentation and source live in the{" "}
               <a
-                href="https://github.com/studie-tech/open-review-duck"
+                href={REPOSITORY_URL}
+                {...externalLink}
                 className="text-cloud underline decoration-line-strong underline-offset-4 transition hover:decoration-lime"
               >
                 ReviewDuck repository on GitHub
@@ -544,35 +594,47 @@ export default async function Home() {
             Bring your own AI provider or use managed models. Assistance is
             optional, transparent, and always anchored to the code under review.
           </p>
-          <Link
-            href={workspaceHref}
-            rel={accountLinkRel}
+          <AccountLink
+            signedOut={{ href: SIGN_UP_PATH, label: "Get started free" }}
+            signedIn={{ href: WORKSPACE_PATH, label: "Open the workspace" }}
             className="bg-lime text-accent-foreground mt-8 inline-flex items-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold"
-          >
-            Open the workspace{" "}
-            <LinkNavigationStatus
-              idle={<Send className="size-4" />}
-              pending={<LinkPendingSpinner />}
-            />
-          </Link>
+            trailing={
+              <LinkNavigationStatus
+                idle={<Send className="size-4" />}
+                pending={<LinkPendingSpinner />}
+              />
+            }
+          />
         </div>
       </section>
 
-      <footer className="text-fog flex flex-wrap items-center justify-center gap-x-5 gap-y-2 border-t border-line px-5 py-8 text-xs">
-        <span>© 2026 ReviewDuck</span>
-        <a
-          href="https://github.com/studie-tech/open-review-duck"
-          className="transition hover:text-cloud"
+      <footer className="border-t border-line">
+        <div
+          className={`${pageContainer} text-fog flex flex-wrap items-center justify-center gap-x-5 gap-y-2 py-8 text-xs`}
         >
-          Source
-        </a>
-        <a
-          href="https://github.com/studie-tech/open-review-duck/blob/main/LICENSE"
-          className="transition hover:text-cloud"
-        >
-          AGPL-3.0
-        </a>
-        <span>No warranty</span>
+          <span>© 2026 ReviewDuck</span>
+          <a
+            href={`${REPOSITORY_URL}/blob/main/docs/PRIVACY.md`}
+            {...externalLink}
+            className="transition hover:text-cloud"
+          >
+            Privacy and data retention
+          </a>
+          <a
+            href={REPOSITORY_URL}
+            {...externalLink}
+            className="transition hover:text-cloud"
+          >
+            Source code
+          </a>
+          <a
+            href={`${REPOSITORY_URL}/blob/main/LICENSE`}
+            {...externalLink}
+            className="transition hover:text-cloud"
+          >
+            AGPL-3.0 license, provided without warranty
+          </a>
+        </div>
       </footer>
     </main>
   );
