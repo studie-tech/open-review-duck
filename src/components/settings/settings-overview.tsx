@@ -1,0 +1,361 @@
+import { ArrowRight, Bot, PlugZap } from "lucide-react";
+import Link from "next/link";
+import type { ReactNode } from "react";
+import { PageContainer } from "~/components/page-container";
+import { Button } from "~/components/ui/button";
+import {
+  LinkNavigationStatus,
+  LinkPendingSpinner,
+} from "~/components/ui/link-status";
+import { localAiStatus } from "~/lib/ai-status";
+import { providerLabel } from "~/lib/provider-labels";
+import { formatTokenCount } from "~/lib/token-usage";
+import { cn } from "~/lib/utils";
+import type { RouterOutputs } from "~/trpc/react";
+
+type Connection = RouterOutputs["provider"]["listConnections"][number];
+type Repository = RouterOutputs["provider"]["listImportedRepositories"][number];
+type AiConfiguration = RouterOutputs["ai"]["configuration"];
+type AiPlanUsage = NonNullable<RouterOutputs["ai"]["planUsage"]>;
+
+type Tone = "ok" | "attention" | "muted";
+
+const AI_MODE_LABELS: Record<string, string> = {
+  off: "Off",
+  on_demand: "On demand",
+  automatic: "Automatic",
+};
+
+/** Formats a count with its singular or plural noun. */
+function countLabel(count: number, singular: string, plural: string) {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+/** Shows the host of a self-hosted provider connection, if it has one. */
+function connectionHost(baseUrl: string | null) {
+  if (!baseUrl) return null;
+  try {
+    return new URL(baseUrl).host;
+  } catch {
+    return baseUrl;
+  }
+}
+
+/** Renders the settings hub with the live state of each integration. */
+export function SettingsOverview({
+  localMode,
+  connections,
+  repositories,
+  aiConfiguration,
+  aiPlanUsage,
+}: {
+  localMode: boolean;
+  connections: Connection[];
+  repositories: Repository[];
+  aiConfiguration?: AiConfiguration;
+  aiPlanUsage?: AiPlanUsage | null;
+}) {
+  return (
+    <PageContainer className="@container/settings">
+      <p className="text-lime text-xs font-semibold tracking-[.18em] uppercase">
+        Workspace
+      </p>
+      <h1 className="font-editorial mt-3 text-4xl font-medium tracking-[-.04em]">
+        Settings
+      </h1>
+      <p className="text-mist mt-2 max-w-2xl text-sm leading-6">
+        {localMode
+          ? "The integrations behind your review workflow: where code comes from and which model explains it."
+          : "The integrations behind your review workflow: where code comes from and how much AI assistance your plan includes."}
+      </p>
+      <div className="mt-9 grid grid-cols-1 gap-5 @min-[52rem]/settings:grid-cols-2">
+        <ProviderSection
+          connections={connections}
+          repositories={repositories}
+        />
+        {localMode ? (
+          <LocalAiSection configuration={aiConfiguration} />
+        ) : (
+          <SaasAiSection usage={aiPlanUsage ?? null} />
+        )}
+      </div>
+    </PageContainer>
+  );
+}
+
+/** Summarizes provider connections and the repositories they bring in. */
+function ProviderSection({
+  connections,
+  repositories,
+}: {
+  connections: Connection[];
+  repositories: Repository[];
+}) {
+  const needsAttention = connections.filter(
+    ({ id, credentialStatus }) =>
+      credentialStatus !== "active" ||
+      repositories.some(
+        (repository) =>
+          repository.connectionId === id && repository.intakeLastError,
+      ),
+  ).length;
+  return (
+    <SettingsSection
+      icon={<PlugZap className="size-5" aria-hidden="true" />}
+      title="Code providers"
+      status={
+        connections.length === 0
+          ? { label: "Not connected", tone: "attention" }
+          : needsAttention > 0
+            ? {
+                label: `${needsAttention} ${needsAttention === 1 ? "needs" : "need"} attention`,
+                tone: "attention",
+              }
+            : { label: "Connected", tone: "ok" }
+      }
+      summary={
+        connections.length === 0
+          ? "Connect GitHub, GitLab, or Azure DevOps to bring pull requests and repositories into ReviewDuck."
+          : `${countLabel(connections.length, "connection", "connections")} · ${countLabel(repositories.length, "repository", "repositories")}`
+      }
+      href="/settings/providers"
+      action={
+        connections.length === 0 ? "Connect a provider" : "Manage providers"
+      }
+      primaryAction={connections.length === 0}
+    >
+      {connections.length > 0 && (
+        <ul className="divide-y divide-line overflow-hidden rounded-2xl border border-line">
+          {connections.map((connection) => {
+            const connectionRepositories = repositories.filter(
+              ({ connectionId }) => connectionId === connection.id,
+            );
+            const intakeError = connectionRepositories.some(
+              ({ intakeLastError }) => intakeLastError,
+            );
+            const host = connectionHost(connection.baseUrl);
+            return (
+              <li
+                key={connection.id}
+                className="flex flex-wrap items-center gap-x-3 gap-y-1 bg-ink/25 px-4 py-3"
+              >
+                <span className="min-w-0 flex-1 basis-48">
+                  <span className="block text-sm font-medium break-words">
+                    {connection.displayName}
+                  </span>
+                  <span className="text-mist mt-0.5 block text-xs break-words">
+                    {providerLabel(connection.provider)}
+                    {host ? ` · ${host}` : ""} ·{" "}
+                    {countLabel(
+                      connectionRepositories.length,
+                      "repository",
+                      "repositories",
+                    )}
+                  </span>
+                </span>
+                {connection.credentialStatus !== "active" ? (
+                  <StatusPill tone="attention">Reconnect</StatusPill>
+                ) : intakeError ? (
+                  <StatusPill tone="attention">Intake error</StatusPill>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </SettingsSection>
+  );
+}
+
+/** Summarizes the local model provider and when assistance runs. */
+function LocalAiSection({
+  configuration,
+}: {
+  configuration?: AiConfiguration;
+}) {
+  const status = localAiStatus(configuration ?? null);
+  const provider = configuration?.configuration;
+  return (
+    <SettingsSection
+      icon={<Bot className="size-5" aria-hidden="true" />}
+      title="AI assistant"
+      status={{
+        label: status.label,
+        tone:
+          status.state === "setup"
+            ? "attention"
+            : status.state === "off"
+              ? "muted"
+              : "ok",
+      }}
+      summary={
+        status.state === "setup"
+          ? "Connect a local model or add your own provider key to get explanations and AI reviews."
+          : status.detail
+      }
+      href="/settings/ai"
+      action={status.state === "setup" ? "Set up AI" : "Manage AI assistant"}
+      primaryAction={status.state === "setup"}
+    >
+      {configuration && (
+        <dl className="grid grid-cols-1 gap-2 @min-[24rem]/section:grid-cols-2">
+          <Detail label="Assistance">
+            {AI_MODE_LABELS[configuration.mode] ?? configuration.mode}
+          </Detail>
+          <Detail label="Model">
+            {provider && "model" in provider && provider.model
+              ? `${provider.provider} · ${provider.model}`
+              : "Not configured"}
+          </Detail>
+        </dl>
+      )}
+    </SettingsSection>
+  );
+}
+
+/** Summarizes the managed AI plan and this month's token usage. */
+function SaasAiSection({ usage }: { usage: AiPlanUsage | null }) {
+  const usagePercent = usage
+    ? Math.min(100, (usage.usedTokens / usage.limitTokens) * 100)
+    : 0;
+  const resetLabel = usage?.resetsAt.toLocaleDateString("en-US", {
+    timeZone: "UTC",
+    month: "short",
+    day: "numeric",
+  });
+  return (
+    <SettingsSection
+      icon={<Bot className="size-5" aria-hidden="true" />}
+      title="AI assistant"
+      status={
+        usage
+          ? {
+              label: `${usage.tier.charAt(0).toUpperCase()}${usage.tier.slice(1)} plan`,
+              tone: usagePercent >= 90 ? "attention" : "ok",
+            }
+          : { label: "Managed", tone: "ok" }
+      }
+      summary="ReviewDuck runs one managed, privacy-protected model for every account. Your plan sets the monthly token allowance."
+      href="/settings/ai"
+      action="Usage, preferences, and billing"
+    >
+      {usage && (
+        <div className="rounded-2xl border border-line bg-ink/25 px-4 py-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+            <p className="text-sm font-medium tabular-nums">
+              {formatTokenCount(usage.usedTokens)} of{" "}
+              {formatTokenCount(usage.limitTokens)} tokens used
+            </p>
+            <p className="text-mist text-xs">Resets {resetLabel}</p>
+          </div>
+          <div
+            role="progressbar"
+            aria-label="Monthly AI token usage"
+            aria-valuemin={0}
+            aria-valuemax={usage.limitTokens}
+            aria-valuenow={usage.usedTokens}
+            className="bg-surface-subtle mt-3 h-1.5 overflow-hidden rounded-full"
+          >
+            <span
+              className={cn(
+                "block h-full rounded-full",
+                usagePercent >= 90 ? "bg-coral" : "bg-violet",
+              )}
+              style={{ width: `${usagePercent}%` }}
+            />
+          </div>
+        </div>
+      )}
+    </SettingsSection>
+  );
+}
+
+/** Renders one integration summary card with its primary action. */
+function SettingsSection({
+  icon,
+  title,
+  status,
+  summary,
+  href,
+  action,
+  primaryAction = false,
+  children,
+}: {
+  icon: ReactNode;
+  title: string;
+  status: { label: string; tone: Tone };
+  summary: string;
+  href: string;
+  action: string;
+  primaryAction?: boolean;
+  children?: ReactNode;
+}) {
+  return (
+    <section
+      aria-label={title}
+      className="@container/section bg-surface/70 flex flex-col rounded-3xl border border-line p-5 sm:p-6"
+    >
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="text-lime grid size-11 shrink-0 place-items-center rounded-xl bg-lime/10">
+          {icon}
+        </span>
+        <h2 className="min-w-0 flex-1 text-lg font-semibold">{title}</h2>
+        <StatusPill tone={status.tone}>{status.label}</StatusPill>
+      </div>
+      <p className="text-mist mt-4 text-sm leading-6">{summary}</p>
+      {children && <div className="mt-5">{children}</div>}
+      <div className="mt-auto pt-6">
+        <Button
+          asChild
+          variant={primaryAction ? "primary" : "secondary"}
+          className="w-full @min-[24rem]/section:w-auto"
+        >
+          <Link href={href}>
+            {action}
+            <LinkNavigationStatus
+              idle={<ArrowRight className="size-4" aria-hidden="true" />}
+              pending={<LinkPendingSpinner />}
+            />
+          </Link>
+        </Button>
+      </div>
+    </section>
+  );
+}
+
+/** Renders a compact state label for a settings card or row. */
+function StatusPill({ tone, children }: { tone: Tone; children: ReactNode }) {
+  return (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium",
+        tone === "ok" && "border-addition/30 text-addition",
+        tone === "attention" && "border-lime/30 bg-lime/[.06] text-lime",
+        tone === "muted" && "text-mist border-line",
+      )}
+    >
+      <span
+        aria-hidden="true"
+        className={cn(
+          "size-1.5 rounded-full",
+          tone === "ok" && "bg-addition",
+          tone === "attention" && "bg-lime",
+          tone === "muted" && "bg-fog",
+        )}
+      />
+      {children}
+    </span>
+  );
+}
+
+/** Renders one labelled fact inside a settings card. */
+function Detail({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="min-w-0 rounded-2xl border border-line bg-ink/25 px-4 py-3">
+      <dt className="text-fog text-[10px] font-semibold tracking-[.1em] uppercase">
+        {label}
+      </dt>
+      <dd className="mt-1 text-sm font-medium break-words">{children}</dd>
+    </div>
+  );
+}

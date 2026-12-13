@@ -22,7 +22,8 @@ export function sidebarGuidance(
   if (!state.hasProviderConnection) {
     return {
       kind: "provider",
-      eyebrow: "Get started · 1 of 2",
+      // Only local installations have a second, AI setup step.
+      eyebrow: state.localMode ? "Get started · 1 of 2" : "Get started",
       title: "Connect your code",
       description: "Add GitHub, GitLab, or Azure DevOps to start reviewing.",
       action: "Connect provider",
@@ -37,7 +38,7 @@ export function sidebarGuidance(
       title: "Configure AI assistance",
       description: state.localMode
         ? "Connect a local model or add your own provider key."
-        : "Choose a managed subscriber model for explanations.",
+        : "Review your AI plan and assistance preferences.",
       action: "Set up AI",
       href: "/settings/ai",
     };

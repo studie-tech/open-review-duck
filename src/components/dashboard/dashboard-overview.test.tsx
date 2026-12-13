@@ -8,8 +8,23 @@ import { followActiveRepositorySyncs } from "~/lib/repository-run-progress";
 import { api } from "~/trpc/react";
 import { DashboardOverview } from "./dashboard-overview";
 
+const guidanceState = vi.hoisted(() => ({
+  data: {
+    hasProviderConnection: true,
+    hasAiConfiguration: true,
+    reviewedToday: true,
+    currentStreak: 1,
+    localMode: true,
+  },
+}));
+
 vi.mock("~/trpc/react", () => ({
   api: {
+    workspace: {
+      guidance: {
+        useQuery: vi.fn(() => ({ data: guidanceState.data })),
+      },
+    },
     review: {
       dashboard: {
         useQuery: vi.fn((_input, options) => ({ data: options.initialData })),
@@ -26,7 +41,16 @@ vi.mock("~/trpc/react", () => ({
   },
 }));
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  guidanceState.data = {
+    hasProviderConnection: true,
+    hasAiConfiguration: true,
+    reviewedToday: true,
+    currentStreak: 1,
+    localMode: true,
+  };
+});
 
 describe("DashboardOverview", () => {
   it("guides attention into the next pull request and repository review", () => {
@@ -148,5 +172,68 @@ describe("DashboardOverview", () => {
         refetchInterval: followActiveRepositorySyncs,
       }),
     );
+  });
+
+  it("leads an unconnected workspace to a provider instead of calling it caught up", () => {
+    guidanceState.data = {
+      ...guidanceState.data,
+      hasProviderConnection: false,
+      hasAiConfiguration: false,
+    };
+
+    render(
+      <DashboardOverview
+        initialPullRequests={[]}
+        initialMonitors={[]}
+        fetchedAt={Date.now()}
+      />,
+    );
+
+    expect(
+      screen.queryByText("Your workspace is caught up"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("Connect your code")).toBeVisible();
+    const providerLinks = screen.getAllByRole("link", {
+      name: /Connect provider/,
+    });
+    expect(providerLinks).toHaveLength(3);
+    for (const link of providerLinks) {
+      expect(link).toHaveAttribute("href", "/settings/providers");
+    }
+    expect(screen.queryByText("Need review")).not.toBeInTheDocument();
+    expect(screen.queryByText("Monitored")).not.toBeInTheDocument();
+  });
+
+  it("offers local AI setup once there is no review work waiting", () => {
+    guidanceState.data = { ...guidanceState.data, hasAiConfiguration: false };
+
+    render(
+      <DashboardOverview
+        initialPullRequests={[]}
+        initialMonitors={[]}
+        fetchedAt={Date.now()}
+      />,
+    );
+
+    expect(screen.getByText("Configure AI assistance")).toBeVisible();
+    expect(screen.getByRole("link", { name: /Set up AI/ })).toHaveAttribute(
+      "href",
+      "/settings/ai",
+    );
+    expect(
+      screen.getByRole("link", { name: /Open pull request inbox/ }),
+    ).toHaveAttribute("href", "/pullrequests");
+  });
+
+  it("reports a configured, empty workspace as caught up", () => {
+    render(
+      <DashboardOverview
+        initialPullRequests={[]}
+        initialMonitors={[]}
+        fetchedAt={Date.now()}
+      />,
+    );
+
+    expect(screen.getByText("Your workspace is caught up")).toBeVisible();
   });
 });

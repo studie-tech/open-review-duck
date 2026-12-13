@@ -6,12 +6,28 @@ describe("sidebar guidance", () => {
     expect(
       sidebarGuidance({
         hasProviderConnection: false,
-        hasAiConfiguration: false,
+        hasAiConfiguration: true,
         reviewedToday: false,
         currentStreak: 0,
         localMode: false,
       }),
-    ).toMatchObject({ kind: "provider", href: "/settings/providers" });
+    ).toMatchObject({
+      kind: "provider",
+      eyebrow: "Get started",
+      href: "/settings/providers",
+    });
+  });
+
+  it("counts the AI setup step only in a local installation", () => {
+    expect(
+      sidebarGuidance({
+        hasProviderConnection: false,
+        hasAiConfiguration: false,
+        reviewedToday: false,
+        currentStreak: 0,
+        localMode: true,
+      }),
+    ).toMatchObject({ kind: "provider", eyebrow: "Get started · 1 of 2" });
   });
 
   it("guides connected users to AI configuration next", () => {
