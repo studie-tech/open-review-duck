@@ -276,7 +276,7 @@ describe("folder review checkboxes", () => {
 });
 
 describe("ReviewFilesPanel", () => {
-  it("keeps New selected and does not scroll back to the selection during background updates", async () => {
+  it("keeps To review selected and does not scroll back to the selection during background updates", async () => {
     const scrollIntoView = vi.fn();
     HTMLElement.prototype.scrollIntoView = scrollIntoView;
     const props = {
@@ -287,10 +287,10 @@ describe("ReviewFilesPanel", () => {
       onToggle: vi.fn(),
     };
     const { rerender } = render(<ReviewFilesPanel {...props} />);
-    await userEvent.click(screen.getByRole("button", { name: /^New$/ }));
+    await userEvent.click(screen.getByRole("button", { name: "To review" }));
     const calls = scrollIntoView.mock.calls.length;
     rerender(<ReviewFilesPanel {...props} files={[...files]} />);
-    expect(screen.getByRole("button", { name: /^New$/ })).toHaveAttribute(
+    expect(screen.getByRole("button", { name: "To review" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
@@ -539,7 +539,7 @@ describe("ReviewFilesPanel", () => {
     expect(checkbox).not.toHaveFocus();
   });
 
-  it("filters the tree from a single All / New row", async () => {
+  it("filters the tree from a single All / To review / Changed row", async () => {
     const user = userEvent.setup();
     const signedOff = reviewFileEntries(
       [
@@ -598,16 +598,13 @@ describe("ReviewFilesPanel", () => {
     const group = screen.getByRole("group", { name: "Filter files" });
     expect(group).toHaveClass("flex", "flex-1");
     expect(group).not.toHaveClass("flex-col");
-    expect(group.querySelectorAll("button.flex-1")).toHaveLength(2);
-    expect(
-      screen.queryByRole("button", { name: "New & updated" }),
-    ).not.toBeInTheDocument();
+    expect(group.querySelectorAll("button.flex-1")).toHaveLength(3);
     expect(
       screen.queryByRole("button", { name: "Reviewed" }),
     ).not.toBeInTheDocument();
 
     const all = screen.getByRole("button", { name: "All" });
-    const needsReview = screen.getByRole("button", { name: "New" });
+    const needsReview = screen.getByRole("button", { name: "To review" });
     expect(all).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText("done.ts")).toBeVisible();
 
@@ -616,6 +613,29 @@ describe("ReviewFilesPanel", () => {
     expect(screen.getByText("workspace.ts")).toBeVisible();
     expect(screen.queryByText("done.ts")).not.toBeInTheDocument();
     expect(screen.queryByText("No review units")).not.toBeInTheDocument();
+
+    const changed = screen.getByRole("button", { name: "Changed: 1 file" });
+    await user.click(changed);
+    expect(changed).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("workspace.ts")).toBeVisible();
+    expect(screen.queryByText("done.ts")).not.toBeInTheDocument();
+  });
+
+  it("offers the changed-file filter only once a later revision changed something", () => {
+    render(
+      <ReviewFilesPanel
+        files={folderFiles()}
+        search=""
+        onSelect={vi.fn()}
+        onToggle={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "All" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "To review" })).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /^Changed/ }),
+    ).not.toBeInTheDocument();
   });
 
   it("leaves file focus unchanged for review-scroll arrow keys", async () => {
