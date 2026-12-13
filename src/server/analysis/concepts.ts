@@ -112,6 +112,16 @@ function namesOwnSource(unit: AnalyzedUnit) {
   return segment.length >= 3 && source.includes(segment);
 }
 
+/**
+ * Reads a unit name as a title. A Markdown section is named after its
+ * heading line, and the heading's hashes are syntax, not words.
+ */
+function conceptSubjectName(unit: AnalyzedUnit) {
+  return unit.language === "markdown"
+    ? unit.name.replace(/^#{1,6}\s+/, "")
+    : unit.name;
+}
+
 /** Normalizes production and test paths to a shared relationship key. */
 function productionTestStem(path: string) {
   const extension = extname(path);
@@ -471,11 +481,54 @@ export function clusterReviewConcepts(
     return root;
   };
 
+  /** Lists the other groups whose units one group's units depend on. */
+  const groupDependencies = (root: string) => {
+    const targets = new Set<string>();
+    for (const key of members.get(root) ?? []) {
+      for (const dependency of byKey.get(key)?.dependencies ?? []) {
+        if (!byKey.has(dependency)) continue;
+        const target = find(dependency);
+        if (target !== root) targets.add(target);
+      }
+    }
+    return targets;
+  };
+  /**
+   * Reports whether one group depends on another by way of a third.
+   *
+   * Merging the two would put that third group both before and after the
+   * merged concept, and no order then shows every concept after what it
+   * needs. A direct dependency between the two is no obstacle: it simply
+   * moves inside the merged concept.
+   */
+  const reachesThroughAnotherGroup = (from: string, to: string) => {
+    const seen = new Set([from, to]);
+    const pending = [...groupDependencies(from)].filter((root) => root !== to);
+    for (const root of pending) seen.add(root);
+    while (pending.length > 0) {
+      const root = pending.pop();
+      if (root === undefined) break;
+      for (const next of groupDependencies(root)) {
+        if (next === to) return true;
+        if (seen.has(next)) continue;
+        seen.add(next);
+        pending.push(next);
+      }
+    }
+    return false;
+  };
+
   for (const edge of edges) {
     if (edge.score < MERGE_THRESHOLD) break;
     const leftRoot = find(edge.left);
     const rightRoot = find(edge.right);
     if (leftRoot === rightRoot) continue;
+    if (
+      reachesThroughAnotherGroup(leftRoot, rightRoot) ||
+      reachesThroughAnotherGroup(rightRoot, leftRoot)
+    ) {
+      continue;
+    }
     const proposed = [
       ...(members.get(leftRoot) ?? []),
       ...(members.get(rightRoot) ?? []),
@@ -534,10 +587,11 @@ export function clusterReviewConcepts(
     // qualifier would only repeat what the title says: "package.json in
     // package.json".
     const anchorFile = basename(anchor.path);
+    const anchorName = conceptSubjectName(anchor);
     const subject =
       namesOwnSource(anchor) || anchor.name.includes(anchorFile)
-        ? anchor.name
-        : `${anchor.name} in ${anchorFile}`;
+        ? anchorName
+        : `${anchorName} in ${anchorFile}`;
     const title =
       hasTest && hasProduction
         ? `${subject} and tests`

@@ -186,6 +186,28 @@ describe("clusterReviewConcepts", () => {
     validateConceptPartition(units, concepts, files);
   });
 
+  it("titles a Markdown section by its heading text, not its heading syntax", () => {
+    const files = [
+      {
+        path: "docs/pricing.md",
+        previousContent: "# Pricing\n\nPrices include tax.\n",
+        content:
+          "# Pricing\n\nPrices include tax.\n\n## Discount codes\n\nCodes take a fixed amount off.\n",
+        changeType: "modified" as const,
+      },
+    ];
+    const units = analyzeFiles(files).units.filter(
+      ({ kind }) => kind !== "file",
+    );
+    const concepts = clusterReviewConcepts(units);
+
+    expect(units.map(({ name }) => name)).toContain("## Discount codes");
+    expect(concepts.map(({ title }) => title)).toEqual([
+      "Discount codes and related changes",
+    ]);
+    validateConceptPartition(units, concepts, files);
+  });
+
   it("reaches a changed import through the concept holding the unit that uses it", () => {
     const previous = [
       "import { alpha } from './alpha';",
@@ -353,6 +375,45 @@ describe("clusterReviewConcepts", () => {
     expect(expected).toHaveLength(2);
     expect(clusterReviewConcepts([second, first])).toEqual(expected);
     validateConceptPartition([first, second], expected, []);
+  });
+
+  it("never merges two changes that depend on each other through a third concept", () => {
+    // `useCart` calls `computeTotals`, which calls `validateCode`. Merging the
+    // hook with the validator would make the totals both a dependency and a
+    // dependent of the merged concept, so it could not be ordered first.
+    const validateCode = unit("src/lib/discountCodes.ts:validateCode", {
+      name: "validateCode",
+      changedLineCount: 10,
+    });
+    const computeTotals = unit("src/lib/pricing.ts:computeTotals", {
+      name: "computeTotals",
+      changedLineCount: MAX_CONCEPT_CHANGED_LINES - 5,
+      dependencies: [validateCode.stableKey],
+      reviewOrder: 1,
+    });
+    const useCart = unit("src/hooks/useCart.ts:useCart", {
+      name: "useCart",
+      changedLineCount: 10,
+      dependencies: [computeTotals.stableKey, validateCode.stableKey],
+      reviewOrder: 2,
+    });
+    const units = [validateCode, computeTotals, useCart];
+    const concepts = clusterReviewConcepts(units);
+
+    expect(concepts.map(({ memberStableKeys }) => memberStableKeys)).toEqual([
+      [validateCode.stableKey],
+      [computeTotals.stableKey],
+      [useCart.stableKey],
+    ]);
+    const position = new Map(
+      concepts.map((concept, index) => [concept.stableKey, index]),
+    );
+    for (const [index, concept] of concepts.entries()) {
+      for (const dependency of concept.dependencies) {
+        expect(position.get(dependency)).toBeLessThan(index);
+      }
+    }
+    validateConceptPartition(units, concepts, []);
   });
 
   it("keeps an intrinsically oversized atomic unit as a flagged singleton", () => {
