@@ -82,6 +82,7 @@ import { providerLabel } from "~/lib/provider-labels";
 import {
   followPendingProviderLifecycle,
   PROVIDER_STATUS_REFRESH_MS,
+  pullRequestEnded,
 } from "~/lib/provider-lifecycle";
 import {
   FILES_VIEWER_PAGE_SIZE,
@@ -335,7 +336,10 @@ import { useProviderConversationController } from "./use-provider-conversation-c
 import { useReviewDialogController } from "./use-review-dialog-controller";
 import { useReviewFileFolds } from "./use-review-file-folds";
 import { useReviewPanelController } from "./use-review-panel-controller";
-import { useReviewSynchronizationController } from "./use-review-synchronization-controller";
+import {
+  useProbedPullRequestState,
+  useReviewSynchronizationController,
+} from "./use-review-synchronization-controller";
 import { useReviewWaitController } from "./use-review-wait-controller";
 import { useStagedReviewWorkspace } from "./use-staged-review-workspace";
 
@@ -1257,6 +1261,12 @@ export function ReviewWorkspace({
     refetchOnWindowFocus: true,
     staleTime: 0,
   });
+  const probedPullRequestState = useProbedPullRequestState(
+    initialData.pullRequest.id,
+  );
+  const providerPullRequestEnded = pullRequestEnded(
+    probedPullRequestState ?? incomingData.pullRequest.state,
+  );
   const providerReviewState = api.review.providerReviewState.useQuery(
     { pullRequestId: initialData.pullRequest.id },
     {
@@ -1265,7 +1275,9 @@ export function ReviewWorkspace({
       refetchOnMount: "always",
       refetchOnWindowFocus: true,
       staleTime: 0,
-      refetchInterval: PROVIDER_STATUS_REFRESH_MS,
+      refetchInterval: providerPullRequestEnded
+        ? false
+        : PROVIDER_STATUS_REFRESH_MS,
     },
   );
   const setProviderReviewDecision =
@@ -1302,9 +1314,12 @@ export function ReviewWorkspace({
           description: error.message,
         }),
     });
+  // Checks and merge readiness only appear on the completion page. Mid-review,
+  // the revision probe reports a merge or close with a single provider read.
   const providerLifecycle = api.review.providerLifecycle.useQuery(
     { pullRequestId: initialData.pullRequest.id },
     {
+      enabled: reviewComplete,
       retry: false,
       refetchOnMount: "always",
       refetchOnWindowFocus: true,
@@ -1315,6 +1330,7 @@ export function ReviewWorkspace({
   const isMerged = reviewIsMerged(
     incomingData.pullRequest.state,
     providerLifecycle.data?.pullRequestState,
+    probedPullRequestState,
   );
   const markReadyForReview = api.review.markReadyForReview.useMutation({
     onSuccess: () => {
@@ -3205,6 +3221,7 @@ export function ReviewWorkspace({
       setSelectedLine(undefined);
     },
     pullRequest: initialData.pullRequest,
+    pullRequestEnded: providerPullRequestEnded,
     refreshIntervalMs: PROVIDER_CONVERSATION_REFRESH_MS,
     settledUnitId: settledActiveUnitId,
     unitPathById,

@@ -1279,6 +1279,7 @@ export const reviewRouter = createTRPCRouter({
           snapshotId: scope.snapshot?.id ?? null,
           headSha: remote.headSha,
           baseSha: remote.baseSha,
+          state: remote.state,
           probedAt: new Date(),
         };
       } catch (cause) {

@@ -223,6 +223,37 @@ describe("GitHub mergeability refresh", () => {
     });
   });
 
+  it("reads the pull request once for concurrent lifecycle and metadata reads", async () => {
+    const provider = fixture({
+      rest: {
+        id: 1012,
+        number: 12,
+        title: "Ship it",
+        user: { id: 7, login: "octocat" },
+        head: { sha: "head-sha", ref: "feature" },
+        base: { sha: "base-sha", ref: "main" },
+        html_url: "https://github.com/acme/review/pull/12",
+        labels: [],
+      },
+    });
+    const fetchMock = vi.mocked(globalThis.fetch);
+    /** Counts reads of the pull request detail endpoint so far. */
+    const pullReads = () =>
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/pulls/12"))
+        .length;
+
+    const [lifecycle, pullRequest] = await Promise.all([
+      provider.getPullRequestLifecycle("42", 12),
+      provider.getPullRequest("42", 12),
+    ]);
+    expect(lifecycle.headSha).toBe("head-sha");
+    expect(pullRequest).toMatchObject({ headSha: "head-sha", state: "open" });
+    expect(pullReads()).toBe(1);
+
+    await provider.getPullRequest("42", 12);
+    expect(pullReads()).toBe(2);
+  });
+
   it.each([
     { mergeStateStatus: "BEHIND", canBypass: true },
     { mergeStateStatus: "BLOCKED", canBypass: true },

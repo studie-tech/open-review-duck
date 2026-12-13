@@ -6,6 +6,7 @@ import {
   providerCheckStateLabel,
   providerCheckSummary,
   providerLifecycleSummaryLabel,
+  pullRequestEnded,
 } from "./provider-lifecycle";
 
 describe("providerCheckSummary", () => {
@@ -181,6 +182,19 @@ describe("followPendingProviderLifecycle", () => {
           },
         }),
       ).toBe(false);
+    }
+  });
+});
+
+describe("pullRequestEnded", () => {
+  it("treats merged and closed pull requests as ended", () => {
+    expect(pullRequestEnded("merged")).toBe(true);
+    expect(pullRequestEnded("closed")).toBe(true);
+  });
+
+  it("keeps open, draft, and unknown pull requests live", () => {
+    for (const state of ["open", "draft", undefined, null]) {
+      expect(pullRequestEnded(state)).toBe(false);
     }
   });
 });

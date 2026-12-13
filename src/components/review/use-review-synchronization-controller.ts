@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useTransition } from "react";
 import { toast } from "sonner";
 import { providerLabel } from "~/lib/provider-labels";
+import { pullRequestEnded } from "~/lib/provider-lifecycle";
 import { acknowledgeReviewRevision } from "~/lib/review-revision";
 import { syncProgressLabel } from "~/lib/sync-progress";
 import { api, type RouterOutputs } from "~/trpc/react";
@@ -27,6 +28,20 @@ interface ReviewSynchronizationControllerInput {
     type: "SYNC_FINISHED" | "SYNC_STARTED";
   }) => void;
   snapshot: WorkspaceData["snapshot"];
+}
+
+/**
+ * Reads the provider state the workspace revision probe last observed.
+ *
+ * It never probes by itself; the synchronization controller owns that query,
+ * so callers earlier in the render can react to a merge or close without
+ * another provider request.
+ */
+export function useProbedPullRequestState(pullRequestId: string) {
+  return api.review.revisionProbe.useQuery(
+    { pullRequestId },
+    { enabled: false },
+  ).data?.state;
 }
 
 /**
@@ -93,11 +108,19 @@ export function useReviewSynchronizationController({
           : false,
     },
   );
+  // A merged pull request never moves again, so probing stops for good. A
+  // closed one can be reopened: it stops polling but still probes on focus.
   const revisionProbe = api.review.revisionProbe.useQuery(
     { pullRequestId: pullRequest.id },
     {
-      enabled: !activeSyncId,
-      refetchInterval: REVIEW_REVISION_PROBE_MS,
+      enabled: (query) =>
+        !activeSyncId &&
+        pullRequest.state !== "merged" &&
+        query.state.data?.state !== "merged",
+      refetchInterval: (query) =>
+        pullRequestEnded(query.state.data?.state ?? pullRequest.state)
+          ? false
+          : REVIEW_REVISION_PROBE_MS,
       staleTime: 0,
       refetchOnWindowFocus: "always",
       refetchOnReconnect: "always",

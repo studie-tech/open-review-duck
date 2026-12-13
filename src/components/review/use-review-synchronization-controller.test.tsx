@@ -111,6 +111,22 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+type ProbeQuery = { state: { data?: { state: string } } };
+
+/** Evaluates the probe's polling cadence for the given provider answer. */
+function probeInterval(data: { state: string } | undefined) {
+  const interval = state.probeOptions.refetchInterval as (
+    query: ProbeQuery,
+  ) => number | false;
+  return interval({ state: { data } });
+}
+
+/** Evaluates whether the probe may run for the given provider answer. */
+function probeEnabled(data: { state: string } | undefined) {
+  const enabled = state.probeOptions.enabled as (query: ProbeQuery) => boolean;
+  return enabled({ state: { data } });
+}
+
 /** Flushes the asynchronous mutation and its state updates. */
 async function settle() {
   await act(async () => {});
@@ -217,14 +233,46 @@ describe("review synchronization", () => {
   });
 
   it("checks every five seconds and always checks on focus and reconnect", async () => {
+    state.probe = { ...state.probe, current: true };
     renderHook(() => useReviewSynchronizationController(input));
     await settle();
     expect(state.probeOptions).toMatchObject({
-      refetchInterval: 5_000,
       staleTime: 0,
       refetchOnWindowFocus: "always",
       refetchOnReconnect: "always",
     });
+    expect(probeInterval({ state: "open" })).toBe(5_000);
+    expect(probeInterval(undefined)).toBe(5_000);
+    expect(probeEnabled({ state: "open" })).toBe(true);
+  });
+
+  it("stops probing for good once the provider reports a merge", async () => {
+    state.probe = { ...state.probe, current: true };
+    renderHook(() => useReviewSynchronizationController(input));
+    await settle();
+    expect(probeInterval({ state: "merged" })).toBe(false);
+    expect(probeEnabled({ state: "merged" })).toBe(false);
+  });
+
+  it("stops polling a closed pull request but still probes on focus", async () => {
+    state.probe = { ...state.probe, current: true };
+    renderHook(() => useReviewSynchronizationController(input));
+    await settle();
+    expect(probeInterval({ state: "closed" })).toBe(false);
+    expect(probeEnabled({ state: "closed" })).toBe(true);
+    expect(probeInterval({ state: "open" })).toBe(5_000);
+  });
+
+  it("never probes a pull request the workspace already knows was merged", async () => {
+    renderHook(() =>
+      useReviewSynchronizationController({
+        ...input,
+        pullRequest: { ...input.pullRequest, state: "merged" },
+      }),
+    );
+    await settle();
+    expect(probeEnabled(undefined)).toBe(false);
+    expect(probeInterval(undefined)).toBe(false);
   });
 
   it("retries a failed head after a fresh probe without an immediate retry loop", async () => {
