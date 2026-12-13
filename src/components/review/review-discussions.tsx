@@ -193,18 +193,44 @@ function DiscussionRow({
   );
 }
 
-/** Removes presentation syntax from the thread list while retaining readable text. */
-function discussionPreview(body: string, query = "") {
+/**
+ * Removes Markdown syntax from a list preview while keeping the words intact.
+ *
+ * Only syntax is stripped: line-leading headings, quotes and bullets, paired
+ * emphasis and code delimiters, links and markup. Characters that carry
+ * meaning in review prose, such as the underscores in `discount_cents`, the
+ * `#` of an issue reference or a `>` comparison, are kept so the preview reads
+ * like the comment and a search for them still matches.
+ */
+export function discussionPreview(body: string, query = "") {
   const text = body
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/giu, " ")
     .replace(/<[^>]+>/gu, " ")
     .replace(/!?\[([^\]]*)\]\([^)]*\)/gu, "$1")
-    .replace(/[`#*_>]/gu, "")
+    .replace(/^[ \t]*(?:```|~~~)[^\n]*$/gmu, " ")
+    .replace(
+      /^[ \t]{0,3}(?:#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+(?:\[[ xX]\][ \t]+)?)/gmu,
+      "",
+    )
+    .replace(/\*\*(?=\S)([^*\n]*?\S)\*\*/gu, "$1")
+    .replace(/(?<![\w*])\*(?=\S)([^*\n]*?\S)\*(?![\w*])/gu, "$1")
+    .replace(/~~(?=\S)([^~\n]*?\S)~~/gu, "$1")
+    .replace(/(`+)([^`\n]+?)\1/gu, "$2")
     .replace(/\s+/gu, " ")
     .trim();
   const index = query.trim()
     ? text.toLocaleLowerCase().indexOf(query.trim().toLocaleLowerCase())
     : -1;
   return index > 80 ? `…${text.slice(index - 60)}` : text;
+}
+
+/** Words a failed refresh so a dropped connection is not shown as a raw error. */
+export function discussionRefreshError(error: string) {
+  return /failed to fetch|networkerror|load failed|network request failed/iu.test(
+    error,
+  )
+    ? "ReviewDuck couldn’t reach the server. Check your connection and try again."
+    : error;
 }
 
 /** Reads the latest activity time independently of provider comment ordering. */
@@ -358,6 +384,8 @@ export function ReviewDiscussionsPanel({
     visible[0]?.thread;
   const selectedThreadId = selected?.externalId;
   const hasFilters = Boolean(query || path || author || imagesOnly);
+  // Nothing to search, filter or sort: one empty state replaces both panes.
+  const empty = totalCount === 0 && !loading;
   const providerName = providerLabel(pullRequest.provider);
   const filterClass =
     "border-line bg-surface text-mist focus:border-cyan h-8 min-w-0 rounded-lg border px-2 text-[11px]! outline-none focus-visible:ring-2 focus-visible:ring-cyan/30";
@@ -490,6 +518,7 @@ export function ReviewDiscussionsPanel({
       </header>
 
       <div
+        hidden={empty}
         className={cn(
           "border-line bg-panel shrink-0 border-b px-4 py-4 sm:px-6",
           mobileDetail && selected && "hidden md:block",
@@ -684,7 +713,7 @@ export function ReviewDiscussionsPanel({
           </span>
           <span>
             {totalCount ? "Showing the last loaded conversations. " : ""}
-            {error}
+            {discussionRefreshError(error)}
           </span>
           <button
             type="button"
@@ -697,7 +726,44 @@ export function ReviewDiscussionsPanel({
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1">
+      {empty && (
+        <div className="bg-surface flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 py-12 text-center">
+          <div className="max-w-md">
+            <span className="bg-cyan/10 text-cyan mx-auto grid size-12 place-items-center rounded-2xl">
+              <MessageSquareText className="size-6" aria-hidden="true" />
+            </span>
+            <p className="text-cloud mt-5 text-base font-medium">
+              No discussions on this pull request yet
+            </p>
+            <p className="text-mist mt-2 text-xs leading-6">
+              Code conversations and PR comments from {providerName} appear here
+              as soon as someone starts one. To start one yourself, pick a line
+              in the code view and post a review comment.
+            </p>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="bg-cyan/10 text-cyan hover:bg-cyan/15 flex h-9 items-center gap-2 rounded-lg px-3.5 text-xs! font-medium transition"
+              >
+                <MessageSquareText className="size-3.5" aria-hidden="true" />
+                Comment in the code view
+              </button>
+              <a
+                href={pullRequest.webUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-mist hover:text-cloud hover:bg-surface-hover flex h-9 items-center gap-2 rounded-lg px-3.5 text-xs font-medium transition"
+              >
+                <ExternalLink className="size-3.5" aria-hidden="true" />
+                Open on {providerName}
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className={cn("flex min-h-0 flex-1", empty && "hidden")}>
         <aside
           id={listId}
           role="tabpanel"
@@ -743,9 +809,12 @@ export function ReviewDiscussionsPanel({
                   );
                   const general = thread.kind === "pull_request";
                   const resolved = thread.status === "resolved";
+                  const reviewSummary =
+                    thread.kind === "pull_request" &&
+                    thread.comments[0]?.kind === "review";
                   const label =
                     thread.kind === "pull_request"
-                      ? thread.comments[0]?.kind === "review"
+                      ? reviewSummary
                         ? "Review summary"
                         : "PR comment"
                       : thread.path;
@@ -759,7 +828,7 @@ export function ReviewDiscussionsPanel({
                         id={`${id}-thread-${thread.externalId}`}
                         aria-label={
                           general
-                            ? `Read PR comment by ${first?.author ?? "Unknown author"}: ${preview.slice(0, 70)}`
+                            ? `Read ${reviewSummary ? "review summary" : "PR comment"} by ${first?.author ?? "Unknown author"}: ${preview.slice(0, 70)}`
                             : `Read discussion in ${thread.path} at line ${thread.line}`
                         }
                         onClick={() => {
@@ -843,18 +912,20 @@ export function ReviewDiscussionsPanel({
                       ? "PR comments and code discussions will appear here when someone joins the conversation."
                       : "You can still browse the complete conversation history."}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    resetFilters();
-                    setStatus("all");
-                  }}
-                  className="text-cyan mt-4 text-xs! font-medium hover:underline"
-                >
-                  {hasFilters
-                    ? "Clear filters and show all"
-                    : "Show all discussions"}
-                </button>
+                {(hasFilters || tab !== "all") && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resetFilters();
+                      setStatus("all");
+                    }}
+                    className="text-cyan mt-4 text-xs! font-medium hover:underline"
+                  >
+                    {hasFilters
+                      ? "Clear filters and show all"
+                      : "Show all discussions"}
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -923,6 +994,31 @@ export function ReviewDiscussionSummary({
   );
   const providerName = providerLabel(pullRequest.provider);
 
+  if (ordered.length === 0) {
+    return (
+      <section
+        aria-labelledby="review-discussion-summary-title"
+        className="flex items-center gap-3 rounded-2xl border border-line bg-panel/70 px-4 py-3 sm:px-5"
+      >
+        <span className="bg-success/10 text-success grid size-8 shrink-0 place-items-center rounded-lg">
+          <Check className="size-4" />
+        </span>
+        <p className="min-w-0 text-xs leading-5">
+          <span
+            id="review-discussion-summary-title"
+            className="text-cloud font-medium"
+          >
+            No discussions on this pull request
+          </span>
+          <span className="text-mist">
+            {" "}
+            · nobody has commented on {providerName} yet.
+          </span>
+        </p>
+      </section>
+    );
+  }
+
   return (
     <section
       aria-labelledby="review-discussion-summary-title"
@@ -956,15 +1052,11 @@ export function ReviewDiscussionSummary({
                 ? `${openThreads.length} ${openThreads.length === 1 ? "discussion remains" : "discussions remain"} open`
                 : "All discussions are resolved"}
             </h3>
-            <Badge
-              className={cn(
-                openThreads.length > 0
-                  ? "border-coral/25 bg-coral/10 text-coral"
-                  : "border-success/25 bg-success/10 text-success",
-              )}
-            >
-              {openThreads.length} open
-            </Badge>
+            {openThreads.length > 0 && (
+              <Badge className="border-coral/25 bg-coral/10 text-coral">
+                {openThreads.length} open
+              </Badge>
+            )}
           </div>
           <p className="text-mist mt-2 text-[10px] leading-5">
             Code coverage is complete. {providerName} conversation resolution is
@@ -987,16 +1079,15 @@ export function ReviewDiscussionSummary({
         </div>
       )}
 
-      <details className="group border-t border-line">
-        <summary className="text-mist hover:text-cloud flex cursor-pointer list-none items-center gap-2 px-4 py-3 text-[10px] transition marker:hidden sm:px-5">
-          <ChevronRight className="size-3.5 transition group-open:rotate-90" />
-          <span className="font-medium">
-            {resolvedThreads.length} resolved{" "}
-            {resolvedThreads.length === 1 ? "discussion" : "discussions"}
-          </span>
-          <span className="text-fog ml-auto">Folded by default</span>
-        </summary>
-        {resolvedThreads.length > 0 && (
+      {resolvedThreads.length > 0 && (
+        <details className="group border-t border-line">
+          <summary className="text-mist hover:text-cloud flex cursor-pointer list-none items-center gap-2 px-4 py-3 text-[10px] transition marker:hidden sm:px-5">
+            <ChevronRight className="size-3.5 transition group-open:rotate-90" />
+            <span className="font-medium">
+              {resolvedThreads.length} resolved{" "}
+              {resolvedThreads.length === 1 ? "discussion" : "discussions"}
+            </span>
+          </summary>
           <div className="max-h-80 space-y-2 overflow-y-auto border-t border-line bg-surface/25 p-3 sm:p-4">
             {resolvedThreads.map((thread) => (
               <DiscussionRow
@@ -1008,8 +1099,8 @@ export function ReviewDiscussionSummary({
               />
             ))}
           </div>
-        )}
-      </details>
+        </details>
+      )}
     </section>
   );
 }

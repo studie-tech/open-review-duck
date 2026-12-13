@@ -3,13 +3,20 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
+import type { providerConnections } from "@/drizzle/schema";
 import {
   COMMENT_IMAGE_MAX_BYTES,
   COMMENT_IMAGE_TYPES,
 } from "~/lib/comment-images";
 import type { db as database } from "~/server/db";
-import { providerForReviewerWrite } from "~/server/providers/user-credentials";
+import { githubCommentImageUploadBlocker } from "~/server/providers/github";
 import {
+  type PublicationIdentity,
+  preferredPublicationIdentity,
+  providerForReviewerWrite,
+} from "~/server/providers/user-credentials";
+import {
+  providerScopeForPullRequest,
   providerScopeForUnit,
   providerThreadError,
 } from "~/server/review/provider-thread";
@@ -24,6 +31,48 @@ export const uploadCommentImageSchema = z.object({
     .max(Math.ceil(COMMENT_IMAGE_MAX_BYTES / 3) * 4)
     .regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/),
 });
+
+/**
+ * Explains why comments posted under this identity cannot carry uploaded
+ * images, or returns nothing when they can.
+ *
+ * Decided from the stored connection alone, so the review page can say so
+ * before anyone pastes an image rather than after an upload fails.
+ */
+export function commentImageUploadBlocker(
+  connection: Pick<
+    typeof providerConnections.$inferSelect,
+    "baseUrl" | "credentialKind" | "provider"
+  >,
+  identity: PublicationIdentity,
+) {
+  if (connection.provider !== "github") return undefined;
+  return githubCommentImageUploadBlocker({
+    apiUrl: connection.baseUrl?.replace(/\/+$/, "") || undefined,
+    installation:
+      identity === "workspace" && connection.credentialKind === "github_app",
+  });
+}
+
+/** Reports whether the reviewer's comments on a pull request can upload images. */
+export async function commentImageUploadSupport(
+  db: typeof database,
+  userId: string,
+  pullRequestId: string,
+) {
+  const { connection } = await providerScopeForPullRequest(
+    db,
+    userId,
+    pullRequestId,
+  );
+  const blocker = commentImageUploadBlocker(
+    connection,
+    await preferredPublicationIdentity(db, connection.workspaceId, userId),
+  );
+  return blocker
+    ? { supported: false as const, reason: blocker }
+    : { supported: true as const };
+}
 
 /** Authorizes a bounded image upload to the same provider as comment posting. */
 export async function uploadCommentImage(
@@ -50,16 +99,18 @@ export async function uploadCommentImage(
       code: "BAD_REQUEST",
       message: "Paste a PNG, JPEG, GIF, or WebP image no larger than 2 MB.",
     });
-  const { provider } = await providerForReviewerWrite(
+  const { provider, publishedAs } = await providerForReviewerWrite(
     db,
     scope.connection,
     userId,
   );
-  if (!provider.uploadCommentImage)
-    throw new TRPCError({
-      code: "BAD_REQUEST",
-      message: "Attach the image on the provider and paste its link here.",
-    });
+  const blocker = provider.uploadCommentImage
+    ? commentImageUploadBlocker(scope.connection, publishedAs)
+    : "Attach the image on the provider and paste its link here.";
+  // The provider's own explanation is the useful part; wrapping it as a
+  // provider failure would replace it with a generic connection error.
+  if (blocker || !provider.uploadCommentImage)
+    throw new TRPCError({ code: "BAD_REQUEST", message: blocker });
   const extension =
     input.contentType === "image/jpeg" ? "jpg" : input.contentType.slice(6);
   try {

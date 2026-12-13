@@ -489,6 +489,7 @@ export function InlineCommentComposer({
   initialDraft,
   line,
   onCancel,
+  onDiscard,
   onDraftChange,
   onPost,
   onUploadImage,
@@ -499,7 +500,10 @@ export function InlineCommentComposer({
 }: {
   initialDraft: string;
   line: number;
+  /** Closes the composer; the parent keeps whatever was typed. */
   onCancel: () => void;
+  /** Closes the composer and throws the typed text away. */
+  onDiscard?: () => void;
   onDraftChange: (value: string) => void;
   onPost: (body: string) => void;
   onUploadImage?: UploadCommentImage;
@@ -572,17 +576,30 @@ export function InlineCommentComposer({
       <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div className="text-fog flex flex-wrap items-center gap-x-2 gap-y-1 text-[9px] leading-4">
           <span>
-            Posts immediately to {providerLabel(provider)}. Paste images to
-            attach.
+            Posts immediately to {providerLabel(provider)}.{" "}
+            {onUploadImage
+              ? "Paste images to attach."
+              : `Attach images on ${providerLabel(provider)} and paste their link.`}
           </span>
           <span className="flex items-center gap-1 pointer-coarse:hidden">
             <ShortcutHint shortcut={reviewShortcuts.postComment} />
-            post · Esc cancels
+            post ·{" "}
+            {draft.trim() ? "Esc closes and keeps the draft" : "Esc cancels"}
           </span>
         </div>
         <div className="flex justify-end gap-2">
+          {onDiscard && draft.trim() && (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={pending || uploading}
+              onClick={onDiscard}
+            >
+              Discard
+            </Button>
+          )}
           <Button size="sm" variant="ghost" onClick={onCancel}>
-            Cancel
+            {draft.trim() ? "Close" : "Cancel"}
           </Button>
           <Button
             size="sm"
@@ -605,13 +622,14 @@ export function InlineCommentComposer({
 
 /** Keeps the provider-comment destination switch off the workspace tree. */
 export function InlineLineActionSurface({
+  aiAvailable = true,
   canAsk,
   commentUnavailableReason,
   initialDraft,
-  initialMode = "choose",
   line,
   onAskAi,
   onCancel,
+  onDiscard,
   onDraftChange,
   onPost,
   onUploadImage,
@@ -620,13 +638,18 @@ export function InlineLineActionSurface({
   posting,
   provider,
 }: {
+  /**
+   * False when AI is switched off or has no model, so a provider comment is
+   * the only destination and the chooser would be a wasted step.
+   */
+  aiAvailable?: boolean;
   canAsk: boolean;
   commentUnavailableReason?: string;
   initialDraft: string;
-  initialMode?: "choose" | "provider";
   line: number;
   onAskAi: () => void;
   onCancel: () => void;
+  onDiscard?: () => void;
   onDraftChange: (value: string) => void;
   onPost: (body: string) => void;
   onUploadImage?: UploadCommentImage;
@@ -635,7 +658,10 @@ export function InlineLineActionSurface({
   posting: boolean;
   provider: WorkspaceData["pullRequest"]["provider"];
 }) {
-  const [mode, setMode] = useState<"choose" | "provider">(initialMode);
+  // An existing draft already chose its destination.
+  const [mode, setMode] = useState<"choose" | "provider">(
+    initialDraft || !aiAvailable ? "provider" : "choose",
+  );
   if (mode === "choose" || commentUnavailableReason) {
     return (
       <InlineLineActionChooser
@@ -655,6 +681,7 @@ export function InlineLineActionSurface({
       initialDraft={initialDraft}
       line={line}
       onCancel={onCancel}
+      onDiscard={onDiscard}
       onDraftChange={onDraftChange}
       onUploadImage={onUploadImage}
       onPost={onPost}

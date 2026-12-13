@@ -149,6 +149,7 @@ import {
   workspaceFileContext,
 } from "~/server/review/units";
 import {
+  commentImageUploadSupport,
   uploadCommentImage,
   uploadCommentImageSchema,
 } from "~/server/review/upload-comment-image";
@@ -2321,6 +2322,12 @@ export const reviewRouter = createTRPCRouter({
     .input(uploadCommentImageSchema)
     .mutation(({ ctx, input }) =>
       uploadCommentImage(ctx.db, ctx.auth.userId, input),
+    ),
+
+  commentImageUploads: protectedProcedure
+    .input(z.object({ pullRequestId: z.string().uuid() }))
+    .query(({ ctx, input }) =>
+      commentImageUploadSupport(ctx.db, ctx.auth.userId, input.pullRequestId),
     ),
 
   publishComment: protectedProcedure
