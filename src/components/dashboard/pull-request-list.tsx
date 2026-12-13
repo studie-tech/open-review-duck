@@ -93,6 +93,7 @@ export function PullRequestList({
   showPriorityGroups?: boolean;
   compact?: boolean;
   canStartAiReview?: boolean;
+  /** No new AI review can start, so rows without one offer none. */
   aiReviewDisabled?: boolean;
   mergeConflictKeys?: ReadonlySet<string>;
 }) {
@@ -369,7 +370,7 @@ export function PullRequestList({
                 </Link>
 
                 <div className="absolute right-2 bottom-4 flex items-center gap-0.5 @xl/prlist:static @xl/prlist:shrink-0 @xl/prlist:border-l @xl/prlist:border-line @xl/prlist:px-2">
-                  {showAiReview && (
+                  {showAiReview && (aiRun || !aiReviewDisabled) && (
                     <button
                       type="button"
                       aria-label={`${aiReviewStatusLabel(aiRun)}: ${pullRequest.title}`}

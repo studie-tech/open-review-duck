@@ -40,6 +40,7 @@ import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { ConfirmationDialog } from "~/components/ui/confirmation-dialog";
 import { LinkPendingSpinner } from "~/components/ui/link-status";
+import { aiAvailability, isAiSetupError } from "~/lib/ai-availability";
 import {
   type CockpitSection,
   parseCockpitSection,
@@ -531,6 +532,10 @@ function RepositoryCockpit({
   const rules = api.repoReviews.rules.useQuery({ monitorId: monitor.id });
   const enabledRuleCount =
     rules.data?.filter(({ enabled }) => enabled).length ?? 0;
+  // Audits and compliance checks both run the AI reviewer, so without a
+  // usable model they can only be refused.
+  const aiUnconfigured =
+    aiAvailability(aiConfiguration.data) === "unconfigured";
   // Owned here rather than in Overview so the keyboard command center can
   // start the same runs the cards do.
   const run = api.repoReviews.startRun.useMutation({
@@ -548,7 +553,17 @@ function RepositoryCockpit({
       onSection("findings");
     },
     onError: (error) =>
-      toast.error("Could not start review", { description: error.message }),
+      toast.error("Could not start review", {
+        description: error.message,
+        ...(isAiSetupError(error.message)
+          ? {
+              action: {
+                label: "Set up AI",
+                onClick: () => navigate("/settings/ai"),
+              },
+            }
+          : {}),
+      }),
   });
   /** Starts a code audit or compliance run for this monitor. */
   const runStart = run.mutate;
@@ -559,9 +574,21 @@ function RepositoryCockpit({
         return;
       }
       if (aiOff) return;
+      if (aiUnconfigured) {
+        navigate("/settings/ai");
+        return;
+      }
       runStart({ monitorId: monitor.id, purpose });
     },
-    [aiOff, enabledRuleCount, monitor.id, onSection, runStart],
+    [
+      aiOff,
+      aiUnconfigured,
+      enabledRuleCount,
+      monitor.id,
+      navigate,
+      onSection,
+      runStart,
+    ],
   );
 
   /** Monitor-level quick actions; page-wide actions live in RepoReviewsContent. */
@@ -592,7 +619,9 @@ function RepositoryCockpit({
       {
         id: "cockpit-run-code-audit",
         label: "Run code audit",
-        description: "Review the full branch with the evidence-based reviewer",
+        description: aiUnconfigured
+          ? "Set up an AI model first"
+          : "Review the full branch with the evidence-based reviewer",
         group: "Repository actions",
         icon: <Code2 className="size-4" />,
         shortcut: cockpitShortcuts.runCodeAudit,
@@ -623,6 +652,7 @@ function RepositoryCockpit({
     ],
     [
       aiOff,
+      aiUnconfigured,
       checkNow,
       enabledRuleCount,
       monitor,
@@ -786,6 +816,7 @@ function RepositoryCockpit({
             onSection={onSection}
             rules={rules}
             enabledRuleCount={enabledRuleCount}
+            aiUnconfigured={aiUnconfigured}
             startRun={startRun}
             runPendingPurpose={
               run.isPending ? (run.variables?.purpose ?? undefined) : undefined
@@ -830,6 +861,7 @@ function Overview({
   onSection,
   rules,
   enabledRuleCount,
+  aiUnconfigured,
   startRun,
   runPendingPurpose,
   now,
@@ -841,6 +873,8 @@ function Overview({
     isLoading: boolean;
   };
   enabledRuleCount: number;
+  /** No AI model is set up, so audits and checks link to setup instead. */
+  aiUnconfigured: boolean;
   startRun: (purpose: RunPurpose) => void;
   runPendingPurpose?: RunPurpose;
   now: number;
@@ -938,20 +972,24 @@ function Overview({
             ) : undefined
           }
           action={
-            <Button
-              variant="secondary"
-              className="w-full"
-              loading={codeRunning}
-              disabled={aiOff || !monitor.snapshot || codeRunning}
-              onClick={() => startRun("code")}
-            >
-              <Code2 className="size-4" />
-              {codeRunning ? "Running…" : "Run code audit"}
-              <ShortcutHint
-                shortcut={cockpitShortcuts.runCodeAudit}
-                className="ml-auto"
-              />
-            </Button>
+            aiUnconfigured ? (
+              <AiSetupAction />
+            ) : (
+              <Button
+                variant="secondary"
+                className="w-full"
+                loading={codeRunning}
+                disabled={aiOff || !monitor.snapshot || codeRunning}
+                onClick={() => startRun("code")}
+              >
+                <Code2 className="size-4" />
+                {codeRunning ? "Running…" : "Run code audit"}
+                <ShortcutHint
+                  shortcut={cockpitShortcuts.runCodeAudit}
+                  className="ml-auto"
+                />
+              </Button>
+            )
           }
         />
         <ActionCard
@@ -969,29 +1007,33 @@ function Overview({
           }
           action={
             <div className="space-y-2">
-              <Button
-                variant="secondary"
-                className="w-full"
-                loading={complianceRunning}
-                disabled={
-                  (aiOff && enabledRuleCount > 0) ||
-                  !monitor.snapshot ||
-                  rules.isLoading ||
-                  complianceRunning
-                }
-                onClick={() => startRun("compliance")}
-              >
-                <ShieldCheck className="size-4" />
-                {complianceRunning
-                  ? "Checking…"
-                  : enabledRuleCount === 0
-                    ? "Set up rules"
-                    : "Check rules"}
-                <ShortcutHint
-                  shortcut={cockpitShortcuts.runCompliance}
-                  className="ml-auto"
-                />
-              </Button>
+              {aiUnconfigured && enabledRuleCount > 0 ? (
+                <AiSetupAction />
+              ) : (
+                <Button
+                  variant="secondary"
+                  className="w-full"
+                  loading={complianceRunning}
+                  disabled={
+                    (aiOff && enabledRuleCount > 0) ||
+                    !monitor.snapshot ||
+                    rules.isLoading ||
+                    complianceRunning
+                  }
+                  onClick={() => startRun("compliance")}
+                >
+                  <ShieldCheck className="size-4" />
+                  {complianceRunning
+                    ? "Checking…"
+                    : enabledRuleCount === 0
+                      ? "Set up rules"
+                      : "Check rules"}
+                  <ShortcutHint
+                    shortcut={cockpitShortcuts.runCompliance}
+                    className="ml-auto"
+                  />
+                </Button>
+              )}
               {enabledRuleCount > 0 && (
                 <button
                   type="button"
@@ -1087,6 +1129,25 @@ function Metric({
       <div className="mt-1 text-[11px] leading-4 text-mist @lg/overview:text-xs">
         {detail}
       </div>
+    </div>
+  );
+}
+
+/** Links an AI-backed action to AI settings while no model is set up. */
+function AiSetupAction() {
+  return (
+    <div className="space-y-2">
+      <Button asChild variant="secondary" className="w-full">
+        <Link href="/settings/ai">
+          <Sparkles className="size-4" />
+          Set up AI
+          <LinkPendingSpinner />
+          <ChevronRight className="ml-auto size-4" />
+        </Link>
+      </Button>
+      <p className="text-[10px] leading-4 text-fog">
+        Needs an AI model. Connect one in AI settings to run it.
+      </p>
     </div>
   );
 }

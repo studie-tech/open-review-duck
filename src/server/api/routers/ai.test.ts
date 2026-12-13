@@ -24,6 +24,11 @@ const mocks = vi.hoisted(() => {
       mocks.order.push("settleAiJobQuota");
     }),
     personalWorkspace: vi.fn(async () => workspace),
+    readLocalAiSecret: vi.fn(
+      async (): Promise<
+        { baseUrl: string; headers: Record<string, string> } | undefined
+      > => undefined,
+    ),
     requireAdmin: vi.fn(async () => workspace),
   };
 });
@@ -44,6 +49,10 @@ vi.mock("~/server/workflows/service", () => ({
 }));
 vi.mock("~/server/review/deep/cancel", () => ({
   cancelDeepReviewTree: mocks.cancelDeepReviewTree,
+}));
+vi.mock("~/server/ai/local-configuration", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/server/ai/local-configuration")>()),
+  readLocalAiSecret: mocks.readLocalAiSecret,
 }));
 vi.mock("~/server/workspaces/service", () => ({
   ensurePersonalWorkspace: mocks.personalWorkspace,
@@ -177,6 +186,50 @@ describe("ai.configuration deep review availability", () => {
       deepReviewAvailable: true,
     });
   });
+
+  it("reports a hosted account as ready to use AI", async () => {
+    const { db } = createFakeDb();
+    await expect(caller(db).configuration()).resolves.toMatchObject({
+      ready: true,
+    });
+  });
+
+  it("reports the local appliance as not ready until a provider is stored", async () => {
+    mocks.isLocalDeployment.mockReturnValue(true);
+    const { db } = createFakeDb();
+    await expect(caller(db).configuration()).resolves.toMatchObject({
+      configuration: null,
+      deepReviewAvailable: true,
+      ready: false,
+    });
+  });
+
+  it.each([
+    { selectedModel: "stored-model", ready: true },
+    { selectedModel: "another-model", ready: false },
+  ])(
+    "reports the local appliance as ready only when the stored provider serves the selected model ($selectedModel)",
+    async ({ selectedModel, ready }) => {
+      mocks.isLocalDeployment.mockReturnValue(true);
+      mocks.readLocalAiSecret.mockResolvedValueOnce({
+        baseUrl: "http://127.0.0.1:11434/v1",
+        headers: {},
+      });
+      const { db } = createFakeDb();
+      const query = (db as unknown as { query: Record<string, unknown> }).query;
+      query.aiPreferences = { findFirst: async () => ({ selectedModel }) };
+      query.localAiConfigurations = {
+        findFirst: async () => ({
+          id: "local-configuration-1",
+          provider: "openai_compatible",
+          model: "stored-model",
+        }),
+      };
+      await expect(caller(db).configuration()).resolves.toMatchObject({
+        ready,
+      });
+    },
+  );
 
   it("issues the preference, provider and account reads together", async () => {
     mocks.isLocalDeployment.mockReturnValue(true);

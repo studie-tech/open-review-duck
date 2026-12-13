@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "~/components/ui/button";
 import { modalSurfaceClassName } from "~/components/ui/modal-surface";
+import { aiAvailability } from "~/lib/ai-availability";
 import { cn } from "~/lib/utils";
 import { api } from "~/trpc/react";
 import { AiReviewConfirmationDialog } from "./ai-review-confirmation-dialog";
@@ -41,6 +42,7 @@ export function AiReviewStatusDialog({
   const titleId = useId();
   const [selectedId, setSelectedId] = useState<string>();
   const [confirmStart, setConfirmStart] = useState(false);
+  const aiState = aiAvailability(api.ai.configuration.useQuery().data);
   const status = api.ai.reviewStatus.useQuery(
     { pullRequestId },
     { refetchInterval: followAiReviewStatus },
@@ -127,6 +129,15 @@ export function AiReviewStatusDialog({
                   Try again
                 </button>
               </p>
+            ) : !status.data && aiState === "unconfigured" ? (
+              <div className="border-violet/20 bg-violet/[.05] rounded-xl border p-4">
+                <p className="text-cloud font-medium">No AI model configured</p>
+                <p className="text-mist mt-1">
+                  AI reviews inspect the changed files and save evidence-backed
+                  findings here. Connect a model provider in AI settings to
+                  start one.
+                </p>
+              </div>
             ) : !status.data ? (
               <p className="text-mist">
                 No AI review has been started for this pull request. Start one
@@ -285,20 +296,35 @@ export function AiReviewStatusDialog({
             >
               Open pull request
             </Link>
-            <Button
-              variant="secondary"
-              disabled={active || loading || failed || startDisabled}
-              onClick={() => {
-                if (status.data) setConfirmStart(true);
-                else start.mutate({ pullRequestId, kind: "review" });
-              }}
-            >
-              {active
-                ? "Review in progress"
-                : status.data
-                  ? "Start another review…"
-                  : "Start AI review"}
-            </Button>
+            {aiState === "unconfigured" ? (
+              <Button asChild>
+                <Link href="/settings/ai" onClick={onClose}>
+                  <Sparkles className="size-4" />
+                  Set up AI
+                </Link>
+              </Button>
+            ) : (
+              <Button
+                variant="secondary"
+                disabled={
+                  active ||
+                  loading ||
+                  failed ||
+                  startDisabled ||
+                  aiState !== "ready"
+                }
+                onClick={() => {
+                  if (status.data) setConfirmStart(true);
+                  else start.mutate({ pullRequestId, kind: "review" });
+                }}
+              >
+                {active
+                  ? "Review in progress"
+                  : status.data
+                    ? "Start another review…"
+                    : "Start AI review"}
+              </Button>
+            )}
           </div>
         </div>
       </dialog>
