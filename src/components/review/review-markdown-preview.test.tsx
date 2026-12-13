@@ -352,6 +352,40 @@ describe("ReviewMarkdownPreview", () => {
     expect(composer.closest("#review-line-3")).not.toBeNull();
   });
 
+  it("keeps current-line conversations out of the previous document", async () => {
+    render(
+      <ReviewMarkdownPreview
+        path="docs/pricing.md"
+        previousSource={
+          "# Pricing\n\nOld promotion text.\n\nOld rounding text."
+        }
+        currentSource={"# Pricing\n\nNew discount text."}
+        lineActions={{
+          canCommentLine: () => true,
+          onCommentLine: vi.fn(),
+          selectedLine: 3,
+          renderLineDetails: (line) =>
+            line === 3 ? <article>Conversation on line 3</article> : null,
+        }}
+      />,
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "Previous Markdown" }),
+    );
+
+    // Line 3 of the current document is not the paragraph on line 3 of the
+    // previous one, so the selected line's details follow the whole document.
+    const conversation = screen.getByText("Conversation on line 3");
+    expect(screen.getAllByText("Conversation on line 3")).toHaveLength(1);
+    expect(
+      screen
+        .getByText("Old rounding text.")
+        .compareDocumentPosition(conversation) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(conversation.closest("#review-line-3")).not.toBeNull();
+  });
+
   it("offers one comment action per table row instead of one per cell", () => {
     render(
       <ReviewMarkdownPreview

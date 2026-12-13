@@ -367,6 +367,11 @@ export function ReviewMarkdownPreview({
     renderedTarget.version === resolvedVersion &&
     renderedTarget.path === path &&
     renderedTarget.available;
+  // Line details follow the current revision's line numbers, and only a
+  // deleted document leaves the previous revision to carry them.
+  const singlePaneShowsLineDetails =
+    resolvedVersion !== "previous" || !hasCurrent;
+  const selectedLine = lineActions?.selectedLine;
 
   return (
     <div ref={container} className="font-sans">
@@ -499,7 +504,7 @@ export function ReviewMarkdownPreview({
               : "This Markdown file is empty in the pull request."
           }
           lineActions={lineActions}
-          showsLineDetails
+          showsLineDetails={singlePaneShowsLineDetails}
           startLine={
             resolvedVersion === "previous"
               ? lineActions?.previousStartLine
@@ -507,6 +512,13 @@ export function ReviewMarkdownPreview({
           }
         />
       )}
+      {resolvedVersion === "previous" &&
+        !singlePaneShowsLineDetails &&
+        selectedLine !== undefined && (
+          <div id={`review-line-${selectedLine}`}>
+            {lineActions?.renderLineDetails?.(selectedLine)}
+          </div>
+        )}
     </div>
   );
 }
