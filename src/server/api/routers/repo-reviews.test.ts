@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   scheduleAiJob: vi.fn(),
   enforceRateLimit: vi.fn(async () => undefined),
   ensurePersonalWorkspace: vi.fn(async () => ({ id: "workspace-1" })),
+  startRepositoryBranchSync: vi.fn(),
 }));
 
 vi.mock("~/server/ai/service", async (importOriginal) => ({
@@ -16,6 +17,9 @@ vi.mock("~/server/ai/service", async (importOriginal) => ({
 }));
 vi.mock("~/server/security/rate-limit", () => ({
   enforceRateLimit: mocks.enforceRateLimit,
+}));
+vi.mock("~/server/workflows/service", () => ({
+  startRepositoryBranchSync: mocks.startRepositoryBranchSync,
 }));
 vi.mock("~/server/workspaces/service", () => ({
   ensurePersonalWorkspace: mocks.ensurePersonalWorkspace,
@@ -134,6 +138,22 @@ describe("repoReviews.startRun entitlement", () => {
         subscribed: false,
         planTier: "free",
       }),
+    );
+  });
+});
+
+describe("repoReviews.sync", () => {
+  it("runs the regular head comparison instead of forcing a new snapshot", async () => {
+    mocks.startRepositoryBranchSync.mockResolvedValue({
+      status: "queued",
+      syncId: "sync-1",
+    });
+
+    await caller([]).sync({ monitorId });
+
+    expect(mocks.startRepositoryBranchSync).toHaveBeenCalledWith(
+      expect.anything(),
+      { workspaceId: "workspace-1", monitorId },
     );
   });
 });
