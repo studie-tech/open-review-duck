@@ -11,11 +11,9 @@ import {
 import { useMemo, useState } from "react";
 import { Button } from "~/components/ui/button";
 import type { KeyboardShortcut } from "~/lib/keyboard-shortcuts";
-import {
-  type ReviewCompletionCandidate,
-  useReviewDialogFocus,
-} from "./review-completion";
+import type { ReviewCompletionCandidate } from "./review-completion";
 import { ReviewExitActions } from "./review-exit-actions";
+import { useReviewDialogFocus } from "./use-review-dialog-focus";
 
 export interface WaitingReviewUnit {
   answered: boolean;

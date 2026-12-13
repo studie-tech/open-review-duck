@@ -11,7 +11,7 @@ import {
   LoaderCircle,
   X,
 } from "lucide-react";
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, type ReactNode, useEffect, useMemo, useState } from "react";
 import { Badge } from "~/components/ui/badge";
 import {
   type ImportReference,
@@ -30,6 +30,7 @@ import type { RouterOutputs } from "~/trpc/react";
 import { DiscussionImageViewer } from "./discussion-image-viewer";
 import { HighlightedTokens } from "./highlighted-tokens";
 import { ProviderCommentBody } from "./review-workspace-markdown";
+import { useReviewDialogFocus } from "./use-review-dialog-focus";
 
 type WorkspaceData = RouterOutputs["review"]["workspace"];
 type ReviewUnit = WorkspaceData["units"][number];
@@ -444,6 +445,53 @@ function HierarchyDependencyRows({
   });
 }
 
+/**
+ * Renders a centred modal overlay over the review workspace.
+ *
+ * Focus moves to the first control inside, Tab stays within the overlay, and
+ * closing it returns focus to whatever opened it. Escape and a press on the
+ * backdrop close it unless `dismissible` is false, as while a move is saving.
+ */
+export function ReviewOverlayDialog({
+  children,
+  dismissible = true,
+  labelledBy,
+  onClose,
+}: {
+  children: ReactNode;
+  dismissible?: boolean;
+  labelledBy: string;
+  onClose: () => void;
+}) {
+  const { dialogRef } = useReviewDialogFocus();
+  useEffect(() => {
+    /** Closes the overlay from the keyboard. */
+    function closeOnEscape(event: KeyboardEvent) {
+      if (event.key === "Escape" && dismissible) onClose();
+    }
+    document.addEventListener("keydown", closeOnEscape);
+    return () => document.removeEventListener("keydown", closeOnEscape);
+  }, [dismissible, onClose]);
+
+  return (
+    <div
+      ref={(element) => {
+        dialogRef.current = element;
+      }}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={labelledBy}
+      tabIndex={-1}
+      className="fixed inset-0 z-50 grid place-items-center bg-black/65 p-3 outline-none backdrop-blur-sm sm:p-6"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && dismissible) onClose();
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
 /** Renders the compact dependency hierarchy dialog. */
 export function ReviewHierarchyDialog({
   roots,
@@ -462,25 +510,9 @@ export function ReviewHierarchyDialog({
   const [expandedRoots, setExpandedRoots] = useState(
     () => new Set(activeRoot ? [activeRoot.unit.id] : []),
   );
-  useEffect(() => {
-    /** Closes the hierarchy dialog from the keyboard. */
-    function closeOnEscape(event: KeyboardEvent) {
-      if (event.key === "Escape") onClose();
-    }
-    document.addEventListener("keydown", closeOnEscape);
-    return () => document.removeEventListener("keydown", closeOnEscape);
-  }, [onClose]);
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="review-hierarchy-title"
-      className="fixed inset-0 z-50 grid place-items-center bg-black/65 p-3 backdrop-blur-sm sm:p-6"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
+    <ReviewOverlayDialog labelledBy="review-hierarchy-title" onClose={onClose}>
       <div className="bg-panel flex max-h-[82dvh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-line shadow-2xl">
         <header className="flex items-start justify-between gap-4 border-b border-line px-4 py-4 sm:px-5">
           <div className="flex min-w-0 items-start gap-3">
@@ -591,10 +623,10 @@ export function ReviewHierarchyDialog({
         </div>
         <footer className="text-fog flex items-center justify-between gap-3 border-t border-line px-4 py-3 text-[9px] sm:px-5">
           <span>Shared dependencies appear under their first concept.</span>
-          <span className="shrink-0">Esc closes</span>
+          <span className="shrink-0 pointer-coarse:hidden">Esc closes</span>
         </footer>
       </div>
-    </div>
+    </ReviewOverlayDialog>
   );
 }
 
@@ -618,14 +650,6 @@ export function ConceptMoveDialog({
   onSelect: (conceptId: string) => void;
   onClose: () => void;
 }) {
-  useEffect(() => {
-    /** Closes the move dialog from the keyboard. */
-    function closeOnEscape(event: KeyboardEvent) {
-      if (event.key === "Escape" && !pending) onClose();
-    }
-    document.addEventListener("keydown", closeOnEscape);
-    return () => document.removeEventListener("keydown", closeOnEscape);
-  }, [onClose, pending]);
   const source = concepts.find(({ id }) => id === currentConceptId);
   const destinations = concepts.filter(({ id }) => id !== currentConceptId);
   // A concept with nothing left in it is dropped rather than kept empty, and
@@ -633,14 +657,10 @@ export function ConceptMoveDialog({
   const emptiesSource = source?.memberIds.length === 1;
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="concept-move-title"
-      className="fixed inset-0 z-50 grid place-items-center bg-black/65 p-3 backdrop-blur-sm sm:p-6"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !pending) onClose();
-      }}
+    <ReviewOverlayDialog
+      dismissible={!pending}
+      labelledBy="concept-move-title"
+      onClose={onClose}
     >
       <div className="bg-panel flex max-h-[82dvh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-line shadow-2xl">
         <header className="flex items-start justify-between gap-4 border-b border-line px-4 py-4 sm:px-5">
@@ -719,10 +739,14 @@ export function ConceptMoveDialog({
               ? "This is the last unit in its concept, so that concept is removed."
               : "Reordering a concept never removes a unit from the review."}
           </span>
-          <span className="shrink-0">{pending ? "Moving…" : "Esc closes"}</span>
+          {pending ? (
+            <span className="shrink-0">Moving…</span>
+          ) : (
+            <span className="shrink-0 pointer-coarse:hidden">Esc closes</span>
+          )}
         </footer>
       </div>
-    </div>
+    </ReviewOverlayDialog>
   );
 }
 
@@ -742,25 +766,12 @@ export function PullRequestDetailsDialog({
   onClose: () => void;
 }) {
   const [image, setImage] = useState<{ src: string; alt: string }>();
-  useEffect(() => {
-    /** Closes the details dialog from the keyboard. */
-    function closeOnEscape(event: KeyboardEvent) {
-      if (event.key === "Escape") onClose();
-    }
-    document.addEventListener("keydown", closeOnEscape);
-    return () => document.removeEventListener("keydown", closeOnEscape);
-  }, [onClose]);
   const description = pullRequest.description?.trim();
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="pull-request-details-title"
-      className="fixed inset-0 z-50 grid place-items-center bg-black/65 p-3 backdrop-blur-sm sm:p-6"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
+    <ReviewOverlayDialog
+      labelledBy="pull-request-details-title"
+      onClose={onClose}
     >
       <div className="bg-panel flex max-h-[82dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-line shadow-2xl">
         <header className="flex items-start justify-between gap-4 border-b border-line px-4 py-4 sm:px-5">
@@ -829,7 +840,7 @@ export function PullRequestDetailsDialog({
             <ExternalLink className="size-3" aria-hidden="true" />
             Open on {providerLabel(pullRequest.provider)}
           </a>
-          <span className="shrink-0">Esc closes</span>
+          <span className="shrink-0 pointer-coarse:hidden">Esc closes</span>
         </footer>
       </div>
       {image && (
@@ -838,6 +849,6 @@ export function PullRequestDetailsDialog({
           onClose={() => setImage(undefined)}
         />
       )}
-    </div>
+    </ReviewOverlayDialog>
   );
 }

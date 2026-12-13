@@ -10,25 +10,31 @@ afterEach(cleanup);
 
 /** Renders a confirmation dialog test subject. */
 function renderDialog({
+  confirmVariant,
   onCancel = vi.fn(),
   onConfirm = vi.fn(),
   pending = false,
 }: {
+  confirmVariant?: "primary" | "danger";
   onCancel?: () => void;
   onConfirm?: () => void;
   pending?: boolean;
 } = {}) {
-  render(
+  /** Builds the dialog for one pending state so a rerender can change it. */
+  const dialog = (isPending: boolean) => (
     <ConfirmationDialog
       title="Reset this review?"
       description="All sign-offs will be cleared."
       confirmLabel="Reset review"
+      confirmVariant={confirmVariant}
       pendingLabel="Resetting…"
-      pending={pending}
+      pending={isPending}
       onCancel={onCancel}
       onConfirm={onConfirm}
-    />,
+    />
   );
+  const { rerender } = render(dialog(pending));
+  return { setPending: (next: boolean) => rerender(dialog(next)) };
 }
 
 /**
@@ -134,5 +140,54 @@ describe("ConfirmationDialog", () => {
     expect(onConfirm).not.toHaveBeenCalled();
     expect(onCancel).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Resetting…" })).toBeDisabled();
+  });
+
+  it("starts a destructive dialog on Cancel so a single Enter deletes nothing", async () => {
+    const restore = withBrowserShowModal();
+    try {
+      const user = userEvent.setup();
+      const onConfirm = vi.fn();
+      const onCancel = vi.fn();
+      renderDialog({ confirmVariant: "danger", onCancel, onConfirm });
+
+      expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
+
+      await user.keyboard("{Enter}");
+
+      expect(onCancel).toHaveBeenCalledOnce();
+      expect(onConfirm).not.toHaveBeenCalled();
+    } finally {
+      restore();
+    }
+  });
+
+  it("confirms a destructive dialog with the modifier shortcut it advertises", async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    renderDialog({ confirmVariant: "danger", onConfirm });
+
+    expect(
+      screen.getByRole("button", { name: /Reset review.*(Ctrl|⌘)/i }),
+    ).toBeInTheDocument();
+
+    await user.keyboard("{Control>}{Enter}{/Control}");
+
+    expect(onConfirm).toHaveBeenCalledOnce();
+  });
+
+  it("returns focus into the dialog when a pending action ends", () => {
+    const { setPending } = renderDialog();
+    const confirm = screen.getByRole("button", { name: /Reset review/i });
+    expect(confirm).toHaveFocus();
+
+    setPending(true);
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    outside.focus();
+    outside.remove();
+    expect(document.body).toHaveFocus();
+    setPending(false);
+
+    expect(screen.getByRole("button", { name: /Reset review/i })).toHaveFocus();
   });
 });

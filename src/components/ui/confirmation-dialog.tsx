@@ -4,9 +4,39 @@ import { type ReactNode, useEffect, useId, useRef } from "react";
 import { ShortcutHint } from "~/components/command-center";
 import { Button } from "~/components/ui/button";
 import { modalSurfaceClassName } from "~/components/ui/modal-surface";
+import type { KeyboardShortcut } from "~/lib/keyboard-shortcuts";
 import { cn } from "~/lib/utils";
 
 type ConfirmationVariant = "primary" | "danger";
+
+/**
+ * Names the keystroke that confirms a dialog of each variant.
+ *
+ * A destructive action needs the modifier, so the Enter that opened the
+ * dialog, or a reflexive second one, can only ever reach Cancel.
+ */
+export function confirmationShortcut(
+  variant: ConfirmationVariant,
+): KeyboardShortcut {
+  return variant === "danger"
+    ? [{ key: "Enter", mod: true }]
+    : [{ key: "Enter" }];
+}
+
+/**
+ * Picks the control a dialog of this variant starts on, and returns to after a
+ * pending action leaves focus on a disabled button.
+ */
+function defaultControl(
+  dialog: HTMLDialogElement,
+  variant: ConfirmationVariant,
+) {
+  return dialog.querySelector<HTMLButtonElement>(
+    variant === "danger"
+      ? "button[data-confirmation-cancel]"
+      : 'button[type="submit"]',
+  );
+}
 
 /** Renders a keyboard-accessible confirmation dialog with consistent actions. */
 export function ConfirmationDialog({
@@ -39,6 +69,9 @@ export function ConfirmationDialog({
   const titleId = `${generatedId}-title`;
   const descriptionId = `${titleId}-description`;
 
+  const shortcut = confirmationShortcut(confirmVariant);
+  const initialVariant = useRef(confirmVariant);
+
   useEffect(() => {
     const element = dialog.current;
     const previousFocus = document.activeElement as HTMLElement | null;
@@ -46,11 +79,10 @@ export function ConfirmationDialog({
       if (typeof element.showModal === "function") element.showModal();
       else element.setAttribute("open", "");
       // Opening a modal moves focus to its first tabbable element, which is
-      // Cancel. Enter would then dismiss the dialog rather than confirm it,
-      // contradicting the shortcut the confirm action advertises.
-      element
-        .querySelector<HTMLButtonElement>('button[type="submit"]')
-        ?.focus();
+      // Cancel. A non-destructive dialog moves it on to the confirm action so
+      // Enter does what the advertised shortcut says; a destructive one keeps
+      // Cancel, so a single Enter can never delete anything.
+      defaultControl(element, initialVariant.current)?.focus();
     }
 
     return () => {
@@ -58,6 +90,16 @@ export function ConfirmationDialog({
       previousFocus?.focus();
     };
   }, []);
+
+  useEffect(() => {
+    const element = dialog.current;
+    if (pending || !element?.open) return;
+    // Disabling the focused button while an action runs drops focus to the
+    // document body, from where Tab and Enter no longer reach the dialog.
+    if (!element.contains(document.activeElement)) {
+      defaultControl(element, confirmVariant)?.focus();
+    }
+  }, [confirmVariant, pending]);
 
   useEffect(() => {
     /** Dismisses the modal independently of which element currently has focus. */
@@ -92,6 +134,17 @@ export function ConfirmationDialog({
           event.preventDefault();
           if (!pending && !confirmDisabled) onConfirm();
         }}
+        onKeyDown={(event) => {
+          if (
+            confirmVariant !== "danger" ||
+            event.key !== "Enter" ||
+            !(event.metaKey || event.ctrlKey)
+          ) {
+            return;
+          }
+          event.preventDefault();
+          if (!pending && !confirmDisabled) onConfirm();
+        }}
       >
         {icon && (
           <div
@@ -119,6 +172,7 @@ export function ConfirmationDialog({
           <Button
             type="button"
             variant="ghost"
+            data-confirmation-cancel=""
             disabled={pending}
             onClick={onCancel}
           >
@@ -134,7 +188,7 @@ export function ConfirmationDialog({
             ) : (
               <>
                 {confirmLabel}
-                <ShortcutHint shortcut={[{ key: "Enter" }]} />
+                <ShortcutHint shortcut={shortcut} />
               </>
             )}
           </Button>
