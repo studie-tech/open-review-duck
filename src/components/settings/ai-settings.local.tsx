@@ -12,8 +12,11 @@ import {
 import { AiPromptEditor } from "~/components/settings/ai-prompt-editor";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { useUnsavedChangesGuard } from "~/components/unsaved-changes-guard";
 import {
+  AI_PROVIDER_ID_MAX_LENGTH,
   type AiProviderPreset,
+  aiProviderDisplayName,
   aiProviderPresetDefinition,
   aiProviderPresets,
   aiProviderRequiresApiKey,
@@ -27,11 +30,37 @@ import { api, type RouterOutputs } from "~/trpc/react";
 import { aiHeadersSchema, aiProviderSchema } from "~/validators/ai-fields";
 
 type Configuration = RouterOutputs["ai"]["configuration"];
+type SavedConfiguration = NonNullable<Configuration["configuration"]>;
+type ProviderCheck = Extract<
+  RouterOutputs["ai"]["testConfiguration"],
+  { ok: true }
+>;
+
+/** Every editable connection field, kept per preset while switching. */
+interface ConnectionDraft {
+  provider: string;
+  model: string;
+  baseUrl: string;
+  apiKey: string;
+  headers: string;
+  clearApiKey: boolean;
+  clearHeaders: boolean;
+}
+
+const emptyConnectionDraft: ConnectionDraft = {
+  provider: "",
+  model: "",
+  baseUrl: "",
+  apiKey: "",
+  headers: "{}",
+  clearApiKey: false,
+  clearHeaders: false,
+};
 
 const localPreferenceDeployment = {
   kind: "local",
   introduction:
-    "Choose when ReviewDuck should call your provider. These save with the connection below.",
+    "Choose when ReviewDuck should call your provider. These save on their own, so you can turn AI off even when the provider is unreachable.",
   deepReviewDescription: {
     available:
       "Ask the assistant for evidence-backed findings when a new revision syncs. One agent runs per changed file.",
@@ -44,6 +73,17 @@ const localPreferenceDeployment = {
       "Automatic publishing needs a pull-request review this deployment cannot run.",
   },
   tokenCapDescription: "Optional cap on one review. Leave empty for no limit.",
+} as const;
+
+const fieldClassName =
+  "bg-surface text-cloud focus:border-violet/40 h-11 w-full rounded-xl border border-line px-3 text-sm outline-none aria-invalid:border-red-500/50";
+
+/** Attributes that keep phone keyboards from altering identifiers. */
+const identifierInputProps = {
+  autoCapitalize: "none",
+  autoComplete: "off",
+  autoCorrect: "off",
+  spellCheck: false,
 } as const;
 
 /** Parses and validates custom provider headers from JSON input. */
@@ -64,7 +104,51 @@ function parseHeaders(value: string) {
   }
 }
 
-/** Renders and validates the managed-model and BYOK AI settings. */
+/** The connection fields exactly as they were saved. */
+function savedConnectionDraft(saved: SavedConfiguration): ConnectionDraft {
+  const preset = matchingAiProviderPreset(saved.provider);
+  return {
+    ...emptyConnectionDraft,
+    provider: saved.provider,
+    model: saved.model,
+    baseUrl: saved.baseUrl ?? aiProviderPresets[preset].baseUrl,
+  };
+}
+
+/** The starting fields for a preset the user has not edited yet. */
+function presetConnectionDraft(preset: AiProviderPreset): ConnectionDraft {
+  return {
+    ...emptyConnectionDraft,
+    provider: preset === "custom" ? "" : preset,
+    baseUrl: aiProviderPresetDefinition(preset).baseUrl,
+  };
+}
+
+/** Describes what a successful test proved, in the user's terms. */
+function verifiedConnectionDetail(check: ProviderCheck) {
+  const reached = check.modelVerified
+    ? "found the selected model"
+    : "reached the provider";
+  const timing = `in ${check.latencyMs.toLocaleString()} ms.`;
+  const deploymentNote = check.modelVerified
+    ? ""
+    : " The deployment name will be used for model requests.";
+  switch (check.credentials) {
+    case "verified":
+      return `Authenticated and ${reached} ${timing}${deploymentNote}`;
+    case "unchecked":
+      return `${capitalize(reached)} ${timing}${deploymentNote} This provider lists models without a key, so the key is first checked by a model request.`;
+    case "none":
+      return `${capitalize(reached)} ${timing}${deploymentNote}`;
+  }
+}
+
+/** Uppercases the first letter of a sentence fragment. */
+function capitalize(value: string) {
+  return `${value.charAt(0).toUpperCase()}${value.slice(1)}`;
+}
+
+/** Renders and validates the local bring-your-own-provider AI settings. */
 export function LocalAiSettings({
   initialConfiguration,
 }: {
@@ -75,110 +159,152 @@ export function LocalAiSettings({
   const preferences = useAiPreferenceDraft(initialConfiguration);
   const deepReviewAvailable = initialConfiguration.deepReviewAvailable;
   const savedConfiguration = initialConfiguration.configuration;
+  const savedDraft = savedConfiguration
+    ? savedConnectionDraft(savedConfiguration)
+    : null;
   const configuredPreset = savedConfiguration
     ? matchingAiProviderPreset(savedConfiguration.provider)
     : "";
   const [preset, setPreset] = useState<AiProviderPreset | "">(configuredPreset);
-  const [provider, setProvider] = useState(savedConfiguration?.provider ?? "");
-  const [model, setModel] = useState(savedConfiguration?.model ?? "");
-  const [apiKey, setApiKey] = useState("");
-  const [baseUrl, setBaseUrl] = useState<string>(
-    savedConfiguration?.baseUrl ??
-      (configuredPreset ? aiProviderPresets[configuredPreset].baseUrl : ""),
+  const [draft, setDraft] = useState<ConnectionDraft>(
+    savedDraft ?? emptyConnectionDraft,
   );
-  const [clearApiKey, setClearApiKey] = useState(false);
-  const [clearHeaders, setClearHeaders] = useState(false);
-  const [headers, setHeaders] = useState("{}");
+  const [presetDrafts, setPresetDrafts] = useState<
+    Partial<Record<AiProviderPreset, ConnectionDraft>>
+  >({});
+  const [promptsDirty, setPromptsDirty] = useState(false);
   const [baseUrlTouched, setBaseUrlTouched] = useState(false);
-  const parsedHeaders = parseHeaders(headers);
-  const trimmedApiKey = apiKey.trim();
-  const trimmedBaseUrl = baseUrl.trim();
+  const [verification, setVerification] = useState<{
+    fingerprint: string;
+    check: ProviderCheck;
+  } | null>(null);
+  const [testFailure, setTestFailure] = useState<{
+    fingerprint: string;
+    message: string;
+  } | null>(null);
+
+  /** Applies a partial edit to the connection draft. */
+  const updateDraft = (patch: Partial<ConnectionDraft>) =>
+    setDraft((current) => ({ ...current, ...patch }));
+
+  const provider = draft.provider.trim();
+  const parsedHeaders = parseHeaders(draft.headers);
+  const storedForProvider =
+    savedConfiguration?.provider === provider ? savedConfiguration : null;
+  const hasStoredApiKey = Boolean(storedForProvider?.hasApiKey);
+  const hasStoredHeaders = Boolean(storedForProvider?.hasHeaders);
+  const presetDefinition = preset
+    ? aiProviderPresetDefinition(preset)
+    : undefined;
+  const apiKeyLabel = presetDefinition?.apiKeyLabel ?? "API key";
+  const apiKeyAvailable = Boolean(
+    draft.apiKey.trim() || (hasStoredApiKey && !draft.clearApiKey),
+  );
   const providerProblem =
-    preset === "custom" && provider.trim()
+    preset === "custom" && provider
       ? validationProblem(aiProviderSchema, provider, "providerId")
       : null;
+  const trimmedBaseUrl = draft.baseUrl.trim();
   const baseUrlProblem =
     trimmedBaseUrl && !isHttpUrl(trimmedBaseUrl)
-      ? "Enter the full URL, starting with http:// or https://."
+      ? "Enter a full base URL that starts with https:// or http://."
       : null;
   const showBaseUrlProblem = Boolean(baseUrlProblem) && baseUrlTouched;
   const headersProblem =
     parsedHeaders === null
       ? "Enter a JSON object containing string values."
       : validationProblem(aiHeadersSchema, parsedHeaders, "headers");
-  const hasStoredApiKey = Boolean(
-    initialConfiguration.configuration?.provider === provider &&
-      initialConfiguration.configuration.hasApiKey,
-  );
-  const hasStoredHeaders = Boolean(
-    initialConfiguration.configuration?.provider === provider &&
-      initialConfiguration.configuration.hasHeaders,
-  );
-  const presetDefinition = preset
-    ? aiProviderPresetDefinition(preset)
-    : undefined;
-  const apiKeyAvailable = Boolean(
-    trimmedApiKey || (hasStoredApiKey && !clearApiKey),
-  );
-  const connectionFingerprint = JSON.stringify([
-    provider,
-    model,
-    apiKey,
-    baseUrl,
-    clearApiKey,
-    clearHeaders,
-    headers,
-  ]);
-  const [verification, setVerification] = useState<{
-    fingerprint: string;
-    latencyMs: number;
-    modelVerified: boolean;
-  } | null>(null);
-  const [testFailure, setTestFailure] = useState<{
-    fingerprint: string;
-    message: string;
-  } | null>(null);
+  const missingRequirement = !preset
+    ? "Choose a provider."
+    : !provider
+      ? "Enter a provider ID."
+      : (providerProblem ??
+        (!draft.model.trim()
+          ? "Enter a model ID."
+          : !trimmedBaseUrl
+            ? "Enter the provider's base URL."
+            : (baseUrlProblem ??
+              (aiProviderRequiresApiKey(provider) && !apiKeyAvailable
+                ? `Enter the ${apiKeyLabel}.`
+                : headersProblem
+                  ? `Fix the advanced headers. ${headersProblem}`
+                  : null))));
+  const byokIsValid = missingRequirement === null;
+  const connectionDirty = savedDraft
+    ? draft.provider !== savedDraft.provider ||
+      draft.model !== savedDraft.model ||
+      draft.baseUrl !== savedDraft.baseUrl ||
+      draft.apiKey !== "" ||
+      draft.headers.trim() !== "{}" ||
+      draft.clearApiKey ||
+      draft.clearHeaders
+    : Boolean(
+        draft.model ||
+          draft.apiKey ||
+          draft.headers.trim() !== "{}" ||
+          (preset === "custom" && (draft.provider || draft.baseUrl)),
+      );
+  const connectionFingerprint = JSON.stringify(draft);
   const isVerified = verification?.fingerprint === connectionFingerprint;
   const visibleFailure =
     testFailure?.fingerprint === connectionFingerprint ? testFailure : null;
-  const byokIsValid =
-    Boolean(model) &&
-    Boolean(provider) &&
-    Boolean(trimmedBaseUrl) &&
-    !providerProblem &&
-    !baseUrlProblem &&
-    !headersProblem &&
-    (!aiProviderRequiresApiKey(provider) || apiKeyAvailable);
+
+  const leaveGuard = useUnsavedChangesGuard(
+    connectionDirty || preferences.dirty || promptsDirty,
+    "You have unsaved AI settings on this page. Leave without saving them?",
+  );
+
+  /** Refreshes every view that reads the saved AI configuration. */
+  const refreshConfiguration = () => {
+    void Promise.all([
+      utils.ai.configuration.invalidate(),
+      utils.workspace.guidance.invalidate(),
+    ]);
+    router.refresh();
+  };
   const testConnection = api.ai.testConfiguration.useMutation();
   const save = api.ai.saveConfiguration.useMutation({
     onSuccess: () => {
-      setApiKey("");
+      setDraft((current) => ({
+        ...current,
+        apiKey: "",
+        headers: "{}",
+        clearApiKey: false,
+        clearHeaders: false,
+      }));
+      setPresetDrafts({});
       setVerification(null);
-      void Promise.all([
-        utils.ai.configuration.invalidate(),
-        utils.workspace.guidance.invalidate(),
-      ]);
-      router.refresh();
+      refreshConfiguration();
       toast.success("AI configuration saved");
     },
     onError: (error) => toast.error(userFacingErrorMessage(error)),
   });
+  const savePreferences = api.ai.savePreferences.useMutation({
+    onSuccess: () => {
+      refreshConfiguration();
+      toast.success("AI preferences saved");
+    },
+    onError: (error) => toast.error(userFacingErrorMessage(error)),
+  });
 
-  /** Builds the current BYOK configuration from the settings form. */
+  /** Builds the current BYOK connection from the settings form. */
   const byokInput = () => ({
     provider,
-    model,
-    apiKey: trimmedApiKey || undefined,
-    clearApiKey,
-    clearHeaders,
+    model: draft.model.trim(),
+    apiKey: draft.apiKey.trim() || undefined,
+    clearApiKey: draft.clearApiKey,
+    clearHeaders: draft.clearHeaders,
     headers: parsedHeaders ?? {},
     baseUrl: trimmedBaseUrl || undefined,
     useManagedModels: false as const,
-    mode: preferences.values.mode,
-    reviewPullRequests: preferences.values.reviewPullRequests,
-    autoPublishFindings: preferences.values.autoPublishFindings,
-    maxReviewTokens: preferences.maxReviewTokens.cap,
   });
+
+  /** Records a failed test next to the buttons and announces it. */
+  const showTestFailure = (fingerprint: string, message: string) => {
+    setVerification(null);
+    setTestFailure({ fingerprint, message });
+    toast.error("Connection failed", { description: message });
+  };
 
   /** Tests the current model configuration and stores its verification proof. */
   const handleTestConnection = async () => {
@@ -187,41 +313,104 @@ export function LocalAiSettings({
     try {
       const result = await testConnection.mutateAsync(byokInput());
       if (!result.ok) {
-        setVerification(null);
-        setTestFailure({ fingerprint, message: result.error });
+        showTestFailure(fingerprint, result.error);
         return;
       }
-      setVerification({
-        fingerprint,
-        latencyMs: result.latencyMs,
-        modelVerified: result.modelVerified,
-      });
+      setVerification({ fingerprint, check: result });
       toast.success("Provider connection verified");
     } catch (cause) {
-      const message = userFacingErrorMessage(
-        cause,
-        "Model workflow test failed",
+      showTestFailure(
+        fingerprint,
+        userFacingErrorMessage(cause, "Model workflow test failed"),
       );
-      setVerification(null);
-      setTestFailure({ fingerprint, message });
     }
   };
 
-  const savedPresetLabel = savedConfiguration
-    ? aiProviderPresets[matchingAiProviderPreset(savedConfiguration.provider)]
-        .label
+  /** Switches presets, keeping each preset's edits and the saved values. */
+  const handlePresetChange = (next: AiProviderPreset | "") => {
+    if (next === preset) return;
+    const remembered = preset
+      ? { ...presetDrafts, [preset]: draft }
+      : presetDrafts;
+    setPresetDrafts(remembered);
+    setPreset(next);
+    if (!next) {
+      setDraft(emptyConnectionDraft);
+      return;
+    }
+    setDraft(
+      remembered[next] ??
+        (next === configuredPreset && savedDraft
+          ? savedDraft
+          : presetConnectionDraft(next)),
+    );
+  };
+
+  const savedProviderName = savedConfiguration
+    ? aiProviderDisplayName(savedConfiguration.provider)
     : null;
   const canTest = byokIsValid && !testConnection.isPending && !save.isPending;
   const canSave =
-    byokIsValid &&
-    isVerified &&
-    preferences.maxReviewTokens.valid &&
-    !save.isPending;
+    byokIsValid && connectionDirty && isVerified && !save.isPending;
+
+  const status: {
+    tone: "pending" | "success" | "error" | "idle";
+    title: string;
+    detail: string;
+  } = testConnection.isPending
+    ? {
+        tone: "pending",
+        title: "Checking provider access…",
+        detail:
+          "Checking the credentials and confirming that the selected model is available.",
+      }
+    : save.isPending
+      ? {
+          tone: "pending",
+          title: "Saving the connection…",
+          detail: "ReviewDuck will use it as soon as it is stored.",
+        }
+      : isVerified
+        ? {
+            tone: "success",
+            title: connectionDirty
+              ? "Connection verified"
+              : "Saved connection verified",
+            detail: `${verifiedConnectionDetail(verification.check)}${
+              connectionDirty ? " Save to start using it." : ""
+            }`,
+          }
+        : visibleFailure
+          ? {
+              tone: "error",
+              title: "Connection failed",
+              detail: visibleFailure.message,
+            }
+          : savedConfiguration && !connectionDirty
+            ? {
+                tone: "idle",
+                title: "No unsaved changes",
+                detail:
+                  "ReviewDuck is using the saved connection. Change a field to test and save a different one.",
+              }
+            : missingRequirement
+              ? {
+                  tone: "idle",
+                  title: connectionDirty
+                    ? "Unsaved changes"
+                    : "Not ready to test",
+                  detail: missingRequirement,
+                }
+              : {
+                  tone: "idle",
+                  title: "Unsaved changes",
+                  detail: "Test the connection, then save it.",
+                };
 
   return (
     <PageContainer>
       <div className="flex flex-col justify-between gap-6 sm:flex-row sm:items-end">
-        <div>
+        <div className="min-w-0">
           <p className="text-violet text-xs font-semibold tracking-[.18em] uppercase">
             AI assistant
           </p>
@@ -235,355 +424,427 @@ export function LocalAiSettings({
           </p>
         </div>
         {savedConfiguration ? (
-          <Badge className="border-violet/25 bg-violet/10 text-violet w-fit">
-            {savedPresetLabel} · {savedConfiguration.model}
+          <Badge className="border-violet/25 bg-violet/10 text-violet w-fit max-w-full shrink-0 [overflow-wrap:anywhere] sm:max-w-sm">
+            {savedProviderName} · {savedConfiguration.model}
           </Badge>
         ) : (
-          <Badge className="w-fit">No provider saved</Badge>
+          <Badge className="w-fit shrink-0 whitespace-nowrap">
+            No provider saved
+          </Badge>
         )}
       </div>
 
-      <div className="mt-8 grid gap-4 lg:grid-cols-2">
-        <section
-          aria-labelledby="ai-connection-status-heading"
-          className="bg-surface/70 flex min-w-0 flex-col rounded-2xl border border-line p-5 sm:p-6"
-        >
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h2
-                id="ai-connection-status-heading"
-                className="text-mist text-xs font-medium tracking-wide uppercase"
-              >
-                Provider status
-              </h2>
-              <p className="text-fog mt-2 text-xs leading-5">
-                ReviewDuck checks the endpoint and credentials without spending
-                inference tokens. It also confirms the selected model when the
-                provider lists request model IDs.
-              </p>
-            </div>
-            {savedConfiguration && (
+      <div className="@container mt-8">
+        <div className="grid items-start gap-4 @5xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+          <section
+            aria-labelledby="ai-provider-heading"
+            className="bg-surface/70 @container min-w-0 overflow-hidden rounded-2xl border border-line"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line px-5 py-5 sm:px-6">
+              <div className="min-w-0 flex-1 basis-64">
+                <h2 id="ai-provider-heading" className="text-base font-medium">
+                  Model provider
+                </h2>
+                <p className="text-mist mt-1 text-xs leading-5">
+                  Connect a local model or your own hosted endpoint. ReviewDuck
+                  tests the endpoint, credentials, and model without spending
+                  inference tokens before it saves them.
+                </p>
+              </div>
               <Badge
-                className={
-                  isVerified ? "border-lime/25 bg-lime/10 text-lime" : undefined
-                }
+                className={cn(
+                  "shrink-0 whitespace-nowrap",
+                  savedConfiguration && "border-lime/25 bg-lime/10 text-lime",
+                )}
               >
-                {isVerified ? "Verified" : "Saved"}
+                {savedConfiguration ? "Connected" : "Not connected"}
               </Badge>
-            )}
-          </div>
-          <div className="mt-5 flex items-start gap-3" aria-live="polite">
-            {testConnection.isPending ? (
-              <Loader2 className="text-violet mt-0.5 size-5 shrink-0 animate-spin" />
-            ) : isVerified ? (
-              <CircleCheck className="text-lime mt-0.5 size-5 shrink-0" />
-            ) : visibleFailure ? (
-              <CircleAlert className="mt-0.5 size-5 shrink-0 text-red-700 dark:text-red-300" />
-            ) : (
-              <PlugZap className="text-mist mt-0.5 size-5 shrink-0" />
-            )}
-            <div className="min-w-0">
-              <p className="text-lg font-semibold tracking-tight sm:text-xl">
-                {testConnection.isPending
-                  ? "Checking provider access…"
-                  : isVerified
-                    ? "Connection verified"
-                    : visibleFailure
-                      ? "Connection failed"
-                      : savedConfiguration
-                        ? "Test required to save changes"
-                        : "No provider connected"}
-              </p>
-              <p
-                className={`mt-1 text-xs leading-5 ${
-                  visibleFailure
-                    ? "text-red-700 dark:text-red-300"
-                    : "text-mist"
-                }`}
-              >
-                {testConnection.isPending
-                  ? "Checking authentication and confirming that the selected model is available."
-                  : isVerified
-                    ? verification.modelVerified
-                      ? `Authenticated and found the selected model in ${verification.latencyMs.toLocaleString()} ms.`
-                      : `Authenticated and reached the provider in ${verification.latencyMs.toLocaleString()} ms. The deployment name will be used for model requests.`
-                    : visibleFailure?.message ||
-                      (savedConfiguration
-                        ? `${savedPresetLabel} is saved. Test the current settings before saving again.`
-                        : "Choose a provider below, then test the connection.")}
-              </p>
             </div>
-          </div>
-          {savedConfiguration && (
-            <dl className="mt-5 grid gap-3 text-xs sm:grid-cols-2">
-              <div className="bg-surface-subtle min-w-0 rounded-xl border border-line px-3 py-2.5">
-                <dt className="text-fog">Endpoint</dt>
-                <dd className="text-cloud mt-1 truncate font-mono">
-                  {savedConfiguration.baseUrl || "Not set"}
-                </dd>
-              </div>
-              <div className="bg-surface-subtle min-w-0 rounded-xl border border-line px-3 py-2.5">
-                <dt className="text-fog">Credentials</dt>
-                <dd className="text-cloud mt-1">
-                  {savedConfiguration.hasApiKey
-                    ? "API key stored"
-                    : "No API key stored"}
-                  {savedConfiguration.hasHeaders ? " · headers stored" : ""}
-                </dd>
-              </div>
-            </dl>
-          )}
-        </section>
 
-        <AiPreferencesForm
-          values={preferences.values}
-          onValuesChange={preferences.setValues}
-          deepReviewAvailable={deepReviewAvailable}
-          deployment={localPreferenceDeployment}
-          persistence={{ kind: "with-provider", pending: save.isPending }}
-        />
-      </div>
+            {savedConfiguration && (
+              <dl
+                aria-label="Saved connection"
+                className="grid gap-3 border-b border-line px-5 py-4 text-xs sm:px-6 @md:grid-cols-2"
+              >
+                <SavedConnectionItem
+                  label="Provider"
+                  value={savedProviderName}
+                />
+                <SavedConnectionItem
+                  label="Model"
+                  value={savedConfiguration.model}
+                  mono
+                />
+                <SavedConnectionItem
+                  label="Endpoint"
+                  value={savedConfiguration.baseUrl || "Not set"}
+                  mono
+                />
+                <SavedConnectionItem
+                  label="Credentials"
+                  value={`${
+                    savedConfiguration.hasApiKey
+                      ? "API key stored"
+                      : "No API key stored"
+                  }${savedConfiguration.hasHeaders ? " · headers stored" : ""}`}
+                />
+              </dl>
+            )}
 
-      <section
-        aria-labelledby="ai-provider-heading"
-        className="bg-surface/70 mt-4 overflow-hidden rounded-2xl border border-line"
-      >
-        <div className="border-b border-line px-5 py-5 sm:px-6">
-          <h2 id="ai-provider-heading" className="text-base font-medium">
-            Model provider
-          </h2>
-          <p className="text-mist mt-1 max-w-2xl text-xs leading-5">
-            Connect a local model or your own hosted endpoint. Test the
-            connection before ReviewDuck will use it.
-          </p>
-        </div>
-        <div className="grid gap-5 px-5 py-5 sm:grid-cols-2 sm:gap-6 sm:px-6">
-          <label className="grid content-start gap-2">
-            <span className="text-cloud text-sm font-medium">Provider</span>
-            <select
-              value={preset}
-              onChange={(event) => {
-                const next = event.target.value as AiProviderPreset | "";
-                if (!next) {
-                  setPreset("");
-                  setProvider("");
-                  setBaseUrl("");
-                  setModel("");
-                  setApiKey("");
-                  setHeaders("{}");
-                  setClearApiKey(false);
-                  setClearHeaders(false);
-                  return;
-                }
-                const defaults = aiProviderPresetDefinition(next);
-                setPreset(next);
-                setProvider(next === "custom" ? "" : next);
-                setBaseUrl(defaults.baseUrl);
-                setModel("");
-                setApiKey("");
-                setHeaders("{}");
-                setClearApiKey(false);
-                setClearHeaders(false);
-              }}
-              className="bg-surface text-cloud focus:border-violet/40 h-11 rounded-xl border border-line px-3 text-sm outline-none"
-            >
-              <option value="">Select a provider</option>
-              {Object.entries(aiProviderPresets).map(([value, item]) => (
-                <option key={value} value={value}>
-                  {item.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          {presetDefinition?.connectionHelp && (
-            <p className="text-mist self-end text-xs leading-5 sm:col-span-2">
-              {presetDefinition.connectionHelp}{" "}
-              {presetDefinition.documentationUrl && (
-                <a
-                  href={presetDefinition.documentationUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="text-violet underline underline-offset-2"
+            <div className="grid gap-5 px-5 py-5 sm:px-6 @lg:grid-cols-2 @lg:gap-x-6">
+              <div className="grid content-start gap-2">
+                <label
+                  htmlFor="ai-provider-preset"
+                  className="text-cloud text-sm font-medium"
                 >
-                  Provider documentation
-                </a>
+                  Provider
+                </label>
+                <select
+                  id="ai-provider-preset"
+                  value={preset}
+                  onChange={(event) =>
+                    handlePresetChange(
+                      event.target.value as AiProviderPreset | "",
+                    )
+                  }
+                  className={fieldClassName}
+                >
+                  <option value="" disabled={preset !== ""}>
+                    Select a provider
+                  </option>
+                  {Object.entries(aiProviderPresets).map(([value, item]) => (
+                    <option key={value} value={value}>
+                      {item.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {preset === "custom" && (
+                <div className="grid content-start gap-2">
+                  <label
+                    htmlFor="ai-provider-id"
+                    className="text-cloud text-sm font-medium"
+                  >
+                    Provider ID
+                  </label>
+                  <input
+                    id="ai-provider-id"
+                    value={draft.provider}
+                    onChange={(event) =>
+                      updateDraft({ provider: event.target.value })
+                    }
+                    placeholder="my-provider"
+                    maxLength={AI_PROVIDER_ID_MAX_LENGTH}
+                    aria-invalid={Boolean(providerProblem) || undefined}
+                    aria-describedby="ai-provider-id-rule"
+                    {...identifierInputProps}
+                    className={cn(fieldClassName, "font-mono")}
+                  />
+                  <p
+                    id="ai-provider-id-rule"
+                    className={cn(
+                      "text-xs leading-5",
+                      providerProblem
+                        ? "text-red-700 dark:text-red-300"
+                        : "text-fog",
+                    )}
+                  >
+                    {providerProblem ??
+                      "Lowercase letters, digits, - and _, such as my-provider."}
+                  </p>
+                </div>
               )}
-            </p>
-          )}
-          {preset === "custom" && (
-            <label className="grid content-start gap-2">
-              <span className="text-cloud text-sm font-medium">
-                Provider ID
-              </span>
-              <input
-                value={provider}
-                onChange={(event) => setProvider(event.target.value)}
-                placeholder="my-provider"
-                aria-invalid={Boolean(providerProblem) || undefined}
-                aria-describedby="ai-provider-id-hint"
+              {presetDefinition?.connectionHelp && (
+                <p className="text-mist text-xs leading-5 @lg:col-span-2">
+                  {presetDefinition.connectionHelp}{" "}
+                  {presetDefinition.documentationUrl && (
+                    <a
+                      href={presetDefinition.documentationUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-violet underline underline-offset-2"
+                    >
+                      Provider documentation
+                    </a>
+                  )}
+                </p>
+              )}
+              <div
                 className={cn(
-                  "bg-surface text-cloud focus:border-violet/40 h-11 rounded-xl border border-line px-3 font-mono text-sm outline-none",
-                  providerProblem && "border-red-500/50",
-                )}
-              />
-              <span
-                id="ai-provider-id-hint"
-                className={cn(
-                  "text-xs leading-5",
-                  providerProblem
-                    ? "text-red-700 dark:text-red-300"
-                    : "text-fog",
+                  "grid content-start gap-2",
+                  preset === "custom" && "@lg:col-span-2",
                 )}
               >
-                {providerProblem ??
-                  "Lowercase letters, digits, - and _, such as my-provider."}
-              </span>
-            </label>
-          )}
-          <label
-            htmlFor="ai-provider-model"
-            className="grid content-start gap-2"
-          >
-            <span className="text-cloud text-sm font-medium">Model</span>
-            <input
-              id="ai-provider-model"
-              value={model}
-              onChange={(event) => setModel(event.target.value)}
-              placeholder={presetDefinition?.modelPlaceholder}
-              className="bg-surface text-cloud focus:border-violet/40 h-11 rounded-xl border border-line px-3 font-mono text-sm outline-none"
-            />
-          </label>
-          <label className="grid content-start gap-2">
-            <span className="text-cloud text-sm font-medium">Base URL</span>
-            <input
-              type="url"
-              inputMode="url"
-              value={baseUrl}
-              onChange={(event) => setBaseUrl(event.target.value)}
-              onBlur={() => setBaseUrlTouched(true)}
-              placeholder={
-                presetDefinition?.baseUrlPlaceholder ??
-                "https://provider.example.com/v1"
-              }
-              aria-invalid={showBaseUrlProblem || undefined}
-              aria-describedby={
-                showBaseUrlProblem ? "ai-base-url-hint" : undefined
-              }
-              className={cn(
-                "bg-surface text-cloud focus:border-violet/40 h-11 rounded-xl border border-line px-3 text-sm outline-none",
-                showBaseUrlProblem && "border-red-500/50",
-              )}
-            />
-            {showBaseUrlProblem && (
-              <span
-                id="ai-base-url-hint"
-                className="text-xs leading-5 text-red-700 dark:text-red-300"
+                <label
+                  htmlFor="ai-provider-model"
+                  className="text-cloud text-sm font-medium"
+                >
+                  Model
+                </label>
+                <input
+                  id="ai-provider-model"
+                  value={draft.model}
+                  onChange={(event) =>
+                    updateDraft({ model: event.target.value })
+                  }
+                  placeholder={presetDefinition?.modelPlaceholder}
+                  {...identifierInputProps}
+                  className={cn(fieldClassName, "font-mono")}
+                />
+              </div>
+              <div className="grid content-start gap-2 @lg:col-span-2">
+                <label
+                  htmlFor="ai-provider-base-url"
+                  className="text-cloud text-sm font-medium"
+                >
+                  Base URL
+                </label>
+                <input
+                  id="ai-provider-base-url"
+                  type="url"
+                  inputMode="url"
+                  value={draft.baseUrl}
+                  onChange={(event) =>
+                    updateDraft({ baseUrl: event.target.value })
+                  }
+                  onBlur={() => setBaseUrlTouched(true)}
+                  placeholder={
+                    presetDefinition?.baseUrlPlaceholder ??
+                    "https://provider.example.com/v1"
+                  }
+                  aria-invalid={showBaseUrlProblem || undefined}
+                  aria-describedby={
+                    showBaseUrlProblem ? "ai-base-url-hint" : undefined
+                  }
+                  {...identifierInputProps}
+                  className={fieldClassName}
+                />
+                {showBaseUrlProblem && (
+                  <p
+                    id="ai-base-url-hint"
+                    className="text-xs leading-5 text-red-700 dark:text-red-300"
+                  >
+                    {baseUrlProblem}
+                  </p>
+                )}
+              </div>
+              <div className="grid content-start gap-2 @lg:col-span-2">
+                <label
+                  htmlFor="ai-provider-api-key"
+                  className="text-cloud flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-medium"
+                >
+                  {apiKeyLabel}
+                  {presetDefinition?.apiKeyRequired ? null : (
+                    <span className="text-fog text-xs font-normal">
+                      Optional
+                    </span>
+                  )}
+                  {hasStoredApiKey && (
+                    <span className="text-lime text-xs font-normal">
+                      A key is already stored
+                    </span>
+                  )}
+                </label>
+                <input
+                  id="ai-provider-api-key"
+                  type="password"
+                  value={draft.apiKey}
+                  onChange={(event) =>
+                    updateDraft({
+                      apiKey: event.target.value,
+                      clearApiKey: false,
+                    })
+                  }
+                  placeholder={
+                    hasStoredApiKey
+                      ? "Leave blank to keep the stored key"
+                      : presetDefinition?.apiKeyPlaceholder
+                  }
+                  {...identifierInputProps}
+                  className={cn(fieldClassName, "font-mono")}
+                />
+                {(hasStoredApiKey || presetDefinition?.apiKeyUrl) && (
+                  <div className="flex flex-wrap items-center justify-between gap-x-4">
+                    {hasStoredApiKey && (
+                      <label className="text-mist flex min-h-11 cursor-pointer items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={draft.clearApiKey}
+                          onChange={(event) =>
+                            updateDraft({ clearApiKey: event.target.checked })
+                          }
+                          className="accent-violet size-4"
+                        />
+                        Remove the stored key when saving
+                      </label>
+                    )}
+                    {presetDefinition?.apiKeyUrl && (
+                      <a
+                        href={presetDefinition.apiKeyUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-violet inline-flex min-h-11 items-center text-xs underline underline-offset-2"
+                      >
+                        Where to get an API key
+                      </a>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+            <details className="border-t border-line px-5 py-4 sm:px-6">
+              <summary className="text-cloud flex min-h-11 cursor-pointer items-center text-sm font-medium">
+                Advanced headers
+              </summary>
+              <div className="mt-2 grid gap-2">
+                <label
+                  htmlFor="ai-provider-headers"
+                  className="text-mist text-xs leading-5"
+                >
+                  Optional JSON object of string headers. Leave {"{}"} to keep
+                  any encrypted headers already stored.
+                </label>
+                <textarea
+                  id="ai-provider-headers"
+                  rows={4}
+                  {...identifierInputProps}
+                  value={draft.headers}
+                  onChange={(event) =>
+                    updateDraft({
+                      headers: event.target.value,
+                      clearHeaders: false,
+                    })
+                  }
+                  placeholder={'{"api-key":"…","x-provider-version":"…"}'}
+                  aria-invalid={Boolean(headersProblem) || undefined}
+                  className="bg-surface text-cloud focus:border-violet/40 rounded-xl border border-line px-3 py-3 font-mono text-xs outline-none aria-invalid:border-red-500/50"
+                />
+                {headersProblem && (
+                  <p className="text-xs text-red-700 dark:text-red-300">
+                    {headersProblem}
+                  </p>
+                )}
+                {hasStoredHeaders && (
+                  <label className="text-mist flex min-h-11 w-fit cursor-pointer items-center gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      checked={draft.clearHeaders}
+                      onChange={(event) =>
+                        updateDraft({ clearHeaders: event.target.checked })
+                      }
+                      className="accent-violet size-4"
+                    />
+                    Remove the stored headers when saving
+                  </label>
+                )}
+              </div>
+            </details>
+            <div className="flex flex-col gap-4 border-t border-line px-5 py-4 sm:px-6 @2xl:flex-row @2xl:items-center">
+              <div
+                className="flex min-w-0 flex-1 items-start gap-3"
+                role="status"
+                aria-live="polite"
               >
-                {baseUrlProblem}
-              </span>
-            )}
-          </label>
-          <label className="grid content-start gap-2">
-            <span className="text-cloud flex flex-wrap items-center gap-2 text-sm font-medium">
-              {presetDefinition?.apiKeyLabel ?? "API key"}
-              {hasStoredApiKey && (
-                <span className="text-lime text-xs font-normal">
-                  A key is already stored
-                </span>
-              )}
-            </span>
-            <input
-              type="password"
-              autoComplete="off"
-              value={apiKey}
-              onChange={(event) => {
-                setApiKey(event.target.value);
-                setClearApiKey(false);
-              }}
-              placeholder={
-                hasStoredApiKey
-                  ? "Leave blank to keep current key"
-                  : presetDefinition?.apiKeyPlaceholder
-              }
-              className="bg-surface text-cloud focus:border-violet/40 h-11 rounded-xl border border-line px-3 font-mono text-sm outline-none"
-            />
-            {hasStoredApiKey && (
-              <span className="text-mist flex items-center gap-2 text-xs">
-                <input
-                  type="checkbox"
-                  checked={clearApiKey}
-                  onChange={(event) => setClearApiKey(event.target.checked)}
-                  className="accent-violet size-4"
-                />
-                Remove the stored key when saving
-              </span>
-            )}
-          </label>
+                {status.tone === "pending" ? (
+                  <Loader2 className="text-violet mt-0.5 size-5 shrink-0 animate-spin" />
+                ) : status.tone === "success" ? (
+                  <CircleCheck className="text-lime mt-0.5 size-5 shrink-0" />
+                ) : status.tone === "error" ? (
+                  <CircleAlert className="mt-0.5 size-5 shrink-0 text-red-700 dark:text-red-300" />
+                ) : (
+                  <PlugZap className="text-mist mt-0.5 size-5 shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <p className="text-cloud text-sm font-semibold">
+                    {status.title}
+                  </p>
+                  <p
+                    className={cn(
+                      "mt-0.5 text-xs leading-5 [overflow-wrap:anywhere]",
+                      status.tone === "error"
+                        ? "text-red-700 dark:text-red-300"
+                        : "text-mist",
+                    )}
+                  >
+                    {status.detail}
+                  </p>
+                </div>
+              </div>
+              <div className="grid shrink-0 gap-2 @md:grid-cols-2">
+                <Button
+                  variant="secondary"
+                  disabled={!canTest}
+                  onClick={handleTestConnection}
+                >
+                  {testConnection.isPending ? (
+                    <Loader2 className="size-4 animate-spin" />
+                  ) : (
+                    <PlugZap className="size-4" />
+                  )}
+                  {isVerified ? "Test again" : "Test connection"}
+                </Button>
+                <Button
+                  variant={canSave ? "primary" : "secondary"}
+                  disabled={!canSave}
+                  onClick={() => save.mutate(byokInput())}
+                >
+                  {save.isPending && (
+                    <Loader2 className="size-4 animate-spin" />
+                  )}
+                  Save & use model
+                </Button>
+              </div>
+            </div>
+          </section>
+
+          <AiPreferencesForm
+            values={preferences.values}
+            onValuesChange={preferences.setValues}
+            deepReviewAvailable={deepReviewAvailable}
+            deployment={localPreferenceDeployment}
+            persistence={{
+              pending: savePreferences.isPending,
+              dirty: preferences.dirty,
+              onSave: () =>
+                savePreferences.mutate({
+                  mode: preferences.values.mode,
+                  reviewPullRequests: preferences.values.reviewPullRequests,
+                  autoPublishFindings: preferences.values.autoPublishFindings,
+                  maxReviewTokens: preferences.maxReviewTokens.cap,
+                }),
+            }}
+          />
         </div>
-        <details className="border-t border-line px-5 py-5 sm:px-6">
-          <summary className="text-cloud cursor-pointer text-sm font-medium">
-            Advanced headers
-          </summary>
-          <label className="mt-4 grid gap-2">
-            <span className="text-mist text-xs leading-5">
-              Optional JSON object of string headers. Leave {"{}"} to keep any
-              encrypted headers already stored.
-            </span>
-            <textarea
-              rows={4}
-              spellCheck={false}
-              value={headers}
-              onChange={(event) => {
-                setHeaders(event.target.value);
-                setClearHeaders(false);
-              }}
-              placeholder={'{"api-key":"…","x-provider-version":"…"}'}
-              className="bg-surface text-cloud focus:border-violet/40 rounded-xl border border-line px-3 py-3 font-mono text-xs outline-none"
-            />
-            {headersProblem && (
-              <span className="text-xs text-red-700 dark:text-red-300">
-                {headersProblem}
-              </span>
-            )}
-            {hasStoredHeaders && (
-              <span className="text-mist flex items-center gap-2 text-xs">
-                <input
-                  type="checkbox"
-                  checked={clearHeaders}
-                  onChange={(event) => setClearHeaders(event.target.checked)}
-                  className="accent-violet size-4"
-                />
-                Remove the stored headers when saving
-              </span>
-            )}
-          </label>
-        </details>
-        <div className="border-t border-line px-5 py-4 sm:flex sm:justify-end sm:gap-2 sm:px-6">
-          <Button
-            variant="secondary"
-            className="w-full sm:w-auto"
-            disabled={!canTest}
-            onClick={handleTestConnection}
-          >
-            {testConnection.isPending ? (
-              <Loader2 className="size-4 animate-spin" />
-            ) : (
-              <PlugZap className="size-4" />
-            )}
-            {isVerified ? "Test again" : "Test connection"}
-          </Button>
-          <Button
-            className="mt-2 w-full sm:mt-0 sm:w-auto"
-            variant={isVerified ? "primary" : "secondary"}
-            disabled={!canSave}
-            onClick={() => save.mutate(byokInput())}
-          >
-            {save.isPending && <Loader2 className="size-4 animate-spin" />}
-            Save & use model
-          </Button>
-        </div>
-      </section>
-      {initialConfiguration.canEditPrompts && <AiPromptEditor />}
+      </div>
+      {initialConfiguration.canEditPrompts && (
+        <AiPromptEditor onDirtyChange={setPromptsDirty} />
+      )}
+      {leaveGuard}
     </PageContainer>
+  );
+}
+
+/** Renders one saved-connection fact without truncating long values. */
+function SavedConnectionItem({
+  label,
+  value,
+  mono = false,
+}: {
+  label: string;
+  value: string | null;
+  mono?: boolean;
+}) {
+  return (
+    <div className="bg-surface-subtle min-w-0 rounded-xl border border-line px-3 py-2.5">
+      <dt className="text-fog">{label}</dt>
+      <dd
+        className={cn(
+          "text-cloud mt-1 [overflow-wrap:anywhere]",
+          mono && "font-mono",
+        )}
+      >
+        {value}
+      </dd>
+    </div>
   );
 }
