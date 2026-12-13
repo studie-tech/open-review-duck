@@ -7,15 +7,7 @@ import {
   MAX_AI_PROMPT_LENGTH,
 } from "~/validators/ai-fields";
 
-const aiConfigurationSchema = z.object({
-  provider: aiProviderSchema,
-  model: z.string().trim().min(1).max(160),
-  apiKey: z.string().trim().min(1).optional(),
-  clearApiKey: z.boolean().default(false),
-  clearHeaders: z.boolean().default(false),
-  headers: aiHeadersSchema.default({}),
-  baseUrl: z.string().url().optional(),
-  useManagedModels: z.boolean(),
+const aiPreferencesSchema = z.object({
   mode: z.enum(["off", "on_demand", "automatic"]),
   reviewPullRequests: z.boolean(),
   autoPublishFindings: z.boolean(),
@@ -26,6 +18,17 @@ const aiConfigurationSchema = z.object({
     .max(MAX_REVIEW_TOKEN_CAP)
     .nullable()
     .optional(),
+});
+
+const aiConfigurationSchema = aiPreferencesSchema.partial().extend({
+  provider: aiProviderSchema,
+  model: z.string().trim().min(1).max(160),
+  apiKey: z.string().trim().min(1).optional(),
+  clearApiKey: z.boolean().default(false),
+  clearHeaders: z.boolean().default(false),
+  headers: aiHeadersSchema.default({}),
+  baseUrl: z.string().url().optional(),
+  useManagedModels: z.boolean(),
 });
 
 /** Validates an optional provider URL against the selected AI protocol. */
@@ -52,8 +55,15 @@ export const testAiConfigurationSchema = aiConfigurationSchema
   .extend({ useManagedModels: z.literal(false) })
   .superRefine(validateProviderUrl);
 
+/**
+ * Saves the connection. Assistant preferences are optional and left untouched
+ * when omitted, so a provider change never overwrites them.
+ */
 export const saveAiConfigurationSchema =
   aiConfigurationSchema.superRefine(validateProviderUrl);
+
+/** Saves assistant preferences independently of any provider connection. */
+export const saveAiPreferencesSchema = aiPreferencesSchema;
 
 export const startAiJobSchema = z.discriminatedUnion("kind", [
   z

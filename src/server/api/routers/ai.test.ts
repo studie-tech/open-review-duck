@@ -342,6 +342,141 @@ describe("ai.testConfiguration provider credentials", () => {
   });
 });
 
+describe("AI preference persistence", () => {
+  /** Captures the preference upsert a procedure issues. */
+  function preferenceDb(localModel?: string) {
+    const writes: {
+      values?: Record<string, unknown>;
+      set?: Record<string, unknown>;
+    } = {};
+    const db = {
+      query: {
+        localAiConfigurations: {
+          findFirst: async () =>
+            localModel === undefined
+              ? undefined
+              : { provider: "ollama", model: localModel },
+        },
+      },
+      insert: () => ({
+        values: (values: Record<string, unknown>) => {
+          writes.values = values;
+          return {
+            onConflictDoUpdate: async ({
+              set,
+            }: {
+              set: Record<string, unknown>;
+            }) => {
+              writes.set = set;
+            },
+          };
+        },
+      }),
+    } as unknown as Database;
+    return { db, writes };
+  }
+
+  const preferences = {
+    mode: "off" as const,
+    reviewPullRequests: false,
+    autoPublishFindings: false,
+    maxReviewTokens: null,
+  };
+
+  it("saves local preferences without touching the selected model", async () => {
+    mocks.isLocalDeployment.mockReturnValue(true);
+    const { db, writes } = preferenceDb("saved-model");
+
+    await expect(caller(db).savePreferences(preferences)).resolves.toEqual({
+      ok: true,
+    });
+
+    expect(writes.values).toEqual({
+      workspaceId: "workspace-1",
+      selectedModel: "saved-model",
+      ...preferences,
+    });
+    expect(writes.set).toEqual(preferences);
+    expect(mocks.safeRemoteFetch).not.toHaveBeenCalled();
+  });
+
+  it("selects no model for a first local preference save", async () => {
+    mocks.isLocalDeployment.mockReturnValue(true);
+    const { db, writes } = preferenceDb();
+
+    await caller(db).savePreferences(preferences);
+
+    expect(writes.values).toMatchObject({ selectedModel: "" });
+  });
+
+  it("refuses a member who cannot administer the workspace", async () => {
+    mocks.requireAdmin.mockRejectedValueOnce(
+      new TRPCError({
+        code: "FORBIDDEN",
+        message: "Workspace administrator access required",
+      }),
+    );
+    const { db, writes } = preferenceDb();
+
+    await expect(caller(db).savePreferences(preferences)).rejects.toMatchObject(
+      { code: "FORBIDDEN" },
+    );
+    expect(writes.values).toBeUndefined();
+  });
+});
+
+describe("ai.testConfiguration OpenRouter credentials", () => {
+  it("checks the key endpoint because the model list is public", async () => {
+    mocks.isLocalDeployment.mockReturnValue(true);
+    mocks.safeRemoteFetch.mockResolvedValueOnce(
+      new Response('{"error":"unauthorized"}', { status: 401 }),
+    );
+    const { db } = createFakeDb();
+
+    await expect(
+      caller(db).testConfiguration({
+        provider: "openrouter",
+        model: "openai/gpt-4o",
+        apiKey: "test-token-not-real",
+        baseUrl: "https://openrouter.ai/api/v1",
+        useManagedModels: false,
+        clearApiKey: false,
+        clearHeaders: false,
+        headers: {},
+      }),
+    ).resolves.toMatchObject({ ok: false });
+    expect(mocks.safeRemoteFetch).toHaveBeenCalledOnce();
+    expect(mocks.safeRemoteFetch).toHaveBeenCalledWith(
+      "https://openrouter.ai/api/v1/key",
+      expect.objectContaining({
+        headers: { authorization: "Bearer test-token-not-real" },
+      }),
+      false,
+    );
+  });
+
+  it("requires a key before calling OpenRouter", async () => {
+    mocks.isLocalDeployment.mockReturnValue(true);
+    const { db } = createFakeDb();
+
+    await expect(
+      caller(db).testConfiguration({
+        provider: "openrouter",
+        model: "openai/gpt-4o",
+        baseUrl: "https://openrouter.ai/api/v1",
+        useManagedModels: false,
+        clearApiKey: false,
+        clearHeaders: false,
+        headers: {},
+      }),
+    ).resolves.toEqual({
+      ok: false,
+      error: "This provider requires an API key",
+    });
+    expect(mocks.safeRemoteFetch).not.toHaveBeenCalled();
+  });
+});
+
 describe("ai.start deep review refusal", () => {
   it("tells an unentitled caller it needs a plan, not to try again", async () => {
     const { db } = createFakeDb();
