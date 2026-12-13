@@ -7,6 +7,10 @@ import {
   LinkNavigationStatus,
   LinkPendingSpinner,
 } from "~/components/ui/link-status";
+import {
+  aiProviderPresets,
+  matchingAiProviderPreset,
+} from "~/lib/ai-provider-presets";
 import { localAiStatus } from "~/lib/ai-status";
 import { providerLabel } from "~/lib/provider-labels";
 import { formatTokenCount } from "~/lib/token-usage";
@@ -204,7 +208,7 @@ function LocalAiSection({
           </Detail>
           <Detail label="Model">
             {provider && "model" in provider && provider.model
-              ? `${provider.provider} · ${provider.model}`
+              ? `${aiProviderPresets[matchingAiProviderPreset(provider.provider)].label} · ${provider.model}`
               : "Not configured"}
           </Detail>
         </dl>

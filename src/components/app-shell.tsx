@@ -636,7 +636,7 @@ export function AppShell({
         <div
           id="main-content"
           tabIndex={-1}
-          className="flex-1 scroll-mt-28 outline-none md:scroll-mt-16"
+          className="flex-1 scroll-mt-32 outline-none md:scroll-mt-16"
         >
           <PageCommandCenterProvider
             pendingShortcut={pendingShortcut}
