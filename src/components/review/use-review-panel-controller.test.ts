@@ -36,5 +36,9 @@ describe("useReviewPanelController", () => {
 
     expect(window.matchMedia(REVIEW_PATH_PANEL_WIDE_QUERY).matches).toBe(true);
     expect(result.current.pathPanelWidth).toBe(REVIEW_PATH_PANEL_WIDTHS.wide);
+    // Resetting the handle returns the path to the width it started at.
+    expect(result.current.pathPanelStartWidth).toBe(
+      REVIEW_PATH_PANEL_WIDTHS.wide,
+    );
   });
 });

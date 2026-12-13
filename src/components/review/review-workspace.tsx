@@ -644,6 +644,7 @@ export function ReviewWorkspace({
     insightsPanelWidth,
     pathPanelCollapsed,
     pathPanelOpen,
+    pathPanelStartWidth,
     pathPanelWidth,
     setInsightsPanelCollapsed,
     setInsightsPanelOpen,
@@ -3528,7 +3529,11 @@ export function ReviewWorkspace({
     frame = window.requestAnimationFrame(revealDiscussion);
     return () => window.cancelAnimationFrame(frame);
   }, [activeUnitId, pendingProviderThread]);
-  useEffect(() => () => releaseProviderReveal.current(), []);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a reveal holds its conversation in view only while that unit is open
+  useEffect(() => {
+    const release = releaseProviderReveal;
+    return () => release.current();
+  }, [activeUnitId]);
   const hasLiveConversation = activeUnitHasConversation;
   /** Posts or rewrites one finding against a line the reviewer can comment on. */
   function findingCommentActions(finding: DeepReviewFinding, line: number) {
@@ -6349,7 +6354,7 @@ export function ReviewWorkspace({
             <ReviewPanelResizeHandle
               className="2xl:flex"
               controls="review-path-panel"
-              defaultWidth={REVIEW_PATH_PANEL_WIDTHS.default}
+              defaultWidth={pathPanelStartWidth}
               label={`Resize ${reviewMode === "path" ? "review path" : "changed files"}`}
               maximumWidth={REVIEW_PATH_PANEL_WIDTHS.maximum}
               minimumWidth={REVIEW_PATH_PANEL_WIDTHS.minimum}
