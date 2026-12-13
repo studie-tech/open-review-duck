@@ -175,6 +175,7 @@ import { useSettledValue } from "~/lib/use-settled-value";
 import { cn } from "~/lib/utils";
 import { api, type RouterInputs, type RouterOutputs } from "~/trpc/react";
 import { followAiReviewStatus } from "./ai-review-polling";
+import { showAiStartError } from "./ai-start-error";
 import { commentImageBase64 } from "./comment-image-textarea";
 import {
   DeepReviewFindingChip,
@@ -222,7 +223,7 @@ import {
   reviewLineCommentMarkersForLine,
 } from "./review-line-comment-markers";
 import { ReviewDiffWithLineHistory } from "./review-line-history";
-import { ReviewMarkdownViewSwitch } from "./review-markdown-preview";
+import { ReviewMarkdownViewSwitch } from "./review-markdown-view-switch";
 import { ReviewModeSwitch } from "./review-mode-switch";
 import { ReviewMovedCodeToggle } from "./review-moved-code-toggle";
 import {
@@ -278,7 +279,6 @@ import {
   ReviewPathUnit,
   ReviewScopeMarker,
   type SideBySideUnitDiffHandle,
-  showAiStartError,
 } from "./review-workspace-diff";
 import {
   aiJobActive,

@@ -17,11 +17,11 @@ import { providerLabel } from "~/lib/provider-labels";
 import { cn } from "~/lib/utils";
 import { CopyAiFixPromptButton } from "./copy-ai-fix-prompt-button";
 import { DiscussionImageViewer } from "./discussion-image-viewer";
-import { ProviderCommentBody } from "./provider-comment-body";
 import type {
   ProviderDiscussionConversation,
   ProviderDiscussionThread,
 } from "./review-discussions";
+import { ProviderCommentBody } from "./review-workspace-markdown";
 
 /** Formats valid comment times and tolerates incomplete provider metadata. */
 export function discussionTimestamp(value: string | undefined) {

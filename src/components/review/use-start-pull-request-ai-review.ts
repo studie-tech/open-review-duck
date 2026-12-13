@@ -2,7 +2,7 @@
 
 import { toast } from "sonner";
 import { api } from "~/trpc/react";
-import { showAiStartError } from "./review-workspace-diff";
+import { showAiStartError } from "./ai-start-error";
 
 /** Starts an evidence-based pull request review and reports the outcome. */
 export function useStartPullRequestAiReview(options?: {

@@ -18,7 +18,8 @@ import {
   changedFileLineCounts,
   reconcileSignOffs,
 } from "~/server/analysis/engine";
-import { type AnalyzedUnit, applySourceBudget } from "~/server/analysis/types";
+import { applySourceBudget } from "~/server/analysis/source-budget";
+import type { AnalyzedUnit } from "~/server/analysis/types";
 import type { db as database } from "~/server/db";
 import { selectByIdsInChunks } from "~/server/db/select-in-chunks";
 import { observeOperation } from "~/server/observability/sentry";

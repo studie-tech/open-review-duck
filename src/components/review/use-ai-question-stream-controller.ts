@@ -7,7 +7,7 @@ import {
   consumeAiQuestionStream,
 } from "~/lib/ai-question-stream";
 import { api } from "~/trpc/react";
-import { showAiStartError } from "./review-workspace-diff";
+import { showAiStartError } from "./ai-start-error";
 import {
   applyAiQuestionStreamUpdate,
   type LiveAiQuestion,

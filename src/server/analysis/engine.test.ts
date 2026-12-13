@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { analyzeFiles, reconcileSignOffs } from "./engine";
-import { applySourceBudget } from "./types";
+import { applySourceBudget } from "./source-budget";
 
 describe("review analysis engine", () => {
   it("keeps an empty changed file as a whole-file review unit", () => {
