@@ -791,6 +791,34 @@ describe("explicit merge bypass", () => {
     expect(props.onMerge).not.toHaveBeenCalled();
   });
 
+  it("keeps the same merge button when bypass becomes unavailable", () => {
+    const props = bypassProps();
+    const { rerender } = render(
+      <ProviderLifecycle {...props} state={bypassLifecycle} />,
+    );
+    const merge = screen.getByRole("button", { name: "Merge" });
+    expect(
+      screen.getByRole("checkbox").compareDocumentPosition(merge) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    rerender(
+      <ProviderLifecycle
+        {...props}
+        state={{
+          ...bypassLifecycle,
+          canMerge: true,
+          mergeBlockedReason: undefined,
+          mergeBypassPermission: "denied",
+          canBypassMergeRequirements: false,
+        }}
+      />,
+    );
+
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Merge" })).toBe(merge);
+  });
+
   it("never offers bypass for a stale revision and disables submission during refresh", async () => {
     const props = bypassProps();
     const { rerender } = render(

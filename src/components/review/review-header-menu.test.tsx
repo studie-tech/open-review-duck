@@ -104,6 +104,20 @@ describe("ReviewHeaderMenu", () => {
     }
   });
 
+  it("returns focus to the trigger after opening a link", async () => {
+    const user = userEvent.setup();
+    renderMenu();
+    const trigger = screen.getByRole("button", { name: "More review actions" });
+    await user.click(trigger);
+    const link = screen.getByRole("menuitem", { name: "Open pull request" });
+    link.addEventListener("click", (event) => event.preventDefault());
+
+    await user.click(link);
+
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
   it("closes when a pointer lands outside it", async () => {
     const user = userEvent.setup();
     renderMenu();

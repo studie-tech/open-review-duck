@@ -21,6 +21,7 @@ import { HEAVY_DATA_SOURCE_BYTES } from "~/lib/review-source-display";
 import { useHighlightedSource } from "~/lib/syntax-highlighting";
 import type { RouterOutputs } from "~/trpc/react";
 import { ReviewFileUnitMarker } from "./review-file-card";
+import { ReviewHeaderMenu } from "./review-header-menu";
 import { ReviewWhitespaceToggle } from "./review-whitespace-toggle";
 import {
   AI_QUICK_QUESTIONS,
@@ -1742,6 +1743,45 @@ describe("InlineLineActionChooser", () => {
     }
   });
 
+  it("leaves Escape to an open menu that holds focus", async () => {
+    const cancel = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <div>
+        <ReviewHeaderMenu
+          items={[
+            {
+              id: "theme",
+              label: "Use dark theme",
+              icon: null,
+              onSelect: vi.fn(),
+            },
+          ]}
+        />
+        <InlineLineActionChooser
+          canAsk
+          line={42}
+          path="src/server/queue.ts"
+          provider="github"
+          onAskAi={vi.fn()}
+          onCancel={cancel}
+          onComment={vi.fn()}
+        />
+      </div>,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "More review actions" }),
+    );
+    expect(
+      screen.getByRole("menuitem", { name: "Use dark theme" }),
+    ).toHaveFocus();
+
+    await user.keyboard("{Escape}");
+
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
   it("leaves Escape to an unrelated input the reviewer is editing", () => {
     const cancel = vi.fn();
     render(
@@ -1814,6 +1854,53 @@ describe("InlineCommentComposer", () => {
     expect(change).toHaveBeenLastCalledWith("Guard");
     await user.click(screen.getByRole("button", { name: /Post to GitHub/ }));
     expect(post).toHaveBeenCalledWith("Guard");
+  });
+
+  it("reveals the whole composer again once its size settles", () => {
+    const scrollIntoView = vi.fn();
+    const original = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    let resized: ResizeObserverCallback | undefined;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        /** Keeps the callback so the test can report a settled size. */
+        constructor(callback: ResizeObserverCallback) {
+          resized = callback;
+        }
+
+        /** Ignores observation; the test reports sizes by hand. */
+        observe() {}
+
+        /** Ignores teardown; the test reports sizes by hand. */
+        disconnect() {}
+      },
+    );
+    onTestFinished(() => {
+      HTMLElement.prototype.scrollIntoView = original;
+      vi.unstubAllGlobals();
+    });
+    render(
+      <InlineCommentComposer
+        initialDraft=""
+        line={42}
+        path="src/server/queue.ts"
+        pending={false}
+        posting={false}
+        provider="github"
+        onCancel={vi.fn()}
+        onDraftChange={vi.fn()}
+        onPost={vi.fn()}
+      />,
+    );
+    const card = screen
+      .getByPlaceholderText("Write an inline GitHub comment\u2026")
+      .closest(".rounded-xl");
+
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+    expect(scrollIntoView.mock.instances[0]).toBe(card);
+    resized?.([], {} as ResizeObserver);
+    expect(scrollIntoView).toHaveBeenCalledTimes(2);
   });
 
   it("starts from the draft it was handed and posts it with the shortcut", async () => {
