@@ -5,6 +5,11 @@ import { createCallerFactory } from "~/server/api/trpc";
 import type { db as database } from "~/server/db";
 import { reviewRouter } from "./review";
 
+const { importLinkDestination } = vi.hoisted(() => ({
+  importLinkDestination: vi.fn(),
+}));
+vi.mock("~/server/review/import-target", () => ({ importLinkDestination }));
+
 const repository = {
   id: "00000000-0000-4000-8000-000000000001",
   owner: "team",
@@ -33,9 +38,19 @@ function reader(rows: unknown[], userId: string | null = "reviewer") {
   };
   const findFirst = vi.fn().mockResolvedValue({ id: "prepared-pr" });
   const select = vi.fn(() => query);
+  let updated: { values: unknown; predicate: SQL } | undefined;
+  const update = vi.fn(() => ({
+    set: (values: unknown) => ({
+      where: (condition: SQL) => {
+        updated = { values, predicate: condition };
+        return { returning: async () => rows };
+      },
+    }),
+  }));
   const caller = createCaller({
     db: {
       select,
+      update,
       query: { pullRequests: { findFirst } },
     } as unknown as typeof database,
     auth: { userId, has: () => false },
@@ -48,15 +63,27 @@ function reader(rows: unknown[], userId: string | null = "reviewer") {
     authorization: () =>
       predicate ? new PgDialect().sqlToQuery(predicate) : undefined,
     joins,
+    update,
+    updated: () =>
+      updated && {
+        values: updated.values,
+        query: new PgDialect().sqlToQuery(updated.predicate),
+      },
   };
 }
 
 describe("PR import link API", () => {
   it("resolves a connected repository using reviewer membership", async () => {
+    importLinkDestination.mockResolvedValueOnce({ kind: "import" });
     const test = reader([repository]);
     await expect(test.caller.resolveImportLink({ url })).resolves.toEqual({
       repositoryId: repository.id,
       repositoryName: "team/repo",
+      number: 42,
+      destination: { kind: "import" },
+    });
+    expect(importLinkDestination).toHaveBeenCalledWith(expect.anything(), {
+      repositoryId: repository.id,
       number: 42,
     });
     expect(test.authorization()?.sql).toContain("workspace_member");
@@ -102,6 +129,7 @@ describe("PR import link API", () => {
             status,
           },
           providerRunId: "workflow-id",
+          provider: "github",
         },
       ]);
       const result = await test.caller.syncStatus({ syncId: repository.id });
@@ -114,4 +142,40 @@ describe("PR import link API", () => {
       expect(test.authorization()?.params).toContain("reviewer");
     },
   );
+  it("explains a failed import instead of echoing the provider's text", async () => {
+    const test = reader([
+      {
+        sync: {
+          id: repository.id,
+          repositoryId: repository.id,
+          pullRequestNumber: 99,
+          status: "failed",
+          error: "404 Not Found",
+        },
+        providerRunId: null,
+        provider: "github",
+      },
+    ]);
+    const result = await test.caller.syncStatus({ syncId: repository.id });
+    expect(result.error).toMatch(/GitHub could not find this pull request/);
+    expect(result.error).not.toContain("404");
+    expect(result.failureKind).toBe("not_found");
+  });
+  it("dismisses only a failed run in the reviewer's workspaces", async () => {
+    const test = reader([{ id: repository.id }]);
+    await expect(
+      test.caller.dismissSyncFailure({ syncId: repository.id }),
+    ).resolves.toEqual({ id: repository.id });
+    const updated = test.updated();
+    expect(updated?.values).toEqual({ status: "cancelled" });
+    expect(updated?.query.sql).toContain('"workspaceId" in');
+    expect(updated?.query.params).toEqual(
+      expect.arrayContaining([repository.id, "failed"]),
+    );
+    // The workspace subquery is limited to the caller's memberships.
+    expect(test.authorization()?.params).toEqual(["reviewer"]);
+    await expect(
+      reader([]).caller.dismissSyncFailure({ syncId: repository.id }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
 });

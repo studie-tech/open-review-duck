@@ -141,5 +141,5 @@ function ssoSyncMessage(label: string) {
 
 /** Sync copy when the pull request or a changed file is missing. */
 function missingPullRequestMessage(label: string) {
-  return `${label} could not find this pull request or one of its changed files. Check that the connected token can access the repository.`;
+  return `${label} could not find this pull request or one of its changed files. It may have been deleted or the number may be wrong. If other pull requests from this repository load, the connection is fine.`;
 }

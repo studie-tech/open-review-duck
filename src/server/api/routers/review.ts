@@ -69,6 +69,7 @@ import { sha256 } from "~/server/analysis/hash";
 import { importReferenceForLocal } from "~/server/analysis/imports";
 import { isLocalDeployment } from "~/server/deployment";
 import { providerForConnection } from "~/server/providers/credentials";
+import { classifyProviderFailureText } from "~/server/providers/status-class";
 import type { ProviderPullRequestLifecycle } from "~/server/providers/types";
 import {
   providerForReviewDecision,
@@ -96,6 +97,7 @@ import {
   reviewStatsTransaction,
 } from "~/server/review/experience";
 import { reviewFileSizes } from "~/server/review/file-sizes";
+import { importLinkDestination } from "~/server/review/import-target";
 import { snapshotMovedCode } from "~/server/review/moved-code";
 import {
   latestReviewSnapshots,
@@ -198,6 +200,9 @@ import {
   unreviewSchema,
 } from "~/validators/review";
 import { createTRPCRouter, protectedProcedure } from "../trpc";
+
+/** Failed preparations listed at once; the inbox folds those past its first few. */
+const RECENT_SYNC_FAILURE_LIMIT = 20;
 
 export const reviewRouter = createTRPCRouter({
   dashboard: protectedProcedure.query(async ({ ctx }) => {
@@ -2724,6 +2729,10 @@ export const reviewRouter = createTRPCRouter({
         repositoryId: repository.id,
         repositoryName: `${repository.owner}/${repository.name}`,
         number: link.number,
+        destination: await importLinkDestination(ctx.db, {
+          repositoryId: repository.id,
+          number: link.number,
+        }),
       };
     }),
 
@@ -2776,11 +2785,20 @@ export const reviewRouter = createTRPCRouter({
     .input(z.object({ syncId: z.string().uuid() }))
     .query(async ({ ctx, input }) => {
       const [sync] = await ctx.db
-        .select({ sync: syncRuns, providerRunId: workflowRuns.providerRunId })
+        .select({
+          sync: syncRuns,
+          providerRunId: workflowRuns.providerRunId,
+          provider: providerConnections.provider,
+        })
         .from(syncRuns)
         .innerJoin(
           workspaceMembers,
           eq(syncRuns.workspaceId, workspaceMembers.workspaceId),
+        )
+        .innerJoin(repositories, eq(syncRuns.repositoryId, repositories.id))
+        .innerJoin(
+          providerConnections,
+          eq(repositories.connectionId, providerConnections.id),
         )
         .leftJoin(workflowRuns, eq(syncRuns.workflowRunId, workflowRuns.id))
         .where(
@@ -2801,8 +2819,17 @@ export const reviewRouter = createTRPCRouter({
               columns: { id: true },
             })
           : undefined;
+      // The persisted error is the provider's raw text, so it reaches the
+      // reviewer only as the same guidance the inbox shows for it.
+      const failed = sync.sync.status === "failed";
       return {
         ...sync.sync,
+        error: failed
+          ? persistedSyncErrorMessage(sync.provider, sync.sync.error)
+          : null,
+        failureKind: failed
+          ? classifyProviderFailureText(sync.sync.error ?? "")
+          : null,
         providerRunId: sync.providerRunId,
         pullRequestId: pullRequest?.id ?? null,
       };
@@ -2924,11 +2951,38 @@ export const reviewRouter = createTRPCRouter({
         provider: row.provider,
         title: row.title,
         message: persistedSyncErrorMessage(row.provider, row.error),
+        failureKind: classifyProviderFailureText(row.error ?? ""),
       });
-      if (failures.length === 3) break;
+      if (failures.length === RECENT_SYNC_FAILURE_LIMIT) break;
     }
     return failures;
   }),
+
+  dismissSyncFailure: protectedProcedure
+    .input(z.object({ syncId: z.string().uuid() }))
+    .mutation(async ({ ctx, input }) => {
+      // Dismissing ends the failed run as cancelled: the inbox lists only a
+      // pull request's latest failed run, and the error stays for diagnosis.
+      const [dismissed] = await ctx.db
+        .update(syncRuns)
+        .set({ status: "cancelled" })
+        .where(
+          and(
+            eq(syncRuns.id, input.syncId),
+            eq(syncRuns.status, "failed"),
+            inArray(
+              syncRuns.workspaceId,
+              ctx.db
+                .select({ id: workspaceMembers.workspaceId })
+                .from(workspaceMembers)
+                .where(eq(workspaceMembers.userId, ctx.auth.userId)),
+            ),
+          ),
+        )
+        .returning({ id: syncRuns.id });
+      if (!dismissed) throw new TRPCError({ code: "NOT_FOUND" });
+      return dismissed;
+    }),
 
   cancelSync: protectedProcedure
     .input(z.object({ syncId: z.string().uuid() }))
