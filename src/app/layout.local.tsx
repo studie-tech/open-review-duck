@@ -8,7 +8,6 @@ import { NavigationProgressProvider } from "~/components/navigation-progress";
 import { ThemePreferenceScript } from "~/components/theme-preference-script";
 import { THEME_COOKIE_NAME, themePreference } from "~/lib/theme-preference";
 import { assertDeploymentConfigured } from "~/server/deployment";
-import { TRPCReactProvider } from "~/trpc/react";
 
 const siteDescription =
   "Review local code from the foundations up, remember every sign-off, and focus only on what changed.";
@@ -60,9 +59,7 @@ export default async function LocalRootLayout({
         <ThemePreferenceScript nonce={nonce} />
       </head>
       <body className="bg-ink text-cloud antialiased">
-        <TRPCReactProvider localMode>
-          <NavigationProgressProvider>{children}</NavigationProgressProvider>
-        </TRPCReactProvider>
+        <NavigationProgressProvider>{children}</NavigationProgressProvider>
         <AppToaster />
       </body>
     </html>
