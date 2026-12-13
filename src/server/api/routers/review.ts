@@ -80,6 +80,8 @@ import {
   forgetPublishedComments,
   publishedCommentId,
   publishedCommentLedger,
+  publishedCommentRows,
+  pullRequestUnitIds,
   rewrittenProviderCommentBody,
   visibleProviderCommentBody,
 } from "~/server/review/comments";
@@ -1474,9 +1476,9 @@ export const reviewRouter = createTRPCRouter({
             scope.pullRequestNumber,
           ) ?? [],
         ]);
-        const [waits, localComments] = units.length
-          ? await Promise.all([
-              ctx.db
+        const [waits, localComments] = await Promise.all([
+          units.length
+            ? ctx.db
                 .select()
                 .from(reviewWaits)
                 .where(
@@ -1487,27 +1489,30 @@ export const reviewRouter = createTRPCRouter({
                       units.map(({ id }) => id),
                     ),
                   ),
+                )
+            : [],
+          // A conversation published on an earlier revision is still the
+          // one its author published, so the ledger is read for the whole
+          // pull request rather than for the current revision's units.
+          ctx.db
+            .select({
+              unitId: reviewComments.unitId,
+              userId: reviewComments.userId,
+              providerExternalId: reviewComments.providerExternalId,
+              providerCommentExternalId:
+                reviewComments.providerCommentExternalId,
+            })
+            .from(reviewComments)
+            .where(
+              and(
+                eq(reviewComments.status, "published"),
+                inArray(
+                  reviewComments.unitId,
+                  pullRequestUnitIds(ctx.db, scope.pullRequestId),
                 ),
-              ctx.db
-                .select({
-                  unitId: reviewComments.unitId,
-                  userId: reviewComments.userId,
-                  providerExternalId: reviewComments.providerExternalId,
-                  providerCommentExternalId:
-                    reviewComments.providerCommentExternalId,
-                })
-                .from(reviewComments)
-                .where(
-                  and(
-                    eq(reviewComments.status, "published"),
-                    inArray(
-                      reviewComments.unitId,
-                      units.map(({ id }) => id),
-                    ),
-                  ),
-                ),
-            ])
-          : [[], []];
+              ),
+            ),
+        ]);
         // The provider attributes everything ReviewDuck posts to the one
         // workspace connection, so the conversation carries who actually
         // wrote each comment. A control the server would refuse should not
@@ -1580,6 +1585,9 @@ export const reviewRouter = createTRPCRouter({
           threads: threads.map((thread) => ({
             ...thread,
             unitId: unitIdByThreadId.get(thread.externalId) ?? null,
+            publishedThroughReviewDuck: explicitUnitByThreadId.has(
+              thread.externalId,
+            ),
             comments: thread.comments.map((comment, index) => {
               // A root comment is recorded against the conversation it
               // opened; a reply against itself.
@@ -2267,7 +2275,7 @@ export const reviewRouter = createTRPCRouter({
         }
         const ledger = await publishedCommentLedger(
           ctx.db,
-          input.unitId,
+          scope.pullRequestId,
           thread,
           parentCommentExternalId,
         );
@@ -2354,7 +2362,7 @@ export const reviewRouter = createTRPCRouter({
         const ledger = await assertCommentIsTheReviewersToChange(
           ctx.db,
           ctx.auth.userId,
-          input.unitId,
+          scope.pullRequestId,
           thread,
           input.commentExternalId,
         );
@@ -2371,31 +2379,17 @@ export const reviewRouter = createTRPCRouter({
           commentExternalId: input.commentExternalId,
           body: rewrittenProviderCommentBody(edited.body, input.body),
         });
-        // A root comment is recorded against the conversation it opened and
-        // a reply against itself, so the rewrite has to follow whichever key
-        // the ledger holds it under.
-        const conversationId = publishedCommentId(
-          thread,
-          input.commentExternalId,
-        );
+        // The rewrite follows whichever key the ledger holds the comment
+        // under, on whichever revision it was published from.
         await ctx.db
           .update(reviewComments)
           .set({ body: input.body })
           .where(
-            and(
-              eq(reviewComments.unitId, input.unitId),
-              conversationId
-                ? or(
-                    eq(reviewComments.providerExternalId, conversationId),
-                    eq(
-                      reviewComments.providerCommentExternalId,
-                      input.commentExternalId,
-                    ),
-                  )
-                : eq(
-                    reviewComments.providerCommentExternalId,
-                    input.commentExternalId,
-                  ),
+            publishedCommentRows(
+              ctx.db,
+              scope.pullRequestId,
+              thread,
+              input.commentExternalId,
             ),
           );
         return { edited: true };
@@ -2432,7 +2426,7 @@ export const reviewRouter = createTRPCRouter({
         const ledger = await assertCommentIsTheReviewersToChange(
           ctx.db,
           ctx.auth.userId,
-          input.unitId,
+          scope.pullRequestId,
           thread,
           input.commentExternalId,
         );
@@ -2448,7 +2442,7 @@ export const reviewRouter = createTRPCRouter({
           threadExternalId: thread.externalId,
           commentExternalId: input.commentExternalId,
         });
-        await forgetPublishedComments(ctx.db, input.unitId, {
+        await forgetPublishedComments(ctx.db, scope.pullRequestId, {
           conversationIds: [
             publishedCommentId(thread, input.commentExternalId),
           ],
@@ -2485,7 +2479,7 @@ export const reviewRouter = createTRPCRouter({
           ledger: await assertCommentIsTheReviewersToChange(
             ctx.db,
             ctx.auth.userId,
-            input.unitId,
+            scope.pullRequestId,
             thread,
             comment.externalId,
           ),
@@ -2516,7 +2510,7 @@ export const reviewRouter = createTRPCRouter({
         // way through leaves comments already gone at the provider. The ledger
         // is what tells the reviewer a comment is still posted, so it gives the
         // conversation up as soon as the comment it hangs from has left.
-        await forgetPublishedComments(ctx.db, input.unitId, {
+        await forgetPublishedComments(ctx.db, scope.pullRequestId, {
           conversationIds: removed.some(
             (externalId) =>
               publishedCommentId(thread, externalId) !== undefined,
@@ -2527,7 +2521,7 @@ export const reviewRouter = createTRPCRouter({
         });
         throw providerThreadError(scope.connection.provider, cause);
       }
-      await forgetPublishedComments(ctx.db, input.unitId, {
+      await forgetPublishedComments(ctx.db, scope.pullRequestId, {
         conversationIds: [thread.externalId],
         commentIds: removed,
       });

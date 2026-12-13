@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { and, desc, eq, inArray, isNull, lte, or } from "drizzle-orm";
-import { reviewComments } from "@/drizzle/schema";
+import { reviewComments, reviewSnapshots, reviewUnits } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import type { ProviderReviewThread } from "~/server/providers/types";
 
@@ -110,6 +110,46 @@ export async function claimCommentForPublicationRetry(
 }
 
 /**
+ * Selects every review unit any revision of one pull request has held.
+ *
+ * A comment stays published when the pull request moves on, but the unit it
+ * was recorded against belongs to the revision it was written on. Who wrote a
+ * provider comment is therefore a question about the pull request, never
+ * about whichever revision happens to be current.
+ */
+export function pullRequestUnitIds(db: Database, pullRequestId: string) {
+  return db
+    .select({ id: reviewUnits.id })
+    .from(reviewUnits)
+    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
+    .where(eq(reviewSnapshots.pullRequestId, pullRequestId));
+}
+
+/**
+ * Matches the ledger rows recorded for one provider comment of a pull request.
+ *
+ * A root comment is recorded against the conversation it opened and a reply
+ * against itself, so a root comment is found under either key.
+ */
+export function publishedCommentRows(
+  db: Database,
+  pullRequestId: string,
+  thread: { comments: { externalId: string }[]; externalId: string },
+  commentExternalId: string,
+) {
+  const conversationId = publishedCommentId(thread, commentExternalId);
+  return and(
+    inArray(reviewComments.unitId, pullRequestUnitIds(db, pullRequestId)),
+    conversationId
+      ? or(
+          eq(reviewComments.providerCommentExternalId, commentExternalId),
+          eq(reviewComments.providerExternalId, conversationId),
+        )
+      : eq(reviewComments.providerCommentExternalId, commentExternalId),
+  );
+}
+
+/**
  * Names the ledger row one comment of a conversation was published as.
  *
  * `publishInlineComment` opens a conversation and returns the identifier the
@@ -138,11 +178,10 @@ export function publishedCommentId(
  */
 export async function publishedCommentLedger(
   db: typeof database,
-  unitId: string,
+  pullRequestId: string,
   thread: { comments: { externalId: string }[]; externalId: string },
   commentExternalId: string,
 ) {
-  const conversationId = publishedCommentId(thread, commentExternalId);
   const [owned] = await db
     .select({
       userId: reviewComments.userId,
@@ -151,14 +190,8 @@ export async function publishedCommentLedger(
     .from(reviewComments)
     .where(
       and(
-        eq(reviewComments.unitId, unitId),
         eq(reviewComments.status, "published"),
-        conversationId
-          ? or(
-              eq(reviewComments.providerCommentExternalId, commentExternalId),
-              eq(reviewComments.providerExternalId, conversationId),
-            )
-          : eq(reviewComments.providerCommentExternalId, commentExternalId),
+        publishedCommentRows(db, pullRequestId, thread, commentExternalId),
       ),
     )
     .limit(1);
@@ -175,13 +208,13 @@ export async function publishedCommentLedger(
 export async function assertCommentIsTheReviewersToChange(
   db: typeof database,
   userId: string,
-  unitId: string,
+  pullRequestId: string,
   thread: { comments: { externalId: string }[]; externalId: string },
   commentExternalId: string,
 ) {
   const ledger = await publishedCommentLedger(
     db,
-    unitId,
+    pullRequestId,
     thread,
     commentExternalId,
   );
@@ -204,7 +237,7 @@ export async function assertCommentIsTheReviewersToChange(
  */
 export async function forgetPublishedComments(
   db: typeof database,
-  unitId: string,
+  pullRequestId: string,
   gone: {
     commentIds?: readonly (string | undefined)[];
     conversationIds?: readonly (string | undefined)[];
@@ -229,5 +262,10 @@ export async function forgetPublishedComments(
   if (named.length === 0) return;
   await db
     .delete(reviewComments)
-    .where(and(eq(reviewComments.unitId, unitId), or(...named)));
+    .where(
+      and(
+        inArray(reviewComments.unitId, pullRequestUnitIds(db, pullRequestId)),
+        or(...named),
+      ),
+    );
 }
