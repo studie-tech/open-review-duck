@@ -13,9 +13,14 @@ export type ReviewPanelSide = "left" | "right";
 
 export const REVIEW_PATH_PANEL_WIDTHS = {
   default: 250,
+  /** Starting width once a 1920px screen leaves the code column room to spare. */
+  wide: 320,
   maximum: 480,
   minimum: 220,
 } as const;
+
+/** The screen width from which the review path starts at its wide width. */
+export const REVIEW_PATH_PANEL_WIDE_QUERY = "(min-width: 1920px)";
 
 export const REVIEW_INSIGHTS_PANEL_WIDTHS = {
   default: 320,

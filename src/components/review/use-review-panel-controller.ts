@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   REVIEW_INSIGHTS_PANEL_WIDTHS,
+  REVIEW_PATH_PANEL_WIDE_QUERY,
   REVIEW_PATH_PANEL_WIDTHS,
 } from "./review-panel-resize-handle";
 
@@ -18,6 +19,17 @@ export function useReviewPanelController() {
   const [insightsPanelWidth, setInsightsPanelWidth] = useState<number>(
     REVIEW_INSIGHTS_PANEL_WIDTHS.default,
   );
+
+  // The server renders the narrow default, so a wide screen widens the path
+  // after hydration, and only while the reviewer has not sized it themselves.
+  useEffect(() => {
+    if (!window.matchMedia?.(REVIEW_PATH_PANEL_WIDE_QUERY).matches) return;
+    setPathPanelWidth((current) =>
+      current === REVIEW_PATH_PANEL_WIDTHS.default
+        ? REVIEW_PATH_PANEL_WIDTHS.wide
+        : current,
+    );
+  }, []);
 
   /** Shows the review path as a drawer or desktop column. */
   function showPathPanel() {
