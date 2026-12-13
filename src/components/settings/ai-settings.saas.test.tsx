@@ -76,7 +76,7 @@ vi.mock("@clerk/nextjs/experimental", () => ({
 }));
 
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({ refresh: mocks.refresh }),
+  useRouter: () => ({ refresh: mocks.refresh, push: vi.fn() }),
 }));
 
 vi.mock("sonner", () => ({
@@ -126,7 +126,8 @@ describe("SaasAiSettings", () => {
     ).toBeVisible();
     expect(screen.getByText("12,500")).toBeVisible();
     expect(screen.getByRole("heading", { name: "Plans" })).toBeVisible();
-    expect(screen.getByTestId("clerk-pricing-table")).toBeVisible();
+    // Clerk billing loads after first paint, so it arrives asynchronously.
+    expect(await screen.findByTestId("clerk-pricing-table")).toBeVisible();
     expect(
       screen.getByRole("heading", { name: "Monthly token usage" }),
     ).toBeVisible();

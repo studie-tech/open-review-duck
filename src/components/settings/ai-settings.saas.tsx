@@ -1,9 +1,9 @@
 "use client";
 
-import { PricingTable, Show } from "@clerk/nextjs";
-import { SubscriptionDetailsButton } from "@clerk/nextjs/experimental";
 import { ArrowUpRight } from "lucide-react";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
+import { useState } from "react";
 import { toast } from "sonner";
 import { PageContainer } from "~/components/page-container";
 import {
@@ -13,6 +13,7 @@ import {
 import { AiPromptEditor } from "~/components/settings/ai-prompt-editor";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { useUnsavedChangesGuard } from "~/components/unsaved-changes-guard";
 import { hydratedQueryOptions } from "~/lib/hydration-clock";
 import { formatTokenCount } from "~/lib/token-usage";
 import { userFacingErrorMessage } from "~/lib/user-facing-error";
@@ -42,6 +43,35 @@ const saasPreferenceDeployment = {
   unavailableBadge: "Pro",
 } as const;
 
+const pricingTableFallback = (
+  <div className="text-mist grid min-h-48 place-items-center text-sm">
+    Loading subscription options…
+  </div>
+);
+
+/** Loads Clerk's billing button after first paint, holding its space. */
+const ManageSubscriptionButton = dynamic(
+  () =>
+    import("./ai-billing.saas").then(
+      (module) => module.ManageSubscriptionButton,
+    ),
+  {
+    ssr: false,
+    loading: () => (
+      <Button variant="secondary" className="w-full sm:w-auto" disabled>
+        Manage subscription <ArrowUpRight className="size-4" />
+      </Button>
+    ),
+  },
+);
+
+/** Loads Clerk's plan picker after first paint, holding its space. */
+const AiPlansPricingTable = dynamic(
+  () =>
+    import("./ai-billing.saas").then((module) => module.AiPlansPricingTable),
+  { ssr: false, loading: () => pricingTableFallback },
+);
+
 const planDetails = {
   free: { name: "Free", monthlyPrice: null },
   pro: { name: "Pro", monthlyPrice: 20 },
@@ -62,6 +92,11 @@ export function SaasAiSettings({
   const router = useRouter();
   const utils = api.useUtils();
   const preferences = useAiPreferenceDraft(initialConfiguration);
+  const [promptsDirty, setPromptsDirty] = useState(false);
+  const leaveGuard = useUnsavedChangesGuard(
+    preferences.dirty || promptsDirty,
+    "You have unsaved AI settings on this page. Leave without saving them?",
+  );
   // Read from the configuration rather than from `planUsage.subscribed`, so
   // this page and the review workspace gate on exactly one predicate.
   const deepReviewAvailable = initialConfiguration.deepReviewAvailable;
@@ -111,13 +146,7 @@ export function SaasAiSettings({
           </p>
         </div>
         {usage.subscribed ? (
-          <Show when="signed-in">
-            <SubscriptionDetailsButton for="user">
-              <Button variant="secondary" className="w-full sm:w-auto">
-                Manage subscription <ArrowUpRight className="size-4" />
-              </Button>
-            </SubscriptionDetailsButton>
-          </Show>
+          <ManageSubscriptionButton />
         ) : (
           <Button asChild variant="secondary" className="w-full sm:w-auto">
             <a href="#plans">
@@ -208,7 +237,6 @@ export function SaasAiSettings({
           deepReviewAvailable={deepReviewAvailable}
           deployment={saasPreferenceDeployment}
           persistence={{
-            kind: "standalone",
             pending: save.isPending,
             dirty: preferences.dirty,
             onSave: () =>
@@ -228,7 +256,10 @@ export function SaasAiSettings({
         />
       </div>
 
-      {initialConfiguration.canEditPrompts && <AiPromptEditor />}
+      {initialConfiguration.canEditPrompts && (
+        <AiPromptEditor onDirtyChange={setPromptsDirty} />
+      )}
+      {leaveGuard}
 
       {!usage.subscribed && (
         <section
@@ -249,23 +280,7 @@ export function SaasAiSettings({
             </div>
             <div className="p-5 sm:p-6">
               <div className="min-w-0 overflow-x-auto">
-                <PricingTable
-                  for="user"
-                  highlightedPlan="pro"
-                  newSubscriptionRedirectUrl="/settings/ai"
-                  appearance={{
-                    elements: {
-                      rootBox: "w-full",
-                      pricingTable:
-                        "w-full grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-[repeat(auto-fit,minmax(16rem,1fr))]",
-                    },
-                  }}
-                  fallback={
-                    <div className="text-mist grid min-h-48 place-items-center text-sm">
-                      Loading subscription options…
-                    </div>
-                  }
-                />
+                <AiPlansPricingTable fallback={pricingTableFallback} />
               </div>
             </div>
           </div>
