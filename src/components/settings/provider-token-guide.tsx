@@ -41,7 +41,7 @@ const providerGuides: Record<CodeProvider, ProviderGuide> = {
       },
       "Name it “ReviewDuck”, add a practical expiration date, and select the user or organization that owns the repositories.",
       "Under Repository access, choose Only select repositories and select each repository you want available in ReviewDuck.",
-      "Under Repository permissions, grant Contents: Read and write and Pull requests: Read and write. Metadata read access is added automatically. Contents write is what lets ReviewDuck merge a finished pull request.",
+      "Under Repository permissions, grant Contents: Read and write, Pull requests: Read and write, and Commit statuses: Read-only. Metadata read access is added automatically. Contents write is what lets ReviewDuck merge a finished pull request.",
       "Generate the token, copy it immediately, and paste it into ReviewDuck. GitHub only shows the value once.",
     ],
     permissions: [
@@ -61,6 +61,12 @@ const providerGuides: Record<CodeProvider, ProviderGuide> = {
         access: "Read and write",
         reason:
           "Reads review state, publishes inline comments, and submits approvals or change requests.",
+      },
+      {
+        name: "Commit statuses",
+        access: "Read-only",
+        reason:
+          "Shows CI results and merge readiness for the reviewed revision.",
       },
       {
         name: "Metadata",
@@ -120,11 +126,10 @@ const providerGuides: Record<CodeProvider, ProviderGuide> = {
       {
         before: "Open ",
         linkLabel: "your Azure DevOps token settings",
-        after: ", then choose New Token.",
+        after:
+          ", choose New Token, name it “ReviewDuck”, select the specific organization, and set a practical expiration date.",
       },
-      "Choose New Token, name it “ReviewDuck”, select the specific organization, and set a practical expiration date.",
-      "Choose Custom defined scopes. The simplest compatible option is Code: Read & write.",
-      "Keep Code: Read & write enabled: Azure DevOps requires code-write access to submit approval, reject, wait, or reset votes.",
+      "Choose Custom defined scopes and enable Code: Read & write. Azure DevOps requires code-write access to submit approval, reject, wait, or reset votes.",
       "Create the token, copy it immediately, and paste it into ReviewDuck. Azure DevOps only shows it once.",
     ],
     permissions: [
@@ -174,11 +179,30 @@ function providerTokenUrl(provider: CodeProvider, baseUrl?: string) {
   }
 
   if (origin) return `${origin}/settings/personal-access-tokens/new`;
-  return "https://github.com/settings/personal-access-tokens/new?name=ReviewDuck&description=Pull%20request%20review%20in%20ReviewDuck&contents=write&pull_requests=write";
+  return "https://github.com/settings/personal-access-tokens/new?name=ReviewDuck&description=Pull%20request%20review%20in%20ReviewDuck&contents=write&pull_requests=write&statuses=read";
 }
 
-/** Renders the provider token guide interface. */
-export function ProviderTokenGuide({
+const personalTokenRequirements: Record<
+  CodeProvider,
+  Array<{ name: string; access: string }>
+> = {
+  github: [
+    { name: "Token type", access: "Fine-grained personal access token" },
+    { name: "Repository access", access: "The repositories you review" },
+    { name: "Pull requests", access: "Read and write" },
+  ],
+  gitlab: [
+    { name: "Token type", access: "Personal access token" },
+    { name: "Scope", access: "api" },
+  ],
+  azure_devops: [
+    { name: "Organization", access: "This connection’s organization" },
+    { name: "Code", access: "Read & write" },
+  ],
+};
+
+/** Lists what a reviewer’s own token needs to post and decide as them. */
+export function PersonalTokenRequirements({
   provider,
   baseUrl,
 }: {
@@ -186,7 +210,55 @@ export function ProviderTokenGuide({
   baseUrl?: string;
 }) {
   const guide = providerGuides[provider];
-  const [open, setOpen] = useState(true);
+  return (
+    <div className="border-cyan/20 bg-cyan/[.025] rounded-xl border px-4 py-3">
+      <p className="text-cloud text-xs font-medium">The token needs</p>
+      <dl className="mt-2 grid gap-1.5 text-[11px] leading-4">
+        {personalTokenRequirements[provider].map((requirement) => (
+          <div key={requirement.name} className="flex flex-wrap gap-x-2">
+            <dt className="text-mist">{requirement.name}:</dt>
+            <dd className="text-cloud font-medium">{requirement.access}</dd>
+          </div>
+        ))}
+      </dl>
+      <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1">
+        <a
+          href={providerTokenUrl(provider, baseUrl)}
+          target="_blank"
+          rel="noreferrer"
+          className="text-cyan inline-flex items-center gap-1.5 text-[11px] font-medium underline decoration-cyan/35 underline-offset-2 transition hover:decoration-cyan"
+        >
+          Open {guide.label} token settings
+          <ExternalLink className="size-3" aria-hidden="true" />
+          <span className="sr-only">(opens in a new tab)</span>
+        </a>
+        <a
+          href={guide.docsUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="text-mist hover:text-cloud inline-flex items-center gap-1.5 text-[11px] transition"
+        >
+          {guide.docsLabel}
+          <ExternalLink className="size-3" aria-hidden="true" />
+          <span className="sr-only">(opens in a new tab)</span>
+        </a>
+      </div>
+    </div>
+  );
+}
+
+/** Renders the provider token guide interface. */
+export function ProviderTokenGuide({
+  provider,
+  baseUrl,
+  defaultOpen = true,
+}: {
+  provider: CodeProvider;
+  baseUrl?: string;
+  defaultOpen?: boolean;
+}) {
+  const guide = providerGuides[provider];
+  const [open, setOpen] = useState(defaultOpen);
 
   return (
     <details
@@ -199,22 +271,22 @@ export function ProviderTokenGuide({
           <ShieldCheck className="text-cyan size-4" />
         </span>
         <span className="min-w-0 flex-1">
-          <span className="text-cloud block text-xs font-medium">
+          <span className="text-cloud block text-sm font-medium">
             Create {guide.label === "Azure DevOps" ? "an" : "a"} {guide.label}{" "}
             access token
           </span>
-          <span className="text-fog mt-0.5 block text-[10px]">
+          <span className="text-mist mt-0.5 block text-[11px]">
             {guide.tokenKind} · about 3 minutes
           </span>
         </span>
-        <ChevronDown className="text-fog size-4 shrink-0 transition-transform group-open/guide:rotate-180" />
+        <ChevronDown className="text-mist size-4 shrink-0 transition-transform group-open/guide:rotate-180" />
       </summary>
 
-      <div className="border-t border-cyan/15 px-4 py-5 sm:px-5">
+      <div className="@container/guide border-t border-cyan/15 px-4 py-5 sm:px-5">
         <p className="text-mist text-xs leading-5">{guide.summary}</p>
 
         <div className="mt-5">
-          <p className="text-fog text-[9px] font-semibold tracking-[.14em] uppercase">
+          <p className="text-mist text-[11px] font-semibold tracking-[.12em] uppercase">
             How to create it
           </p>
           <ol className="mt-3 space-y-3">
@@ -223,10 +295,10 @@ export function ProviderTokenGuide({
                 key={typeof step === "string" ? step : step.linkLabel}
                 className="flex gap-3"
               >
-                <span className="border-cyan/20 bg-cyan/[.06] text-cyan grid size-5 shrink-0 place-items-center rounded-full border font-mono text-[9px]">
+                <span className="border-cyan/20 bg-cyan/[.06] text-cyan grid size-5 shrink-0 place-items-center rounded-full border font-mono text-[11px]">
                   {index + 1}
                 </span>
-                <p className="text-mist pt-0.5 text-[11px] leading-5">
+                <p className="text-mist pt-px text-xs leading-5">
                   {typeof step === "string" ? (
                     step
                   ) : (
@@ -250,45 +322,49 @@ export function ProviderTokenGuide({
         </div>
 
         <div className="mt-6">
-          <p className="text-fog text-[9px] font-semibold tracking-[.14em] uppercase">
+          <p className="text-mist text-[11px] font-semibold tracking-[.12em] uppercase">
             Required access
           </p>
           <div className="mt-3 overflow-hidden rounded-xl border border-line">
             {guide.permissions.map((permission) => (
               <div
                 key={permission.name}
-                className="bg-surface/60 grid gap-2 border-b border-line px-3 py-3 last:border-b-0 sm:grid-cols-[150px_180px_1fr] sm:items-center"
+                className="bg-surface/60 grid gap-x-3 gap-y-1.5 border-b border-line px-3 py-3 last:border-b-0 @lg/guide:grid-cols-[minmax(0,9rem)_minmax(0,1fr)] @lg/guide:items-start"
               >
-                <span className="text-cloud text-[10px] font-medium">
+                <span className="text-cloud text-xs font-medium @lg/guide:pt-1">
                   {permission.name}
                 </span>
-                <Badge className="w-fit normal-case">{permission.access}</Badge>
-                <span className="text-fog text-[10px] leading-4">
-                  {permission.reason}
-                </span>
+                <div className="min-w-0">
+                  <Badge className="w-fit normal-case">
+                    {permission.access}
+                  </Badge>
+                  <p className="text-mist mt-1.5 text-[11px] leading-4">
+                    {permission.reason}
+                  </p>
+                </div>
               </div>
             ))}
           </div>
         </div>
 
-        <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center">
+        <div className="mt-4 flex flex-col gap-2 @md/guide:flex-row @md/guide:items-center">
           <a
             href={providerTokenUrl(provider, baseUrl)}
             target="_blank"
             rel="noreferrer"
-            className="bg-cyan text-ink hover:bg-cyan/90 inline-flex h-9 items-center justify-center gap-2 rounded-lg px-3 text-[10px] font-medium transition"
+            className="bg-cyan text-ink hover:bg-cyan/90 inline-flex h-9 items-center justify-center gap-2 rounded-lg px-3 text-xs font-medium transition"
           >
             Open {guide.label} token settings
-            <ExternalLink className="size-3" />
+            <ExternalLink className="size-3" aria-hidden="true" />
           </a>
           <a
             href={guide.docsUrl}
             target="_blank"
             rel="noreferrer"
-            className="text-mist hover:text-cloud inline-flex h-9 items-center justify-center gap-2 rounded-lg px-3 text-[10px] transition hover:bg-surface-subtle"
+            className="text-mist hover:text-cloud inline-flex h-9 items-center justify-center gap-2 rounded-lg px-3 text-xs transition hover:bg-surface-subtle"
           >
             {guide.docsLabel}
-            <ExternalLink className="size-3" />
+            <ExternalLink className="size-3" aria-hidden="true" />
           </a>
         </div>
       </div>

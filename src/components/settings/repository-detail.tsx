@@ -28,6 +28,7 @@ import {
   type IntakeMode,
   providerLabel,
 } from "./provider-common";
+import { RepositoryData, type RetentionLimits } from "./repository-data";
 
 const intakeOptions: Array<{
   mode: IntakeMode;
@@ -62,15 +63,19 @@ export function RepositoryDetail({
   onReconcile,
   onRemove,
   onRequestIntakeChange,
+  onRetentionSaved,
   reconcilePending,
   repository,
+  retentionLimits,
 }: {
   intakeUpdatePending: boolean;
   onReconcile: () => void;
   onRemove: () => void;
   onRequestIntakeChange: (mode: IntakeMode) => void;
+  onRetentionSaved: (retention: { days: number; snapshots: number }) => void;
   reconcilePending: boolean;
   repository: ImportedRepository;
+  retentionLimits: RetentionLimits;
 }) {
   const manual = repository.reviewIntakeMode === "manual";
   const openPullRequests = api.provider.listOpenPullRequests.useQuery(
@@ -182,18 +187,18 @@ export function RepositoryDetail({
   }, [failedSyncs, queuedReviews, synchronizing.length]);
 
   return (
-    <div className="flex flex-col gap-5">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+    <div className="@container flex min-w-0 flex-col gap-5">
+      <div className="flex flex-col gap-4 @xl:flex-row @xl:items-start @xl:justify-between">
         <div className="min-w-0">
-          <p className="text-fog truncate text-xs">
+          <p className="text-mist text-xs wrap-anywhere">
             {repository.connectionName} · {providerLabel(repository.provider)}
           </p>
-          <h2 className="mt-2 truncate text-2xl font-medium tracking-[-.02em]">
+          <h2 className="mt-2 text-2xl font-medium tracking-[-.02em] wrap-anywhere">
             <span className="text-mist">{repository.owner}/</span>
             {repository.name}
           </h2>
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 @xl:shrink-0">
           <Button asChild size="sm" variant="secondary">
             <a href={repository.webUrl} target="_blank" rel="noreferrer">
               Open on {providerLabel(repository.provider)}
@@ -216,7 +221,7 @@ export function RepositoryDetail({
         <p className="text-mist mt-0.5 text-xs">
           Choose how this repository enters your review queue.
         </p>
-        <div className="mt-4 grid gap-3 sm:grid-cols-3">
+        <div className="mt-4 grid gap-3 @2xl:grid-cols-3">
           {intakeOptions.map((option) => {
             const active = repository.reviewIntakeMode === option.mode;
             const unsupported =
@@ -267,7 +272,7 @@ export function RepositoryDetail({
             );
           })}
         </div>
-        <div className="mt-5 flex flex-col gap-4 border-t border-line pt-5 sm:flex-row sm:items-center sm:justify-between">
+        <div className="mt-5 flex flex-col items-start gap-4 border-t border-line pt-5 @xl:flex-row @xl:items-center @xl:justify-between">
           <div className="min-w-0">
             <p className="text-mist flex items-center gap-2 text-xs">
               {manual ? (
@@ -302,7 +307,7 @@ export function RepositoryDetail({
               )}
             </p>
             {repository.reviewIntakeMode === "all" && (
-              <p className="text-fog mt-1 text-[10px] leading-4">
+              <p className="text-mist mt-1 text-[11px] leading-4">
                 This can increase provider, analysis, storage, and AI usage on
                 busy repositories.
               </p>
@@ -428,7 +433,7 @@ export function RepositoryDetail({
           </div>
         </section>
       ) : (
-        <div className="border-cyan/15 bg-cyan/[.025] flex flex-col gap-3 rounded-2xl border px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="border-cyan/15 bg-cyan/[.025] flex flex-col items-start gap-3 rounded-2xl border px-5 py-4 @xl:flex-row @xl:items-center @xl:justify-between">
           <div>
             <p className="text-sm font-medium">
               Automatic intake is managing this repository
@@ -446,6 +451,13 @@ export function RepositoryDetail({
           </Button>
         </div>
       )}
+
+      <RepositoryData
+        key={repository.id}
+        limits={retentionLimits}
+        onRetentionSaved={onRetentionSaved}
+        repository={repository}
+      />
     </div>
   );
 }
@@ -478,15 +490,15 @@ function OpenPullRequestRow({
   return (
     <div
       className={cn(
-        "flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center",
+        "flex flex-col items-start gap-3 px-5 py-4 @lg:flex-row @lg:items-center",
         preparing && "bg-cyan/[.035]",
       )}
     >
-      <div className="min-w-0 flex-1">
-        <p className="truncate text-sm font-medium">
+      <div className="min-w-0 flex-1 self-stretch">
+        <p className="text-sm font-medium wrap-anywhere">
           #{pullRequest.number} {pullRequest.title}
         </p>
-        <p className="text-fog mt-1 text-xs">
+        <p className="text-mist mt-1 text-xs wrap-anywhere">
           {pullRequest.sourceBranch} → {pullRequest.targetBranch}
         </p>
         {preparing && (

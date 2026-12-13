@@ -2,6 +2,7 @@
 
 import {
   ArrowLeft,
+  Download,
   Loader2,
   PlugZap,
   ShieldCheck,
@@ -27,6 +28,10 @@ import {
   type ConnectionFormMode,
 } from "~/components/settings/provider-connection-form";
 import { ProviderRail } from "~/components/settings/provider-rail";
+import {
+  type RetentionLimits,
+  useRepositoryExport,
+} from "~/components/settings/repository-data";
 import { RepositoryDetail } from "~/components/settings/repository-detail";
 import { Button } from "~/components/ui/button";
 import { ConfirmationDialog } from "~/components/ui/confirmation-dialog";
@@ -36,17 +41,64 @@ import {
   supportsTokenReplacement,
 } from "~/lib/provider-credential-recovery";
 import { cn } from "~/lib/utils";
-import { api } from "~/trpc/react";
+import { api, type RouterOutputs } from "~/trpc/react";
+
+const intakeOutcomeLabel = {
+  new: "New review",
+  prepared: "Already prepared",
+  removed: "Stays removed",
+} as const;
+
+/** Orders repositories the way the server lists them: by owner, then name. */
+function byRepositoryName(left: ImportedRepository, right: ImportedRepository) {
+  return (
+    left.owner.localeCompare(right.owner) || left.name.localeCompare(right.name)
+  );
+}
+
+/** Explains what removing a repository deletes and offers an export first. */
+function RemoveRepositoryDescription({
+  repository,
+}: {
+  repository: ImportedRepository;
+}) {
+  const exporter = useRepositoryExport(repository);
+  return (
+    <>
+      <p>
+        Prepared reviews, review history, and stored snapshots for this
+        repository will be deleted from ReviewDuck. The repository itself is not
+        affected on the provider, and you can add it again later.
+      </p>
+      <Button
+        size="sm"
+        variant="secondary"
+        className="mt-3"
+        disabled={exporter.pending}
+        onClick={() => void exporter.exportData()}
+      >
+        {exporter.pending ? (
+          <Loader2 className="size-3.5 animate-spin" />
+        ) : (
+          <Download className="size-3.5" />
+        )}
+        Export review data first
+      </Button>
+    </>
+  );
+}
 
 /** Renders the provider settings console. */
 export function ProviderSettings({
   initialConnections,
   initialRepositories,
   localMode,
+  retentionLimits,
 }: {
   initialConnections: Connection[];
   initialRepositories: ImportedRepository[];
   localMode: boolean;
+  retentionLimits: RetentionLimits;
 }) {
   const router = useRouter();
   const utils = api.useUtils();
@@ -138,6 +190,7 @@ export function ProviderSettings({
       utils.provider.listImportedRepositories.invalidate(),
       utils.provider.listAvailableRepositories.invalidate(),
       utils.provider.listUnimportedPullRequests.invalidate(),
+      utils.provider.commentIdentity.invalidate(),
       utils.workspace.guidance.invalidate(),
     ]);
   }
@@ -316,10 +369,11 @@ export function ProviderSettings({
 
   /** Records a verified connection and focuses it in the console. */
   function handleConnected(connection: Connection, replaced: boolean) {
-    setConnections((current) => [
-      ...current.filter(({ id }) => id !== connection.id),
-      connection,
-    ]);
+    setConnections((current) =>
+      current.some(({ id }) => id === connection.id)
+        ? current.map((item) => (item.id === connection.id ? connection : item))
+        : [...current, connection],
+    );
     setSelection({ kind: "connection", id: connection.id });
     setMobileDetailOpen(true);
     setFormMode(undefined);
@@ -328,20 +382,47 @@ export function ProviderSettings({
     toast.success(replaced ? "Provider token replaced" : "Provider connected");
   }
 
-  /** Records an imported repository and focuses its detail pane. */
+  /**
+   * Records an imported repository while the connection stays in view, so
+   * several repositories can be added in a row; the toast opens the new one.
+   */
   function handleImported(repository: ImportedRepository) {
-    setRepositories((current) => [
-      ...current.filter(({ id }) => id !== repository.id),
-      repository,
-    ]);
-    setSelection({ kind: "repository", id: repository.id });
+    setRepositories((current) =>
+      [...current.filter(({ id }) => id !== repository.id), repository].sort(
+        byRepositoryName,
+      ),
+    );
     void Promise.all([
       utils.provider.listImportedRepositories.invalidate(),
       utils.provider.listOpenPullRequests.invalidate(),
       utils.provider.listUnimportedPullRequests.invalidate(),
     ]);
     router.refresh();
-    toast.success("Repository added");
+    toast.success(`Added ${repository.owner}/${repository.name}`, {
+      action: {
+        label: "Open",
+        onClick: () => handleSelect({ kind: "repository", id: repository.id }),
+      },
+    });
+  }
+
+  /** Records a saved retention window on the repository it belongs to. */
+  function handleRetentionSaved(
+    repositoryId: string,
+    retention: { days: number; snapshots: number },
+  ) {
+    setRepositories((current) =>
+      current.map((repository) =>
+        repository.id === repositoryId
+          ? {
+              ...repository,
+              sourceRetentionDays: retention.days,
+              sourceRetentionSnapshots: retention.snapshots,
+            }
+          : repository,
+      ),
+    );
+    void utils.provider.listImportedRepositories.invalidate();
   }
 
   const automaticRepositoryCount = repositories.filter(
@@ -381,39 +462,61 @@ export function ProviderSettings({
       </div>
 
       {connections.length === 0 ? (
-        <div className="grid flex-1 place-items-center rounded-3xl border border-dashed border-line px-6 py-16">
-          <div className="max-w-md text-center">
-            <span className="bg-lime/10 text-lime mx-auto grid size-12 place-items-center rounded-2xl">
-              <PlugZap className="size-6" />
+        <section
+          aria-labelledby="connect-first-provider"
+          className="@container rounded-3xl border border-line bg-surface/70 p-5 sm:p-8"
+        >
+          <div className="flex items-start gap-4">
+            <span className="bg-lime/10 text-lime grid size-11 shrink-0 place-items-center rounded-2xl">
+              <PlugZap className="size-5" />
             </span>
-            <h2 className="mt-5 text-xl font-medium">
-              Connect your first code provider
-            </h2>
-            <p className="text-mist mt-2 text-sm leading-6">
-              Link GitHub, GitLab, or Azure DevOps to bring repositories and
-              their pull requests into your review workspace.
-            </p>
-            <div className="mt-6 flex flex-wrap justify-center gap-2">
-              {providers.map((provider) => (
+            <div className="min-w-0">
+              <h2
+                id="connect-first-provider"
+                className="text-xl font-medium tracking-[-.01em]"
+              >
+                Connect your first code provider
+              </h2>
+              <p className="text-mist mt-1 max-w-2xl text-sm leading-6">
+                Bring repositories and their pull requests into your review
+                workspace. Each connection is verified with the provider before
+                anything is saved.
+              </p>
+            </div>
+          </div>
+          <ul className="mt-6 grid gap-3 @3xl:grid-cols-3">
+            {providers.map((provider) => (
+              <li
+                key={provider.id}
+                className="flex flex-col gap-4 rounded-2xl border border-line bg-surface p-5"
+              >
+                <div>
+                  <h3 className="text-base font-medium">{provider.label}</h3>
+                  <p className="text-mist mt-1 text-xs leading-5">
+                    {localMode
+                      ? provider.description
+                      : provider.hostedDescription}
+                  </p>
+                </div>
                 <Button
-                  key={provider.id}
                   variant="secondary"
                   size="sm"
+                  className="mt-auto w-fit"
                   onClick={() =>
                     setFormMode({ kind: "create", provider: provider.id })
                   }
                 >
-                  {provider.label}
+                  Connect {provider.label}
                 </Button>
-              ))}
-            </div>
-          </div>
-        </div>
+              </li>
+            ))}
+          </ul>
+        </section>
       ) : (
-        <div className="grid min-h-0 flex-1 items-start gap-6 md:grid-cols-[280px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] lg:items-stretch">
+        <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] items-start gap-6 md:grid-cols-[280px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] lg:items-stretch">
           <ProviderRail
             className={cn(
-              "md:min-h-0 lg:h-full",
+              "min-w-0 md:min-h-0 lg:h-full",
               mobileDetailOpen && "hidden md:flex",
             )}
             connections={connections}
@@ -426,7 +529,7 @@ export function ProviderSettings({
           />
           <div
             className={cn(
-              "min-h-0 md:block lg:h-full lg:overflow-y-auto lg:pr-1 lg:pb-2",
+              "min-h-0 min-w-0 md:block lg:h-full lg:overflow-y-auto lg:pr-1 lg:pb-2",
               !mobileDetailOpen && "hidden",
             )}
           >
@@ -490,6 +593,10 @@ export function ProviderSettings({
                     mode,
                   })
                 }
+                onRetentionSaved={(retention) =>
+                  handleRetentionSaved(selectedRepository.id, retention)
+                }
+                retentionLimits={retentionLimits}
               />
             )}
           </div>
@@ -549,7 +656,9 @@ export function ProviderSettings({
       {repositoryToRemove && (
         <ConfirmationDialog
           title={`Remove ${repositoryToRemove.owner}/${repositoryToRemove.name}?`}
-          description="Prepared reviews, review history, and stored snapshots for this repository will be deleted from ReviewDuck. The repository itself is not affected on the provider, and you can add it again later."
+          description={
+            <RemoveRepositoryDescription repository={repositoryToRemove} />
+          }
           confirmLabel="Remove repository"
           confirmVariant="danger"
           pendingLabel={
@@ -597,17 +706,11 @@ export function ProviderSettings({
               <>
                 <span className="block">
                   {pendingIntake.mode === "assigned"
-                    ? "ReviewDuck will add pull requests assigned to or requesting review from this connected account."
+                    ? "ReviewDuck will add pull requests assigned to this connected account or currently requesting its review. A pull request you already reviewed no longer requests your review, so it does not match."
                     : "ReviewDuck will add every open pull request in this repository."}
                 </span>
-                <span className="mt-3 block rounded-xl border border-line bg-surface-subtle px-3 py-2 text-xs">
-                  {intakePreview.data?.matched ?? 0} currently match ·{" "}
-                  {intakePreview.data?.alreadyPrepared ?? 0} already prepared ·{" "}
-                  {intakePreview.data?.newReviews ?? 0} new
-                  {(intakePreview.data?.keptRemoved ?? 0) > 0 &&
-                    ` · ${intakePreview.data?.keptRemoved ?? 0} remain removed`}
-                </span>
-                <span className="text-fog mt-3 block text-xs">
+                <IntakePreviewSummary preview={intakePreview.data} />
+                <span className="text-mist mt-3 block text-xs">
                   Future matches are added automatically. You can remove any
                   review from your queue or return to Manual at any time.
                 </span>
@@ -660,5 +763,63 @@ export function ProviderSettings({
         />
       )}
     </PageContainer>
+  );
+}
+
+/** Counts and names the pull requests an intake mode would pick up now. */
+function IntakePreviewSummary({
+  preview,
+}: {
+  preview: RouterOutputs["provider"]["previewRepositoryIntake"] | undefined;
+}) {
+  const matched = preview?.matched ?? 0;
+  const listed = preview?.pullRequests ?? [];
+  const unlisted = matched - listed.length;
+  return (
+    <div className="mt-3 rounded-xl border border-line bg-surface-subtle text-xs">
+      <p className="px-3 py-2">
+        {matched}{" "}
+        {matched === 1 ? "pull request matches" : "pull requests match"} ·{" "}
+        {preview?.alreadyPrepared ?? 0} already prepared ·{" "}
+        {preview?.newReviews ?? 0} new
+        {(preview?.keptRemoved ?? 0) > 0 &&
+          ` · ${preview?.keptRemoved ?? 0} stay removed`}
+      </p>
+      {listed.length > 0 && (
+        <div className="border-t border-line">
+          <ul
+            aria-label="Matching pull requests"
+            className="max-h-56 overflow-y-auto py-1"
+          >
+            {listed.map((pullRequest) => (
+              <li
+                key={pullRequest.number}
+                className="flex items-start gap-3 px-3 py-1.5"
+              >
+                <span className="text-mist w-10 shrink-0 tabular-nums">
+                  #{pullRequest.number}
+                </span>
+                <span className="text-cloud min-w-0 flex-1 wrap-anywhere">
+                  {pullRequest.title}
+                </span>
+                <span
+                  className={cn(
+                    "shrink-0",
+                    pullRequest.outcome === "new" ? "text-lime" : "text-mist",
+                  )}
+                >
+                  {intakeOutcomeLabel[pullRequest.outcome]}
+                </span>
+              </li>
+            ))}
+          </ul>
+          {unlisted > 0 && (
+            <p className="text-mist border-t border-line px-3 py-2">
+              +{unlisted} more
+            </p>
+          )}
+        </div>
+      )}
+    </div>
   );
 }

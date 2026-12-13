@@ -19,6 +19,10 @@ const queryState = vi.hoisted(() => ({
   failuresRefetch: vi.fn(),
 }));
 
+vi.mock("./repository-data", () => ({
+  RepositoryData: () => null,
+}));
+
 vi.mock("sonner", () => ({
   toast: { error: vi.fn(), success: vi.fn() },
 }));
@@ -97,6 +101,8 @@ const repository = {
   intakeLastAttemptAt: null,
   intakeLastReconciledAt: null,
   intakeLastError: null,
+  sourceRetentionDays: 30,
+  sourceRetentionSnapshots: 5,
 } as ImportedRepository;
 
 afterEach(() => {
@@ -130,8 +136,10 @@ describe("RepositoryDetail", () => {
         onReconcile={vi.fn()}
         onRemove={vi.fn()}
         onRequestIntakeChange={vi.fn()}
+        onRetentionSaved={vi.fn()}
         reconcilePending={false}
         repository={repository}
+        retentionLimits={{ days: 30, snapshots: 5 }}
       />,
     );
 
@@ -169,8 +177,10 @@ describe("RepositoryDetail", () => {
         onReconcile={vi.fn()}
         onRemove={vi.fn()}
         onRequestIntakeChange={vi.fn()}
+        onRetentionSaved={vi.fn()}
         reconcilePending={false}
         repository={repository}
+        retentionLimits={{ days: 30, snapshots: 5 }}
       />,
     );
 
@@ -209,8 +219,10 @@ describe("RepositoryDetail", () => {
         onReconcile={vi.fn()}
         onRemove={vi.fn()}
         onRequestIntakeChange={vi.fn()}
+        onRetentionSaved={vi.fn()}
         reconcilePending={false}
         repository={repository}
+        retentionLimits={{ days: 30, snapshots: 5 }}
       />,
     );
 
@@ -247,8 +259,10 @@ describe("RepositoryDetail", () => {
         onReconcile={vi.fn()}
         onRemove={vi.fn()}
         onRequestIntakeChange={vi.fn()}
+        onRetentionSaved={vi.fn()}
         reconcilePending={false}
         repository={repository}
+        retentionLimits={{ days: 30, snapshots: 5 }}
       />,
     );
 

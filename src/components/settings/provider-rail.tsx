@@ -68,15 +68,15 @@ export function ProviderRail({
       aria-label="Provider connections and repositories"
       className={cn("flex min-h-0 flex-col gap-3", className)}
     >
-      <label className="bg-surface focus-within:border-lime/40 flex h-10 items-center gap-2.5 rounded-xl border border-line px-3.5">
-        <Search className="text-fog size-3.5 shrink-0" aria-hidden="true" />
+      <label className="bg-surface focus-within:border-lime/50 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-lime/40 flex h-10 items-center gap-2.5 rounded-xl border border-line px-3.5">
+        <Search className="text-mist size-3.5 shrink-0" aria-hidden="true" />
         <input
           type="search"
           value={search}
           onChange={(event) => onSearchChange(event.target.value)}
-          placeholder="Find a connection or repository"
+          placeholder="Search connections & repos"
           aria-label="Find a connection or repository"
-          className="text-cloud placeholder:text-fog w-full bg-transparent text-xs outline-none"
+          className="text-cloud placeholder:text-mist min-w-0 w-full bg-transparent text-xs outline-none"
         />
       </label>
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pb-1 lg:pr-1">
@@ -122,17 +122,22 @@ export function ProviderRail({
                   aria-hidden="true"
                 />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm font-medium">
+                  <span className="block text-sm font-medium wrap-anywhere">
                     {connection.displayName}
                   </span>
-                  <span className="text-fog mt-0.5 block truncate text-[11px]">
+                  <span className="text-mist mt-0.5 block truncate text-[11px]">
                     {providerLabel(connection.provider)} ·{" "}
                     {credentialLabel(connection.credentialKind)}
                     {broken && <span className="text-coral"> · Reconnect</span>}
                   </span>
                 </span>
-                <span className="text-fog shrink-0 text-[11px] tabular-nums">
+                <span className="text-mist shrink-0 text-[11px] tabular-nums">
                   {connectionRepositories.length}
+                  <span className="sr-only">
+                    {connectionRepositories.length === 1
+                      ? " repository"
+                      : " repositories"}
+                  </span>
                 </span>
               </button>
               <div className="mt-1 ml-3.5 border-l border-line pl-2.5">
@@ -150,13 +155,13 @@ export function ProviderRail({
                       }
                       aria-current={repositorySelected ? "true" : undefined}
                       className={cn(
-                        "flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition",
+                        "flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition",
                         repositorySelected
                           ? "bg-surface-hover text-cloud"
                           : "text-mist hover:bg-surface-subtle hover:text-cloud",
                       )}
                     >
-                      <span className="min-w-0 flex-1 truncate text-xs">
+                      <span className="min-w-0 flex-1 text-xs wrap-anywhere">
                         {repository.owner}/{repository.name}
                       </span>
                       {repository.intakeLastError && (
@@ -168,7 +173,7 @@ export function ProviderRail({
                       )}
                       <span
                         className={cn(
-                          "shrink-0 rounded-full border px-1.5 py-px text-[9px] font-medium",
+                          "shrink-0 rounded-full border px-1.5 py-px text-[10px] font-medium",
                           intake.badgeClassName,
                         )}
                       >
@@ -182,7 +187,7 @@ export function ProviderRail({
                   onClick={() =>
                     onSelect({ kind: "connection", id: connection.id })
                   }
-                  className="text-fog hover:text-cloud flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition"
+                  className="text-mist hover:text-cloud flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition"
                 >
                   <Plus className="size-3 shrink-0" aria-hidden="true" />
                   Add repositories
