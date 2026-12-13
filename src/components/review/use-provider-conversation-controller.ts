@@ -24,6 +24,8 @@ type DiscussionComment =
 interface ProviderConversationControllerInput {
   clearDraft: () => void;
   pullRequest: WorkspacePullRequest;
+  /** Stops periodic refresh once the pull request is merged or closed. */
+  pullRequestEnded?: boolean;
   refreshIntervalMs: number;
   settledUnitId?: string;
   unitPathById: ReadonlyMap<string, string>;
@@ -39,6 +41,7 @@ interface ProviderConversationControllerInput {
 export function useProviderConversationController({
   clearDraft,
   pullRequest,
+  pullRequestEnded = false,
   refreshIntervalMs,
   settledUnitId,
   unitPathById,
@@ -58,7 +61,7 @@ export function useProviderConversationController({
       retry: false,
       staleTime: refreshIntervalMs,
       refetchOnWindowFocus: true,
-      refetchInterval: refreshIntervalMs,
+      refetchInterval: pullRequestEnded ? false : refreshIntervalMs,
     },
   );
 

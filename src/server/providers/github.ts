@@ -260,6 +260,7 @@ export class GitHubProvider implements PullRequestProvider {
   readonly name = "github" as const;
   private readonly headers: HeadersInit;
   private readonly repositories = new Map<string, Promise<GitHubRepository>>();
+  private readonly pullRequestDetails = new Map<string, Promise<GitHubPull>>();
   private readonly repositoryFileSizes = new Map<string, Map<string, number>>();
   /** Initializes an authenticated provider client. */
   constructor(
@@ -501,11 +502,7 @@ export class GitHubProvider implements PullRequestProvider {
     repositoryExternalId: string,
     number: number,
   ): Promise<PullRequestSummary> {
-    const pull = await providerFetch<GitHubPull>(
-      this.name,
-      `${this.apiUrl}/repositories/${repositoryExternalId}/pulls/${number}`,
-      { headers: this.headers },
-    );
+    const pull = await this.pullRequestDetail(repositoryExternalId, number);
     return this.normalizePullRequest(pull);
   }
 
@@ -543,11 +540,7 @@ export class GitHubProvider implements PullRequestProvider {
       this.getAllPages<GitHubReview>(
         `${this.apiUrl}/repositories/${repositoryExternalId}/pulls/${number}/reviews?per_page=100`,
       ),
-      providerFetch<GitHubPull>(
-        this.name,
-        `${this.apiUrl}/repositories/${repositoryExternalId}/pulls/${number}`,
-        { headers: this.headers },
-      ),
+      this.pullRequestDetail(repositoryExternalId, number),
       // Installation tokens represent an app, not a GitHub user. Avoid the
       // user-identity lookup that is only needed for personal review actions.
       this.installation ? undefined : this.getConnectionIdentity(),
@@ -637,11 +630,7 @@ export class GitHubProvider implements PullRequestProvider {
     repositoryExternalId: string,
     number: number,
   ): Promise<ProviderPullRequestLifecycle> {
-    const pull = await providerFetch<GitHubPull>(
-      this.name,
-      `${this.apiUrl}/repositories/${repositoryExternalId}/pulls/${number}`,
-      { headers: this.headers },
-    );
+    const pull = await this.pullRequestDetail(repositoryExternalId, number);
     const sha = pull.head.sha;
     const [checkRuns, combined, gate, mergeMethod] = await Promise.all([
       optionalProviderFetch<GitHubCheckRuns>(
@@ -1490,6 +1479,26 @@ export class GitHubProvider implements PullRequestProvider {
       this.name,
       "GitHub review-thread pagination exceeded its safety limit",
     );
+  }
+
+  /**
+   * Reads one pull request, sharing a request that is already in flight.
+   *
+   * Lifecycle and review-state reads fetch the same pull request in parallel
+   * with its metadata. Settled reads are never reused, so every new call still
+   * sees the provider's current state.
+   */
+  private pullRequestDetail(repositoryExternalId: string, number: number) {
+    const key = `${repositoryExternalId}#${number}`;
+    const inFlight = this.pullRequestDetails.get(key);
+    if (inFlight) return inFlight;
+    const pending = providerFetch<GitHubPull>(
+      this.name,
+      `${this.apiUrl}/repositories/${repositoryExternalId}/pulls/${number}`,
+      { headers: this.headers },
+    ).finally(() => this.pullRequestDetails.delete(key));
+    this.pullRequestDetails.set(key, pending);
+    return pending;
   }
 
   /**

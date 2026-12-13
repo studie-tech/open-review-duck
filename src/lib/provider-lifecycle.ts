@@ -72,6 +72,11 @@ export function providerLifecycleSummaryLabel(
 /** Refresh cadence for provider status after checks and mergeability settle. */
 export const PROVIDER_STATUS_REFRESH_MS = 45_000;
 
+/** Reports whether a pull request was merged or closed and stopped changing on its own. */
+export function pullRequestEnded(state: string | null | undefined) {
+  return state === "merged" || state === "closed";
+}
+
 /** Follows external changes, with faster polling while CI or mergeability settles. */
 export function followPendingProviderLifecycle(query: {
   state: {
@@ -85,12 +90,7 @@ export function followPendingProviderLifecycle(query: {
 }) {
   const data = query.state.data;
   if (!data) return PROVIDER_STATUS_REFRESH_MS;
-  if (
-    data.pullRequestState === "closed" ||
-    data.pullRequestState === "merged"
-  ) {
-    return false;
-  }
+  if (pullRequestEnded(data.pullRequestState)) return false;
   if (
     data.mergeable === null &&
     data.pullRequestState === "open" &&

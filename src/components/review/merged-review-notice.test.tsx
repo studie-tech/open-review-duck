@@ -36,6 +36,12 @@ describe("merged review state", () => {
     expect(reviewIsMerged("open", "merged")).toBe(true);
   });
 
+  it("trusts any live source that observed the merge", () => {
+    expect(reviewIsMerged("open", undefined, "merged")).toBe(true);
+    expect(reviewIsMerged("open", "open", "merged")).toBe(true);
+    expect(reviewIsMerged("open", undefined, undefined)).toBe(false);
+  });
+
   it("shows incoming merge metadata without accepting staged source", () => {
     type Workspace = RouterOutputs["review"]["workspace"];
     const first = {

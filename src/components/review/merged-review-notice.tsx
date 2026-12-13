@@ -4,9 +4,9 @@ import { Button } from "~/components/ui/button";
 /** Uses terminal merge evidence even while a newer source revision is staged. */
 export function reviewIsMerged(
   workspaceState: string,
-  lifecycleState?: string,
+  ...liveStates: (string | undefined)[]
 ) {
-  return workspaceState === "merged" || lifecycleState === "merged";
+  return workspaceState === "merged" || liveStates.includes("merged");
 }
 
 /** Replaces the active review call to action with an exit from a merged PR. */
