@@ -1,4 +1,7 @@
-import { DEEP_REVIEW_UNENTITLED_MESSAGE } from "~/server/ai/service";
+import {
+  AI_ASSISTANCE_OFF_MESSAGE,
+  DEEP_REVIEW_UNENTITLED_MESSAGE,
+} from "~/server/ai/service";
 
 /**
  * Policy failures `ai.start` and `repoReviews.startRun` may surface verbatim.
@@ -9,6 +12,7 @@ import { DEEP_REVIEW_UNENTITLED_MESSAGE } from "~/server/ai/service";
  */
 export const SAFE_AI_START_MESSAGES = new Set([
   DEEP_REVIEW_UNENTITLED_MESSAGE,
+  AI_ASSISTANCE_OFF_MESSAGE,
   "Pull request not found",
   "The managed SaaS model is not configured",
   "No review snapshot found",

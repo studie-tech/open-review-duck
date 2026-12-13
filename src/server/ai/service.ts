@@ -55,6 +55,10 @@ export const CURRENT_AI_AGENT_VERSION = 14;
 export const DEEP_REVIEW_UNENTITLED_MESSAGE =
   "Deep review requires a paid plan";
 
+/** The refusal every AI start gets while the workspace has AI turned off. */
+export const AI_ASSISTANCE_OFF_MESSAGE =
+  "AI assistance is turned off. Turn it on in Settings to use AI.";
+
 /**
  * Reports whether an account may run a deep review of a pull request.
  *
@@ -125,6 +129,11 @@ async function jobScope(
         })
       : undefined,
   ]);
+  // "Off" is the workspace's decision not to send code to a model at all, so
+  // it holds for every job kind, not only the controls that hide themselves.
+  if ((preference?.mode ?? scope.workspace.aiMode) === "off") {
+    throw new Error(AI_ASSISTANCE_OFF_MESSAGE);
+  }
   const subscribed = !local && input.subscribed;
   const planTier: ManagedAiPlanTier = local
     ? "free"
