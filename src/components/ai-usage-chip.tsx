@@ -4,26 +4,19 @@ import { Sparkles } from "lucide-react";
 import Link from "next/link";
 import { LinkNavigationStatus } from "~/components/ui/link-status";
 import { Spinner } from "~/components/ui/spinner";
+import { localAiStatus } from "~/lib/ai-status";
 import type { DeploymentMode } from "~/lib/deployment";
 import { formatTokenCount } from "~/lib/token-usage";
 import { cn } from "~/lib/utils";
 import { api, type RouterOutputs } from "~/trpc/react";
 
-/** Returns a compact local-mode label for the header AI control. */
-function localAiLabel(
-  configuration: RouterOutputs["ai"]["configuration"] | null,
-) {
-  if (!configuration || configuration.mode === "off") {
-    return ["Off", "Enable when you want assistance"];
-  }
-  if (!configuration.configuration) {
-    return ["Setup", "Connect your preferred model provider"];
-  }
-  if (configuration.configuration.useManagedModels) {
-    return ["Subscriber", "Managed ZDR model with quota guardrails"];
-  }
-  return ["Connected", "Using your local AI configuration"];
-}
+// Phones show only the icon, so a dot carries the state the label would.
+const localStateDotClassName = {
+  off: "bg-fog",
+  setup: "bg-lime",
+  subscriber: "bg-addition",
+  connected: "bg-addition",
+} as const;
 
 /** Renders a compact AI usage or status control for the workspace header. */
 export function AiUsageChip({
@@ -55,19 +48,24 @@ export function AiUsageChip({
     month: "short",
     day: "numeric",
   });
-  const [localStatus, localDetail] = localAiLabel(configuration.data ?? null);
+  const localStatus = localAiStatus(configuration.data ?? null);
+  const stateDotClassName = localMode
+    ? localStateDotClassName[localStatus.state]
+    : usagePercent >= 90
+      ? "bg-coral"
+      : undefined;
   const label = localMode
-    ? localStatus
+    ? localStatus.label
     : usage
       ? `${formatTokenCount(usage.usedTokens)}/${formatTokenCount(usage.limitTokens)}`
       : "AI";
   const detail = localMode
-    ? localDetail
+    ? localStatus.detail
     : usage
       ? `${formatTokenCount(usage.remainingTokens)} left · resets ${resetLabel}`
       : "View AI usage and plans";
   const ariaLabel = localMode
-    ? `AI assistant, ${localStatus}. ${localDetail}`
+    ? `AI assistant, ${localStatus.label}. ${localStatus.detail}`
     : usage
       ? `AI usage, ${formatTokenCount(usage.usedTokens)} of ${formatTokenCount(usage.limitTokens)} tokens used, ${detail}`
       : "AI usage";
@@ -77,8 +75,18 @@ export function AiUsageChip({
       href="/settings/ai"
       title={detail}
       aria-label={ariaLabel}
-      className="text-mist hover:text-cloud hover:bg-surface-hover grid size-10 place-items-center rounded-xl border border-line bg-surface/75 px-0 transition sm:flex sm:h-9 sm:w-auto sm:gap-2 sm:px-2.5 sm:text-xs"
+      className="text-mist hover:text-cloud hover:bg-surface-hover relative grid size-10 place-items-center rounded-xl border border-line bg-surface/75 px-0 transition sm:flex sm:h-9 sm:w-auto sm:gap-2 sm:px-2.5 sm:text-xs"
     >
+      {stateDotClassName && (
+        <span
+          aria-hidden="true"
+          data-ai-state-dot
+          className={cn(
+            "ring-ink absolute top-1.5 right-1.5 size-2 rounded-full ring-2 sm:hidden",
+            stateDotClassName,
+          )}
+        />
+      )}
       <LinkNavigationStatus
         idle={
           <Sparkles

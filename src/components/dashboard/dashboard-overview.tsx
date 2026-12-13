@@ -9,6 +9,7 @@ import {
   Code2,
   GitBranch,
   GitPullRequest,
+  PlugZap,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
@@ -30,6 +31,10 @@ import {
   followActiveRepositorySyncs,
 } from "~/lib/repository-run-progress";
 import { partitionReviewQueue } from "~/lib/review-queue";
+import {
+  type SidebarGuidanceCard,
+  sidebarGuidance,
+} from "~/lib/sidebar-guidance";
 import { followActiveReviewJobs } from "~/lib/sync-progress";
 import { cn } from "~/lib/utils";
 import { api, type RouterOutputs } from "~/trpc/react";
@@ -205,10 +210,22 @@ export function DashboardOverview({
       ),
   ).length;
   const attentionCount = needsReview.length + repositoryAttentionCount;
+  // The shell already loaded the onboarding state, so this reads its cache.
+  const guidanceQuery = api.workspace.guidance.useQuery();
+  const guidance = guidanceQuery.data
+    ? sidebarGuidance(guidanceQuery.data)
+    : null;
+  const needsProvider = guidance?.kind === "provider";
+  // Connecting code comes before everything else; finishing AI setup only
+  // takes the header once there is no review work waiting.
+  const setupStep =
+    needsProvider || (guidance?.kind === "ai" && attentionCount === 0)
+      ? guidance
+      : null;
 
   return (
-    <PageContainer>
-      <header className="grid gap-8 xl:grid-cols-[minmax(0,1fr)_auto] xl:items-end">
+    <PageContainer className="@container/dashboard">
+      <header className="grid gap-8 @min-[60rem]/dashboard:grid-cols-[minmax(0,1fr)_auto] @min-[60rem]/dashboard:items-end">
         <div>
           <div className="flex items-center gap-2 text-xs font-semibold tracking-[.18em] text-lime uppercase">
             <Sparkles className="size-4" /> Workspace overview
@@ -221,150 +238,164 @@ export function DashboardOverview({
             understanding of an entire repository current over time.
           </p>
         </div>
-        <div
-          className={cn(
-            "flex max-w-md items-start gap-3 rounded-2xl border px-4 py-3",
-            attentionCount > 0
-              ? "border-coral/25 bg-coral/[.06]"
-              : "border-lime/25 bg-lime/[.06]",
-          )}
-        >
-          {attentionCount > 0 ? (
-            <Activity className="mt-0.5 size-4 shrink-0 text-coral" />
-          ) : (
-            <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-lime" />
-          )}
-          <div>
-            <p className="text-sm font-medium">
-              {attentionCount > 0
-                ? `${attentionCount} ${attentionCount === 1 ? "area needs" : "areas need"} attention`
-                : "Your workspace is caught up"}
-            </p>
-            <p className="mt-1 text-xs leading-5 text-mist">
-              {attentionCount > 0
-                ? `${needsReview.length} pull ${needsReview.length === 1 ? "request" : "requests"} and ${repositoryAttentionCount} monitored ${repositoryAttentionCount === 1 ? "repository" : "repositories"}.`
-                : "New pull requests and repository changes will surface here."}
-            </p>
+        {setupStep ? (
+          <SetupStep step={setupStep} />
+        ) : (
+          <div
+            className={cn(
+              "flex items-start gap-3 rounded-2xl border px-4 py-3 @min-[60rem]/dashboard:max-w-md",
+              attentionCount > 0
+                ? "border-coral/25 bg-coral/[.06]"
+                : "border-lime/25 bg-lime/[.06]",
+            )}
+          >
+            {attentionCount > 0 ? (
+              <Activity className="mt-0.5 size-4 shrink-0 text-coral" />
+            ) : (
+              <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-lime" />
+            )}
+            <div>
+              <p className="text-sm font-medium">
+                {attentionCount > 0
+                  ? `${attentionCount} ${attentionCount === 1 ? "area needs" : "areas need"} attention`
+                  : "Your workspace is caught up"}
+              </p>
+              <p className="mt-1 text-xs leading-5 text-mist">
+                {attentionCount > 0
+                  ? `${needsReview.length} pull ${needsReview.length === 1 ? "request" : "requests"} and ${repositoryAttentionCount} monitored ${repositoryAttentionCount === 1 ? "repository" : "repositories"}.`
+                  : "New pull requests and repository changes will surface here."}
+              </p>
+            </div>
           </div>
-        </div>
+        )}
       </header>
 
       <div className="mt-8">
         <DashboardSyncPanel synchronizing={activeSyncs.data ?? []} />
       </div>
 
-      <section
-        className="mt-10 grid gap-5 lg:grid-cols-2"
-        aria-label="Review modes"
-      >
-        <ReviewModeCard
-          icon={GitPullRequest}
-          eyebrow="Change review"
-          title="Pull requests"
-          description="Inspect a bounded change, follow its logic, and sign off before it merges."
-          href="/pullrequests"
-          action="Open pull request inbox"
-          accent="coral"
-          metrics={[
-            [needsReview.length, "Need review"],
-            [inProgressCount, "In progress"],
-            [reviewed.length, "Awaiting merge"],
-          ]}
+      <div className="mt-10 grid grid-cols-1 gap-5 @min-[60rem]/dashboard:grid-cols-[minmax(0,1fr)_22rem] @min-[100rem]/dashboard:grid-cols-[minmax(0,2fr)_minmax(24rem,1fr)]">
+        <section
+          className="grid grid-cols-1 gap-5 @min-[46rem]/dashboard:grid-cols-2 @min-[60rem]/dashboard:col-span-2 @min-[100rem]/dashboard:col-span-1"
+          aria-label="Review modes"
         >
-          {nextPullRequest ? (
-            <Link
-              href={`/review/${nextPullRequest.id}`}
-              className="group flex items-center gap-3 rounded-2xl border border-line bg-ink/25 p-4 transition hover:border-coral/30 hover:bg-surface-hover"
-            >
-              <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-coral/10 text-coral">
-                <GitPullRequest className="size-4" />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="text-fog text-[10px] font-semibold tracking-[.1em] uppercase">
-                  Next pull request
+          <ReviewModeCard
+            icon={GitPullRequest}
+            eyebrow="Change review"
+            title="Pull requests"
+            description="Inspect a bounded change, follow its logic, and sign off before it merges."
+            href={needsProvider ? "/settings/providers" : "/pullrequests"}
+            action={
+              needsProvider ? "Connect provider" : "Open pull request inbox"
+            }
+            accent="coral"
+            metrics={[
+              [needsReview.length, "Need review"],
+              [inProgressCount, "In progress"],
+              [reviewed.length, "Awaiting merge"],
+            ]}
+          >
+            {nextPullRequest ? (
+              <Link
+                href={`/review/${nextPullRequest.id}`}
+                className="group flex items-center gap-3 rounded-2xl border border-line bg-ink/25 p-4 transition hover:border-coral/30 hover:bg-surface-hover"
+              >
+                <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-coral/10 text-coral">
+                  <GitPullRequest className="size-4" />
                 </span>
-                <span className="mt-1 block truncate text-sm font-medium">
-                  {nextPullRequest.title}
+                <span className="min-w-0 flex-1">
+                  <span className="text-fog text-[10px] font-semibold tracking-[.1em] uppercase">
+                    Next pull request
+                  </span>
+                  <span className="mt-1 block truncate text-sm font-medium">
+                    {nextPullRequest.title}
+                  </span>
+                  <span className="mt-1 block truncate text-xs text-mist">
+                    {nextPullRequest.repositoryOwner}/
+                    {nextPullRequest.repositoryName} #{nextPullRequest.number} ·{" "}
+                    {nextPullRequest.signedUnits}/{nextPullRequest.totalUnits}{" "}
+                    read
+                  </span>
                 </span>
-                <span className="mt-1 block truncate text-xs text-mist">
-                  {nextPullRequest.repositoryOwner}/
-                  {nextPullRequest.repositoryName} #{nextPullRequest.number} ·{" "}
-                  {nextPullRequest.signedUnits}/{nextPullRequest.totalUnits}{" "}
-                  read
-                </span>
-              </span>
-              <ArrowRight className="size-4 shrink-0 text-mist transition group-hover:translate-x-0.5 group-hover:text-cloud" />
-            </Link>
-          ) : (
-            <ModeEmptyState
-              icon={CheckCircle2}
-              title={
-                pullRequests.length > 0
-                  ? "Pull requests caught up"
-                  : "No pull requests yet"
-              }
-              detail={
-                pullRequests.length > 0
-                  ? "Finished work remains available in the pull request history."
-                  : "Connect a provider to bring proposed changes into your inbox."
-              }
-            />
-          )}
-        </ReviewModeCard>
+                <ArrowRight className="size-4 shrink-0 text-mist transition group-hover:translate-x-0.5 group-hover:text-cloud" />
+              </Link>
+            ) : (
+              <ModeEmptyState
+                icon={CheckCircle2}
+                title={
+                  pullRequests.length > 0
+                    ? "Pull requests caught up"
+                    : "No pull requests yet"
+                }
+                detail={
+                  pullRequests.length > 0
+                    ? "Finished work remains available in the pull request history."
+                    : needsProvider
+                      ? "Connect GitHub, GitLab, or Azure DevOps to bring proposed changes into your inbox."
+                      : "Pull requests from your connected repositories will appear here."
+                }
+              />
+            )}
+          </ReviewModeCard>
 
-        <ReviewModeCard
-          icon={BookOpenCheck}
-          eyebrow="Repository understanding"
-          title="Repo reviews"
-          description="Learn a complete branch once, then return only to code that is new or changed."
-          href="/repo-reviews"
-          action="Open repository reviews"
-          accent="lime"
-          metrics={[
-            [monitors.length, "Monitored"],
-            [unreadUnits, "Unread units"],
-            [activeRepositoryWork, "Running now"],
-          ]}
-        >
-          {nextMonitor ? (
-            <Link
-              href={`/repo-reviews?monitor=${encodeURIComponent(nextMonitor.id)}`}
-              className="group flex items-center gap-3 rounded-2xl border border-line bg-ink/25 p-4 transition hover:border-lime/30 hover:bg-surface-hover"
-            >
-              <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-lime/10 text-lime">
-                <GitBranch className="size-4" />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="text-fog text-[10px] font-semibold tracking-[.1em] uppercase">
-                  {nextMonitor.lastError
-                    ? "Needs reconnection"
-                    : nextMonitor.progress.changed > 0
-                      ? "Changed since your review"
-                      : nextMonitor.progress.unseen > 0
-                        ? "Continue reading"
-                        : "Latest repository"}
+          <ReviewModeCard
+            icon={BookOpenCheck}
+            eyebrow="Repository understanding"
+            title="Repo reviews"
+            description="Learn a complete branch once, then return only to code that is new or changed."
+            href={needsProvider ? "/settings/providers" : "/repo-reviews"}
+            action={
+              needsProvider ? "Connect provider" : "Open repository reviews"
+            }
+            accent="lime"
+            metrics={[
+              [monitors.length, "Monitored"],
+              [unreadUnits, "Unread units"],
+              [activeRepositoryWork, "Running now"],
+            ]}
+          >
+            {nextMonitor ? (
+              <Link
+                href={`/repo-reviews?monitor=${encodeURIComponent(nextMonitor.id)}`}
+                className="group flex items-center gap-3 rounded-2xl border border-line bg-ink/25 p-4 transition hover:border-lime/30 hover:bg-surface-hover"
+              >
+                <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-lime/10 text-lime">
+                  <GitBranch className="size-4" />
                 </span>
-                <span className="mt-1 block truncate text-sm font-medium">
-                  {nextMonitor.repositoryOwner}/{nextMonitor.repositoryName}
+                <span className="min-w-0 flex-1">
+                  <span className="text-fog text-[10px] font-semibold tracking-[.1em] uppercase">
+                    {nextMonitor.lastError
+                      ? "Needs reconnection"
+                      : nextMonitor.progress.changed > 0
+                        ? "Changed since your review"
+                        : nextMonitor.progress.unseen > 0
+                          ? "Continue reading"
+                          : "Latest repository"}
+                  </span>
+                  <span className="mt-1 block truncate text-sm font-medium">
+                    {nextMonitor.repositoryOwner}/{nextMonitor.repositoryName}
+                  </span>
+                  <span className="mt-1 block truncate text-xs text-mist">
+                    {nextMonitor.branch} · {nextMonitor.progress.signed}/
+                    {nextMonitor.progress.total} read
+                  </span>
                 </span>
-                <span className="mt-1 block truncate text-xs text-mist">
-                  {nextMonitor.branch} · {nextMonitor.progress.signed}/
-                  {nextMonitor.progress.total} read
-                </span>
-              </span>
-              <ArrowRight className="size-4 shrink-0 text-mist transition group-hover:translate-x-0.5 group-hover:text-cloud" />
-            </Link>
-          ) : (
-            <ModeEmptyState
-              icon={GitBranch}
-              title="No repositories monitored"
-              detail="Add a repository branch to build living, full-codebase understanding."
-            />
-          )}
-        </ReviewModeCard>
-      </section>
+                <ArrowRight className="size-4 shrink-0 text-mist transition group-hover:translate-x-0.5 group-hover:text-cloud" />
+              </Link>
+            ) : (
+              <ModeEmptyState
+                icon={GitBranch}
+                title="No repositories monitored"
+                detail={
+                  needsProvider
+                    ? "Connect a provider, then choose a branch to build living, full-codebase understanding."
+                    : "Add a repository branch to build living, full-codebase understanding."
+                }
+              />
+            )}
+          </ReviewModeCard>
+        </section>
 
-      <section className="mt-10 grid gap-5 xl:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="overflow-hidden rounded-3xl border border-line bg-surface/55">
           <div className="flex items-end justify-between gap-4 border-b border-line px-5 py-5 sm:px-6">
             <div>
@@ -395,36 +426,40 @@ export function DashboardOverview({
           )}
         </div>
 
-        <aside className="rounded-3xl border border-line bg-panel p-6">
-          <p className="text-lime text-[10px] font-semibold tracking-[.12em] uppercase">
-            Pick the right mode
-          </p>
-          <h2 className="mt-2 text-lg font-medium">
-            One codebase, two questions
-          </h2>
-          <div className="mt-6 space-y-5">
+        <aside className="@container/guide rounded-3xl border border-line bg-panel p-6 @min-[100rem]/dashboard:col-span-2">
+          <div className="grid gap-5 @min-[56rem]/guide:grid-cols-[minmax(0,18rem)_minmax(0,1fr)_minmax(0,1fr)] @min-[56rem]/guide:gap-x-10">
+            <div>
+              <p className="text-lime text-[10px] font-semibold tracking-[.12em] uppercase">
+                Pick the right mode
+              </p>
+              <h2 className="mt-2 text-lg font-medium">
+                One codebase, two questions
+              </h2>
+            </div>
             <GuideRow
               icon={GitPullRequest}
               title="What is this change doing?"
               detail="Use Pull requests for a proposed diff with a clear merge boundary."
+              className="mt-1 @min-[56rem]/guide:row-span-2 @min-[56rem]/guide:mt-0"
             />
             <GuideRow
               icon={BookOpenCheck}
               title="How does this repository work?"
               detail="Use Repo reviews for full-branch knowledge and ongoing change awareness."
+              className="@min-[56rem]/guide:row-span-2"
             />
-          </div>
-          <div className="mt-6 border-t border-line pt-5">
-            <Link
-              href="/settings/providers"
-              className="group flex items-center justify-between gap-3 text-xs font-medium text-mist transition hover:text-cloud"
-            >
-              Manage connected repositories
-              <ArrowRight className="size-3.5 transition group-hover:translate-x-0.5" />
-            </Link>
+            <div className="mt-1 border-t border-line pt-5 @min-[56rem]/guide:col-start-1 @min-[56rem]/guide:row-start-2 @min-[56rem]/guide:mt-0 @min-[56rem]/guide:border-t-0 @min-[56rem]/guide:pt-0">
+              <Link
+                href="/settings/providers"
+                className="group flex items-center justify-between gap-3 text-xs font-medium text-mist transition hover:text-cloud @min-[56rem]/guide:justify-start"
+              >
+                Manage connected repositories
+                <ArrowRight className="size-3.5 transition group-hover:translate-x-0.5" />
+              </Link>
+            </div>
           </div>
         </aside>
-      </section>
+      </div>
     </PageContainer>
   );
 }
@@ -451,53 +486,89 @@ function ReviewModeCard({
   metrics: Array<readonly [number, string]>;
   children: React.ReactNode;
 }) {
+  // A row of zeros says nothing the empty state below does not already say.
+  const showMetrics = metrics.some(([value]) => value > 0);
   return (
     <article
       className={cn(
-        "rounded-3xl border bg-surface/60 p-5 shadow-[0_24px_70px_var(--app-shadow)] sm:p-6",
+        "@container/card flex flex-col rounded-3xl border bg-surface/60 p-5 shadow-[0_24px_70px_var(--app-shadow)] sm:p-6",
         accent === "coral" ? "border-coral/20" : "border-lime/20",
       )}
     >
-      <div className="flex items-start justify-between gap-4">
-        <div>
-          <div
-            className={cn(
-              "flex items-center gap-2 text-[10px] font-semibold tracking-[.12em] uppercase",
-              accent === "coral" ? "text-coral" : "text-lime",
-            )}
-          >
-            <Icon className="size-4" /> {eyebrow}
+      <div
+        className={cn(
+          "flex items-center gap-2 text-[10px] font-semibold tracking-[.12em] uppercase",
+          accent === "coral" ? "text-coral" : "text-lime",
+        )}
+      >
+        <Icon className="size-4" /> {eyebrow}
+      </div>
+      <h2 className="mt-3 text-2xl font-semibold tracking-tight">{title}</h2>
+      <p className="mt-2 max-w-lg text-sm leading-6 text-mist">{description}</p>
+      <div
+        className={cn(
+          "mt-6 grid grid-cols-1 gap-4",
+          showMetrics &&
+            "@min-[40rem]/card:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)] @min-[40rem]/card:items-center",
+        )}
+      >
+        {showMetrics && (
+          <div className="grid grid-cols-3 gap-2">
+            {metrics.map(([value, label]) => (
+              <div
+                key={label}
+                className="min-w-0 rounded-2xl border border-line bg-ink/25 p-3"
+              >
+                <p className="text-xl font-semibold tabular-nums">{value}</p>
+                <p className="mt-1 text-[10px] leading-4 text-mist">{label}</p>
+              </div>
+            ))}
           </div>
-          <h2 className="mt-3 text-2xl font-semibold tracking-tight">
-            {title}
-          </h2>
-          <p className="mt-2 max-w-lg text-sm leading-6 text-mist">
-            {description}
+        )}
+        <div className="min-w-0">{children}</div>
+      </div>
+      <div className="mt-auto pt-5">
+        <Button asChild variant="secondary" className="w-full sm:w-auto">
+          <Link href={href}>
+            {action}
+            <LinkNavigationStatus
+              idle={<ArrowRight className="size-4" />}
+              pending={<LinkPendingSpinner />}
+            />
+          </Link>
+        </Button>
+      </div>
+    </article>
+  );
+}
+
+/** Shows the next onboarding step where the workspace status would sit. */
+function SetupStep({ step }: { step: SidebarGuidanceCard }) {
+  const Icon = step.kind === "provider" ? PlugZap : Sparkles;
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-3 rounded-2xl border border-lime/25 bg-lime/[.06] px-4 py-3 @min-[60rem]/dashboard:max-w-md">
+      <div className="flex min-w-0 flex-1 basis-56 items-start gap-3">
+        <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-lg bg-lime/10 text-lime">
+          <Icon className="size-4" aria-hidden="true" />
+        </span>
+        <div className="min-w-0">
+          <p className="text-lime text-[10px] font-semibold tracking-[.1em] uppercase">
+            {step.eyebrow}
           </p>
+          <p className="mt-1 text-sm font-medium">{step.title}</p>
+          <p className="mt-1 text-xs leading-5 text-mist">{step.description}</p>
         </div>
       </div>
-      <div className="mt-6 grid grid-cols-3 gap-2">
-        {metrics.map(([value, label]) => (
-          <div
-            key={label}
-            className="rounded-2xl border border-line bg-ink/25 p-3"
-          >
-            <p className="text-xl font-semibold tabular-nums">{value}</p>
-            <p className="mt-1 text-[10px] leading-4 text-mist">{label}</p>
-          </div>
-        ))}
-      </div>
-      <div className="mt-4">{children}</div>
-      <Button asChild variant="secondary" className="mt-5 w-full sm:w-auto">
-        <Link href={href}>
-          {action}
+      <Button asChild size="sm" className="w-full sm:w-auto">
+        <Link href={step.href}>
+          {step.action}
           <LinkNavigationStatus
-            idle={<ArrowRight className="size-4" />}
+            idle={<ArrowRight className="size-3.5" />}
             pending={<LinkPendingSpinner />}
           />
         </Link>
       </Button>
-    </article>
+    </div>
   );
 }
 
@@ -568,13 +639,15 @@ function GuideRow({
   icon: Icon,
   title,
   detail,
+  className,
 }: {
   icon: typeof GitPullRequest;
   title: string;
   detail: string;
+  className?: string;
 }) {
   return (
-    <div className="flex gap-3">
+    <div className={cn("flex gap-3", className)}>
       <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-lg bg-surface-subtle text-mist">
         <Icon className="size-3.5" />
       </span>

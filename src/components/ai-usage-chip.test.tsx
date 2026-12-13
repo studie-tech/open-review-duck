@@ -66,16 +66,19 @@ describe("AiUsageChip", () => {
     {
       name: "disabled configuration",
       status: "Off",
+      dot: "bg-fog",
       configuration: { mode: "off" as const, configuration: null },
     },
     {
       name: "unconfigured local provider",
       status: "Setup",
+      dot: "bg-lime",
       configuration: { mode: "on_demand" as const, configuration: null },
     },
     {
       name: "configured local provider",
       status: "Connected",
+      dot: "bg-addition",
       configuration: {
         mode: "on_demand" as const,
         configuration: { provider: "ollama", useManagedModels: false },
@@ -85,9 +88,13 @@ describe("AiUsageChip", () => {
 
   it.each(statusCases)("shows $status for $name", (testCase) => {
     queryState.configuration = testCase.configuration;
-    render(<AiUsageChip deploymentMode="local" />);
+    const { container } = render(<AiUsageChip deploymentMode="local" />);
 
     expect(screen.getByText(testCase.status)).toBeVisible();
+    // Phones hide the label, so the dot must carry the same state.
+    expect(container.querySelector("[data-ai-state-dot]")).toHaveClass(
+      testCase.dot,
+    );
     expect(
       screen.getByRole("link", {
         name: new RegExp(`AI assistant, ${testCase.status}`),

@@ -1,6 +1,5 @@
 import { and, eq, gte } from "drizzle-orm";
 import {
-  aiPreferences,
   localAiConfigurations,
   providerConnections,
   signOffs,
@@ -21,20 +20,19 @@ export const workspaceRouter = createTRPCRouter({
     const todayUtc = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
     );
-    const [connection, aiPreference, localAiConfiguration, todaySignOff, user] =
+    const local = isLocalDeployment();
+    const [connection, localAiConfiguration, todaySignOff, user] =
       await Promise.all([
         ctx.db.query.providerConnections.findFirst({
           columns: { id: true },
           where: eq(providerConnections.workspaceId, workspace.id),
         }),
-        ctx.db.query.aiPreferences.findFirst({
-          columns: { id: true },
-          where: eq(aiPreferences.workspaceId, workspace.id),
-        }),
-        ctx.db.query.localAiConfigurations.findFirst({
-          columns: { id: true },
-          where: eq(localAiConfigurations.workspaceId, workspace.id),
-        }),
+        local
+          ? ctx.db.query.localAiConfigurations.findFirst({
+              columns: { id: true },
+              where: eq(localAiConfigurations.workspaceId, workspace.id),
+            })
+          : undefined,
         ctx.db.query.signOffs.findFirst({
           columns: { id: true },
           where: and(
@@ -50,12 +48,12 @@ export const workspaceRouter = createTRPCRouter({
 
     return {
       hasProviderConnection: Boolean(connection),
-      hasAiConfiguration: isLocalDeployment()
-        ? Boolean(localAiConfiguration)
-        : Boolean(aiPreference),
+      // SaaS accounts start on the managed model, so there is nothing to set
+      // up before AI assistance works.
+      hasAiConfiguration: local ? Boolean(localAiConfiguration) : true,
       reviewedToday: Boolean(todaySignOff),
       currentStreak: user?.currentStreak ?? 0,
-      localMode: isLocalDeployment(),
+      localMode: local,
     };
   }),
 });
