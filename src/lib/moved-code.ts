@@ -17,6 +17,12 @@ export interface MovedCodeRanges {
   current: MovedLineRange[];
 }
 
+export interface MovedCodeFileRanges extends MovedCodeRanges {
+  path: string;
+}
+
+type DiffRows = ReturnType<typeof sideBySideDiff>;
+
 interface ChangedChunk {
   id: number;
   file: number;
@@ -56,16 +62,14 @@ function meaningfulLine(line: string) {
 /** Groups consecutive changed lines on one side without including retained code. */
 function changedChunks(
   files: readonly MovedCodeFile[],
+  diffs: readonly DiffRows[],
   side: "previous" | "current",
 ) {
   const chunks: ChangedChunk[] = [];
   for (const [file, source] of files.entries()) {
     const lines = source[`${side}Source`].split("\n");
     let chunk: ChangedChunk | undefined;
-    for (const row of sideBySideDiff(
-      source.previousSource,
-      source.currentSource,
-    )) {
+    for (const row of diffs[file] ?? []) {
       const index = row[`${side}Index`];
       if (row.kind === "unchanged" || index === undefined) continue;
       if (!chunk || chunk.start + chunk.lines.length !== index) {
@@ -130,9 +134,16 @@ export function isMovedCodeLine(
  * least two meaningful lines and a majority of the block must match. Only
  * exact equal lines are returned, preserving every edit inside a moved block.
  */
-export function movedCodeRanges(files: readonly MovedCodeFile[]) {
-  const previous = anchorIndex(changedChunks(files, "previous"));
-  const current = anchorIndex(changedChunks(files, "current"));
+export function movedCodeRanges(
+  files: readonly MovedCodeFile[],
+): MovedCodeFileRanges[] {
+  // Both sides' changed chunks and the rename pass read the same rows, so each
+  // file is diffed once.
+  const diffs = files.map((file) =>
+    sideBySideDiff(file.previousSource, file.currentSource),
+  );
+  const previous = anchorIndex(changedChunks(files, diffs, "previous"));
+  const current = anchorIndex(changedChunks(files, diffs, "current"));
   const pairs = new Map<
     string,
     {
@@ -216,7 +227,7 @@ export function movedCodeRanges(files: readonly MovedCodeFile[]) {
   // A provider-verified file rename is already an unambiguous movement match.
   for (const [index, file] of files.entries()) {
     if (!file.previousPath || file.previousPath === file.path) continue;
-    for (const row of sideBySideDiff(file.previousSource, file.currentSource)) {
+    for (const row of diffs[index] ?? []) {
       if (row.kind !== "unchanged") continue;
       if (row.previousIndex !== undefined)
         matched[index]?.previous.add(row.previousIndex + 1);

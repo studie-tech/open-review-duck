@@ -26,9 +26,43 @@ function decodeSlice(bytes: Uint8Array, start: number, end: number) {
   );
 }
 
-/** Hydrates private source ranges on the server without exposing object keys. */
-export async function hydrateReviewUnits<Unit extends StoredUnit>(
+type SourceBlobRow = typeof sourceBlobs.$inferSelect;
+
+/** Lists the distinct source objects a set of units reads from. */
+function referencedBlobIds(units: readonly StoredUnit[]) {
+  return [
+    ...new Set(
+      units.flatMap((unit) =>
+        [unit.currentBlobId, unit.previousBlobId].filter((id): id is string =>
+          Boolean(id),
+        ),
+      ),
+    ),
+  ];
+}
+
+/** Loads the object rows behind these units in one query. */
+export async function reviewUnitSourceBlobs(
   db: Database,
+  units: readonly StoredUnit[],
+): Promise<ReadonlyMap<string, SourceBlobRow>> {
+  const blobIds = referencedBlobIds(units);
+  const blobs = blobIds.length
+    ? await db.query.sourceBlobs.findMany({
+        where: inArray(sourceBlobs.id, blobIds),
+      })
+    : [];
+  return new Map(blobs.map((blob) => [blob.id, blob]));
+}
+
+/**
+ * Hydrates units whose object rows are already loaded.
+ *
+ * Only the objects these units reference are read, so a caller can hydrate a
+ * large set one file at a time and keep its own bound on reads in flight.
+ */
+export async function hydrateReviewUnitsFromBlobs<Unit extends StoredUnit>(
+  rows: ReadonlyMap<string, SourceBlobRow>,
   units: Unit[],
 ): Promise<
   Array<
@@ -39,25 +73,11 @@ export async function hydrateReviewUnits<Unit extends StoredUnit>(
     }
   >
 > {
-  const blobIds = [
-    ...new Set(
-      units.flatMap((unit) =>
-        [unit.currentBlobId, unit.previousBlobId].filter((id): id is string =>
-          Boolean(id),
-        ),
-      ),
-    ),
-  ];
-  const blobs = blobIds.length
-    ? await db.query.sourceBlobs.findMany({
-        where: inArray(sourceBlobs.id, blobIds),
-      })
-    : [];
-  const rows = new Map(blobs.map((blob) => [blob.id, blob]));
   const bytes = new Map<string, Uint8Array>();
   await Promise.all(
-    blobs.map(async (blob) => {
-      bytes.set(blob.id, await readSourceBlob(blob));
+    referencedBlobIds(units).map(async (id) => {
+      const blob = rows.get(id);
+      if (blob) bytes.set(id, await readSourceBlob(blob));
     }),
   );
   return units.map((unit) => {
@@ -99,4 +119,15 @@ export async function hydrateReviewUnits<Unit extends StoredUnit>(
           : null,
     };
   });
+}
+
+/** Hydrates private source ranges on the server without exposing object keys. */
+export async function hydrateReviewUnits<Unit extends StoredUnit>(
+  db: Database,
+  units: Unit[],
+) {
+  return hydrateReviewUnitsFromBlobs(
+    await reviewUnitSourceBlobs(db, units),
+    units,
+  );
 }
