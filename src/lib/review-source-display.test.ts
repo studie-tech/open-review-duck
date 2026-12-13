@@ -51,7 +51,9 @@ describe("review source display", () => {
   it("counts lines without splitting the source into an array", () => {
     expect(reviewSourceLineCount("")).toBe(0);
     expect(reviewSourceLineCount("{}")).toBe(1);
-    expect(reviewSourceLineCount('{\n  "a": 1\n}\n')).toBe(4);
+    expect(reviewSourceLineCount('{\n  "a": 1\n}\n')).toBe(3);
+    expect(reviewSourceLineCount('{\n  "a": 1\n}')).toBe(3);
+    expect(reviewSourceLineCount("\n")).toBe(1);
   });
 
   it("hides large JSON and keeps small configs visible", () => {

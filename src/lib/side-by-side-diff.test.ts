@@ -2,11 +2,15 @@ import { describe, expect, it, vi } from "vitest";
 import {
   compactSideBySideDiff,
   currentChangedLineIndexes,
+  currentHunkLineIndexes,
+  diffComparisonLines,
   focusedRowRegions,
   focusedRowSpan,
   sideBySideDiff,
   sourceByteOffsetLine,
   sourceEndLine,
+  sourceLineCount,
+  sourceLines,
   sourceStartLine,
 } from "./side-by-side-diff";
 
@@ -17,7 +21,6 @@ describe("sideBySideDiff", () => {
     expect(sideBySideDiff(previous, current, true)).toEqual([
       { kind: "modified", previousIndex: 0, currentIndex: 0 },
       { kind: "unchanged", previousIndex: 1, currentIndex: 1 },
-      { kind: "unchanged", previousIndex: 2, currentIndex: 2 },
     ]);
     expect(sideBySideDiff(previous, current)[1]?.kind).toBe("modified");
   });
@@ -109,6 +112,23 @@ describe("sideBySideDiff", () => {
     expect(sideBySideDiff("one\u0000two\nextra", "three")).not.toEqual(
       sideBySideDiff("one", "two\nextra\u0000three"),
     );
+  });
+
+  it("never shows the empty element a trailing newline leaves as a line", () => {
+    expect(sideBySideDiff("", "added\n")).toEqual([
+      { kind: "added", previousIndex: undefined, currentIndex: 0 },
+    ]);
+    expect(sideBySideDiff("same\nold\n", "same\nnew\n")).toEqual([
+      { kind: "unchanged", previousIndex: 0, currentIndex: 0 },
+      { kind: "modified", previousIndex: 1, currentIndex: 1 },
+    ]);
+  });
+
+  it("reports a final line that gained its newline as changed, like git", () => {
+    expect(sideBySideDiff("first\nlast", "first\nlast\n")).toEqual([
+      { kind: "unchanged", previousIndex: 0, currentIndex: 0 },
+      { kind: "modified", previousIndex: 1, currentIndex: 1 },
+    ]);
   });
 
   it("represents complete deletion without inventing current lines", () => {
@@ -451,6 +471,26 @@ describe("sideBySideDiff", () => {
   });
 });
 
+describe("sourceLines", () => {
+  it("counts the lines a reader sees, not the newline after the last", () => {
+    expect(sourceLines("")).toEqual([]);
+    expect(sourceLines("one\ntwo\n")).toEqual(["one", "two"]);
+    expect(sourceLines("one\ntwo")).toEqual(["one", "two"]);
+    expect(sourceLines("one\n\n")).toEqual(["one", ""]);
+    expect(sourceLineCount("one\ntwo\n")).toBe(2);
+  });
+
+  it("keeps compared lines apart only where the final newline differs", () => {
+    expect(diffComparisonLines("a\nb\n", "a\nc\n")).toEqual({
+      previous: ["a", "b"],
+      current: ["a", "c"],
+    });
+    const { previous, current } = diffComparisonLines("a\nb", "a\nb\n");
+    expect(previous[1]).not.toBe(current[1]);
+    expect(diffComparisonLines("", "a").current).toEqual(["a"]);
+  });
+});
+
 describe("sourceStartLine", () => {
   it("derives base line numbers from the retained base file", () => {
     expect(sourceStartLine("first\nsecond\nunit\nlast", "unit", 99)).toBe(3);
@@ -737,5 +777,44 @@ describe("compactSideBySideDiff with a multi-range declaration", () => {
     );
 
     expect(shown).toEqual(expect.arrayContaining([0, 9, 18]));
+  });
+});
+
+describe("currentHunkLineIndexes", () => {
+  const previous = Array.from(
+    { length: 20 },
+    (_, index) => `line ${index + 1}`,
+  );
+
+  it("holds the changed lines and the three unchanged lines around them", () => {
+    const current = [...previous];
+    current[9] = "changed";
+    expect(
+      [...currentHunkLineIndexes(previous.join("\n"), current.join("\n"))].sort(
+        (left, right) => left - right,
+      ),
+    ).toEqual([6, 7, 8, 9, 10, 11, 12]);
+  });
+
+  it("shows the lines around a pure deletion", () => {
+    const current = previous.filter((_, index) => index !== 9);
+    expect(
+      [...currentHunkLineIndexes(previous.join("\n"), current.join("\n"))].sort(
+        (left, right) => left - right,
+      ),
+    ).toEqual([6, 7, 8, 9, 10, 11]);
+  });
+
+  it("joins two changes whose context touches into one hunk", () => {
+    const current = [...previous];
+    current[2] = "first";
+    current[9] = "second";
+    const lines = currentHunkLineIndexes(
+      previous.join("\n"),
+      current.join("\n"),
+    );
+    expect(lines.has(5)).toBe(true);
+    expect(lines.has(6)).toBe(true);
+    expect(lines.has(13)).toBe(false);
   });
 });

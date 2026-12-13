@@ -86,11 +86,15 @@ function isDataReviewLanguage(language: string | undefined) {
   return DATA_REVIEW_LANGUAGES.has((language ?? "").trim().toLowerCase());
 }
 
-/** Counts source lines without allocating a line array the caller will discard. */
+/**
+ * Counts source lines without allocating a line array the caller will discard.
+ *
+ * A trailing newline ends the last line rather than opening another.
+ */
 export function reviewSourceLineCount(source: string) {
   if (!source) return 0;
   let lines = 1;
-  for (let index = 0; index < source.length; index += 1) {
+  for (let index = 0; index < source.length - 1; index += 1) {
     if (source.charCodeAt(index) === 10) lines += 1;
   }
   return lines;
