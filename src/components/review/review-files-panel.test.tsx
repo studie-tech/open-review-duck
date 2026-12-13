@@ -638,7 +638,7 @@ describe("ReviewFilesPanel", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("leaves file focus unchanged for review-scroll arrow keys", async () => {
+  it("keeps a clicked file out of keyboard focus so the arrows keep scrolling the code", async () => {
     const user = userEvent.setup();
     const onSelect = vi.fn();
     render(
@@ -653,16 +653,14 @@ describe("ReviewFilesPanel", () => {
 
     const file = screen.getByRole("button", { name: /workspace\.ts/i });
     await user.click(file);
+    expect(onSelect).toHaveBeenCalledOnce();
+    expect(file).not.toHaveFocus();
     onSelect.mockClear();
-    await user.keyboard("{ArrowUp}");
-    expect(file).toHaveFocus();
-    await user.keyboard("{ArrowDown}");
-    expect(file).toHaveFocus();
+    await user.keyboard("{ArrowUp}{ArrowDown}");
     expect(onSelect).not.toHaveBeenCalled();
   });
 
-  it("leaves checkbox focus unchanged for review-scroll arrow keys", async () => {
-    const user = userEvent.setup();
+  it("is one Tab stop that starts on the open file and keeps checkboxes out of the sequence", () => {
     render(
       <ReviewFilesPanel
         files={files}
@@ -673,14 +671,67 @@ describe("ReviewFilesPanel", () => {
       />,
     );
 
-    const checkbox = screen.getByRole("checkbox", {
-      name: /Sign off 2 review units in src\/review\/workspace.ts/i,
-    });
-    checkbox.focus();
-    await user.keyboard("{ArrowUp}");
-    expect(checkbox).toHaveFocus();
-    await user.keyboard("{ArrowDown}");
-    expect(checkbox).toHaveFocus();
+    const tree = screen.getByRole("list", { name: "Changed files" });
+    const stops = [
+      ...tree.querySelectorAll<HTMLElement>("button, input"),
+    ].filter((control) => control.tabIndex >= 0);
+    expect(stops).toEqual([
+      screen.getByRole("button", { name: /workspace\.ts/i }),
+    ]);
+    expect(tree).toHaveAccessibleDescription(/arrow keys/i);
+  });
+
+  it("walks rows with the arrow keys without letting them scroll the code", async () => {
+    const user = userEvent.setup();
+    const workspace = vi.fn();
+    document.addEventListener("keydown", workspace);
+    try {
+      render(
+        <ReviewFilesPanel
+          files={files}
+          search=""
+          selectedPath="src/review/workspace.ts"
+          onSelect={vi.fn()}
+          onToggle={vi.fn()}
+        />,
+      );
+
+      const file = screen.getByRole("button", { name: /workspace\.ts/i });
+      file.focus();
+      await user.keyboard("{ArrowUp}");
+      const folder = screen.getByRole("button", { name: "Collapse review" });
+      expect(folder).toHaveFocus();
+      expect(folder).toHaveAttribute("tabindex", "0");
+      expect(file).toHaveAttribute("tabindex", "-1");
+      await user.keyboard("{ArrowDown}");
+      expect(file).toHaveFocus();
+      expect(workspace).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener("keydown", workspace);
+    }
+  });
+
+  it("signs off the focused file with Space instead of opening it", async () => {
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    const onToggle = vi.fn();
+    render(
+      <ReviewFilesPanel
+        files={files}
+        search=""
+        selectedPath="src/review/workspace.ts"
+        onSelect={onSelect}
+        onToggle={onToggle}
+      />,
+    );
+
+    screen.getByRole("button", { name: /workspace\.ts/i }).focus();
+    await user.keyboard(" ");
+    expect(onToggle).toHaveBeenCalledOnce();
+    expect(onToggle).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "changed-file" }),
+    );
+    expect(onSelect).not.toHaveBeenCalled();
   });
 
   it("scrolls the selected file row into view when selectedPath changes", async () => {

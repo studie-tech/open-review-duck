@@ -21,7 +21,9 @@ import {
 import {
   type KeyboardEvent,
   memo,
+  type MouseEvent as ReactMouseEvent,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -35,6 +37,7 @@ import {
   outstandingReviewFileUnits,
   type ReviewFileEntry,
   type ReviewFileFilter,
+  type ReviewFileTreeDirectory,
   type ReviewFileTreeMoves,
   type ReviewFileTreeNode,
   reviewFileTreeDirectoryPaths,
@@ -54,6 +57,31 @@ function reviewFileAncestorPaths(path: string) {
   const segments = path.split("/");
   segments.pop();
   return segments.map((_, index) => segments.slice(0, index + 1).join("/"));
+}
+
+/**
+ * Keeps a pointer click on a tree row from parking focus in the tree.
+ *
+ * The arrow keys walk the tree while it has keyboard focus. A reviewer who
+ * clicks a file expects them to keep scrolling the code instead.
+ */
+function keepPointerFocusOnCode(event: ReactMouseEvent<HTMLElement>) {
+  event.preventDefault();
+}
+
+/** Finds the folder node for a path among the rendered tree nodes. */
+function findReviewDirectory(
+  nodes: readonly ReviewFileTreeNode[],
+  path: string,
+): ReviewFileTreeDirectory | undefined {
+  for (const node of nodes) {
+    if (node.kind !== "directory") continue;
+    if (node.path === path) return node;
+    if (path.startsWith(`${node.path}/`)) {
+      return findReviewDirectory(node.children, path);
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -140,6 +168,7 @@ function FolderReviewCheckbox({
         checked={reviewed}
         aria-label={`${label}.${waitLabel}`}
         disabled={pending || count === 0}
+        tabIndex={-1}
         onMouseDown={(event) => event.preventDefault()}
         onChange={() => onToggle(path, files)}
         className="sr-only"
@@ -211,6 +240,7 @@ function FileReviewCheckbox({
         checked={checked}
         aria-label={`${action} ${file.totalUnits} review ${file.totalUnits === 1 ? "unit" : "units"} in ${file.path}.${waitReason}`}
         disabled={disabled || pending}
+        tabIndex={-1}
         onMouseDown={(event) => event.preventDefault()}
         onChange={() => {
           if (canResume) onResumeWaiting?.(file);
@@ -235,6 +265,7 @@ function ReviewFileRow({
   selected,
   pending,
   level,
+  tabStop,
   onSelect,
   onToggle,
   onResumeWaiting,
@@ -243,6 +274,7 @@ function ReviewFileRow({
   selected: boolean;
   pending: boolean;
   level: number;
+  tabStop: boolean;
   onSelect: (file: ReviewFileEntry) => void;
   onToggle: (file: ReviewFileEntry) => void;
   onResumeWaiting?: (file: ReviewFileEntry) => void;
@@ -274,8 +306,10 @@ function ReviewFileRow({
       <button
         type="button"
         id={reviewFileTreeControlId(file.path)}
+        tabIndex={tabStop ? 0 : -1}
+        onMouseDown={keepPointerFocusOnCode}
         onClick={() => onSelect(file)}
-        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+        className="flex min-w-0 flex-1 items-center gap-1.5 rounded text-left focus-visible:outline-2 focus-visible:outline-cyan"
         title={deleted ? `${file.path} (deleted)` : file.path}
       >
         {deleted ? (
@@ -325,6 +359,7 @@ function ReviewFileRow({
           aria-label={`Resume ${waitLabel} in ${file.path}`}
           title={`Resume ${waitLabel}`}
           disabled={pending}
+          tabIndex={-1}
           onClick={() => onResumeWaiting(file)}
           className="text-cyan hover:bg-cyan/10 flex shrink-0 items-center gap-0.5 rounded px-0.5 text-[8px] transition disabled:opacity-55"
         >
@@ -354,11 +389,13 @@ function ReviewMovesRow({
   node,
   open,
   level,
+  tabStop,
   onExpandedChange,
 }: {
   node: ReviewFileTreeMoves;
   open: boolean;
   level: number;
+  tabStop: boolean;
   onExpandedChange: (path: string) => void;
 }) {
   const count = node.files.length;
@@ -372,6 +409,8 @@ function ReviewMovesRow({
       <button
         type="button"
         id={reviewFileTreeControlId(node.path)}
+        tabIndex={tabStop ? 0 : -1}
+        onMouseDown={keepPointerFocusOnCode}
         aria-expanded={open}
         aria-label={`${open ? "Collapse" : "Expand"} ${summary} from ${origin}`}
         title={`Moved from ${origin} with no line changed. Nothing here needs a sign-off.`}
@@ -443,6 +482,7 @@ function ReviewFileTreeRows({
   nodes,
   level,
   selectedPath,
+  tabStopPath,
   pendingFileIds,
   expanded,
   onExpandedChange,
@@ -454,6 +494,7 @@ function ReviewFileTreeRows({
   nodes: ReviewFileTreeNode[];
   level: number;
   selectedPath?: string;
+  tabStopPath?: string;
   pendingFileIds?: ReadonlySet<string>;
   expanded: Set<string>;
   onExpandedChange: (path: string) => void;
@@ -470,6 +511,7 @@ function ReviewFileTreeRows({
           file={node.file}
           level={level}
           selected={node.path === selectedPath}
+          tabStop={node.path === tabStopPath}
           pending={Boolean(pendingFileIds?.has(node.file.id))}
           onSelect={onSelect}
           onToggle={onToggle}
@@ -484,6 +526,7 @@ function ReviewFileTreeRows({
           node={node}
           level={level}
           open={expanded.has(node.path)}
+          tabStop={node.path === tabStopPath}
           onExpandedChange={onExpandedChange}
         />
       );
@@ -506,6 +549,8 @@ function ReviewFileTreeRows({
           <button
             type="button"
             id={reviewFileTreeControlId(node.path)}
+            tabIndex={node.path === tabStopPath ? 0 : -1}
+            onMouseDown={keepPointerFocusOnCode}
             aria-expanded={open}
             aria-label={`${open ? "Collapse" : "Expand"} ${node.name}`}
             onClick={() => onExpandedChange(node.path)}
@@ -542,6 +587,7 @@ function ReviewFileTreeRows({
               nodes={node.children}
               level={level + 1}
               selectedPath={selectedPath}
+              tabStopPath={tabStopPath}
               pendingFileIds={pendingFileIds}
               expanded={expanded}
               onExpandedChange={onExpandedChange}
@@ -634,6 +680,14 @@ export const ReviewFilesPanel = memo(function ReviewFilesPanel({
     () => visibleReviewFileTreeItems(tree, openPaths),
     [openPaths, tree],
   );
+  // The tree is one Tab stop: the row the keyboard last stood on, else the
+  // open file, else the first row. The arrow keys move between rows.
+  const [focusedPath, setFocusedPath] = useState<string>();
+  const tabStopPath =
+    [focusedPath, selectedPath].find(
+      (path) => path && visibleItems.some((item) => item.path === path),
+    ) ?? visibleItems[0]?.path;
+  const describedById = useId();
 
   // The override only makes sense against a forced-open folder, so it ends
   // with the query or filter that forced the folder open.
@@ -713,10 +767,40 @@ export const ReviewFilesPanel = memo(function ReviewFilesPanel({
     if (searching) setCollapsed(new Set());
   }
 
-  /** Handles optional structural shortcuts without claiming review-scroll keys. */
+  /** Signs off, returns or resumes the row with keyboard focus. */
+  function toggleRow(item: (typeof visibleItems)[number]) {
+    if (item.kind === "file") {
+      const file = item.file;
+      const checked = file.state === "reviewed";
+      if (pendingFileIds?.has(file.id) || file.totalUnits === 0) return;
+      if (file.state === "waiting" && onResumeWaiting) onResumeWaiting(file);
+      else if (checked || outstandingReviewFileUnits(file).length > 0)
+        onToggle(file);
+      return;
+    }
+    if (item.kind !== "directory" || !onToggleFolder) return;
+    const directory = findReviewDirectory(tree, item.path);
+    if (!directory) return;
+    const folderFiles = flattenReviewFileTree(directory.children);
+    if (folderFiles.some((file) => pendingFileIds?.has(file.id))) return;
+    if (reviewFolderAction(folderFiles).unitIds.length === 0) return;
+    onToggleFolder(item.path, folderFiles);
+  }
+
+  /** Walks the tree with the arrow keys and signs off rows with Space. */
   function handleFileListKeyDown(event: KeyboardEvent<HTMLUListElement>) {
-    const keys = ["ArrowLeft", "ArrowRight", "Home", "End"];
+    const keys = [
+      "ArrowDown",
+      "ArrowUp",
+      "ArrowLeft",
+      "ArrowRight",
+      "Home",
+      "End",
+      " ",
+    ];
     if (!keys.includes(event.key)) return;
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey)
+      return;
     const target = event.target;
     if (!(target instanceof HTMLElement)) return;
     const currentPath =
@@ -744,6 +828,23 @@ export const ReviewFilesPanel = memo(function ReviewFilesPanel({
           ? current.path.slice(0, current.path.lastIndexOf("/"))
           : undefined;
 
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      // The workspace scrolls the code on these keys from its own document
+      // listener; the tree has claimed them while it holds focus.
+      event.nativeEvent.stopImmediatePropagation();
+      const next =
+        visibleItems[currentIndex + (event.key === "ArrowDown" ? 1 : -1)];
+      if (currentIndex >= 0 && next) focusPath(next.path);
+      return;
+    }
+    if (event.key === " ") {
+      // A checkbox handles its own Space; a row control signs off its row.
+      if (target instanceof HTMLInputElement) return;
+      event.preventDefault();
+      toggleRow(current);
+      return;
+    }
     if (event.key === "Home") {
       event.preventDefault();
       const first = visibleItems[0];
@@ -854,13 +955,21 @@ export const ReviewFilesPanel = memo(function ReviewFilesPanel({
         {tree.length > 0 ? (
           <ul
             aria-label={treeLabel}
+            aria-describedby={describedById}
             className="m-0 list-none space-y-0.5 p-0"
             onKeyDown={handleFileListKeyDown}
+            onFocus={(event) => {
+              const path = event.target
+                .closest("[data-review-file-path]")
+                ?.getAttribute("data-review-file-path");
+              if (path) setFocusedPath(path);
+            }}
           >
             <ReviewFileTreeRows
               nodes={tree}
               level={0}
               selectedPath={selectedPath}
+              tabStopPath={tabStopPath}
               pendingFileIds={pendingFileIds}
               expanded={openPaths}
               onExpandedChange={onExpandedChange}
@@ -875,6 +984,11 @@ export const ReviewFilesPanel = memo(function ReviewFilesPanel({
             {emptyLabel}
           </p>
         )}
+        <p id={describedById} className="sr-only">
+          Use the up and down arrow keys to move between files and folders, left
+          and right to close or open a folder, and Space to sign off the focused
+          row.
+        </p>
       </div>
     </div>
   );
