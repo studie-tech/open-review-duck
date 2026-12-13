@@ -136,7 +136,12 @@ import {
   importedSymbolDefinition,
   parsedSymbolFile,
 } from "~/server/review/symbol-peek";
-import { unitsWithoutSource } from "~/server/review/units";
+import {
+  unitsWithoutSource,
+  WORKSPACE_CONCEPT_COLUMNS,
+  WORKSPACE_UNIT_COLUMNS,
+  workspaceFileContext,
+} from "~/server/review/units";
 import {
   uploadCommentImage,
   uploadCommentImageSchema,
@@ -431,6 +436,7 @@ export const reviewRouter = createTRPCRouter({
           ctx.db.query.reviewUnits.findMany({
             where: eq(reviewUnits.snapshotId, snapshot.id),
             orderBy: [reviewUnits.reviewOrder],
+            columns: WORKSPACE_UNIT_COLUMNS,
           }),
           ctx.db.query.snapshotFiles.findMany({
             where: eq(snapshotFiles.snapshotId, snapshot.id),
@@ -542,11 +548,14 @@ export const reviewRouter = createTRPCRouter({
           ? ctx.db.query.reviewConcepts.findMany({
               where: eq(reviewConcepts.layoutId, activeLayout.id),
               orderBy: [reviewConcepts.reviewOrder],
+              columns: WORKSPACE_CONCEPT_COLUMNS,
             })
           : [],
       ]);
       const units = allUnits.filter(({ kind }) => kind !== "file");
-      const fileContexts = allUnits.filter(({ kind }) => kind === "file");
+      const fileContexts = allUnits
+        .filter(({ kind }) => kind === "file")
+        .map(workspaceFileContext);
       const dependenciesByUnit = new Map<string, string[]>();
       for (const { unitId, dependencyId } of dependencyRows) {
         const existing = dependenciesByUnit.get(unitId);
@@ -571,9 +580,11 @@ export const reviewRouter = createTRPCRouter({
       const previousStableKeys = new Set(
         priorUnits.map(({ stableKey }) => stableKey),
       );
-      const workspaceUnits = units.map((unit) => {
+      const workspaceUnits = units.map(({ requiresReReview, ...unit }) => {
         const wait = waitByUnitId.get(unit.id);
         const signedOffAt = signedOffAtByUnitId.get(unit.id);
+        const changedSinceSignOff =
+          requiresReReview && previouslySignedStableKeys.has(unit.stableKey);
         return {
           ...unit,
           dependencies: dependenciesByUnit.get(unit.id) ?? [],
@@ -581,20 +592,17 @@ export const reviewRouter = createTRPCRouter({
             ? ("waiting" as const)
             : signedUnitIds.has(unit.id)
               ? ("signed_off" as const)
-              : unit.requiresReReview &&
-                  previouslySignedStableKeys.has(unit.stableKey)
+              : changedSinceSignOff
                 ? ("changed" as const)
                 : ("pending" as const),
           waitingSince: wait?.waitingSince ?? null,
-          changedSinceSignOff:
-            unit.requiresReReview &&
-            previouslySignedStableKeys.has(unit.stableKey),
+          changedSinceSignOff,
           revisionState:
             snapshot.version === 1
               ? ("initial" as const)
               : !previousStableKeys.has(unit.stableKey)
                 ? ("new" as const)
-                : unit.requiresReReview
+                : requiresReReview
                   ? ("updated" as const)
                   : ("unchanged" as const),
           signOffOrigin: signedOffAt
@@ -729,17 +737,22 @@ export const reviewRouter = createTRPCRouter({
       }),
     )
     .query(async ({ ctx, input }) => {
-      await providerScopeForPullRequest(
-        ctx.db,
-        ctx.auth.userId,
-        input.pullRequestId,
-      );
-      const snapshot = await ctx.db.query.reviewSnapshots.findFirst({
-        where: and(
-          eq(reviewSnapshots.id, input.snapshotId),
-          eq(reviewSnapshots.pullRequestId, input.pullRequestId),
+      // The snapshot row is keyed on the ids the authorization checks and is
+      // only used once that check passes, so both share one round trip.
+      const [, snapshot] = await Promise.all([
+        providerScopeForPullRequest(
+          ctx.db,
+          ctx.auth.userId,
+          input.pullRequestId,
         ),
-      });
+        ctx.db.query.reviewSnapshots.findFirst({
+          where: and(
+            eq(reviewSnapshots.id, input.snapshotId),
+            eq(reviewSnapshots.pullRequestId, input.pullRequestId),
+          ),
+          columns: { id: true },
+        }),
+      ]);
       if (!snapshot) throw new TRPCError({ code: "NOT_FOUND" });
       return snapshotMovedCode(ctx.db, snapshot.id);
     }),

@@ -112,11 +112,15 @@ const monitor = {
 };
 
 let sequence = 0;
-/** Builds one reading-path unit with defaults suited to the text grammar. */
+/**
+ * Builds one reading-path unit with defaults suited to the text grammar.
+ *
+ * `snapshotFileId` only names the file entry `makeData` derives for the unit.
+ */
 function makeUnit(
   overrides: Partial<
     ComponentProps<typeof RepositoryReader>["initialData"]["units"][number]
-  > = {},
+  > & { snapshotFileId?: string } = {},
 ) {
   sequence += 1;
   const base = {
