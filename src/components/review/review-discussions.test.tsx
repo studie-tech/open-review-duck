@@ -13,6 +13,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AiFixPromptPullRequest } from "~/lib/ai-fix-prompt";
 import {
+  discussionPreview,
+  discussionRefreshError,
   isOpenProviderDiscussion,
   orderProviderDiscussions,
   type ProviderDiscussionThread,
@@ -654,7 +656,54 @@ describe("ReviewDiscussionsPanel", () => {
   });
 });
 
+describe("discussionPreview", () => {
+  it("strips Markdown syntax but keeps identifiers, references and comparisons", () => {
+    expect(
+      discussionPreview(
+        "rename `discount_cents` to `amount_cents` before #42 ships; keep total > 0 and use __init__.",
+      ),
+    ).toBe(
+      "rename discount_cents to amount_cents before #42 ships; keep total > 0 and use __init__.",
+    );
+  });
+
+  it("removes block syntax, emphasis, links and markup", () => {
+    expect(
+      discussionPreview(
+        "## Heading\n> quoted **bold** and *soft* text\n- [x] see [docs](https://example.com)\n<script>window.xss=1</script>",
+      ),
+    ).toBe("Heading quoted bold and soft text see docs");
+  });
+});
+
+describe("discussionRefreshError", () => {
+  it("explains a dropped connection instead of echoing the browser error", () => {
+    expect(discussionRefreshError("Failed to fetch")).toMatch(
+      /couldn’t reach the server/,
+    );
+    expect(discussionRefreshError("GitHub rate limit reached")).toBe(
+      "GitHub rate limit reached",
+    );
+  });
+});
+
 describe("ReviewDiscussionSummary", () => {
+  it("collapses to one line when the pull request has no discussions", () => {
+    const { container } = render(
+      <ReviewDiscussionSummary
+        pullRequest={pullRequest}
+        threads={[]}
+        onOpenThread={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByText("No discussions on this pull request"),
+    ).toBeVisible();
+    expect(screen.queryByText(/resolved/)).not.toBeInTheDocument();
+    expect(container.querySelector("details")).toBeNull();
+  });
+
   it("separates code completion from discussion resolution", () => {
     const { container } = render(
       <ReviewDiscussionSummary
@@ -671,6 +720,30 @@ describe("ReviewDiscussionSummary", () => {
     expect(screen.getByText(/Code coverage is complete/)).toBeVisible();
     expect(screen.getByText("1 resolved discussion")).toBeInTheDocument();
     expect(container.querySelector("details")).not.toHaveAttribute("open");
+  });
+});
+
+describe("ReviewDiscussionsPanel without discussions", () => {
+  it("shows one empty state with useful actions instead of filters", async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    renderPanel([], { onClose });
+
+    expect(
+      screen.getByText("No discussions on this pull request yet"),
+    ).toBeVisible();
+    expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Show all discussions" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: /Open on GitHub/ }),
+    ).toHaveAttribute("href", pullRequest.webUrl);
+
+    await user.click(
+      screen.getByRole("button", { name: /Comment in the code view/ }),
+    );
+    expect(onClose).toHaveBeenCalledOnce();
   });
 });
 

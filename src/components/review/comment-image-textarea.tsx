@@ -71,9 +71,10 @@ export function CommentImageTextarea({
           event.preventDefault();
           if (busy.current || props.disabled || props.readOnly) return;
           if (!onUploadImage) {
-            toast.error(
-              "Attach the image on the provider and paste its link here.",
-            );
+            toast.error("This connection cannot upload images", {
+              description:
+                "Attach the image on the provider and paste its link here.",
+            });
             return;
           }
           if (

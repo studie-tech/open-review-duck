@@ -23,6 +23,11 @@ import {
   type AiFixPromptPullRequest,
   discussionFixPrompt,
 } from "~/lib/ai-fix-prompt";
+import {
+  browserDraftStorage,
+  readCommentDraft,
+  writeCommentDraft,
+} from "~/lib/comment-drafts";
 import { providerLabel } from "~/lib/provider-labels";
 import { reviewShortcuts } from "~/lib/review-shortcuts";
 import { cn } from "~/lib/utils";
@@ -174,8 +179,21 @@ export function ProviderConversation({
   const [expanded, setExpanded] = useState(
     thread.status !== "resolved" || hasNewComments,
   );
+  const replyDraftLocation = {
+    pullRequest: pullRequest.webUrl,
+    threadExternalId: thread.externalId,
+  };
   const [replyOpen, setReplyOpen] = useState(false);
-  const [replyBody, setReplyBody] = useState("");
+  // A reply survives collapsing, leaving the file and reloading until it is
+  // posted or emptied.
+  const [replyBody, setReplyBody] = useState(() =>
+    readCommentDraft(browserDraftStorage(), replyDraftLocation),
+  );
+  /** Keeps the reply text and its saved draft in step. */
+  function changeReplyBody(value: string) {
+    setReplyBody(value);
+    writeCommentDraft(browserDraftStorage(), replyDraftLocation, value);
+  }
   const [editing, setEditing] = useState<string>();
   const [editBody, setEditBody] = useState("");
   const [confirmingDelete, setConfirmingDelete] = useState<
@@ -224,7 +242,7 @@ export function ProviderConversation({
     inFlight.current = true;
     try {
       await onReply(body);
-      setReplyBody("");
+      changeReplyBody("");
       setReplyOpen(false);
       if (reopen) {
         setResolving(true);
@@ -570,7 +588,7 @@ export function ProviderConversation({
                   value={replyBody}
                   onUploadImage={onUploadImage}
                   onUploadingChange={trackUpload}
-                  onValueChange={setReplyBody}
+                  onValueChange={changeReplyBody}
                   onKeyDown={(event) => {
                     if (event.key === "Escape") {
                       event.preventDefault();
@@ -604,16 +622,33 @@ export function ProviderConversation({
                         keep resolved
                       </span>
                     )}
-                    <span>· Esc cancels</span>
+                    <span className="pointer-coarse:hidden">
+                      {replyBody.trim()
+                        ? "· Esc closes and keeps the draft"
+                        : "· Esc cancels"}
+                    </span>
                   </div>
                   <div className="flex justify-end gap-2">
+                    {replyBody.trim() && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={uploading || replying || managing}
+                        onClick={() => {
+                          changeReplyBody("");
+                          setReplyOpen(false);
+                        }}
+                      >
+                        Discard
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant="ghost"
                       disabled={uploading || replying || managing}
                       onClick={() => setReplyOpen(false)}
                     >
-                      Cancel
+                      {replyBody.trim() ? "Close" : "Cancel"}
                     </Button>
                     {resolved && (
                       <Button
@@ -662,7 +697,9 @@ export function ProviderConversation({
                 className="text-mist hover:text-cyan hover:bg-cyan/[.06] -mx-2 flex min-h-8 items-center gap-2 rounded-md px-2 text-[11px] font-medium transition pointer-coarse:min-h-11"
               >
                 <MessageSquareText className="size-3.5" />
-                Reply on {providerLabel(provider)}
+                {replyBody.trim()
+                  ? "Continue your draft reply"
+                  : `Reply on ${providerLabel(provider)}`}
               </button>
             )}
           </footer>
@@ -680,7 +717,9 @@ export function ProviderConversation({
           }
           description={
             confirmingDelete.kind === "thread"
-              ? `This removes all ${thread.comments.length} ${thread.comments.length === 1 ? "comment" : "comments"} from ${providerLabel(provider)}. It cannot be undone.`
+              ? thread.comments.length === 1
+                ? `This removes the comment from ${providerLabel(provider)}. It cannot be undone.`
+                : `This removes all ${thread.comments.length} comments from ${providerLabel(provider)}. It cannot be undone.`
               : `This removes the comment from ${providerLabel(provider)}. It cannot be undone.`
           }
           pending={managing}

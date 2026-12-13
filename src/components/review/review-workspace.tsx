@@ -74,7 +74,13 @@ import {
   LinkNavigationStatus,
   LinkPendingSpinner,
 } from "~/components/ui/link-status";
+import { aiAvailability } from "~/lib/ai-availability";
 import { aiErrorPresentation } from "~/lib/ai-errors";
+import {
+  browserDraftStorage,
+  readCommentDraft,
+  writeCommentDraft,
+} from "~/lib/comment-drafts";
 import { lockDocumentScroll } from "~/lib/document-scroll-lock";
 import {
   findImportTargetUnit,
@@ -291,6 +297,7 @@ import {
   knownLanguage,
   PullRequestDetailsDialog,
   ReviewHierarchyDialog,
+  ReviewOverlayDialog,
   supportedLanguage,
   UnitImportContext,
 } from "./review-workspace-dialogs";
@@ -1408,10 +1415,9 @@ export function ReviewWorkspace({
         },
       );
     },
-    onError: (error) => {
-      toast.error("Pull request was not merged", {
-        description: error.message,
-      });
+    // The merge is only ever submitted from its confirmation dialog, which
+    // stays open and reports the failure itself.
+    onError: () => {
       void utils.review.providerLifecycle.invalidate({
         pullRequestId: initialData.pullRequest.id,
       });
@@ -3171,7 +3177,15 @@ export function ReviewWorkspace({
   // refuse.
   const deepReviewAvailable =
     aiConfiguration.data?.deepReviewAvailable ?? false;
+  const aiState = aiAvailability(aiConfiguration.data);
   const imageUpload = api.review.uploadCommentImage.useMutation();
+  // Until the answer arrives pasting stays on, and the server still refuses
+  // with its reason; once it says no, composers offer the link route instead.
+  const imageUploadsSupported =
+    api.review.commentImageUploads.useQuery(
+      { pullRequestId: initialData.pullRequest.id },
+      { staleTime: Number.POSITIVE_INFINITY },
+    ).data?.supported !== false;
   /** Uploads clipboard bytes under the unit's existing provider authorization. */
   async function uploadCommentImage(unitId: string, file: File) {
     const result = await imageUpload.mutateAsync({
@@ -3248,9 +3262,17 @@ export function ReviewWorkspace({
     replyingToThread,
     visibleThreads: visibleProviderThreads,
   } = useProviderConversationController({
-    clearDraft: () => {
+    clearDraft: ({ unitId, line }) => {
       commentDraft.current = "";
       setSelectedLine(undefined);
+      const path = unitPathById.get(unitId);
+      if (path) {
+        writeCommentDraft(
+          browserDraftStorage(),
+          { pullRequest: initialData.pullRequest.id, path, line },
+          "",
+        );
+      }
     },
     pullRequest: initialData.pullRequest,
     pullRequestEnded: providerPullRequestEnded,
@@ -3875,7 +3897,11 @@ export function ReviewWorkspace({
       return (
         <ProviderConversation
           key={thread.externalId}
-          onUploadImage={(file) => uploadCommentImage(unitId, file)}
+          onUploadImage={
+            imageUploadsSupported
+              ? (file) => uploadCommentImage(unitId, file)
+              : undefined
+          }
           pullRequest={initialData.pullRequest}
           revealed={focusedProviderThreadId === thread.externalId}
           thread={thread}
@@ -3939,6 +3965,11 @@ export function ReviewWorkspace({
       lineNumber,
     ).filter((thread) => thread.side !== "left" || !hidePreviousSideHere);
     const lineComments = groupedEntries(publishedCommentsByLine, lineNumber);
+    const lineDraftLocation = {
+      pullRequest: initialData.pullRequest.id,
+      path: activeUnit.path,
+      line: lineNumber,
+    };
 
     return (
       <>
@@ -4219,15 +4250,22 @@ export function ReviewWorkspace({
           <InlineLineActionSurface
             key={`${lineNumber}-${draftRevision}`}
             canAsk={canAskAi}
+            aiAvailable={aiState === "ready" || aiState === "loading"}
             commentUnavailableReason={
               providerCommentableLines &&
               !providerCommentableLines.has(lineNumber)
                 ? `${providerLabel(initialData.pullRequest.provider)} only accepts comments on changed lines and the ${UNIFIED_DIFF_CONTEXT_LINES} lines around them.`
                 : undefined
             }
-            onUploadImage={(file) => uploadCommentImage(activeUnit.id, file)}
-            initialDraft={commentDraft.current}
-            initialMode={commentDraft.current ? "provider" : "choose"}
+            onUploadImage={
+              imageUploadsSupported
+                ? (file) => uploadCommentImage(activeUnit.id, file)
+                : undefined
+            }
+            initialDraft={
+              commentDraft.current ||
+              readCommentDraft(browserDraftStorage(), lineDraftLocation)
+            }
             line={lineNumber}
             path={activeUnit.path}
             pending={publishComment.isPending}
@@ -4240,8 +4278,18 @@ export function ReviewWorkspace({
               setSelectedLine(undefined);
               commentDraft.current = "";
             }}
+            onDiscard={() => {
+              writeCommentDraft(browserDraftStorage(), lineDraftLocation, "");
+              setSelectedLine(undefined);
+              commentDraft.current = "";
+            }}
             onDraftChange={(value) => {
               commentDraft.current = value;
+              writeCommentDraft(
+                browserDraftStorage(),
+                lineDraftLocation,
+                value,
+              );
             }}
             onPost={(body) =>
               publishComment.mutate({
@@ -4520,7 +4568,7 @@ export function ReviewWorkspace({
     if (
       aiConfiguration.data?.deepReviewAvailable &&
       aiConfiguration.data.reviewPullRequests &&
-      aiConfiguration.data.mode !== "off" &&
+      aiState === "ready" &&
       !pullRequestReview.isLoading &&
       (!pullRequestReview.data ||
         (!aiJobActive(pullRequestReview.data.status) &&
@@ -4536,8 +4584,8 @@ export function ReviewWorkspace({
     }
   }, [
     aiConfiguration.data?.deepReviewAvailable,
-    aiConfiguration.data?.mode,
     aiConfiguration.data?.reviewPullRequests,
+    aiState,
     initialData.pullRequest.id,
     initialData.snapshot?.id,
     pullRequestReview.data,
@@ -4573,13 +4621,8 @@ export function ReviewWorkspace({
   useEffect(() => {
     if (!importPreview) return;
     importPreviewFocusRef.current?.scrollIntoView({ block: "center" });
-    /** Closes the active review overlay when Escape is pressed. */
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setImportPreview(undefined);
-    };
-    document.addEventListener("keydown", closeOnEscape);
-    return () => document.removeEventListener("keydown", closeOnEscape);
   }, [importPreview]);
+  const closeImportPreview = useCallback(() => setImportPreview(undefined), []);
   useTerminalReviewRefetch(pullRequestReview.data?.status, {
     aiUsage,
     deepReview,
@@ -4597,6 +4640,7 @@ export function ReviewWorkspace({
       activeUnit &&
       settledActiveUnitId === activeUnit.id &&
       aiConfiguration.data?.mode === "automatic" &&
+      aiState === "ready" &&
       !aiStatus.isLoading &&
       !aiStatus.data &&
       !startExplanation.isPending &&
@@ -4612,6 +4656,7 @@ export function ReviewWorkspace({
   }, [
     activeUnit,
     aiConfiguration.data?.mode,
+    aiState,
     aiStatus.data,
     aiStatus.isLoading,
     initialData.pullRequest.id,
@@ -4655,8 +4700,14 @@ export function ReviewWorkspace({
     pendingSaveCount: pendingSignOffCount,
     reviewComplete,
   });
+  // Merging from the completion page keeps it open: its lifecycle card turns
+  // to "Merged" and the next review stays one action away.
+  const mergedHere = mergePullRequest.data?.pullRequestState === "merged";
   const completionVisible =
-    !isMerged && reviewComplete && completionOpen && footerSaveState === "idle";
+    (!isMerged || mergedHere) &&
+    reviewComplete &&
+    completionOpen &&
+    footerSaveState === "idle";
   const waitingCompletionVisible =
     !isMerged &&
     reviewCaughtUp &&
@@ -4719,13 +4770,13 @@ export function ReviewWorkspace({
     setInsightsPanelOpen,
   ]);
   const canUseAi =
-    aiConfiguration.data?.mode !== "off" &&
+    aiState === "ready" &&
     !explanationRunning &&
     !!activeUnit &&
     settledActiveUnitId === activeUnit.id &&
     activeUnit.kind !== "binary";
   const canAskAi =
-    aiConfiguration.data?.mode !== "off" &&
+    aiState === "ready" &&
     !aiQuestionRunning &&
     !!activeUnit &&
     settledActiveUnitId === activeUnit.id &&
@@ -5449,13 +5500,13 @@ export function ReviewWorkspace({
 
   /** Renders direct AI controls without hiding their distinct scopes in a menu. */
   function renderAiActionButtons(layout: "stack" | "row" | "inline" = "stack") {
-    const aiDisabled = aiConfiguration.data?.mode === "off";
+    const aiDisabled = aiState !== "ready";
     // Hold the review button's place until AI access is known, so the panel
     // below does not jump when it appears.
     const aiReviewAccessPending =
       aiConfiguration.isPending && !pullRequestReview.data;
     const showReview =
-      deepReviewAvailable ||
+      (deepReviewAvailable && aiState !== "unconfigured") ||
       Boolean(pullRequestReview.data) ||
       aiReviewAccessPending;
     // Inline buttons share the action bar with sign-off controls, so their
@@ -5473,21 +5524,60 @@ export function ReviewWorkspace({
           layout === "row" && showReview && "grid-cols-2",
         )}
       >
-        <Button
-          type="button"
-          variant="secondary"
-          size={layout === "stack" ? undefined : "sm"}
-          className="min-w-0 px-2.5"
-          disabled={aiDisabled || !activeUnit || activeUnit.kind === "binary"}
-          onClick={openAiQuestion}
-        >
-          <MessageSquareText className="size-3.5 shrink-0" />
-          <span className="truncate">Ask</span>
-          <ShortcutHint
-            shortcut={reviewShortcuts.askAi}
-            className={hintClass}
-          />
-        </Button>
+        {aiState === "unconfigured" ? (
+          layout === "stack" ? (
+            <Link
+              href="/settings/ai"
+              className="border-violet/25 bg-violet/[.06] hover:border-violet/45 hover:bg-violet/10 flex min-w-0 items-center gap-2.5 rounded-lg border px-2.5 py-2 transition"
+            >
+              <Sparkles className="text-violet size-3.5 shrink-0" />
+              <span className="min-w-0 flex-1">
+                <span className="text-cloud block text-xs font-medium">
+                  Set up AI
+                </span>
+                <span className="text-fog block text-[10px] leading-4">
+                  Connect a model to ask about code and run AI reviews.
+                </span>
+              </span>
+              <ShortcutHint
+                shortcut={reviewShortcuts.aiSettings}
+                className="hidden shrink-0 sm:inline-flex"
+              />
+            </Link>
+          ) : (
+            <Button
+              asChild
+              variant="secondary"
+              size="sm"
+              className="min-w-0 px-2.5"
+            >
+              <Link href="/settings/ai">
+                <Sparkles className="text-violet size-3.5 shrink-0" />
+                <span className="truncate">Set up AI</span>
+                <ShortcutHint
+                  shortcut={reviewShortcuts.aiSettings}
+                  className={hintClass}
+                />
+              </Link>
+            </Button>
+          )
+        ) : (
+          <Button
+            type="button"
+            variant="secondary"
+            size={layout === "stack" ? undefined : "sm"}
+            className="min-w-0 px-2.5"
+            disabled={aiDisabled || !activeUnit || activeUnit.kind === "binary"}
+            onClick={openAiQuestion}
+          >
+            <MessageSquareText className="size-3.5 shrink-0" />
+            <span className="truncate">Ask</span>
+            <ShortcutHint
+              shortcut={reviewShortcuts.askAi}
+              className={hintClass}
+            />
+          </Button>
+        )}
         {showReview && (
           <Button
             type="button"
@@ -5511,9 +5601,7 @@ export function ReviewWorkspace({
             )}
             aria-label={aiReviewStatusLabel(pullRequestReview.data)}
             title={aiReviewStatusLabel(pullRequestReview.data)}
-            disabled={
-              aiReviewAccessPending || (aiDisabled && !pullRequestReview.data)
-            }
+            disabled={aiDisabled && !pullRequestReview.data}
             onClick={() => setAiReviewDialogOpen(true)}
           >
             {reviewRunning ? (
@@ -7198,24 +7286,27 @@ export function ReviewWorkspace({
                       </span>
                     </span>
                   )}
-                  {initialData.conceptLayout && !conceptLayoutLocked && (
-                    <button
-                      type="button"
-                      onClick={() => setConceptGroupingDialogOpen(true)}
-                      disabled={
-                        improveConceptGrouping.isPending || conceptLayoutPending
-                      }
-                      aria-label={improveGroupingLabel}
-                      className="text-violet hover:bg-violet/[.06] grid size-8 shrink-0 place-items-center rounded-lg border border-violet/20 transition disabled:cursor-wait disabled:opacity-60"
-                      title={improveGroupingLabel}
-                    >
-                      {groupingImproving ? (
-                        <LoaderCircle className="size-3.5 animate-spin" />
-                      ) : (
-                        <Sparkles className="size-3.5" />
-                      )}
-                    </button>
-                  )}
+                  {initialData.conceptLayout &&
+                    !conceptLayoutLocked &&
+                    aiState === "ready" && (
+                      <button
+                        type="button"
+                        onClick={() => setConceptGroupingDialogOpen(true)}
+                        disabled={
+                          improveConceptGrouping.isPending ||
+                          conceptLayoutPending
+                        }
+                        aria-label={improveGroupingLabel}
+                        className="text-violet hover:bg-violet/[.06] grid size-8 shrink-0 place-items-center rounded-lg border border-violet/20 transition disabled:cursor-wait disabled:opacity-60"
+                        title={improveGroupingLabel}
+                      >
+                        {groupingImproving ? (
+                          <LoaderCircle className="size-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="size-3.5" />
+                        )}
+                      </button>
+                    )}
                   {initialData.conceptLayout &&
                     !conceptLayoutLocked &&
                     activeConceptMembers.length > 1 && (
@@ -8149,6 +8240,7 @@ export function ReviewWorkspace({
                 totalCount={units.length}
                 navigationPending={navigationPending}
                 onBack={openPullRequests}
+                onNextReview={nextReview ? openNextReview : undefined}
               />
             )}
             <div
@@ -8663,14 +8755,14 @@ export function ReviewWorkspace({
               </div>
             ) : explanationRunning ? (
               <ExplanationLoader unitKind={activeUnit.kind} />
-            ) : (
+            ) : aiState === "ready" ? (
               <div className="mt-4 rounded-xl border border-dashed border-line p-4">
                 <p className="text-mist text-xs leading-5">
                   Press E or choose Ask to start a focused question beside the
                   code you are reviewing.
                 </p>
               </div>
-            )}
+            ) : null}
             {aiStatus.data?.status === "failed" &&
               !startExplanation.isPending && (
                 <div
@@ -8921,16 +9013,9 @@ export function ReviewWorkspace({
         )}
 
         {importPreview && (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="import-preview-title"
-            className="fixed inset-0 z-50 grid place-items-center bg-black/65 p-3 backdrop-blur-sm sm:p-6"
-            onMouseDown={(event) => {
-              if (event.target === event.currentTarget) {
-                setImportPreview(undefined);
-              }
-            }}
+          <ReviewOverlayDialog
+            labelledBy="import-preview-title"
+            onClose={closeImportPreview}
           >
             <div className="bg-panel flex max-h-[88dvh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-line shadow-2xl">
               <div className="flex items-start justify-between gap-4 border-b border-line px-4 py-4 sm:px-5">
@@ -9001,7 +9086,7 @@ export function ReviewWorkspace({
                 ))}
               </div>
               <div className="flex items-center justify-between gap-3 border-t border-line px-4 py-3 sm:px-5">
-                <span className="text-fog text-[9px]">
+                <span className="text-fog text-[9px] pointer-coarse:invisible">
                   Esc closes this preview
                 </span>
                 <div className="flex items-center gap-2">
@@ -9028,7 +9113,7 @@ export function ReviewWorkspace({
                 </div>
               </div>
             </div>
-          </div>
+          </ReviewOverlayDialog>
         )}
       </div>
     </div>

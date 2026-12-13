@@ -145,7 +145,7 @@ describe("PR comments in Discussions", () => {
     expect(screen.getByRole("status")).toHaveTextContent("2 comments");
     expect(screen.queryByRole("button", { name: "View in code" })).toBeNull();
     await user.click(
-      screen.getByRole("button", { name: /Read PR comment by Maya/ }),
+      screen.getByRole("button", { name: /Read review summary by Maya/ }),
     );
     expect(
       within(
@@ -206,7 +206,7 @@ describe("PR comments in Discussions", () => {
     const initial = props();
     const { rerender } = render(<ReviewDiscussionsPanel {...initial} />);
     await user.click(
-      screen.getByRole("button", { name: /Read PR comment by Maya/ }),
+      screen.getByRole("button", { name: /Read review summary by Maya/ }),
     );
     rerender(
       <ReviewDiscussionsPanel

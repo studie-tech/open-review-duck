@@ -1,0 +1,98 @@
+const COMMENT_DRAFT_STORAGE_PREFIX = "reviewduck:comment-draft";
+const COMMENT_DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+type DraftStorage = Pick<
+  Storage,
+  "getItem" | "setItem" | "removeItem" | "key" | "length"
+>;
+
+/**
+ * Where an unposted comment was being written.
+ *
+ * `pullRequest` is any stable identity of the pull request, such as its
+ * ReviewDuck id or its provider URL.
+ */
+export type CommentDraftLocation =
+  | { pullRequest: string; path: string; line: number }
+  | { pullRequest: string; threadExternalId: string };
+
+/** Names the storage slot for one line comment or one conversation reply. */
+export function commentDraftKey(location: CommentDraftLocation) {
+  return "threadExternalId" in location
+    ? `${COMMENT_DRAFT_STORAGE_PREFIX}:${location.pullRequest}:reply:${location.threadExternalId}`
+    : `${COMMENT_DRAFT_STORAGE_PREFIX}:${location.pullRequest}:line:${location.line}:${location.path}`;
+}
+
+/** Reads a saved draft, or an empty string when there is none. */
+export function readCommentDraft(
+  storage: Pick<Storage, "getItem"> | undefined,
+  location: CommentDraftLocation,
+) {
+  try {
+    const stored = storage?.getItem(commentDraftKey(location));
+    if (!stored) return "";
+    const draft = JSON.parse(stored) as { body?: unknown };
+    return typeof draft.body === "string" ? draft.body : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Saves the text of an unposted comment, or forgets it once it is empty.
+ *
+ * Drafts outlive closing the composer, switching files and reloading, and
+ * are dropped after a month so abandoned ones do not pile up.
+ */
+export function writeCommentDraft(
+  storage: DraftStorage | undefined,
+  location: CommentDraftLocation,
+  body: string,
+  now = Date.now(),
+) {
+  if (!storage) return;
+  const key = commentDraftKey(location);
+  try {
+    if (!body.trim()) {
+      storage.removeItem(key);
+      return;
+    }
+    const isNew = storage.getItem(key) === null;
+    storage.setItem(key, JSON.stringify({ body, savedAt: now }));
+    if (isNew) pruneCommentDrafts(storage, now);
+  } catch {
+    // Browser privacy settings can make local storage unavailable.
+  }
+}
+
+/** Removes drafts nobody has touched for longer than the retention window. */
+function pruneCommentDrafts(storage: DraftStorage, now: number) {
+  const expired: string[] = [];
+  for (let index = 0; index < storage.length; index += 1) {
+    const key = storage.key(index);
+    if (!key?.startsWith(`${COMMENT_DRAFT_STORAGE_PREFIX}:`)) continue;
+    try {
+      const { savedAt } = JSON.parse(storage.getItem(key) ?? "{}") as {
+        savedAt?: unknown;
+      };
+      if (
+        typeof savedAt !== "number" ||
+        now - savedAt > COMMENT_DRAFT_MAX_AGE_MS
+      ) {
+        expired.push(key);
+      }
+    } catch {
+      expired.push(key);
+    }
+  }
+  for (const key of expired) storage.removeItem(key);
+}
+
+/** Returns the browser's local storage, when this context may use it. */
+export function browserDraftStorage() {
+  try {
+    return typeof window === "undefined" ? undefined : window.localStorage;
+  } catch {
+    return undefined;
+  }
+}

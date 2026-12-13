@@ -22,7 +22,8 @@ type DiscussionComment =
   RouterOutputs["review"]["unitDiscussion"]["comments"][number];
 
 interface ProviderConversationControllerInput {
-  clearDraft: () => void;
+  /** Forgets the composer text once its comment is on the provider. */
+  clearDraft: (posted: { unitId: string; line: number }) => void;
   pullRequest: WorkspacePullRequest;
   /** Stops periodic refresh once the pull request is merged or closed. */
   pullRequestEnded?: boolean;
@@ -109,11 +110,11 @@ export function useProviderConversationController({
   }, [conversations.data?.threads]);
 
   const publishComment = api.review.publishComment.useMutation({
-    onSuccess: (comment) => {
+    onSuccess: (comment, input) => {
       toast.success("Comment published", {
         description: `Your inline comment is now on ${providerLabel(pullRequest.provider)}.`,
       });
-      clearDraft();
+      clearDraft(input);
       rememberPublishedComment(comment);
       void discussion.refetch();
       void conversations.refetch();

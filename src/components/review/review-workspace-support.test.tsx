@@ -11,7 +11,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createRef } from "react";
+import { createRef, StrictMode } from "react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AiFixPromptPullRequest } from "~/lib/ai-fix-prompt";
@@ -220,6 +220,66 @@ describe("revision toasts", () => {
     expect(acknowledged).toHaveBeenCalledOnce();
     unmount();
     expect(dismiss).toHaveBeenCalledWith("revision-toast");
+  });
+
+  it("does not acknowledge a notice that a newer revision replaces", () => {
+    const options: { onDismiss?: () => void }[] = [];
+    const info = vi.spyOn(toast, "info").mockImplementation((_, settings) => {
+      options.push(settings as { onDismiss?: () => void });
+      return `revision-toast-${options.length}`;
+    });
+    // Sonner reports programmatic dismissals through `onDismiss` too.
+    const dismiss = vi.spyOn(toast, "dismiss").mockImplementation((id) => {
+      const index = Number(String(id).split("-").at(-1)) - 1;
+      options[index]?.onDismiss?.();
+      return id ?? "";
+    });
+    onTestFinished(() => {
+      info.mockRestore();
+      dismiss.mockRestore();
+    });
+    const acknowledged = vi.fn();
+    const { rerender } = render(
+      <ReviewRevisionLoadedNotice key="snapshot-1" onAcknowledge={acknowledged}>
+        First revision.
+      </ReviewRevisionLoadedNotice>,
+    );
+    rerender(
+      <ReviewRevisionLoadedNotice key="snapshot-2" onAcknowledge={acknowledged}>
+        Second revision.
+      </ReviewRevisionLoadedNotice>,
+    );
+
+    expect(info).toHaveBeenCalledTimes(2);
+    expect(acknowledged).not.toHaveBeenCalled();
+    options[1]?.onDismiss?.();
+    expect(acknowledged).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a notice through a development double mount", () => {
+    const options: { onDismiss?: () => void }[] = [];
+    const info = vi.spyOn(toast, "info").mockImplementation((_, settings) => {
+      options.push(settings as { onDismiss?: () => void });
+      return `revision-toast-${options.length}`;
+    });
+    const dismiss = vi.spyOn(toast, "dismiss").mockImplementation((id) => {
+      const index = Number(String(id).split("-").at(-1)) - 1;
+      options[index]?.onDismiss?.();
+      return id ?? "";
+    });
+    onTestFinished(() => {
+      info.mockRestore();
+      dismiss.mockRestore();
+    });
+    const acknowledged = vi.fn();
+    render(
+      <StrictMode>
+        <ReviewRevisionLoadedNotice onAcknowledge={acknowledged}>
+          New revision.
+        </ReviewRevisionLoadedNotice>
+      </StrictMode>,
+    );
+    expect(acknowledged).not.toHaveBeenCalled();
   });
 });
 
@@ -1953,9 +2013,54 @@ describe("InlineCommentComposer", () => {
     await user.keyboard("{Meta>}{Enter}{/Meta}");
     expect(post).not.toHaveBeenCalled();
 
-    screen.getByRole("button", { name: "Cancel" }).focus();
+    screen.getByRole("button", { name: "Close" }).focus();
     await user.keyboard("{Escape}");
     expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a closed draft and discards it only on request", async () => {
+    const cancel = vi.fn();
+    const discard = vi.fn();
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <InlineCommentComposer
+        initialDraft=""
+        line={42}
+        path="src/server/queue.ts"
+        pending={false}
+        posting={false}
+        provider="github"
+        onCancel={cancel}
+        onDiscard={discard}
+        onDraftChange={vi.fn()}
+        onPost={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Discard" })).toBeNull();
+    expect(
+      screen.getByText(/Attach images on GitHub and paste their link\./),
+    ).toBeVisible();
+
+    rerender(
+      <InlineCommentComposer
+        key="draft"
+        initialDraft="Guard the retry"
+        line={42}
+        path="src/server/queue.ts"
+        pending={false}
+        posting={false}
+        provider="github"
+        onCancel={cancel}
+        onDiscard={discard}
+        onDraftChange={vi.fn()}
+        onPost={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/Esc closes and keeps the draft/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Discard" }));
+    expect(discard).toHaveBeenCalledOnce();
+    expect(cancel).not.toHaveBeenCalled();
   });
 
   it("cancels on Escape after focus returns to the page", () => {

@@ -283,15 +283,11 @@ export class GitHubProvider implements PullRequestProvider {
     pullRequestNumber: number;
     file: File;
   }) {
-    if (
-      this.installation ||
-      new URL(this.apiUrl).hostname !== "api.github.com"
-    ) {
-      throw new ProviderError(
-        this.name,
-        "Image uploads require a personal GitHub.com connection with repository write access. You can also attach the image on GitHub and paste its link here.",
-      );
-    }
+    const blocker = githubCommentImageUploadBlocker({
+      apiUrl: this.apiUrl,
+      installation: this.installation,
+    });
+    if (blocker) throw new ProviderError(this.name, blocker);
     const url = new URL("https://uploads.github.com/user-attachments/assets");
     url.searchParams.set("name", input.file.name);
     url.searchParams.set("content_type", input.file.type);
@@ -1897,4 +1893,23 @@ export class GitHubProvider implements PullRequestProvider {
     }
     return undefined;
   }
+}
+
+/**
+ * Explains why a GitHub connection cannot upload comment images, if it cannot.
+ *
+ * GitHub only accepts attachments from a personal token on GitHub.com; an App
+ * installation or an Enterprise Server host is refused by the upload endpoint.
+ */
+export function githubCommentImageUploadBlocker({
+  apiUrl = "https://api.github.com",
+  installation,
+}: {
+  apiUrl?: string;
+  installation: boolean;
+}) {
+  if (!installation && new URL(apiUrl).hostname === "api.github.com") {
+    return undefined;
+  }
+  return "Image uploads need a personal GitHub.com connection with repository write access. Attach the image on GitHub and paste its link here.";
 }
