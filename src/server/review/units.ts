@@ -65,7 +65,7 @@ export function workspaceFileContext<
     id: context.id,
     path: context.path,
     language: context.language,
-    changeType: context.changeType as Context["changeType"],
+    changeType: context.changeType,
     currentBlobId: context.currentBlobId,
     previousBlobId: context.previousBlobId,
     startByte: context.startByte,
