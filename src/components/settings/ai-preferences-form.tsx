@@ -24,14 +24,11 @@ interface InitialAiPreferences {
   maxReviewTokens: number | null;
 }
 
-type PreferencePersistence =
-  | { kind: "with-provider"; pending: boolean }
-  | {
-      kind: "standalone";
-      pending: boolean;
-      dirty: boolean;
-      onSave: () => void;
-    };
+interface PreferencePersistence {
+  pending: boolean;
+  dirty: boolean;
+  onSave: () => void;
+}
 
 /** Deployment-owned copy and entitlement presentation for the shared form. */
 type AiPreferencesDeployment =
@@ -100,7 +97,7 @@ export function AiPreferencesForm({
     <section
       aria-labelledby="ai-preferences-heading"
       className={cn(
-        "bg-surface/70 overflow-hidden rounded-2xl border border-line",
+        "bg-surface/70 @container overflow-hidden rounded-2xl border border-line",
         deployment.kind === "saas" && "flex h-full flex-col",
       )}
     >
@@ -119,7 +116,7 @@ export function AiPreferencesForm({
           deployment.kind === "saas" && "flex-1",
         )}
       >
-        <div className="grid gap-3 px-5 py-5 sm:grid-cols-[minmax(0,1fr)_minmax(13rem,16rem)] sm:items-center sm:gap-6 sm:px-6">
+        <div className="grid gap-3 px-5 py-5 sm:px-6 @lg:grid-cols-[minmax(0,1fr)_minmax(13rem,16rem)] @lg:items-center @lg:gap-6">
           <label htmlFor="ai-assistance-timing" className="min-w-0">
             <span className="text-cloud block text-sm font-medium">
               Assistance timing
@@ -148,7 +145,7 @@ export function AiPreferencesForm({
 
         <div
           className={cn(
-            "grid gap-3 px-5 py-5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start sm:gap-6 sm:px-6",
+            "grid grid-cols-[minmax(0,1fr)_auto] items-start gap-4 px-5 py-5 sm:gap-6 sm:px-6",
             !deepReviewAvailable && "bg-surface-subtle/60",
           )}
         >
@@ -184,7 +181,7 @@ export function AiPreferencesForm({
 
         <div
           className={cn(
-            "grid gap-3 px-5 py-5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start sm:gap-6 sm:px-6",
+            "grid grid-cols-[minmax(0,1fr)_auto] items-start gap-4 px-5 py-5 sm:gap-6 sm:px-6",
             !deepReviewAvailable && "bg-surface-subtle/60",
           )}
         >
@@ -218,7 +215,7 @@ export function AiPreferencesForm({
           />
         </div>
 
-        <div className="grid gap-3 px-5 py-5 sm:grid-cols-[minmax(0,1fr)_minmax(13rem,16rem)] sm:items-center sm:gap-6 sm:px-6">
+        <div className="grid gap-3 px-5 py-5 sm:px-6 @lg:grid-cols-[minmax(0,1fr)_minmax(13rem,16rem)] @lg:items-center @lg:gap-6">
           <label htmlFor="ai-review-token-cap" className="min-w-0">
             <span className="text-cloud block text-sm font-medium">
               Tokens per review
@@ -251,19 +248,20 @@ export function AiPreferencesForm({
         </div>
       </div>
 
-      {persistence.kind === "standalone" && (
-        <div className="border-t border-line px-5 py-4 sm:flex sm:justify-end sm:px-6">
-          <Button
-            className="w-full sm:w-auto"
-            variant={persistence.dirty ? "primary" : "secondary"}
-            disabled={!persistence.dirty || !maxReviewTokens.valid || pending}
-            onClick={persistence.onSave}
-          >
-            {pending && <Loader2 className="size-4 animate-spin" />}
-            Save preferences
-          </Button>
-        </div>
-      )}
+      <div className="flex flex-col gap-3 border-t border-line px-5 py-4 sm:px-6 @md:flex-row @md:items-center @md:justify-end">
+        {persistence.dirty && (
+          <p className="text-mist text-xs @md:mr-auto">Unsaved changes</p>
+        )}
+        <Button
+          className="w-full @md:w-auto"
+          variant={persistence.dirty ? "primary" : "secondary"}
+          disabled={!persistence.dirty || !maxReviewTokens.valid || pending}
+          onClick={persistence.onSave}
+        >
+          {pending && <Loader2 className="size-4 animate-spin" />}
+          Save preferences
+        </Button>
+      </div>
     </section>
   );
 }
@@ -281,7 +279,7 @@ function PreferenceSwitch({
   onCheckedChange: (checked: boolean) => void;
 }) {
   return (
-    <label className="inline-flex shrink-0 items-center gap-2 sm:mt-0.5">
+    <label className="mt-0.5 inline-flex shrink-0 items-center gap-2">
       <span className="sr-only">{label}</span>
       <span className="relative inline-flex">
         <input
