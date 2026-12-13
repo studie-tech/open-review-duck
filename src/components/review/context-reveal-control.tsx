@@ -42,7 +42,8 @@ export function ContextRevealControl({
           className={cn("size-3", direction === "above" && "rotate-180")}
           aria-hidden="true"
         />
-        Show {pageLines} {revealedLines > 0 ? "more " : ""}lines {direction}
+        Show {pageLines} {revealedLines > 0 ? "more " : ""}
+        {pageLines === 1 ? "line" : "lines"} {direction}
         <ShortcutHint shortcut={shortcut} className="ml-1" />
       </button>
       <span className="h-px flex-1 bg-line" aria-hidden="true" />

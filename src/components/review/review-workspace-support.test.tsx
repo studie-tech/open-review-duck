@@ -331,7 +331,7 @@ describe("same-file concept cards", () => {
         // rather than incorrectly showing it as another removed line.
         expect(screen.queryByText("Deleted")).not.toBeInTheDocument();
         fireEvent.click(
-          screen.getByRole("button", { name: /Show 1 lines below/ }),
+          screen.getByRole("button", { name: /Show 1 line below/ }),
         );
         expect(screen.getAllByText("const surviving = true;")).toHaveLength(2);
       }
@@ -2644,6 +2644,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "open",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "906",
@@ -2709,6 +2710,7 @@ describe("ProviderConversation", () => {
       line: 17,
       side: "right" as const,
       status: "open" as const,
+      publishedThroughReviewDuck: false,
       comments: [
         {
           externalId: "906",
@@ -2767,6 +2769,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "resolved",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "900",
@@ -2797,6 +2800,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "resolved",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "900",
@@ -2833,6 +2837,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "resolved",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "901",
@@ -2891,6 +2896,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "resolved",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "901b",
@@ -2941,6 +2947,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "resolved",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "901c",
@@ -2985,6 +2992,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "resolved",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "901d",
@@ -3026,6 +3034,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "open",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "902",
@@ -3060,6 +3069,7 @@ describe("ProviderConversation", () => {
       line: 17,
       side: "right" as const,
       status: "open" as const,
+      publishedThroughReviewDuck: false,
       comments: [
         {
           externalId: "903",
@@ -3114,6 +3124,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "open",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "904",
@@ -3166,6 +3177,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "open",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "906",
@@ -3208,6 +3220,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "open",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "920",
@@ -3254,6 +3267,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "open",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "922",
@@ -3300,6 +3314,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "open",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "909",
@@ -3343,6 +3358,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "open",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "910",
@@ -3391,6 +3407,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "open",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "911",
@@ -3435,6 +3452,7 @@ describe("ProviderConversation", () => {
           line: 17,
           side: "right",
           status: "open",
+          publishedThroughReviewDuck: false,
           comments: [
             {
               externalId: "907",
@@ -4058,12 +4076,8 @@ describe("SideBySideUnitDiff", () => {
       />,
     );
 
-    await user.click(
-      screen.getByRole("button", { name: "Show 1 lines above" }),
-    );
-    await user.click(
-      screen.getByRole("button", { name: "Show 1 lines below" }),
-    );
+    await user.click(screen.getByRole("button", { name: "Show 1 line above" }));
+    await user.click(screen.getByRole("button", { name: "Show 1 line below" }));
 
     expect(
       container.querySelectorAll('[data-review-scope="context"]'),
@@ -4096,12 +4110,8 @@ describe("SideBySideUnitDiff", () => {
       />,
     );
 
-    await user.click(
-      screen.getByRole("button", { name: "Show 1 lines above" }),
-    );
-    await user.click(
-      screen.getByRole("button", { name: "Show 1 lines below" }),
-    );
+    await user.click(screen.getByRole("button", { name: "Show 1 line above" }));
+    await user.click(screen.getByRole("button", { name: "Show 1 line below" }));
 
     expect(container).toHaveTextContent("const before = true;");
     expect(
@@ -4128,12 +4138,8 @@ describe("SideBySideUnitDiff", () => {
       />,
     );
 
-    await user.click(
-      screen.getByRole("button", { name: "Show 1 lines above" }),
-    );
-    await user.click(
-      screen.getByRole("button", { name: "Show 1 lines below" }),
-    );
+    await user.click(screen.getByRole("button", { name: "Show 1 line above" }));
+    await user.click(screen.getByRole("button", { name: "Show 1 line below" }));
 
     expect(
       container.querySelector('[data-review-scope-edge="start"]'),

@@ -53,6 +53,7 @@ const code: ProviderDiscussionThread = {
   line: 12,
   side: "right",
   status: "open",
+  publishedThroughReviewDuck: false,
   unitId: "unit-1",
   comments: [
     {

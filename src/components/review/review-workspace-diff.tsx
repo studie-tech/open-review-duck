@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, ChevronDown, Clock3 } from "lucide-react";
+import { Check, ChevronDown, Clock3, FileText } from "lucide-react";
 import Link from "next/link";
 import {
   Fragment,
@@ -118,12 +118,16 @@ function DiffEdgeRevealButton({
   if (totalRemaining <= 0) return null;
   const pageSize = Math.min(CONTEXT_PAGE_LINES, totalRemaining);
   const directionLabel = direction === -1 ? "above" : "below";
+  const pageLines = `${pageSize} ${pageSize === 1 ? "line" : "lines"}`;
+  // The count of what is left only says something when one page leaves part
+  // of it hidden.
+  const showsEverything = pageSize === externalRemaining;
   const ariaLabel =
     collapsedRemaining > 0 && externalRemaining > 0
       ? `Show more lines ${directionLabel}`
       : collapsedRemaining > 0
-        ? `Show ${pageSize} more lines ${directionLabel}`
-        : `Show ${pageSize} lines ${directionLabel}`;
+        ? `Show ${pageSize} more ${pageSize === 1 ? "line" : "lines"} ${directionLabel}`
+        : `Show ${pageLines} ${directionLabel}`;
   return (
     <button
       type="button"
@@ -141,13 +145,16 @@ function DiffEdgeRevealButton({
         </>
       ) : collapsedRemaining > 0 ? (
         <>
-          Show {pageSize} more lines {directionLabel}
+          Show {pageSize} more {pageSize === 1 ? "line" : "lines"}{" "}
+          {directionLabel}
           <span className="text-mist">({collapsedRemaining} hidden)</span>
         </>
       ) : (
         <>
-          Show {pageSize} lines {directionLabel}
-          <span className="text-mist">of {externalRemaining}</span>
+          Show {pageLines} {directionLabel}
+          {!showsEverything && (
+            <span className="text-mist">of {externalRemaining}</span>
+          )}
         </>
       )}
       <ShortcutHint
@@ -234,6 +241,10 @@ function historyRowClass(
   if (tone === "removed") return "shadow-[inset_2px_0_0_var(--app-coral)]";
   return undefined;
 }
+
+/** Explains why a removed line inside the unit opens no actions. */
+export const REMOVED_LINE_COMMENT_HINT =
+  "Comments on removed lines are not supported yet. Comment on the new code, or on the pull request page.";
 
 /**
  * Reports whether a highlighted line is the review line a row stands for.
@@ -512,6 +523,7 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
   previousLineNumber,
   previousMarkers,
   previousReviewLine,
+  previousCommentHint,
   selected,
   sideBySide,
 }: DiffRowHighlightProps &
@@ -529,6 +541,8 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
     previousLineNumber: number | undefined;
     previousMarkers?: readonly ReviewLineCommentMarker[];
     previousReviewLine: number | undefined;
+    /** Says why a removed line in the unit cannot be selected. */
+    previousCommentHint?: string;
     sideBySide: boolean;
   }) {
   // A row commentable on both sides is commented through the head line, so at
@@ -600,6 +614,7 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
           <>
             <span
               data-moved-code={previousMoved || undefined}
+              title={previousCommentHint}
               className={cn(
                 "flex justify-end border-r border-line/60 px-2 text-fog select-none",
                 (kind === "deleted" || kind === "modified") &&
@@ -611,6 +626,7 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
             </span>
             <div
               data-moved-code={previousMoved || undefined}
+              title={previousCommentHint}
               className={cn(
                 "min-w-0 border-r border-line",
                 (kind === "deleted" || kind === "modified") && "bg-red-400/15",
@@ -804,6 +820,7 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
             ) : (
               <div
                 data-moved-code={previousMoved || undefined}
+                title={previousCommentHint}
                 className={cn(
                   "relative grid grid-cols-[56px_56px_minmax(0,1fr)] bg-red-400/15",
                   previousMoveClass,
@@ -1625,6 +1642,36 @@ export const SideBySideUnitDiff = forwardRef<
     );
   }
 
+  if (rows.length === 0) {
+    return (
+      <section
+        aria-label="Empty file"
+        className={cn(
+          "overflow-hidden rounded-b-xl border border-line",
+          className,
+        )}
+      >
+        {renderBeforeLine?.(currentStartLine)}
+        <div
+          role="status"
+          className="flex items-start gap-2 border-t border-line/60 bg-surface-subtle/40 px-4 py-3 font-sans"
+        >
+          <FileText className="text-fog mt-0.5 size-3.5 shrink-0" aria-hidden />
+          <div className="min-w-0">
+            <p className="text-cloud text-[10px] font-semibold tracking-wide uppercase">
+              Empty file
+            </p>
+            <p className="text-mist mt-0.5 text-[10px] leading-4">
+              This file has no content, so there are no lines to read or comment
+              on. Sign it off once you have confirmed it belongs in this pull
+              request.
+            </p>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
   if (additionOnly) {
     return (
       <section
@@ -1899,6 +1946,19 @@ export const SideBySideUnitDiff = forwardRef<
                     previousReviewLine={
                       previousIsReviewLine ? reviewLine : undefined
                     }
+                    previousCommentHint={
+                      previousLineNumber !== undefined &&
+                      !previousIsReviewLine &&
+                      (row.kind === "deleted" || row.kind === "modified") &&
+                      canSelectPreviousLine?.(previousLineNumber) === false &&
+                      focusRange.previousRanges.some(
+                        ({ startLine, endLine }) =>
+                          previousLineNumber >= startLine &&
+                          previousLineNumber <= endLine,
+                      )
+                        ? REMOVED_LINE_COMMENT_HINT
+                        : undefined
+                    }
                     selected={highlightsReviewLine(selectedLine, reviewLine)}
                     sideBySide={sideBySide}
                     {...historyForRow(absoluteRowIndex)}
@@ -2005,11 +2065,11 @@ export function ReviewPathUnit({
         {unit.status === "waiting" && <Clock3 className="size-2.5" />}
       </span>
       <span className="min-w-0">
-        <span className="block truncate font-mono text-[11px]">
+        <span className="line-clamp-2 font-mono text-[11px] break-words">
           {unit.name}
         </span>
-        <span className="text-fog mt-0.5 block truncate text-[9px] capitalize">
-          {fileName} · {unit.kind} · depth {unit.depth}
+        <span className="text-fog mt-0.5 block truncate text-[9px]">
+          {fileName} · <span className="capitalize">{unit.kind}</span>
         </span>
       </span>
     </button>

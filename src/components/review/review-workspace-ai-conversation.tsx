@@ -25,6 +25,7 @@ import { ConfirmationDialog } from "~/components/ui/confirmation-dialog";
 import { isEditableTarget } from "~/lib/keyboard-shortcuts";
 import { providerLabel } from "~/lib/provider-labels";
 import { reviewShortcuts } from "~/lib/review-shortcuts";
+import { cn } from "~/lib/utils";
 import type { RouterOutputs } from "~/trpc/react";
 import {
   CommentImageTextarea,
@@ -304,6 +305,7 @@ function nearestMeasuredReviewLine(
 /** Lets the reviewer choose where a line-level conversation should live. */
 export function InlineLineActionChooser({
   canAsk,
+  commentUnavailableReason,
   line,
   onAskAi,
   onCancel,
@@ -312,6 +314,8 @@ export function InlineLineActionChooser({
   provider,
 }: {
   canAsk: boolean;
+  /** Why the provider would refuse a comment on this line, when it would. */
+  commentUnavailableReason?: string;
   line: number;
   onAskAi: () => void;
   onCancel: () => void;
@@ -320,14 +324,16 @@ export function InlineLineActionChooser({
   provider: WorkspaceData["pullRequest"]["provider"];
 }) {
   const providerName = providerLabel(provider);
+  const canComment = !commentUnavailableReason;
   const commentButton = useRef<HTMLButtonElement>(null);
+  const askButton = useRef<HTMLButtonElement>(null);
   const escapeBoundary = useInlineEscapeDismissal<HTMLElement>(onCancel, {
     dismissWhileOpen: true,
     relatedElementId: `review-line-${line}`,
   });
   useEffect(() => {
-    commentButton.current?.focus();
-  }, []);
+    (canComment ? commentButton : askButton).current?.focus();
+  }, [canComment]);
   useEffect(() => {
     /** Routes the destination shortcuts even when the originating line kept focus. */
     function chooseDestination(event: KeyboardEvent) {
@@ -343,7 +349,7 @@ export function InlineLineActionChooser({
       if (event.code === "Digit1" || event.key === "1") {
         event.preventDefault();
         event.stopPropagation();
-        onComment();
+        if (canComment) onComment();
         return;
       }
       if (event.code === "Digit2" || event.key === "2") {
@@ -355,7 +361,7 @@ export function InlineLineActionChooser({
 
     window.addEventListener("keydown", chooseDestination, true);
     return () => window.removeEventListener("keydown", chooseDestination, true);
-  }, [canAsk, escapeBoundary, onAskAi, onComment]);
+  }, [canAsk, canComment, escapeBoundary, onAskAi, onComment]);
   return (
     <section
       ref={escapeBoundary}
@@ -379,20 +385,34 @@ export function InlineLineActionChooser({
         <button
           ref={commentButton}
           type="button"
+          disabled={!canComment}
           onClick={onComment}
-          className="border-line bg-surface/55 hover:border-cyan/35 hover:bg-cyan/[.05] focus-visible:border-cyan/50 rounded-lg border px-3 py-2.5 text-left transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan"
+          className="border-line bg-surface/55 enabled:hover:border-cyan/35 enabled:hover:bg-cyan/[.05] focus-visible:border-cyan/50 rounded-lg border px-3 py-2.5 text-left transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan disabled:cursor-not-allowed disabled:border-dashed disabled:bg-transparent"
         >
-          <span className="flex items-center justify-between gap-2">
+          {/* The reason stays legible; only the action itself reads as off. */}
+          <span
+            className={cn(
+              "flex items-center justify-between gap-2",
+              !canComment && "opacity-45",
+            )}
+          >
             <span className="text-cloud text-[11px] font-medium">
               Post review comment
             </span>
             <ShortcutHint shortcut={reviewShortcuts.lineActionComment} />
           </span>
-          <span className="text-fog mt-1 block text-[9px] leading-4">
-            Published immediately to {providerName} and visible there.
+          <span
+            className={cn(
+              "mt-1 block text-[9px] leading-4",
+              canComment ? "text-fog" : "text-mist",
+            )}
+          >
+            {commentUnavailableReason ??
+              `Published immediately to ${providerName} and visible there.`}
           </span>
         </button>
         <button
+          ref={askButton}
           type="button"
           disabled={!canAsk}
           onClick={onAskAi}
@@ -536,6 +556,7 @@ export function InlineCommentComposer({
 /** Keeps the provider-comment destination switch off the workspace tree. */
 export function InlineLineActionSurface({
   canAsk,
+  commentUnavailableReason,
   initialDraft,
   initialMode = "choose",
   line,
@@ -550,6 +571,7 @@ export function InlineLineActionSurface({
   provider,
 }: {
   canAsk: boolean;
+  commentUnavailableReason?: string;
   initialDraft: string;
   initialMode?: "choose" | "provider";
   line: number;
@@ -564,10 +586,11 @@ export function InlineLineActionSurface({
   provider: WorkspaceData["pullRequest"]["provider"];
 }) {
   const [mode, setMode] = useState<"choose" | "provider">(initialMode);
-  if (mode === "choose") {
+  if (mode === "choose" || commentUnavailableReason) {
     return (
       <InlineLineActionChooser
         canAsk={canAsk}
+        commentUnavailableReason={commentUnavailableReason}
         line={line}
         onAskAi={onAskAi}
         onCancel={onCancel}
