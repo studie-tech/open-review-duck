@@ -19,7 +19,12 @@ import {
   aiProviderRequiresApiKey,
   matchingAiProviderPreset,
 } from "~/lib/ai-provider-presets";
+import { isHttpUrl } from "~/lib/http-url";
+import { userFacingErrorMessage } from "~/lib/user-facing-error";
+import { cn } from "~/lib/utils";
+import { validationProblem } from "~/lib/validation-messages";
 import { api, type RouterOutputs } from "~/trpc/react";
+import { aiHeadersSchema, aiProviderSchema } from "~/validators/ai-fields";
 
 type Configuration = RouterOutputs["ai"]["configuration"];
 
@@ -84,7 +89,23 @@ export function LocalAiSettings({
   const [clearApiKey, setClearApiKey] = useState(false);
   const [clearHeaders, setClearHeaders] = useState(false);
   const [headers, setHeaders] = useState("{}");
+  const [baseUrlTouched, setBaseUrlTouched] = useState(false);
   const parsedHeaders = parseHeaders(headers);
+  const trimmedApiKey = apiKey.trim();
+  const trimmedBaseUrl = baseUrl.trim();
+  const providerProblem =
+    preset === "custom" && provider.trim()
+      ? validationProblem(aiProviderSchema, provider, "providerId")
+      : null;
+  const baseUrlProblem =
+    trimmedBaseUrl && !isHttpUrl(trimmedBaseUrl)
+      ? "Enter the full URL, starting with http:// or https://."
+      : null;
+  const showBaseUrlProblem = Boolean(baseUrlProblem) && baseUrlTouched;
+  const headersProblem =
+    parsedHeaders === null
+      ? "Enter a JSON object containing string values."
+      : validationProblem(aiHeadersSchema, parsedHeaders, "headers");
   const hasStoredApiKey = Boolean(
     initialConfiguration.configuration?.provider === provider &&
       initialConfiguration.configuration.hasApiKey,
@@ -96,7 +117,9 @@ export function LocalAiSettings({
   const presetDefinition = preset
     ? aiProviderPresetDefinition(preset)
     : undefined;
-  const apiKeyAvailable = Boolean(apiKey || (hasStoredApiKey && !clearApiKey));
+  const apiKeyAvailable = Boolean(
+    trimmedApiKey || (hasStoredApiKey && !clearApiKey),
+  );
   const connectionFingerprint = JSON.stringify([
     provider,
     model,
@@ -121,9 +144,11 @@ export function LocalAiSettings({
   const byokIsValid =
     Boolean(model) &&
     Boolean(provider) &&
-    Boolean(baseUrl) &&
-    (!aiProviderRequiresApiKey(provider) || apiKeyAvailable) &&
-    parsedHeaders !== null;
+    Boolean(trimmedBaseUrl) &&
+    !providerProblem &&
+    !baseUrlProblem &&
+    !headersProblem &&
+    (!aiProviderRequiresApiKey(provider) || apiKeyAvailable);
   const testConnection = api.ai.testConfiguration.useMutation();
   const save = api.ai.saveConfiguration.useMutation({
     onSuccess: () => {
@@ -136,18 +161,18 @@ export function LocalAiSettings({
       router.refresh();
       toast.success("AI configuration saved");
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error) => toast.error(userFacingErrorMessage(error)),
   });
 
   /** Builds the current BYOK configuration from the settings form. */
   const byokInput = () => ({
     provider,
     model,
-    apiKey: apiKey || undefined,
+    apiKey: trimmedApiKey || undefined,
     clearApiKey,
     clearHeaders,
     headers: parsedHeaders ?? {},
-    baseUrl: baseUrl || undefined,
+    baseUrl: trimmedBaseUrl || undefined,
     useManagedModels: false as const,
     mode: preferences.values.mode,
     reviewPullRequests: preferences.values.reviewPullRequests,
@@ -173,8 +198,10 @@ export function LocalAiSettings({
       });
       toast.success("Provider connection verified");
     } catch (cause) {
-      const message =
-        cause instanceof Error ? cause.message : "Model workflow test failed";
+      const message = userFacingErrorMessage(
+        cause,
+        "Model workflow test failed",
+      );
       setVerification(null);
       setTestFailure({ fingerprint, message });
     }
@@ -331,7 +358,7 @@ export function LocalAiSettings({
           </p>
         </div>
         <div className="grid gap-5 px-5 py-5 sm:grid-cols-2 sm:gap-6 sm:px-6">
-          <label className="grid gap-2">
+          <label className="grid content-start gap-2">
             <span className="text-cloud text-sm font-medium">Provider</span>
             <select
               value={preset}
@@ -384,7 +411,7 @@ export function LocalAiSettings({
             </p>
           )}
           {preset === "custom" && (
-            <label className="grid gap-2">
+            <label className="grid content-start gap-2">
               <span className="text-cloud text-sm font-medium">
                 Provider ID
               </span>
@@ -392,11 +419,31 @@ export function LocalAiSettings({
                 value={provider}
                 onChange={(event) => setProvider(event.target.value)}
                 placeholder="my-provider"
-                className="bg-surface text-cloud focus:border-violet/40 h-11 rounded-xl border border-line px-3 font-mono text-sm outline-none"
+                aria-invalid={Boolean(providerProblem) || undefined}
+                aria-describedby="ai-provider-id-hint"
+                className={cn(
+                  "bg-surface text-cloud focus:border-violet/40 h-11 rounded-xl border border-line px-3 font-mono text-sm outline-none",
+                  providerProblem && "border-red-500/50",
+                )}
               />
+              <span
+                id="ai-provider-id-hint"
+                className={cn(
+                  "text-xs leading-5",
+                  providerProblem
+                    ? "text-red-700 dark:text-red-300"
+                    : "text-fog",
+                )}
+              >
+                {providerProblem ??
+                  "Lowercase letters, digits, - and _, such as my-provider."}
+              </span>
             </label>
           )}
-          <label htmlFor="ai-provider-model" className="grid gap-2">
+          <label
+            htmlFor="ai-provider-model"
+            className="grid content-start gap-2"
+          >
             <span className="text-cloud text-sm font-medium">Model</span>
             <input
               id="ai-provider-model"
@@ -406,19 +453,37 @@ export function LocalAiSettings({
               className="bg-surface text-cloud focus:border-violet/40 h-11 rounded-xl border border-line px-3 font-mono text-sm outline-none"
             />
           </label>
-          <label className="grid gap-2">
+          <label className="grid content-start gap-2">
             <span className="text-cloud text-sm font-medium">Base URL</span>
             <input
+              type="url"
+              inputMode="url"
               value={baseUrl}
               onChange={(event) => setBaseUrl(event.target.value)}
+              onBlur={() => setBaseUrlTouched(true)}
               placeholder={
                 presetDefinition?.baseUrlPlaceholder ??
                 "https://provider.example.com/v1"
               }
-              className="bg-surface text-cloud focus:border-violet/40 h-11 rounded-xl border border-line px-3 text-sm outline-none"
+              aria-invalid={showBaseUrlProblem || undefined}
+              aria-describedby={
+                showBaseUrlProblem ? "ai-base-url-hint" : undefined
+              }
+              className={cn(
+                "bg-surface text-cloud focus:border-violet/40 h-11 rounded-xl border border-line px-3 text-sm outline-none",
+                showBaseUrlProblem && "border-red-500/50",
+              )}
             />
+            {showBaseUrlProblem && (
+              <span
+                id="ai-base-url-hint"
+                className="text-xs leading-5 text-red-700 dark:text-red-300"
+              >
+                {baseUrlProblem}
+              </span>
+            )}
           </label>
-          <label className="grid gap-2">
+          <label className="grid content-start gap-2">
             <span className="text-cloud flex flex-wrap items-center gap-2 text-sm font-medium">
               {presetDefinition?.apiKeyLabel ?? "API key"}
               {hasStoredApiKey && (
@@ -475,9 +540,9 @@ export function LocalAiSettings({
               placeholder={'{"api-key":"…","x-provider-version":"…"}'}
               className="bg-surface text-cloud focus:border-violet/40 rounded-xl border border-line px-3 py-3 font-mono text-xs outline-none"
             />
-            {parsedHeaders === null && (
+            {headersProblem && (
               <span className="text-xs text-red-700 dark:text-red-300">
-                Enter a JSON object containing string values.
+                {headersProblem}
               </span>
             )}
             {hasStoredHeaders && (

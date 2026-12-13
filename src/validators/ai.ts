@@ -1,27 +1,11 @@
 import { z } from "zod";
 import { AI_PROMPT_KEYS } from "~/config/ai-prompt-catalog";
 import { MAX_REVIEW_TOKEN_CAP } from "~/lib/token-usage";
-
-const aiProviderSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(48)
-  .regex(/^[a-z0-9][a-z0-9_-]*$/);
-
-const headerValueSchema = z.string().min(1).max(2_000);
-const aiHeadersSchema = z
-  .record(
-    z
-      .string()
-      .min(1)
-      .max(128)
-      .regex(/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/),
-    headerValueSchema,
-  )
-  .refine((headers) => Object.keys(headers).length <= 32, {
-    message: "At most 32 custom headers are allowed",
-  });
+import {
+  aiHeadersSchema,
+  aiProviderSchema,
+  MAX_AI_PROMPT_LENGTH,
+} from "~/validators/ai-fields";
 
 const aiConfigurationSchema = z.object({
   provider: aiProviderSchema,
@@ -165,7 +149,7 @@ export const aiResultSchema = z.object({
 
 export const saveAiPromptSchema = z.object({
   key: z.enum(AI_PROMPT_KEYS),
-  body: z.string().trim().min(1).max(100_000),
+  body: z.string().trim().min(1).max(MAX_AI_PROMPT_LENGTH),
 });
 
 export const restoreAiPromptSchema = z.object({

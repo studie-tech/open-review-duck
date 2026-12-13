@@ -1,3 +1,5 @@
+import { isHttpUrl } from "~/lib/http-url";
+
 export type HostedAuthorizationProvider = "github" | "gitlab";
 
 export type HostedAuthorizationRequest = {
@@ -51,14 +53,4 @@ export async function startHostedProviderAuthorization(
   }
 
   navigate(result.authorizationUrl);
-}
-
-/** Returns whether a provider response contains a safe HTTP redirect URL. */
-function isHttpUrl(value: string) {
-  try {
-    const protocol = new URL(value).protocol;
-    return protocol === "https:" || protocol === "http:";
-  } catch {
-    return false;
-  }
 }

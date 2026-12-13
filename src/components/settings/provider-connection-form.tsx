@@ -10,6 +10,8 @@ import {
 import { ProviderTokenGuide } from "~/components/settings/provider-token-guide";
 import { Button } from "~/components/ui/button";
 import { modalSurfaceClassName } from "~/components/ui/modal-surface";
+import { isHttpUrl } from "~/lib/http-url";
+import { userFacingErrorMessage } from "~/lib/user-facing-error";
 import { cn } from "~/lib/utils";
 import { api } from "~/trpc/react";
 import { type Connection, type Provider, providers } from "./provider-common";
@@ -39,6 +41,7 @@ export function ConnectionFormDialog({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
+  const baseUrlHintId = useId();
   const editingConnection =
     mode.kind === "replace" ? mode.connection : undefined;
   const [provider, setProvider] = useState<Provider>(
@@ -54,13 +57,21 @@ export function ConnectionFormDialog({
   const [token, setToken] = useState("");
   const [account, setAccount] = useState(editingConnection?.displayName ?? "");
   const [baseUrl, setBaseUrl] = useState(editingConnection?.baseUrl ?? "");
+  const [baseUrlTouched, setBaseUrlTouched] = useState(false);
+  const accessToken = token.trim();
+  const apiBaseUrl = baseUrl.trim();
+  const baseUrlProblem =
+    apiBaseUrl && !isHttpUrl(apiBaseUrl)
+      ? "Enter the full URL, starting with https://."
+      : null;
+  const showBaseUrlProblem = Boolean(baseUrlProblem) && baseUrlTouched;
   const connect = api.provider.connect.useMutation({
     onSuccess: (connection) => {
       if (connection) onConnected(connection, Boolean(editingConnection));
     },
     onError: (error) =>
       toast.error("Could not connect provider", {
-        description: error.message,
+        description: userFacingErrorMessage(error),
       }),
   });
   const pending = connect.isPending || authorizationPending;
@@ -109,6 +120,7 @@ export function ConnectionFormDialog({
     // a switch would send that secret to a different provider's host.
     setToken("");
     setBaseUrl("");
+    setBaseUrlTouched(false);
     setConnectionMethod(
       localMode || nextProvider === "azure_devops" ? "pat" : "managed",
     );
@@ -262,11 +274,18 @@ export function ConnectionFormDialog({
                     ? "Organization URL"
                     : `${provider === "github" ? "Enterprise" : "Custom"} API URL (optional)`}
                   <input
+                    type="url"
+                    inputMode="url"
                     value={baseUrl}
                     onChange={(event) => {
                       setBaseUrl(event.target.value);
                       connect.reset();
                     }}
+                    onBlur={() => setBaseUrlTouched(true)}
+                    aria-invalid={showBaseUrlProblem || undefined}
+                    aria-describedby={
+                      showBaseUrlProblem ? baseUrlHintId : undefined
+                    }
                     placeholder={
                       provider === "azure_devops"
                         ? "https://dev.azure.com/acme"
@@ -274,8 +293,19 @@ export function ConnectionFormDialog({
                           ? "https://github.example.com/api/v3"
                           : "https://gitlab.example.com/api/v4"
                     }
-                    className="bg-surface text-cloud focus:border-lime/40 h-11 rounded-xl border border-line px-4 text-sm outline-none"
+                    className={cn(
+                      "bg-surface text-cloud focus:border-lime/40 h-11 rounded-xl border border-line px-4 text-sm outline-none",
+                      showBaseUrlProblem && "border-coral/60",
+                    )}
                   />
+                  {showBaseUrlProblem && (
+                    <span
+                      id={baseUrlHintId}
+                      className="text-coral text-[11px] leading-4"
+                    >
+                      {baseUrlProblem}
+                    </span>
+                  )}
                   {!localMode && provider === "azure_devops" && (
                     <span className="text-fog text-[10px] leading-4">
                       Enter an organization this PAT can access. Add another
@@ -294,7 +324,7 @@ export function ConnectionFormDialog({
                   <div>
                     <p className="text-xs font-medium">Connection failed</p>
                     <p className="text-mist mt-1 text-[11px] leading-5">
-                      {connect.error.message}
+                      {userFacingErrorMessage(connect.error)}
                     </p>
                   </div>
                 </div>
@@ -314,8 +344,9 @@ export function ConnectionFormDialog({
           {usesTokenForm ? (
             <Button
               disabled={
-                !token ||
-                (provider === "azure_devops" && !baseUrl) ||
+                !accessToken ||
+                (provider === "azure_devops" && !apiBaseUrl) ||
+                Boolean(baseUrlProblem) ||
                 (requiresConnectionLabel && !account.trim()) ||
                 pending
               }
@@ -324,8 +355,8 @@ export function ConnectionFormDialog({
                   connectionId: editingConnection?.id,
                   provider,
                   displayName: account.trim() || undefined,
-                  accessToken: token,
-                  baseUrl: baseUrl || undefined,
+                  accessToken,
+                  baseUrl: apiBaseUrl || undefined,
                 })
               }
             >

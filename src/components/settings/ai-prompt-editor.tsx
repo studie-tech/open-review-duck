@@ -11,8 +11,10 @@ import {
   type AiPromptFlowId,
   type AiPromptFlowNode,
 } from "~/config/ai-prompt-flows";
+import { userFacingErrorMessage } from "~/lib/user-facing-error";
 import { cn } from "~/lib/utils";
 import { api, type RouterOutputs } from "~/trpc/react";
+import { MAX_AI_PROMPT_LENGTH } from "~/validators/ai-fields";
 
 type PromptRecord = RouterOutputs["ai"]["prompts"][number];
 
@@ -69,7 +71,7 @@ export function AiPromptEditor() {
       setDrafts((current) => ({ ...current, [input.key]: input.body }));
       toast.success("Prompt saved");
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error) => toast.error(userFacingErrorMessage(error)),
   });
   const restore = api.ai.restorePrompt.useMutation({
     onSuccess: async () => {
@@ -82,11 +84,13 @@ export function AiPromptEditor() {
       }
       toast.success("Prompt restored to the shipped default");
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error) => toast.error(userFacingErrorMessage(error)),
   });
 
   const draft = selected ? (drafts[selected.key] ?? selected.body) : "";
   const dirty = Boolean(selected && draft !== selected.body);
+  const draftLength = draft.trim().length;
+  const tooLong = draftLength > MAX_AI_PROMPT_LENGTH;
   const busy = save.isPending || restore.isPending;
   const selectedPart = availableParts.find(
     (part) => part.key === selected?.key,
@@ -115,7 +119,7 @@ export function AiPromptEditor() {
         </div>
       ) : prompts.error ? (
         <p className="px-5 py-5 text-sm text-red-700 sm:px-6 dark:text-red-300">
-          {prompts.error.message}
+          {userFacingErrorMessage(prompts.error)}
         </p>
       ) : flow && node ? (
         <>
@@ -256,9 +260,23 @@ export function AiPromptEditor() {
                     }));
                   }}
                   aria-label={selected.title}
+                  aria-describedby="ai-prompt-length"
+                  aria-invalid={tooLong || undefined}
                   className="bg-surface text-cloud focus:border-violet/40 min-h-[22rem] w-full flex-1 resize-y border-0 border-b border-line px-5 py-4 font-mono text-xs leading-5 outline-none sm:px-6"
                 />
-                <div className="flex flex-wrap justify-end gap-2 px-5 py-4 sm:px-6">
+                <div className="flex flex-wrap items-center justify-end gap-2 px-5 py-4 sm:px-6">
+                  <p
+                    id="ai-prompt-length"
+                    aria-live="polite"
+                    className={cn(
+                      "mr-auto text-xs tabular-nums",
+                      tooLong ? "text-red-700 dark:text-red-300" : "text-fog",
+                    )}
+                  >
+                    {tooLong
+                      ? `${(draftLength - MAX_AI_PROMPT_LENGTH).toLocaleString("en-US")} characters over the ${MAX_AI_PROMPT_LENGTH.toLocaleString("en-US")} limit`
+                      : `${draftLength.toLocaleString("en-US")} / ${MAX_AI_PROMPT_LENGTH.toLocaleString("en-US")} characters`}
+                  </p>
                   <Button
                     variant="secondary"
                     disabled={!selected.modified || busy}
@@ -271,7 +289,7 @@ export function AiPromptEditor() {
                   </Button>
                   <Button
                     variant={dirty ? "primary" : "secondary"}
-                    disabled={!dirty || draft.trim().length === 0 || busy}
+                    disabled={!dirty || draftLength === 0 || tooLong || busy}
                     onClick={() =>
                       save.mutate({ key: selected.key, body: draft })
                     }
