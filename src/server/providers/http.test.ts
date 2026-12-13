@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { safeRemoteFetch } from "~/server/security/remote-url";
-import { providerBytes, providerFetch, providerText } from "./http";
+import {
+  LINE_OUTSIDE_DIFF_FAILURE,
+  providerBytes,
+  providerFetch,
+  providerText,
+} from "./http";
 
 vi.mock("~/server/security/remote-url", () => ({
   safeRemoteFetch: vi.fn(),
@@ -101,6 +106,22 @@ describe("provider HTTP safeguards", () => {
     await expect(
       providerFetch("github", "https://example.com/projects", {}),
     ).rejects.toThrow("single sign-on authorization required");
+  });
+
+  it("names a GitHub inline comment refused for a line outside the diff", async () => {
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          message: "Unprocessable Entity",
+          errors: ["pull_request_review_thread.line must be part of the diff"],
+        }),
+        { status: 422 },
+      ),
+    );
+
+    await expect(
+      providerFetch("github", "https://example.com/pulls/1/comments", {}),
+    ).rejects.toThrow(LINE_OUTSIDE_DIFF_FAILURE);
   });
 
   it("stops reading oversized streamed JSON responses", async () => {

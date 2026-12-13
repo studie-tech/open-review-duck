@@ -15,6 +15,8 @@ vi.mock("~/server/review/provider-thread", () => ({
   reviewUnitContainsLine: mocks.reviewUnitContainsLine,
 }));
 
+import { LINE_OUTSIDE_DIFF_FAILURE } from "~/server/providers/http";
+import { ProviderError } from "~/server/providers/types";
 import { publishReviewComment } from "./publish-comment";
 
 const userId = "reviewer-one";
@@ -100,5 +102,56 @@ describe("publishReviewComment", () => {
       }),
     ).resolves.toBe(publishedComment);
     expect(mocks.providerForReviewerWrite).not.toHaveBeenCalled();
+  });
+
+  it("explains that GitHub refuses a comment on a line outside the diff", async () => {
+    const update = vi.fn(() => ({
+      set: vi.fn(() => ({ where: vi.fn().mockResolvedValue(undefined) })),
+    }));
+    const db = {
+      query: {
+        reviewComments: { findFirst: vi.fn().mockResolvedValue(undefined) },
+      },
+      insert: vi.fn(() => ({
+        values: vi.fn(() => ({
+          onConflictDoNothing: vi.fn(() => ({
+            returning: vi.fn().mockResolvedValue([
+              {
+                id: "00000000-0000-4000-8000-0000000000cc",
+                status: "publishing",
+                publicationLeaseToken: "lease",
+                publishedAs: "workspace",
+              },
+            ]),
+          })),
+        })),
+      })),
+      update,
+    };
+    mocks.providerForReviewerWrite.mockResolvedValue({
+      publishedAs: "workspace",
+      provider: {
+        listInlineCommentThreads: vi.fn().mockResolvedValue([]),
+        publishInlineComment: vi
+          .fn()
+          .mockRejectedValue(
+            new ProviderError(
+              "github",
+              `422 Unprocessable Entity: ${LINE_OUTSIDE_DIFF_FAILURE}`,
+              422,
+            ),
+          ),
+      },
+    });
+
+    await expect(
+      publishReviewComment(db as never, userId, {
+        unitId: scope.unitId,
+        line: 6,
+        body: "Outside the hunk",
+      }),
+    ).rejects.toThrow(
+      "GitHub only accepts comments on changed lines and the 3 lines around them.",
+    );
   });
 });

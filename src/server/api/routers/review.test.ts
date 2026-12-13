@@ -624,6 +624,9 @@ describe("who may change a provider comment", () => {
     return {
       select: () => ({
         from: () => ({
+          // The pull request's units are a subquery inside the lookup, so
+          // building it only has to return something the clause can embed.
+          innerJoin: () => ({ where: () => ({}) }),
           where: () => ({
             /** Returns the seeded owner, as the bounded query would. */
             limit: async () => rows.slice(0, 1),
@@ -632,13 +635,14 @@ describe("who may change a provider comment", () => {
       }),
     } as unknown as typeof database;
   }
+  const pullRequestId = "pull-request-1";
 
   it("refuses one reviewer's change to another's comment", async () => {
     await expect(
       assertCommentIsTheReviewersToChange(
         createOwnershipDb([{ userId: colleague }]),
         reviewer,
-        unitId,
+        pullRequestId,
         thread,
         "reply-9",
       ),
@@ -650,7 +654,7 @@ describe("who may change a provider comment", () => {
       assertCommentIsTheReviewersToChange(
         createOwnershipDb([{ userId: reviewer }]),
         reviewer,
-        unitId,
+        pullRequestId,
         thread,
         "thread-1",
       ),
@@ -664,7 +668,7 @@ describe("who may change a provider comment", () => {
       assertCommentIsTheReviewersToChange(
         createOwnershipDb([]),
         reviewer,
-        unitId,
+        pullRequestId,
         thread,
         "reply-9",
       ),

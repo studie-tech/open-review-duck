@@ -5,7 +5,11 @@ import { TRPCError } from "@trpc/server";
 import { and, eq } from "drizzle-orm";
 import type { z } from "zod";
 import { aiJobs, reviewComments } from "@/drizzle/schema";
+import { providerLabel } from "~/lib/provider-labels";
+import { UNIFIED_DIFF_CONTEXT_LINES } from "~/lib/side-by-side-diff";
 import type { db as database } from "~/server/db";
+import { LINE_OUTSIDE_DIFF_FAILURE } from "~/server/providers/http";
+import { ProviderError } from "~/server/providers/types";
 import { providerForReviewerWrite } from "~/server/providers/user-credentials";
 import {
   claimCommentForPublicationRetry,
@@ -255,7 +259,11 @@ export async function publishReviewComment(
     }
     return updated;
   } catch (cause) {
-    const message = providerSyncErrorMessage(scope.connection.provider, cause);
+    const message =
+      cause instanceof ProviderError &&
+      cause.message.endsWith(LINE_OUTSIDE_DIFF_FAILURE)
+        ? `${providerLabel(scope.connection.provider)} only accepts comments on changed lines and the ${UNIFIED_DIFF_CONTEXT_LINES} lines around them. Comment on a line inside the diff instead.`
+        : providerSyncErrorMessage(scope.connection.provider, cause);
     await db
       .update(reviewComments)
       .set({

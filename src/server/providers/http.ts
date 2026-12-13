@@ -76,6 +76,15 @@ export interface ProviderResponse<T> {
   headers: Headers;
 }
 
+/**
+ * Names a refused inline comment whose line no hunk of the diff shows.
+ *
+ * GitHub answers such a comment with a bare 422, which on its own reads as a
+ * broken connection, and retrying it can never succeed.
+ */
+export const LINE_OUTSIDE_DIFF_FAILURE =
+  "line is outside the pull request diff";
+
 /** Classifies a provider failure without exposing its raw response body. */
 async function providerFailureMessage(
   provider: ProviderName,
@@ -107,6 +116,14 @@ async function providerFailureMessage(
       normalized.includes("saml"))
   ) {
     return `${status}: organization single sign-on authorization required`;
+  }
+  if (
+    provider === "github" &&
+    response.status === 422 &&
+    (normalized.includes("must be part of the diff") ||
+      normalized.includes("line could not be resolved"))
+  ) {
+    return `${status}: ${LINE_OUTSIDE_DIFF_FAILURE}`;
   }
   return status;
 }
