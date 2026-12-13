@@ -18,8 +18,11 @@ import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import { canAutomaticallyPreviewCommentImage } from "~/lib/comment-images";
 import {
+  MARKDOWN_SOURCE_DETAILS_TAG,
   markdownChangeAttributes,
+  markdownSourceDetailsRange,
   rehypeMarkdownChanges,
+  rehypeMarkdownSourceDetails,
 } from "~/lib/markdown-diff";
 import { isMermaidSource } from "~/lib/review-mermaid";
 import { cn } from "~/lib/utils";
@@ -28,6 +31,55 @@ import { ReviewMermaidDiagram } from "./review-mermaid-diagram";
 const MarkdownSourceActionContext = createContext<
   ((startLine: number, endLine: number) => ReactNode) | undefined
 >(undefined);
+
+/**
+ * Renders what belongs under a top-level block: the conversations and the
+ * composer for the source lines that block owns. It is read from context so
+ * the details can change without parsing the Markdown again.
+ */
+export const MarkdownSourceDetailsContext = createContext<
+  ((startLine: number, endLine: number | undefined) => ReactNode) | undefined
+>(undefined);
+
+/** Fills one details slot that the source-details plugin placed after a block. */
+function MarkdownSourceDetails({
+  node,
+}: {
+  node?: Parameters<typeof markdownSourceDetailsRange>[0];
+}) {
+  const renderDetails = useContext(MarkdownSourceDetailsContext);
+  const range = markdownSourceDetailsRange(node);
+  return range && renderDetails ? renderDetails(range.start, range.end) : null;
+}
+
+/**
+ * Offers one source action per table row in a narrow trailing column.
+ *
+ * A row is a single source line, so an action in every cell repeats the same
+ * choice and squeezes the columns until words break mid-token.
+ */
+function MarkdownTableRow({
+  children,
+  node,
+}: {
+  children?: ReactNode;
+  node?: Parameters<typeof markdownChangeAttributes>[0];
+}) {
+  const renderAction = useContext(MarkdownSourceActionContext);
+  const position = node?.position;
+  return (
+    <tr {...markdownChangeAttributes(node)}>
+      {children}
+      {renderAction && (
+        <td className="w-px border-t border-line px-1 py-1 text-right align-top font-sans text-xs font-normal in-[thead]:bg-surface-subtle">
+          {position
+            ? renderAction(position.start.line, position.end.line)
+            : null}
+        </td>
+      )}
+    </tr>
+  );
+}
 
 /** Offers source actions using parser positions rather than author-supplied attributes. */
 function MarkdownSourceAction({
@@ -153,23 +205,17 @@ const markdownComponents: Options["components"] = {
       <MarkdownSourceAction node={node} />
     </summary>
   ),
-  tr: ({ children, node }) => (
-    <tr {...markdownChangeAttributes(node)}>{children}</tr>
-  ),
+  tr: MarkdownTableRow,
   table: ({ children }) => (
     <div className="my-3 overflow-x-auto rounded-lg border border-line">
       <table className="w-full border-collapse text-left">{children}</table>
     </div>
   ),
-  td: ({ children, node }) => (
-    <td className="border-t border-line px-2 py-1.5">
-      <MarkdownSourceAction node={node} />
-      {children}
-    </td>
+  td: ({ children }) => (
+    <td className="border-t border-line px-2 py-1.5">{children}</td>
   ),
-  th: ({ children, node }) => (
+  th: ({ children }) => (
     <th className="bg-surface-subtle px-2 py-1.5 font-semibold text-cloud">
-      <MarkdownSourceAction node={node} />
       {children}
     </th>
   ),
@@ -265,6 +311,7 @@ export const ProviderCommentBody = memo(function ProviderCommentBody({
   variant = "comment",
   changes,
   renderSourceAction,
+  sourceDetails = false,
   imageMode = "placeholder",
   imageBaseUrl,
   onOpenImage,
@@ -274,21 +321,35 @@ export const ProviderCommentBody = memo(function ProviderCommentBody({
   variant?: "comment" | "document";
   changes?: { lines: readonly number[]; side: "previous" | "current" };
   renderSourceAction?: (startLine: number, endLine: number) => ReactNode;
+  /**
+   * Places a slot after every top-level block that renders the
+   * `MarkdownSourceDetailsContext` details for the lines it owns.
+   */
+  sourceDetails?: boolean;
   imageMode?: "placeholder" | "preview";
   /** Resolves provider-relative attachment paths without using the app origin. */
   imageBaseUrl?: string;
   onOpenImage?: (image: { src: string; alt: string }) => void;
 }) {
-  const plugins = useMemo<Options["rehypePlugins"]>(
-    () =>
-      changes
-        ? [...rehypePlugins, [rehypeMarkdownChanges, changes]]
-        : rehypePlugins,
-    [changes],
-  );
+  const plugins = useMemo<Options["rehypePlugins"]>(() => {
+    const extended: NonNullable<Options["rehypePlugins"]> = [
+      ...(rehypePlugins ?? []),
+    ];
+    if (changes) extended.push([rehypeMarkdownChanges, changes]);
+    if (sourceDetails) extended.push(rehypeMarkdownSourceDetails);
+    return extended;
+  }, [changes, sourceDetails]);
   const components = useMemo<Options["components"]>(() => {
-    const base =
+    const documentComponents =
       variant === "document" ? documentMarkdownComponents : markdownComponents;
+    // The slot is not an HTML element, so the component map's own key type
+    // does not name it.
+    const base = sourceDetails
+      ? ({
+          ...documentComponents,
+          [MARKDOWN_SOURCE_DETAILS_TAG]: MarkdownSourceDetails,
+        } as Options["components"])
+      : documentComponents;
     return imageMode === "preview"
       ? {
           ...base,
@@ -302,7 +363,7 @@ export const ProviderCommentBody = memo(function ProviderCommentBody({
           ),
         }
       : base;
-  }, [imageMode, imageBaseUrl, onOpenImage, variant]);
+  }, [imageMode, imageBaseUrl, onOpenImage, sourceDetails, variant]);
   return (
     <div
       className={cn(
