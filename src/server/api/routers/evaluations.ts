@@ -50,7 +50,11 @@ const datasetProcedure = evaluationProcedure
         eq(evalDatasets.workspaceId, ctx.evaluationWorkspace.id),
       ),
     });
-    if (!dataset) throw new TRPCError({ code: "NOT_FOUND" });
+    if (!dataset)
+      throw new TRPCError({
+        code: "NOT_FOUND",
+        message: "This dataset no longer exists",
+      });
     return next({ ctx: { ...ctx, dataset } });
   });
 const runProcedure = datasetProcedure
@@ -62,7 +66,11 @@ const runProcedure = datasetProcedure
         eq(evalRuns.datasetId, ctx.dataset.id),
       ),
     });
-    if (!run) throw new TRPCError({ code: "NOT_FOUND" });
+    if (!run)
+      throw new TRPCError({
+        code: "NOT_FOUND",
+        message: "This experiment no longer exists",
+      });
     const snapshot = await openEval<EvalSnapshot>(
       ctx.dataset.workspaceId,
       run.id,
@@ -143,7 +151,11 @@ export const evaluationsRouter = createTRPCRouter({
           eq(evalCases.datasetId, ctx.dataset.id),
         ),
       });
-      if (!row) throw new TRPCError({ code: "NOT_FOUND" });
+      if (!row)
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "This case no longer exists",
+        });
       return {
         ...(await openEval<EvalCase>(
           ctx.dataset.workspaceId,
@@ -157,7 +169,11 @@ export const evaluationsRouter = createTRPCRouter({
     .input(z.object({ id: z.uuid() }))
     .query(({ ctx, input }) => {
       const example = ctx.snapshot.cases.find((row) => row.id === input.id);
-      if (!example) throw new TRPCError({ code: "NOT_FOUND" });
+      if (!example)
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "This case is not part of the experiment",
+        });
       return example;
     }),
   saveCase: datasetProcedure
@@ -177,7 +193,11 @@ export const evaluationsRouter = createTRPCRouter({
             and(eq(evalCases.id, id), eq(evalCases.datasetId, ctx.dataset.id)),
           )
           .returning({ id: evalCases.id });
-        if (!updated.length) throw new TRPCError({ code: "NOT_FOUND" });
+        if (!updated.length)
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "This case no longer exists",
+          });
       } else {
         await ctx.db.transaction(async (tx) => {
           await tx.execute(
@@ -220,7 +240,12 @@ export const evaluationsRouter = createTRPCRouter({
           eq(aiReviewFindings.workspaceId, ctx.evaluationWorkspace.id),
         ),
       });
-      if (!row) throw new TRPCError({ code: "NOT_FOUND" });
+      if (!row)
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message:
+            "This finding no longer exists, or it belongs to another workspace",
+        });
       if (!row.path)
         throw new TRPCError({
           code: "BAD_REQUEST",
@@ -474,14 +499,21 @@ export const evaluationsRouter = createTRPCRouter({
     )
     .mutation(async ({ ctx, input }) => {
       if (ctx.snapshot.mode !== "discovery")
-        throw new TRPCError({ code: "BAD_REQUEST" });
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Only discovery experiments are graded by hand",
+        });
       const result = await ctx.db.query.evalResults.findFirst({
         where: and(
           eq(evalResults.id, input.resultId),
           eq(evalResults.runId, ctx.run.id),
         ),
       });
-      if (!result) throw new TRPCError({ code: "NOT_FOUND" });
+      if (!result)
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "This result no longer exists",
+        });
       const output = await openEval<EvalOutput>(
         ctx.dataset.workspaceId,
         result.id,
