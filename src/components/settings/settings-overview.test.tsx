@@ -102,6 +102,33 @@ describe("SettingsOverview", () => {
     expect(within(providers).getByText("Reconnect")).toBeVisible();
   });
 
+  it("names the configured local model by its provider", () => {
+    render(
+      <SettingsOverview
+        localMode
+        connections={[connection]}
+        repositories={[repository()]}
+        aiConfiguration={
+          {
+            mode: "automatic",
+            configuration: {
+              provider: "azure_foundry",
+              model: "review-deployment",
+              useManagedModels: false,
+            },
+          } as Props["aiConfiguration"]
+        }
+      />,
+    );
+
+    const ai = screen.getByRole("region", { name: "AI assistant" });
+    expect(within(ai).getByText("Connected")).toBeVisible();
+    expect(within(ai).getByText("Automatic")).toBeVisible();
+    expect(
+      within(ai).getByText("Azure AI Foundry · review-deployment"),
+    ).toBeVisible();
+  });
+
   it("shows managed plan usage on SaaS instead of model setup", () => {
     render(
       <SettingsOverview
