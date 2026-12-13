@@ -304,7 +304,7 @@ export function ReviewCardPathTitle({
   subtitle: ReactNode;
 }) {
   return (
-    <div className="relative flex min-w-0 flex-1 items-center justify-between gap-3 px-3 py-2 text-left">
+    <div className="relative flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3 py-2 text-left">
       {!selected && (
         <button
           type="button"
@@ -315,7 +315,9 @@ export function ReviewCardPathTitle({
       )}
       <span
         className={cn(
-          "relative z-10 min-w-0",
+          // A 16rem basis keeps the path readable: the meta wraps onto its
+          // own line before the path is squeezed to a few characters.
+          "relative z-10 min-w-0 flex-[1_1_16rem]",
           !selected && "pointer-events-none",
         )}
       >
@@ -340,7 +342,7 @@ export function ReviewCardPathTitle({
       </span>
       <span
         className={cn(
-          "relative z-10 flex shrink-0 items-center gap-2 text-[9px]",
+          "relative z-10 ml-auto flex max-w-full flex-wrap items-center justify-end gap-2 text-[9px]",
           !selected && "pointer-events-none",
         )}
       >
@@ -584,45 +586,11 @@ export function ReviewFileUnitMarker({
     range.endLine > range.startLine
       ? `L${range.startLine}–${range.endLine}`
       : `L${range.startLine}`;
-  return (
-    <div
-      data-review-unit-start={member.id}
-      className="my-2 flex items-center gap-2 px-4 font-sans"
-    >
-      <span className="bg-cyan/45 h-px w-5 shrink-0" />
-      {onToggleCollapsed ? (
-        <button
-          type="button"
-          aria-expanded={!collapsed}
-          aria-label={`${collapsed ? "Expand" : "Collapse"} ${member.name}`}
-          title={`${collapsed ? "Expand" : "Collapse"} this review unit`}
-          onClick={onToggleCollapsed}
-          className="text-cloud hover:text-cyan flex min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 transition hover:bg-cyan/[.06]"
-        >
-          <ChevronRight
-            aria-hidden
-            className={cn(
-              "size-3 shrink-0 transition-transform",
-              !collapsed && "rotate-90",
-            )}
-          />
-          <span className="min-w-0 truncate text-[10px] font-medium">
-            {member.name}
-          </span>
-          <span className="text-fog shrink-0 font-mono text-[9px]">
-            {lineLabel}
-          </span>
-        </button>
-      ) : (
-        <>
-          <span className="text-cloud min-w-0 truncate text-[10px] font-medium">
-            {member.name}
-          </span>
-          <span className="text-fog shrink-0 font-mono text-[9px]">
-            {lineLabel}
-          </span>
-        </>
-      )}
+  const details = (
+    <span className="order-last flex basis-full items-center gap-2 pl-7 @lg:order-none @lg:basis-auto @lg:pl-0">
+      <span className="text-fog shrink-0 font-mono text-[9px]">
+        {lineLabel}
+      </span>
       {relatedRange && (
         <span
           className="text-cyan shrink-0 text-[9px]"
@@ -639,78 +607,113 @@ export function ReviewFileUnitMarker({
           {countLabel(member.changedLineCount, "changed line")}
         </span>
       )}
-      <span className="h-px min-w-3 flex-1 bg-line" />
-      {member.revisionState === "new" && (
-        <Badge className="border-cyan/25 bg-cyan/10 text-cyan">New</Badge>
-      )}
-      {member.revisionState === "updated" && (
-        <Badge className="border-amber-600/25 bg-amber-400/10 text-amber-800 dark:border-amber-300/20 dark:text-amber-200">
-          Updated
-        </Badge>
-      )}
-      {onToggleReview && (
-        <button
-          type="button"
-          aria-label={
-            reviewActionPending
-              ? `Saving review for ${member.name}`
-              : member.status === "signed_off"
-                ? `Mark ${member.name} as not reviewed`
-                : `Sign off ${member.name}`
-          }
-          title={
-            member.status === "signed_off"
-              ? "Mark this unit as not reviewed"
-              : member.status === "waiting"
-                ? "Resume this unit before signing it off"
-                : "Sign off this unit"
-          }
-          disabled={reviewActionDisabled || reviewActionPending}
-          onClick={onToggleReview}
-          className={cn(
-            "grid size-6 shrink-0 place-items-center rounded-md border border-line text-fog transition disabled:cursor-not-allowed disabled:opacity-45",
-            member.status === "signed_off"
-              ? "hover:border-coral/30 hover:bg-coral/[.07] hover:text-coral"
-              : "hover:border-lime/30 hover:bg-lime/[.07] hover:text-lime",
-          )}
-        >
-          {reviewActionPending ? (
-            <LoaderCircle className="size-3 animate-spin" aria-hidden />
-          ) : member.status === "signed_off" ? (
-            <Undo2 className="size-3" aria-hidden />
-          ) : (
-            <Check className="size-3" aria-hidden />
-          )}
-        </button>
-      )}
-      {member.status === "signed_off" ? (
-        <Badge className="border-lime/25 bg-lime/10 text-lime">
-          <Check className="size-3" />
-          {member.signOffOrigin === "preserved"
-            ? "Reviewed earlier"
-            : "Reviewed"}
-        </Badge>
-      ) : member.status === "waiting" ? (
-        onStopWaiting ? (
+    </span>
+  );
+  return (
+    // The marker measures its own width, so narrow panes move the line range
+    // and change counts under the name instead of squeezing the name away.
+    <div data-review-unit-start={member.id} className="@container my-2 px-4">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-sans">
+        <span className="bg-cyan/45 h-px w-5 shrink-0" />
+        {onToggleCollapsed ? (
           <button
             type="button"
-            aria-label={`Resume waiting on ${member.name}`}
-            title="Take back the wait and return this unit to the review path"
-            onClick={onStopWaiting}
-            className="border-cyan/25 bg-cyan/10 text-cyan hover:bg-cyan/15 inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition"
+            aria-expanded={!collapsed}
+            aria-label={`${collapsed ? "Expand" : "Collapse"} ${member.name}`}
+            title={`${collapsed ? "Expand" : "Collapse"} this review unit`}
+            onClick={onToggleCollapsed}
+            className="text-cloud hover:text-cyan flex min-w-0 items-center gap-1.5 overflow-hidden rounded-md px-1 py-0.5 transition hover:bg-cyan/[.06]"
           >
-            <Clock3 className="size-3" />
-            Waiting
+            <ChevronRight
+              aria-hidden
+              className={cn(
+                "size-3 shrink-0 transition-transform",
+                !collapsed && "rotate-90",
+              )}
+            />
+            <span className="min-w-0 truncate text-[10px] font-medium">
+              {member.name}
+            </span>
           </button>
         ) : (
-          <Badge className="border-cyan/25 bg-cyan/10 text-cyan">
-            <Clock3 className="size-3" />
-            Waiting
+          <span className="text-cloud min-w-0 truncate text-[10px] font-medium">
+            {member.name}
+          </span>
+        )}
+        {details}
+        <span className="h-px min-w-3 flex-1 bg-line" />
+        {member.revisionState === "new" && (
+          <Badge className="border-cyan/25 bg-cyan/10 text-cyan">New</Badge>
+        )}
+        {member.revisionState === "updated" && (
+          <Badge className="border-amber-600/25 bg-amber-400/10 text-amber-800 dark:border-amber-300/20 dark:text-amber-200">
+            Updated
           </Badge>
-        )
-      ) : (
-        <Badge>Not reviewed</Badge>
-      )}
+        )}
+        {onToggleReview && (
+          <button
+            type="button"
+            aria-label={
+              reviewActionPending
+                ? `Saving review for ${member.name}`
+                : member.status === "signed_off"
+                  ? `Mark ${member.name} as not reviewed`
+                  : `Sign off ${member.name}`
+            }
+            title={
+              member.status === "signed_off"
+                ? "Mark this unit as not reviewed"
+                : member.status === "waiting"
+                  ? "Resume this unit before signing it off"
+                  : "Sign off this unit"
+            }
+            disabled={reviewActionDisabled || reviewActionPending}
+            onClick={onToggleReview}
+            className={cn(
+              "grid size-6 shrink-0 place-items-center rounded-md border border-line text-fog transition disabled:cursor-not-allowed disabled:opacity-45",
+              member.status === "signed_off"
+                ? "hover:border-coral/30 hover:bg-coral/[.07] hover:text-coral"
+                : "hover:border-lime/30 hover:bg-lime/[.07] hover:text-lime",
+            )}
+          >
+            {reviewActionPending ? (
+              <LoaderCircle className="size-3 animate-spin" aria-hidden />
+            ) : member.status === "signed_off" ? (
+              <Undo2 className="size-3" aria-hidden />
+            ) : (
+              <Check className="size-3" aria-hidden />
+            )}
+          </button>
+        )}
+        {member.status === "signed_off" ? (
+          <Badge className="border-lime/25 bg-lime/10 text-lime whitespace-nowrap">
+            <Check className="size-3" />
+            {member.signOffOrigin === "preserved"
+              ? "Reviewed earlier"
+              : "Reviewed"}
+          </Badge>
+        ) : member.status === "waiting" ? (
+          onStopWaiting ? (
+            <button
+              type="button"
+              aria-label={`Resume waiting on ${member.name}`}
+              title="Take back the wait and return this unit to the review path"
+              onClick={onStopWaiting}
+              className="border-cyan/25 bg-cyan/10 text-cyan hover:bg-cyan/15 inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition"
+            >
+              <Clock3 className="size-3" />
+              Waiting
+            </button>
+          ) : (
+            <Badge className="border-cyan/25 bg-cyan/10 text-cyan">
+              <Clock3 className="size-3" />
+              Waiting
+            </Badge>
+          )
+        ) : (
+          <Badge className="whitespace-nowrap">Not reviewed</Badge>
+        )}
+      </div>
     </div>
   );
 }

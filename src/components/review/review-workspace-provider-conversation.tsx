@@ -32,6 +32,7 @@ import {
   type UploadCommentImage,
 } from "./comment-image-textarea";
 import { CopyAiFixPromptButton } from "./copy-ai-fix-prompt-button";
+import { INLINE_CODE_CARD_INSET } from "./review-workspace-constants";
 import { ProviderCommentBody } from "./review-workspace-markdown";
 
 type ProviderConversationThread =
@@ -291,7 +292,8 @@ export function ProviderConversation({
     <article
       id={providerConversationElementId(thread.externalId)}
       className={cn(
-        "border-cyan/20 bg-panel mx-4 my-2 ml-[82px] overflow-hidden rounded-xl border font-sans shadow-lg transition-[border-color,box-shadow] duration-300",
+        INLINE_CODE_CARD_INSET,
+        "border-cyan/20 bg-panel my-2 overflow-hidden rounded-xl border font-sans shadow-lg transition-[border-color,box-shadow] duration-300",
         revealed &&
           "border-cyan/70 shadow-[0_0_0_2px_color-mix(in_srgb,var(--app-cyan)_18%,transparent),0_16px_40px_var(--app-shadow)]",
         className,
@@ -300,7 +302,7 @@ export function ProviderConversation({
     >
       <header
         className={cn(
-          "bg-cyan/[.035] flex items-center justify-between gap-2 px-3 py-2.5",
+          "bg-cyan/[.035] flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-2",
           expanded && "border-b border-line",
         )}
       >
@@ -309,7 +311,7 @@ export function ProviderConversation({
           aria-expanded={expanded}
           aria-label={`${expanded ? "Collapse" : "Expand"} ${providerLabel(provider)} conversation`}
           onClick={() => setExpanded((value) => !value)}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          className="flex min-h-8 min-w-0 flex-[1_1_12rem] items-center gap-2 text-left"
         >
           <ChevronRight
             className={cn(
@@ -332,7 +334,7 @@ export function ProviderConversation({
             </Badge>
           )}
         </button>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="ml-auto flex shrink-0 items-center gap-1">
           <button
             type="button"
             disabled={uploading || managing}
@@ -348,7 +350,7 @@ export function ProviderConversation({
             }
             onClick={() => void submitResolution(!resolved)}
             className={cn(
-              "flex items-center gap-1 rounded-md px-1.5 py-1 text-[9px] transition disabled:opacity-50",
+              "flex h-8 items-center gap-1 rounded-md px-2 text-[10px] transition disabled:opacity-50 pointer-coarse:h-11",
               resolved
                 ? "text-mist hover:text-cloud hover:bg-surface-subtle"
                 : "text-lime hover:bg-lime/10",
@@ -361,7 +363,7 @@ export function ProviderConversation({
             ) : (
               <CircleCheck className="size-3.5" />
             )}
-            <span className="hidden sm:inline">
+            <span>
               {resolving
                 ? resolved
                   ? "Reopening…"
@@ -375,6 +377,7 @@ export function ProviderConversation({
             <CopyAiFixPromptButton
               subject="this conversation"
               prompt={() => discussionFixPrompt(pullRequest, thread)}
+              className="size-8 pointer-coarse:size-11"
             />
           )}
           <button
@@ -387,7 +390,7 @@ export function ProviderConversation({
                 : `Delete this conversation on ${providerLabel(provider)}`
             }
             onClick={() => setConfirmingDelete({ kind: "thread" })}
-            className="text-mist grid size-6 place-items-center rounded-md transition hover:bg-red-500/10 hover:text-red-500 disabled:cursor-not-allowed disabled:opacity-40"
+            className="text-mist grid size-8 place-items-center rounded-md transition hover:bg-red-500/10 hover:text-red-500 disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:size-11"
           >
             <Trash2 className="size-3.5" />
           </button>
@@ -397,7 +400,7 @@ export function ProviderConversation({
               target="_blank"
               rel="noreferrer"
               aria-label={`Open this conversation on ${providerLabel(provider)}`}
-              className="text-mist hover:text-cloud grid size-6 place-items-center rounded-md transition hover:bg-surface-subtle"
+              className="text-mist hover:text-cloud grid size-8 place-items-center rounded-md transition hover:bg-surface-subtle pointer-coarse:size-11"
             >
               <ExternalLink className="size-3.5" />
             </a>
@@ -415,11 +418,14 @@ export function ProviderConversation({
                   index > 0 && "bg-surface-subtle/45 sm:pl-8",
                 )}
               >
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                   <span className="bg-cyan/10 text-cyan grid size-6 shrink-0 place-items-center rounded-full text-[9px] font-semibold uppercase">
                     {comment.author.slice(0, 1)}
                   </span>
-                  <span className="text-cloud truncate text-[11px] font-medium">
+                  {/* The row wraps before the name truncates, so the
+                      timestamp and badges move down rather than the author
+                      disappearing behind them. */}
+                  <span className="text-cloud min-w-0 max-w-full truncate text-[11px] font-medium">
                     {comment.author}
                   </span>
                   <time
@@ -443,7 +449,9 @@ export function ProviderConversation({
                       whose words they are. A control the reviewer may not use
                       is not offered at all. */}
                   {!comment.publishedByAnotherReviewer && (
-                    <span className="ml-auto flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover/comment:opacity-100 focus-within:opacity-100">
+                    // Pointers that can hover reveal the controls on hover or
+                    // focus. Touch has no hover, so the controls stay shown.
+                    <span className="ml-auto flex shrink-0 items-center gap-1 transition-opacity pointer-fine:opacity-0 pointer-fine:group-hover/comment:opacity-100 pointer-fine:focus-within:opacity-100">
                       <button
                         type="button"
                         disabled={uploading || managing}
@@ -453,7 +461,7 @@ export function ProviderConversation({
                           setEditing(comment.externalId);
                           setEditBody(comment.body);
                         }}
-                        className="text-mist hover:text-cyan grid size-6 place-items-center rounded-md transition hover:bg-surface-subtle disabled:opacity-50"
+                        className="text-mist hover:text-cyan grid size-8 place-items-center rounded-md transition hover:bg-surface-subtle disabled:opacity-50 pointer-coarse:size-11"
                       >
                         <Pencil className="size-3" />
                       </button>
@@ -468,7 +476,7 @@ export function ProviderConversation({
                             externalId: comment.externalId,
                           })
                         }
-                        className="text-mist grid size-6 place-items-center rounded-md transition hover:bg-red-500/10 hover:text-red-500 disabled:opacity-50"
+                        className="text-mist grid size-8 place-items-center rounded-md transition hover:bg-red-500/10 hover:text-red-500 disabled:opacity-50 pointer-coarse:size-11"
                       >
                         <Trash2 className="size-3" />
                       </button>
@@ -501,7 +509,7 @@ export function ProviderConversation({
                       className="bg-surface text-cloud focus:border-cyan/45 w-full resize-y rounded-lg border border-line px-3 py-2 text-xs leading-5 outline-none"
                     />
                     <div className="mt-2 flex items-center justify-end gap-2">
-                      <span className="text-fog mr-auto flex items-center gap-1 text-[9px]">
+                      <span className="text-fog mr-auto flex items-center gap-1 text-[9px] pointer-coarse:hidden">
                         <ShortcutHint shortcut={reviewShortcuts.postComment} />
                         save · Esc cancels
                       </span>
@@ -583,7 +591,7 @@ export function ProviderConversation({
                   className="bg-surface text-cloud focus:border-cyan/45 mt-2 w-full resize-y rounded-lg border border-line px-3 py-2 text-xs leading-5 outline-none"
                 />
                 <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="text-fog flex flex-wrap items-center gap-x-2 gap-y-1 text-[9px] leading-4">
+                  <div className="text-fog flex flex-wrap items-center gap-x-2 gap-y-1 text-[9px] leading-4 pointer-coarse:hidden">
                     <span className="flex items-center gap-1">
                       <ShortcutHint shortcut={reviewShortcuts.postComment} />
                       {resolved ? "post and reopen" : "post"}
@@ -651,7 +659,7 @@ export function ProviderConversation({
               <button
                 type="button"
                 onClick={() => setReplyOpen(true)}
-                className="text-mist hover:text-cyan flex items-center gap-2 text-[10px] font-medium transition"
+                className="text-mist hover:text-cyan hover:bg-cyan/[.06] -mx-2 flex min-h-8 items-center gap-2 rounded-md px-2 text-[11px] font-medium transition pointer-coarse:min-h-11"
               >
                 <MessageSquareText className="size-3.5" />
                 Reply on {providerLabel(provider)}

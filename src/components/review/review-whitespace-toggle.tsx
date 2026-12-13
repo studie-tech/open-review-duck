@@ -1,6 +1,5 @@
 "use client";
 
-import { Space } from "lucide-react";
 import { cn } from "~/lib/utils";
 import { ReviewToolbarTooltip } from "./review-toolbar-tooltip";
 
@@ -18,7 +17,6 @@ export function ReviewWhitespaceToggle({
     <ReviewToolbarTooltip label="Ignore whitespace: hide changes to spaces, tabs, and line endings">
       <button
         type="button"
-        aria-label="Ignore whitespace"
         aria-pressed={checked}
         disabled={disabled}
         onClick={() => onChange(!checked)}
@@ -43,7 +41,7 @@ export function ReviewWhitespaceToggle({
             )}
           />
         </span>
-        <Space className="size-3.5" aria-hidden="true" />
+        <span className="whitespace-nowrap">Ignore whitespace</span>
       </button>
     </ReviewToolbarTooltip>
   );

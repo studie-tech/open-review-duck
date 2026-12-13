@@ -20,6 +20,7 @@ import {
   Keyboard,
   LoaderCircle,
   MessageSquareText,
+  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
@@ -29,6 +30,7 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  Sun,
   Undo2,
   X,
 } from "lucide-react";
@@ -217,6 +219,15 @@ import {
   reviewUnitStartsCollapsed,
 } from "./review-file-card";
 import { ReviewFilesPanel } from "./review-files-panel";
+import {
+  ReviewHeaderMenu,
+  type ReviewHeaderMenuItem,
+} from "./review-header-menu";
+import {
+  ReviewHeaderProgress,
+  ReviewHeaderProgressStrip,
+  reviewProgressLabels,
+} from "./review-header-progress";
 import { ReviewBinaryPreview } from "./review-image-preview";
 import {
   ReviewLineCommentMarkers,
@@ -251,6 +262,7 @@ import { reviewSourcePlaceholderHeight } from "./review-source-placeholder";
 import {
   REVIEW_TOOLBAR_BUTTON_CLASS,
   ReviewSyncStatusButton,
+  reviewSyncStatusLabel,
 } from "./review-sync-status";
 import { ReviewToolbar, ReviewToolbarTooltip } from "./review-toolbar-tooltip";
 import { ReviewWaitingCompletion } from "./review-waiting-completion";
@@ -269,6 +281,7 @@ import {
 import {
   CONTEXT_PAGE_LINES,
   INITIAL_PATH_ITEMS,
+  INLINE_CODE_CARD_INSET,
   PATH_PAGE_SIZE,
   PROVIDER_CONVERSATION_REFRESH_MS,
 } from "./review-workspace-constants";
@@ -341,7 +354,11 @@ import { usePrivateWorkspaceSourceHydration } from "./use-private-workspace-sour
 import { useProviderConversationController } from "./use-provider-conversation-controller";
 import { useReviewDialogController } from "./use-review-dialog-controller";
 import { useReviewFileFolds } from "./use-review-file-folds";
-import { useReviewPanelController } from "./use-review-panel-controller";
+import {
+  REVIEW_INSIGHTS_PANEL_PERSISTENT_QUERY,
+  REVIEW_PATH_PANEL_PERSISTENT_QUERY,
+  useReviewPanelController,
+} from "./use-review-panel-controller";
 import {
   useProbedPullRequestState,
   useReviewSynchronizationController,
@@ -610,7 +627,9 @@ export function ReviewWorkspace({
   const movedCode = api.review.movedCode.useQuery(
     { pullRequestId: initialData.pullRequest.id, snapshotId: snapshotId ?? "" },
     {
-      enabled: dimMovedCode && Boolean(snapshotId),
+      // Loaded up front so the toggle can stay out of the toolbar when the
+      // pull request moved no code at all.
+      enabled: Boolean(snapshotId),
       staleTime: Number.POSITIVE_INFINITY,
       refetchOnWindowFocus: false,
     },
@@ -622,6 +641,8 @@ export function ReviewWorkspace({
       ),
     [dimMovedCode, movedCode.data],
   );
+  const movedCodeToggleVisible =
+    dimMovedCode || (movedCode.data?.length ?? 0) > 0;
   const [markdownView, setMarkdownView] =
     useState<MarkdownReviewView>("preview");
   /** Changes only the Markdown presentation and remembers it for later reviews. */
@@ -658,7 +679,6 @@ export function ReviewWorkspace({
     pathPanelOpen,
     pathPanelStartWidth,
     pathPanelWidth,
-    setInsightsPanelCollapsed,
     setInsightsPanelOpen,
     setInsightsPanelWidth,
     setPathPanelCollapsed,
@@ -1092,8 +1112,12 @@ export function ReviewWorkspace({
     setInsightsPanelOpen,
   ]);
   useEffect(() => {
-    const persistentPath = window.matchMedia("(min-width: 1536px)");
-    const persistentInsights = window.matchMedia("(min-width: 1280px)");
+    const persistentPath = window.matchMedia(
+      REVIEW_PATH_PANEL_PERSISTENT_QUERY,
+    );
+    const persistentInsights = window.matchMedia(
+      REVIEW_INSIGHTS_PANEL_PERSISTENT_QUERY,
+    );
 
     /** Clears overlay-only state when either panel becomes persistent. */
     function settlePersistentPanels() {
@@ -1212,13 +1236,6 @@ export function ReviewWorkspace({
           index !== activeIndex && reviewPathSearchMatches(unit, pathSearch),
       );
   }, [activeIndex, pathSearch, units]);
-  const progress = units.length
-    ? Math.round(
-        (units.filter((unit) => unit.status === "signed_off").length /
-          units.length) *
-          100,
-      )
-    : 0;
   const signedCount = units.filter(
     (unit) => unit.status === "signed_off",
   ).length;
@@ -3931,7 +3948,10 @@ export function ReviewWorkspace({
             <article
               id={`ai-explanation-${index}`}
               key={`${annotation.line}-${endLine}-${annotation.title}`}
-              className="border-violet/20 bg-violet/[.045] relative mx-4 my-2 ml-[82px] overflow-hidden rounded-xl border p-3 font-sans shadow-[0_10px_30px_var(--app-shadow)]"
+              className={cn(
+                INLINE_CODE_CARD_INSET,
+                "border-violet/20 bg-violet/[.045] relative my-2 overflow-hidden rounded-xl border p-3 font-sans shadow-[0_10px_30px_var(--app-shadow)]",
+              )}
             >
               <span className="bg-violet absolute inset-y-0 left-0 w-0.5" />
               <div className="flex items-start gap-3">
@@ -4083,7 +4103,10 @@ export function ReviewWorkspace({
                   setAiQuestionThreadId(threadId);
                   setAiQuestionLine(lineNumber);
                 }}
-                className="border-violet/15 bg-violet/[.035] text-violet hover:border-violet/30 hover:bg-violet/[.07] mx-4 my-1 ml-[82px] flex items-center gap-2 rounded-lg border px-2.5 py-1.5 font-sans text-[9px] transition"
+                className={cn(
+                  INLINE_CODE_CARD_INSET,
+                  "border-violet/15 bg-violet/[.035] text-violet hover:border-violet/30 hover:bg-violet/[.07] my-1 flex items-center gap-2 rounded-lg border px-2.5 py-1.5 font-sans text-[9px] transition",
+                )}
               >
                 <Sparkles className="size-3" />
                 AI conversation
@@ -4107,7 +4130,10 @@ export function ReviewWorkspace({
           return (
             <article
               key={`${finding.aiJobId}-${finding.index}`}
-              className="mx-4 my-2 ml-[82px] rounded-xl border border-amber-300/20 bg-surface p-3 font-sans"
+              className={cn(
+                INLINE_CODE_CARD_INSET,
+                "my-2 rounded-xl border border-amber-300/20 bg-surface p-3 font-sans",
+              )}
             >
               <div className="flex flex-col items-start gap-3 sm:flex-row sm:justify-between">
                 <div className="min-w-0">
@@ -4178,7 +4204,10 @@ export function ReviewWorkspace({
         {lineComments.map((comment) => (
           <div
             key={comment.id}
-            className="border-cyan/15 bg-cyan/[.035] mx-4 my-2 ml-[82px] rounded-xl border p-3 font-sans"
+            className={cn(
+              INLINE_CODE_CARD_INSET,
+              "border-cyan/15 bg-cyan/[.035] my-2 rounded-xl border p-3 font-sans",
+            )}
           >
             <p className="text-cyan text-[9px] font-semibold tracking-wider uppercase">
               Posted to {providerLabel(initialData.pullRequest.provider)}
@@ -4671,9 +4700,8 @@ export function ReviewWorkspace({
         setCompletionOpen(false);
         setCompletedBrowsing(true);
         setPathPanelCollapsed(false);
-        if (!window.matchMedia("(min-width: 1536px)").matches) {
+        if (!window.matchMedia(REVIEW_PATH_PANEL_PERSISTENT_QUERY).matches) {
           setInsightsPanelOpen(false);
-          setInsightsPanelCollapsed(true);
           setPathPanelOpen(true);
         }
         sendReviewSession({ type: "REVIEW_BROWSED" });
@@ -4689,7 +4717,6 @@ export function ReviewWorkspace({
     setPathPanelOpen,
     setPathPanelCollapsed,
     setInsightsPanelOpen,
-    setInsightsPanelCollapsed,
   ]);
   const canUseAi =
     aiConfiguration.data?.mode !== "off" &&
@@ -5421,17 +5448,35 @@ export function ReviewWorkspace({
   }
 
   /** Renders direct AI controls without hiding their distinct scopes in a menu. */
-  function renderAiActionButtons() {
+  function renderAiActionButtons(layout: "stack" | "row" | "inline" = "stack") {
     const aiDisabled = aiConfiguration.data?.mode === "off";
     // Hold the review button's place until AI access is known, so the panel
     // below does not jump when it appears.
     const aiReviewAccessPending =
       aiConfiguration.isPending && !pullRequestReview.data;
+    const showReview =
+      deepReviewAvailable ||
+      Boolean(pullRequestReview.data) ||
+      aiReviewAccessPending;
+    // Inline buttons share the action bar with sign-off controls, so their
+    // key hints only appear once the pane has room for both.
+    const hintClass =
+      layout === "inline"
+        ? "hidden @5xl/review-pane:inline-flex"
+        : "ml-auto hidden sm:inline-flex";
     return (
-      <div className="grid w-full min-w-0 grid-cols-1 gap-2">
+      <div
+        className={cn(
+          layout === "inline"
+            ? "flex shrink-0 items-center gap-2"
+            : "grid w-full min-w-0 grid-cols-1 gap-2",
+          layout === "row" && showReview && "grid-cols-2",
+        )}
+      >
         <Button
           type="button"
           variant="secondary"
+          size={layout === "stack" ? undefined : "sm"}
           className="min-w-0 px-2.5"
           disabled={aiDisabled || !activeUnit || activeUnit.kind === "binary"}
           onClick={openAiQuestion}
@@ -5440,15 +5485,14 @@ export function ReviewWorkspace({
           <span className="truncate">Ask</span>
           <ShortcutHint
             shortcut={reviewShortcuts.askAi}
-            className="ml-auto hidden sm:inline-flex"
+            className={hintClass}
           />
         </Button>
-        {(deepReviewAvailable ||
-          pullRequestReview.data ||
-          aiReviewAccessPending) && (
+        {showReview && (
           <Button
             type="button"
             variant="secondary"
+            size={layout === "stack" ? undefined : "sm"}
             className={cn(
               "min-w-0 px-2.5",
               pullRequestReview.data &&
@@ -5480,7 +5524,7 @@ export function ReviewWorkspace({
             <span className="whitespace-nowrap">AI review</span>
             <ShortcutHint
               shortcut={reviewShortcuts.reviewPullRequest}
-              className="ml-auto hidden sm:inline-flex"
+              className={hintClass}
             />
           </Button>
         )}
@@ -6091,6 +6135,85 @@ export function ReviewWorkspace({
   const reviewHeaderCopiesPullRequest = Boolean(
     initialData.pullRequest.webUrl?.trim(),
   );
+  const headerProgressCounts = {
+    signedUnits: signedCount,
+    totalUnits: units.length,
+    signedConcepts: signedConceptCount,
+    totalConcepts: initialData.concepts.length,
+  };
+  const headerProgressLabels = reviewProgressLabels(headerProgressCounts);
+  const syncBusy =
+    syncStatus === "syncing" ||
+    syncStatus === "loading" ||
+    syncStatus === "ready";
+  const headerMenuItems: ReviewHeaderMenuItem[] = [
+    {
+      id: "undo",
+      label: "Undo the last sign-off",
+      icon: undoPending ? (
+        <LoaderCircle className="size-4 animate-spin" />
+      ) : (
+        <Undo2 className="size-4" />
+      ),
+      disabled: !canUndoSignOff,
+      shortcut: reviewShortcuts.undoSignOff,
+      onSelect: undoLastSignOff,
+    },
+    {
+      id: "reset",
+      label: "Reset review…",
+      icon: <RotateCcw className="size-4" />,
+      disabled:
+        pendingSignOffCount > 0 ||
+        undoPending ||
+        externalSyncPending ||
+        resetReview.isPending,
+      shortcut: reviewShortcuts.reset,
+      onSelect: () => setResetDialogOpen(true),
+    },
+    {
+      id: "sync",
+      label:
+        syncStatus === "idle"
+          ? `Check ${providerLabel(initialData.pullRequest.provider)} for new commits`
+          : reviewSyncStatusLabel(syncStatus),
+      icon:
+        syncStatus === "syncing" || syncStatus === "loading" ? (
+          <LoaderCircle className="size-4 animate-spin" />
+        ) : (
+          <RefreshCw className="size-4" />
+        ),
+      disabled: syncBusy,
+      shortcut: reviewShortcuts.refresh,
+      onSelect: () => void syncExternalData(),
+    },
+    {
+      id: "provider",
+      label: `Open in ${providerLabel(initialData.pullRequest.provider)}`,
+      icon: <ExternalLink className="size-4" />,
+      shortcut: reviewShortcuts.openProvider,
+      href: initialData.pullRequest.webUrl,
+    },
+    {
+      id: "commands",
+      label: "Review commands",
+      icon: <Keyboard className="size-4" />,
+      shortcut: reviewShortcuts.commands,
+      onSelect: openCommands,
+    },
+    {
+      id: "theme",
+      label: "Switch light or dark theme",
+      icon: (
+        <>
+          <Moon className="size-4 dark:hidden" />
+          <Sun className="hidden size-4 dark:block" />
+        </>
+      ),
+      shortcut: reviewShortcuts.toggleTheme,
+      onSelect: toggleColorTheme,
+    },
+  ];
 
   return (
     // `overflow: clip` rather than `hidden`: hidden still forms a scroll
@@ -6108,7 +6231,7 @@ export function ReviewWorkspace({
     >
       <header
         className={cn(
-          "flex h-16 shrink-0 items-center gap-4 border-b border-line px-4 sm:px-6",
+          "relative flex h-16 shrink-0 items-center gap-2 border-b border-line px-3 sm:gap-4 sm:px-6",
           isMerged && "bg-violet/[.06]",
         )}
       >
@@ -6147,33 +6270,19 @@ export function ReviewWorkspace({
           </div>
         </div>
         {isMerged && (
-          <Badge className="border-violet/30 bg-violet/15 text-violet shrink-0">
+          // Phones read the merge from the notice below the header, which
+          // leaves the narrow row to the title.
+          <Badge className="border-violet/30 bg-violet/15 text-violet hidden shrink-0 sm:inline-flex">
             <GitMerge aria-hidden="true" className="size-3.5" />
             Merged
           </Badge>
         )}
-        <div
-          className={cn(
-            "hidden items-center gap-3 sm:flex",
-            isMerged && "sm:hidden",
-          )}
-        >
-          <span className="text-mist text-xs">
-            {signedConceptCount}/{initialData.concepts.length} concepts ·{" "}
-            {progress}%
-          </span>
-          <div className="h-1.5 w-28 overflow-hidden rounded-full bg-surface-hover">
-            <div
-              role="progressbar"
-              aria-label="Review progress"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={progress}
-              className="bg-lime h-full rounded-full transition-all"
-              style={{ width: `${progress}%` }}
-            />
-          </div>
-        </div>
+        {!isMerged && (
+          <ReviewHeaderProgress
+            counts={headerProgressCounts}
+            className="hidden md:flex"
+          />
+        )}
         <ReviewToolbar>
           {!completionChromeHidden && (
             <ReviewToolbarTooltip
@@ -6209,94 +6318,119 @@ export function ReviewWorkspace({
               </button>
             </ReviewToolbarTooltip>
           )}
-          <ReviewToolbarTooltip
-            shortcut={reviewShortcuts.undoSignOff}
-            label={
-              undoableSignOff
-                ? `Undo: return ${undoableSignOff.entry.label} to the review path`
-                : "No sign-off from this session left to undo"
-            }
-          >
-            <button
-              type="button"
-              onClick={undoLastSignOff}
-              disabled={!canUndoSignOff}
-              aria-busy={undoPending || undefined}
-              aria-label="Undo the last sign-off"
-              className={REVIEW_TOOLBAR_BUTTON_CLASS}
-            >
-              {undoPending ? (
-                <LoaderCircle className="size-4 animate-spin" />
-              ) : (
-                <Undo2 className="size-4" />
-              )}
-            </button>
-          </ReviewToolbarTooltip>
-          <ReviewToolbarTooltip
-            shortcut={reviewShortcuts.reset}
-            label={
-              pendingSignOffCount > 0 || undoPending
-                ? "Wait for pending review changes to finish before resetting"
-                : "Sync the latest code and clear all of your sign-offs"
-            }
-          >
-            <button
-              type="button"
-              onClick={() => setResetDialogOpen(true)}
-              disabled={
-                pendingSignOffCount > 0 ||
-                undoPending ||
-                externalSyncPending ||
-                resetReview.isPending
+          <div className="hidden lg:contents">
+            <ReviewToolbarTooltip
+              shortcut={reviewShortcuts.undoSignOff}
+              label={
+                undoableSignOff
+                  ? `Undo: return ${undoableSignOff.entry.label} to the review path`
+                  : "No sign-off from this session left to undo"
               }
-              aria-label="Reset review"
-              className={REVIEW_TOOLBAR_BUTTON_CLASS}
             >
-              <RotateCcw className="size-4" />
-            </button>
-          </ReviewToolbarTooltip>
-          <ReviewToolbarTooltip
-            label="Open review commands"
-            shortcut={reviewShortcuts.commands}
-          >
-            <button
-              type="button"
-              onClick={openCommands}
-              aria-label="Open review commands"
-              className={REVIEW_TOOLBAR_BUTTON_CLASS}
+              <button
+                type="button"
+                onClick={undoLastSignOff}
+                disabled={!canUndoSignOff}
+                aria-busy={undoPending || undefined}
+                aria-label="Undo the last sign-off"
+                className={REVIEW_TOOLBAR_BUTTON_CLASS}
+              >
+                {undoPending ? (
+                  <LoaderCircle className="size-4 animate-spin" />
+                ) : (
+                  <Undo2 className="size-4" />
+                )}
+              </button>
+            </ReviewToolbarTooltip>
+            <ReviewToolbarTooltip
+              shortcut={reviewShortcuts.reset}
+              label={
+                pendingSignOffCount > 0 || undoPending
+                  ? "Wait for pending review changes to finish before resetting"
+                  : "Sync the latest code and clear all of your sign-offs"
+              }
             >
-              <Keyboard className="size-4" />
-            </button>
-          </ReviewToolbarTooltip>
-          <ReviewSyncStatusButton
-            provider={initialData.pullRequest.provider}
-            status={syncStatus}
-            detail={syncDetail}
-            onClick={() => void syncExternalData()}
-          />
-          <ReviewToolbarTooltip
-            label={`Open pull request in ${providerLabel(initialData.pullRequest.provider)}`}
-            shortcut={reviewShortcuts.openProvider}
-          >
-            <a
-              href={initialData.pullRequest.webUrl}
-              target="_blank"
-              rel="noreferrer"
-              aria-label="Open pull request in provider"
-              className={REVIEW_TOOLBAR_BUTTON_CLASS}
+              <button
+                type="button"
+                onClick={() => setResetDialogOpen(true)}
+                disabled={
+                  pendingSignOffCount > 0 ||
+                  undoPending ||
+                  externalSyncPending ||
+                  resetReview.isPending
+                }
+                aria-label="Reset review"
+                className={REVIEW_TOOLBAR_BUTTON_CLASS}
+              >
+                <RotateCcw className="size-4" />
+              </button>
+            </ReviewToolbarTooltip>
+            <ReviewToolbarTooltip
+              label="Open review commands"
+              shortcut={reviewShortcuts.commands}
             >
-              <ExternalLink className="size-4" />
-            </a>
-          </ReviewToolbarTooltip>
-          <ReviewToolbarTooltip
-            label="Toggle color theme"
-            shortcut={reviewShortcuts.toggleTheme}
-          >
-            <ThemeToggle
-              className={cn(REVIEW_TOOLBAR_BUTTON_CLASS, "bg-transparent")}
+              <button
+                type="button"
+                onClick={openCommands}
+                aria-label="Open review commands"
+                className={REVIEW_TOOLBAR_BUTTON_CLASS}
+              >
+                <Keyboard className="size-4" />
+              </button>
+            </ReviewToolbarTooltip>
+            <ReviewSyncStatusButton
+              provider={initialData.pullRequest.provider}
+              status={syncStatus}
+              detail={syncDetail}
+              onClick={() => void syncExternalData()}
             />
-          </ReviewToolbarTooltip>
+            <ReviewToolbarTooltip
+              label={`Open pull request in ${providerLabel(initialData.pullRequest.provider)}`}
+              shortcut={reviewShortcuts.openProvider}
+            >
+              <a
+                href={initialData.pullRequest.webUrl}
+                target="_blank"
+                rel="noreferrer"
+                aria-label="Open pull request in provider"
+                className={REVIEW_TOOLBAR_BUTTON_CLASS}
+              >
+                <ExternalLink className="size-4" />
+              </a>
+            </ReviewToolbarTooltip>
+            <ReviewToolbarTooltip
+              label="Toggle color theme"
+              shortcut={reviewShortcuts.toggleTheme}
+            >
+              <ThemeToggle
+                className={cn(REVIEW_TOOLBAR_BUTTON_CLASS, "bg-transparent")}
+              />
+            </ReviewToolbarTooltip>
+          </div>
+          <ReviewHeaderMenu
+            className="lg:hidden"
+            items={headerMenuItems}
+            summary={
+              isMerged ? undefined : (
+                <>
+                  <span className="text-cloud font-medium">
+                    {headerProgressLabels.units} reviewed ·{" "}
+                    {headerProgressLabels.percent}%
+                  </span>
+                  <span className="text-fog block">
+                    {headerProgressLabels.concepts}
+                  </span>
+                </>
+              )
+            }
+          />
         </ReviewToolbar>
+        {!isMerged && (
+          <ReviewHeaderProgressStrip
+            counts={headerProgressCounts}
+            className="md:hidden"
+          />
+        )}
       </header>
 
       {isMerged && (
@@ -6345,9 +6479,9 @@ export function ReviewWorkspace({
         className={cn(
           "relative grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] overflow-hidden",
           !completionChromeHidden &&
-            (insightsPanelCollapsed
+            (pathPanelCollapsed
               ? "xl:grid-cols-[minmax(0,1fr)]"
-              : "xl:grid-cols-[minmax(0,1fr)_var(--review-insights-panel-width)]"),
+              : "xl:grid-cols-[var(--review-path-panel-width)_minmax(0,1fr)]"),
           !completionChromeHidden &&
             (pathPanelCollapsed && insightsPanelCollapsed
               ? "2xl:grid-cols-[minmax(0,1fr)]"
@@ -6363,7 +6497,7 @@ export function ReviewWorkspace({
             type="button"
             aria-label={`Close ${reviewMode === "path" ? "review path" : "changed files"}`}
             onClick={() => setPathPanelOpen(false)}
-            className="absolute inset-0 z-30 bg-black/55 backdrop-blur-[2px] 2xl:hidden"
+            className="absolute inset-0 z-30 bg-black/55 backdrop-blur-[2px] xl:hidden"
           />
         )}
         {insightsPanelOpen && !completionChromeHidden && (
@@ -6371,7 +6505,7 @@ export function ReviewWorkspace({
             type="button"
             aria-label="Close AI assistance"
             onClick={() => setInsightsPanelOpen(false)}
-            className="absolute inset-0 z-30 bg-black/55 backdrop-blur-[2px] xl:hidden"
+            className="absolute inset-0 z-30 bg-black/55 backdrop-blur-[2px] 2xl:hidden"
           />
         )}
         <aside
@@ -6386,13 +6520,13 @@ export function ReviewWorkspace({
                 : "hidden",
             !completionChromeHidden &&
               (pathPanelCollapsed
-                ? "2xl:hidden"
-                : "2xl:relative 2xl:flex 2xl:w-auto 2xl:shadow-none"),
+                ? "xl:hidden"
+                : "xl:relative xl:flex xl:w-auto xl:shadow-none"),
           )}
         >
           {!pathPanelCollapsed && (
             <ReviewPanelResizeHandle
-              className="2xl:flex"
+              className="xl:flex"
               controls="review-path-panel"
               defaultWidth={pathPanelStartWidth}
               label={`Resize ${reviewMode === "path" ? "review path" : "changed files"}`}
@@ -6869,7 +7003,7 @@ export function ReviewWorkspace({
           )}
           <div
             className={cn(
-              "flex min-h-0 flex-1 flex-col overflow-hidden",
+              "@container/review-pane flex min-h-0 flex-1 flex-col overflow-hidden",
               completionChromeHidden && "hidden",
             )}
           >
@@ -6880,7 +7014,7 @@ export function ReviewWorkspace({
                   "shadow-[0_10px_24px_color-mix(in_srgb,var(--app-shadow)_55%,transparent)]",
               )}
             >
-              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-2 px-3 py-3 sm:flex-nowrap sm:gap-4 sm:px-5 sm:py-4 lg:px-7">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-3 sm:gap-x-4 sm:px-5 sm:py-4 lg:px-7">
                 <button
                   type="button"
                   aria-label={`Show ${reviewMode === "path" ? "review path" : "changed files"}`}
@@ -6890,7 +7024,7 @@ export function ReviewWorkspace({
                   onClick={showPathPanel}
                   className={cn(
                     "text-mist hover:text-cyan h-8 shrink-0 items-center gap-2 rounded-lg border border-line px-2 transition hover:border-cyan/25 hover:bg-cyan/[.05]",
-                    pathPanelCollapsed ? "flex" : "flex 2xl:hidden",
+                    pathPanelCollapsed ? "flex" : "flex xl:hidden",
                   )}
                 >
                   <PanelLeftOpen className="size-3.5" />
@@ -6902,7 +7036,7 @@ export function ReviewWorkspace({
                     className="hidden lg:inline-flex"
                   />
                 </button>
-                <div className="min-w-0 flex-1">
+                <div className="min-w-[min(16rem,calc(100%-3rem))] flex-1">
                   <div className="flex min-w-0 items-center gap-2">
                     <h1
                       className={cn(
@@ -6989,10 +7123,10 @@ export function ReviewWorkspace({
                       )
                     )}
                   </div>
-                  <p className="text-fog mt-1 flex min-w-0 items-center gap-1.5 truncate text-[10px]">
+                  <p className="text-fog mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px]">
                     <span
                       className={cn(
-                        "font-mono",
+                        "min-w-0 truncate font-mono",
                         activeFileIsDeleted
                           ? "text-coral/80 decoration-coral/40 line-through"
                           : "text-mist",
@@ -7038,7 +7172,7 @@ export function ReviewWorkspace({
                     )}
                   </p>
                 </div>
-                <div className="flex w-full items-center justify-end gap-2 sm:w-auto">
+                <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
                   {pendingSourceNavigation && (
                     <span
                       role="status"
@@ -7149,11 +7283,13 @@ export function ReviewWorkspace({
                         disabled={diffControlsPending}
                         onChange={setIgnoreWhitespace}
                       />
-                      <ReviewMovedCodeToggle
-                        checked={dimMovedCode}
-                        disabled={diffControlsPending}
-                        onChange={changeDimMovedCode}
-                      />
+                      {movedCodeToggleVisible && (
+                        <ReviewMovedCodeToggle
+                          checked={dimMovedCode}
+                          disabled={diffControlsPending}
+                          onChange={changeDimMovedCode}
+                        />
+                      )}
                     </>
                   )}
                   <button
@@ -7165,7 +7301,7 @@ export function ReviewWorkspace({
                     onClick={showInsightsPanel}
                     className={cn(
                       "text-mist hover:text-violet h-8 shrink-0 items-center gap-2 rounded-lg border border-line px-2 transition hover:border-violet/25 hover:bg-violet/[.05]",
-                      insightsPanelCollapsed ? "flex" : "flex xl:hidden",
+                      insightsPanelCollapsed ? "flex" : "flex 2xl:hidden",
                     )}
                   >
                     <PanelRightOpen className="size-3.5" />
@@ -7964,7 +8100,7 @@ export function ReviewWorkspace({
               )}
             </div>
             {aiStatus.data?.status === "completed" && aiStatus.data.result && (
-              <details className="group border-violet/15 bg-violet/[.025] border-t xl:hidden">
+              <details className="group border-violet/15 bg-violet/[.025] border-t 2xl:hidden">
                 <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 [&::-webkit-details-marker]:hidden">
                   <span className="text-violet flex min-w-0 items-center gap-2 text-xs font-medium">
                     <Sparkles className="size-3.5 shrink-0" />
@@ -7982,10 +8118,17 @@ export function ReviewWorkspace({
                 />
               </details>
             )}
-            <div className="border-violet/15 bg-violet/[.025] flex items-center justify-end gap-2 border-t px-3 py-3 sm:px-4 xl:hidden">
-              {renderAiActionButtons()}
+            <div
+              className={cn(
+                "border-violet/15 bg-violet/[.025] flex items-center gap-2 border-t px-3 py-2 sm:px-4",
+                // Wide panes carry these controls in the action bar instead.
+                !isMerged && "@3xl/review-pane:hidden",
+                !insightsPanelCollapsed && "2xl:hidden",
+              )}
+            >
+              {renderAiActionButtons("row")}
               {renderPullRequestDetailsButton({
-                className: "size-11 border border-line",
+                className: "size-9 border border-line",
               })}
             </div>
             {isMerged && (
@@ -8003,7 +8146,20 @@ export function ReviewWorkspace({
                 isMerged && "hidden",
               )}
             >
-              <div className="text-fog mr-auto hidden min-w-0 items-center gap-4 text-[9px] sm:flex">
+              <div
+                className={cn(
+                  "hidden items-center gap-2",
+                  insightsPanelCollapsed
+                    ? "@3xl/review-pane:flex"
+                    : "max-2xl:@3xl/review-pane:flex",
+                )}
+              >
+                {renderAiActionButtons("inline")}
+                {renderPullRequestDetailsButton({
+                  className: "size-9 border border-line",
+                })}
+              </div>
+              <div className="text-fog mr-auto hidden min-w-0 items-center gap-4 overflow-hidden text-[9px] sm:flex">
                 {reviewComplete ? (
                   <span
                     role="status"
@@ -8397,13 +8553,13 @@ export function ReviewWorkspace({
                 : "hidden",
             !completionChromeHidden &&
               (insightsPanelCollapsed
-                ? "xl:hidden"
-                : "xl:relative xl:flex xl:w-auto xl:bg-panel/30 xl:shadow-none"),
+                ? "2xl:hidden"
+                : "2xl:relative 2xl:flex 2xl:w-auto 2xl:bg-panel/30 2xl:shadow-none"),
           )}
         >
           {!insightsPanelCollapsed && (
             <ReviewPanelResizeHandle
-              className="xl:flex"
+              className="2xl:flex"
               controls="code-explanation-panel"
               defaultWidth={REVIEW_INSIGHTS_PANEL_WIDTHS.default}
               label="Resize AI assistance"
@@ -8425,7 +8581,7 @@ export function ReviewWorkspace({
                 label: "About this PR",
               })}
             </div>
-            {renderAiActionButtons()}
+            {renderAiActionButtons("stack")}
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-4">
             <div className="rounded-xl border border-line bg-surface/55 p-3">
@@ -8529,7 +8685,7 @@ export function ReviewWorkspace({
               )}
             {renderDeepReviewPanel()}
             {/* Rendered while loading too, so the sections below keep their place. */}
-            {(aiUsage.data || aiUsage.isPending) && (
+            {(aiUsage.data ? aiUsage.data.runs > 0 : aiUsage.isPending) && (
               <section
                 aria-label="AI usage for this pull request"
                 aria-busy={!aiUsage.data}

@@ -23,6 +23,7 @@ import { reviewShortcuts } from "~/lib/review-shortcuts";
 import { cn } from "~/lib/utils";
 import type { RouterOutputs } from "~/trpc/react";
 import { CopyAiFixPromptButton } from "./copy-ai-fix-prompt-button";
+import { INLINE_CODE_CARD_INSET } from "./review-workspace-constants";
 
 type DeepReviewRun = NonNullable<RouterOutputs["review"]["deepReviewFindings"]>;
 type DeepReviewFinding = DeepReviewRun["findings"][number];
@@ -336,7 +337,8 @@ export function DeepReviewFindingChip({
       type="button"
       onClick={onOpen}
       className={cn(
-        "mx-4 my-1 ml-[82px] flex items-center gap-2 rounded-lg border px-2.5 py-1.5 font-sans text-[9px] transition hover:brightness-110",
+        INLINE_CODE_CARD_INSET,
+        "my-1 flex items-center gap-2 rounded-lg border px-2.5 py-1.5 font-sans text-[9px] transition hover:brightness-110",
         findingSeverityStyle[finding.severity] ??
           findingSeverityStyle.low ??
           "",
@@ -436,8 +438,8 @@ export function DeepReviewInlineFinding({
         }
       }}
       className={cn(
-        "relative mx-4 my-2 overflow-hidden rounded-xl border p-3 font-sans shadow-[0_10px_30px_var(--app-shadow)]",
-        variant === "line" ? "ml-[82px]" : "border-dashed",
+        "relative my-2 overflow-hidden rounded-xl border p-3 font-sans shadow-[0_10px_30px_var(--app-shadow)]",
+        variant === "line" ? INLINE_CODE_CARD_INSET : "mx-4 border-dashed",
         findingSeverityShell[finding.severity] ?? findingSeverityShell.low,
         // A withheld finding stays fully legible, but its shell must not read
         // as advice the reviewer is expected to put on the pull request.

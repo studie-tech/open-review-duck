@@ -31,6 +31,7 @@ import {
   CommentImageTextarea,
   type UploadCommentImage,
 } from "./comment-image-textarea";
+import { INLINE_CODE_CARD_INSET } from "./review-workspace-constants";
 import { ProviderCommentBody } from "./review-workspace-markdown";
 
 type WorkspaceData = RouterOutputs["review"]["workspace"];
@@ -332,8 +333,13 @@ export function InlineLineActionChooser({
     relatedElementId: `review-line-${line}`,
   });
   useEffect(() => {
-    (canComment ? commentButton : askButton).current?.focus();
-  }, [canComment]);
+    (canComment ? commentButton : askButton).current?.focus({
+      preventScroll: true,
+    });
+    // The whole chooser, Cancel included, has to clear the bottom of the
+    // code pane, not only the button that takes focus.
+    escapeBoundary.current?.scrollIntoView?.({ block: "nearest" });
+  }, [canComment, escapeBoundary]);
   useEffect(() => {
     /** Routes the destination shortcuts even when the originating line kept focus. */
     function chooseDestination(event: KeyboardEvent) {
@@ -366,7 +372,10 @@ export function InlineLineActionChooser({
     <section
       ref={escapeBoundary}
       aria-label={`Choose an action for line ${line}`}
-      className="border-cyan/20 bg-panel mx-4 my-2 ml-[82px] rounded-xl border p-3 font-sans shadow-xl"
+      className={cn(
+        INLINE_CODE_CARD_INSET,
+        "border-cyan/20 bg-panel my-2 rounded-xl border p-3 font-sans shadow-xl",
+      )}
     >
       <div className="flex min-w-0 items-center justify-between gap-3">
         <div>
@@ -399,7 +408,10 @@ export function InlineLineActionChooser({
             <span className="text-cloud text-[11px] font-medium">
               Post review comment
             </span>
-            <ShortcutHint shortcut={reviewShortcuts.lineActionComment} />
+            <ShortcutHint
+              shortcut={reviewShortcuts.lineActionComment}
+              className="pointer-coarse:hidden"
+            />
           </span>
           <span
             className={cn(
@@ -420,7 +432,10 @@ export function InlineLineActionChooser({
         >
           <span className="flex items-center justify-between gap-2">
             <span className="text-cloud text-[11px] font-medium">Ask AI</span>
-            <ShortcutHint shortcut={reviewShortcuts.lineActionAskAi} />
+            <ShortcutHint
+              shortcut={reviewShortcuts.lineActionAskAi}
+              className="pointer-coarse:hidden"
+            />
           </span>
           <span className="text-fog mt-1 block text-[9px] leading-4">
             {canAsk
@@ -432,7 +447,10 @@ export function InlineLineActionChooser({
       <div className="mt-2 flex justify-end">
         <Button size="sm" variant="ghost" onClick={onCancel}>
           Cancel
-          <ShortcutHint shortcut={[{ key: "Escape" }]} />
+          <ShortcutHint
+            shortcut={[{ key: "Escape" }]}
+            className="pointer-coarse:hidden"
+          />
         </Button>
       </div>
     </section>
@@ -475,13 +493,19 @@ export function InlineCommentComposer({
   const [draft, setDraft] = useState(initialDraft);
 
   useEffect(() => {
-    input.current?.focus();
-  }, []);
+    input.current?.focus({ preventScroll: true });
+    // Bring the post and cancel actions into view with the text box, so a
+    // composer opened near the bottom of the pane is not cut off.
+    escapeBoundary.current?.scrollIntoView?.({ block: "nearest" });
+  }, [escapeBoundary]);
 
   return (
     <div
       ref={escapeBoundary}
-      className="border-cyan/20 bg-panel mx-4 my-2 ml-[82px] rounded-xl border p-3 font-sans shadow-xl"
+      className={cn(
+        INLINE_CODE_CARD_INSET,
+        "border-cyan/20 bg-panel my-2 rounded-xl border p-3 font-sans shadow-xl",
+      )}
     >
       <div className="flex min-w-0 items-center justify-between gap-3">
         <p className="text-cloud flex shrink-0 items-center gap-2 text-xs font-medium">
@@ -524,11 +548,10 @@ export function InlineCommentComposer({
             Posts immediately to {providerLabel(provider)}. Paste images to
             attach.
           </span>
-          <span className="flex items-center gap-1">
+          <span className="flex items-center gap-1 pointer-coarse:hidden">
             <ShortcutHint shortcut={reviewShortcuts.postComment} />
-            post
+            post · Esc cancels
           </span>
-          <span>· Esc cancels</span>
         </div>
         <div className="flex justify-end gap-2">
           <Button size="sm" variant="ghost" onClick={onCancel}>
@@ -884,7 +907,10 @@ export function InlineAiQuestion({
     <article
       ref={escapeBoundary}
       id="inline-ai-question"
-      className="border-violet/25 bg-panel relative mx-4 my-3 ml-[82px] overflow-hidden rounded-xl border font-sans shadow-[0_14px_40px_var(--app-shadow)]"
+      className={cn(
+        INLINE_CODE_CARD_INSET,
+        "border-violet/25 bg-panel relative my-3 overflow-hidden rounded-xl border font-sans shadow-[0_14px_40px_var(--app-shadow)]",
+      )}
     >
       <span className="bg-violet absolute inset-y-0 left-0 w-0.5" />
       <header className="flex items-center gap-2 border-b border-violet/15 px-3 py-2">

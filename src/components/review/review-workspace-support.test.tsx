@@ -3573,6 +3573,9 @@ describe("SideBySideUnitDiff", () => {
     expect(
       screen.getByRole("button", { name: "Ignore whitespace" }),
     ).toHaveAttribute("aria-pressed", "false");
+    expect(
+      screen.getByRole("button", { name: "Ignore whitespace" }),
+    ).toHaveTextContent("Ignore whitespace");
     await userEvent.click(
       screen.getByRole("button", { name: "Ignore whitespace" }),
     );
