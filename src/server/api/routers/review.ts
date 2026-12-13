@@ -77,7 +77,9 @@ import {
 } from "~/server/providers/user-credentials";
 import {
   assertCommentIsTheReviewersToChange,
+  commentLedgerScope,
   forgetPublishedComments,
+  ledgerReplyId,
   publishedCommentId,
   publishedCommentLedger,
   publishedCommentRows,
@@ -1498,11 +1500,14 @@ export const reviewRouter = createTRPCRouter({
             .select({
               unitId: reviewComments.unitId,
               userId: reviewComments.userId,
+              line: reviewComments.line,
+              path: reviewUnits.path,
               providerExternalId: reviewComments.providerExternalId,
               providerCommentExternalId:
                 reviewComments.providerCommentExternalId,
             })
             .from(reviewComments)
+            .innerJoin(reviewUnits, eq(reviewComments.unitId, reviewUnits.id))
             .where(
               and(
                 eq(reviewComments.status, "published"),
@@ -1517,16 +1522,35 @@ export const reviewRouter = createTRPCRouter({
         // workspace connection, so the conversation carries who actually
         // wrote each comment. A control the server would refuse should not
         // be offered in the first place.
-        const publisherByProviderId = new Map(
+        const providerName = scope.connection.provider;
+        const conversationPublisher = new Map(
+          localComments.flatMap(({ providerExternalId, userId }) =>
+            providerExternalId ? [[providerExternalId, userId] as const] : [],
+          ),
+        );
+        /**
+         * Keys a reply by its thread's file and line as well as its own id,
+         * which is how the ledger matches an Azure DevOps reply row holding
+         * only the comment's own id.
+         */
+        const lineReplyKey = (path: string, line: number, id: string) =>
+          JSON.stringify([path, line, id]);
+        const replyPublisher = new Map(
           localComments.flatMap(
-            ({ providerCommentExternalId, providerExternalId, userId }) => [
-              ...(providerCommentExternalId
-                ? [[providerCommentExternalId, userId] as const]
-                : []),
-              ...(providerExternalId
-                ? [[providerExternalId, userId] as const]
-                : []),
-            ],
+            ({ line, path, providerCommentExternalId, userId }) =>
+              providerCommentExternalId
+                ? [
+                    [providerCommentExternalId, userId] as const,
+                    ...(providerName === "azure_devops"
+                      ? [
+                          [
+                            lineReplyKey(path, line, providerCommentExternalId),
+                            userId,
+                          ] as const,
+                        ]
+                      : []),
+                  ]
+                : [],
           ),
         );
         const explicitUnitByThreadId = new Map(
@@ -1592,10 +1616,24 @@ export const reviewRouter = createTRPCRouter({
               // A root comment is recorded against the conversation it
               // opened; a reply against itself.
               const publisher =
-                publisherByProviderId.get(comment.externalId) ??
-                (index === 0
-                  ? publisherByProviderId.get(thread.externalId)
-                  : undefined);
+                index === 0
+                  ? conversationPublisher.get(thread.externalId)
+                  : (replyPublisher.get(
+                      ledgerReplyId(
+                        providerName,
+                        thread.externalId,
+                        comment.externalId,
+                      ),
+                    ) ??
+                    (providerName === "azure_devops"
+                      ? replyPublisher.get(
+                          lineReplyKey(
+                            thread.path,
+                            thread.line,
+                            comment.externalId,
+                          ),
+                        )
+                      : undefined));
               return {
                 ...comment,
                 body: visibleProviderCommentBody(comment.body),
@@ -2275,7 +2313,7 @@ export const reviewRouter = createTRPCRouter({
         }
         const ledger = await publishedCommentLedger(
           ctx.db,
-          scope.pullRequestId,
+          commentLedgerScope(scope),
           thread,
           parentCommentExternalId,
         );
@@ -2303,7 +2341,11 @@ export const reviewRouter = createTRPCRouter({
           line: thread.line,
           status: "published",
           publishedAs,
-          providerCommentExternalId: reply.externalId,
+          providerCommentExternalId: ledgerReplyId(
+            scope.connection.provider,
+            thread.externalId,
+            reply.externalId,
+          ),
           publishedAt: new Date(),
         });
         return reply;
@@ -2362,7 +2404,7 @@ export const reviewRouter = createTRPCRouter({
         const ledger = await assertCommentIsTheReviewersToChange(
           ctx.db,
           ctx.auth.userId,
-          scope.pullRequestId,
+          commentLedgerScope(scope),
           thread,
           input.commentExternalId,
         );
@@ -2387,7 +2429,7 @@ export const reviewRouter = createTRPCRouter({
           .where(
             publishedCommentRows(
               ctx.db,
-              scope.pullRequestId,
+              commentLedgerScope(scope),
               thread,
               input.commentExternalId,
             ),
@@ -2426,7 +2468,7 @@ export const reviewRouter = createTRPCRouter({
         const ledger = await assertCommentIsTheReviewersToChange(
           ctx.db,
           ctx.auth.userId,
-          scope.pullRequestId,
+          commentLedgerScope(scope),
           thread,
           input.commentExternalId,
         );
@@ -2442,12 +2484,17 @@ export const reviewRouter = createTRPCRouter({
           threadExternalId: thread.externalId,
           commentExternalId: input.commentExternalId,
         });
-        await forgetPublishedComments(ctx.db, scope.pullRequestId, {
-          conversationIds: [
-            publishedCommentId(thread, input.commentExternalId),
-          ],
-          commentIds: [input.commentExternalId],
-        });
+        await forgetPublishedComments(
+          ctx.db,
+          commentLedgerScope(scope),
+          thread,
+          {
+            conversationIds: [
+              publishedCommentId(thread, input.commentExternalId),
+            ],
+            commentIds: [input.commentExternalId],
+          },
+        );
         return { deleted: 1 };
       } catch (cause) {
         throw providerThreadError(scope.connection.provider, cause);
@@ -2479,7 +2526,7 @@ export const reviewRouter = createTRPCRouter({
           ledger: await assertCommentIsTheReviewersToChange(
             ctx.db,
             ctx.auth.userId,
-            scope.pullRequestId,
+            commentLedgerScope(scope),
             thread,
             comment.externalId,
           ),
@@ -2510,18 +2557,23 @@ export const reviewRouter = createTRPCRouter({
         // way through leaves comments already gone at the provider. The ledger
         // is what tells the reviewer a comment is still posted, so it gives the
         // conversation up as soon as the comment it hangs from has left.
-        await forgetPublishedComments(ctx.db, scope.pullRequestId, {
-          conversationIds: removed.some(
-            (externalId) =>
-              publishedCommentId(thread, externalId) !== undefined,
-          )
-            ? [thread.externalId]
-            : [],
-          commentIds: removed,
-        });
+        await forgetPublishedComments(
+          ctx.db,
+          commentLedgerScope(scope),
+          thread,
+          {
+            conversationIds: removed.some(
+              (externalId) =>
+                publishedCommentId(thread, externalId) !== undefined,
+            )
+              ? [thread.externalId]
+              : [],
+            commentIds: removed,
+          },
+        );
         throw providerThreadError(scope.connection.provider, cause);
       }
-      await forgetPublishedComments(ctx.db, scope.pullRequestId, {
+      await forgetPublishedComments(ctx.db, commentLedgerScope(scope), thread, {
         conversationIds: [thread.externalId],
         commentIds: removed,
       });

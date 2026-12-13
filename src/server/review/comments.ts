@@ -3,9 +3,26 @@ import { TRPCError } from "@trpc/server";
 import { and, desc, eq, inArray, isNull, lte, or } from "drizzle-orm";
 import { reviewComments, reviewSnapshots, reviewUnits } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
-import type { ProviderReviewThread } from "~/server/providers/types";
+import type {
+  ProviderName,
+  ProviderReviewThread,
+} from "~/server/providers/types";
 
 type Database = typeof database;
+
+/** The pull request whose ledger is read, and the provider that numbered it. */
+export interface CommentLedgerScope {
+  provider: ProviderName;
+  pullRequestId: string;
+}
+
+/** The parts of a provider conversation that locate its ledger rows. */
+type LedgerThread = Pick<
+  ProviderReviewThread,
+  "externalId" | "line" | "path"
+> & {
+  comments: { externalId: string }[];
+};
 
 const COMMENT_MARKER = /\n?<!-- reviewduck-comment:([0-9a-f-]{36}) -->/i;
 const COMMENT_MARKER_PATTERN = new RegExp(COMMENT_MARKER.source, "gi");
@@ -109,20 +126,92 @@ export async function claimCommentForPublicationRetry(
   return claimed;
 }
 
+/** Reads the ledger scope of the pull request a provider thread belongs to. */
+export function commentLedgerScope(scope: {
+  connection: { provider: ProviderName };
+  pullRequestId: string;
+}): CommentLedgerScope {
+  return {
+    provider: scope.connection.provider,
+    pullRequestId: scope.pullRequestId,
+  };
+}
+
 /**
- * Selects every review unit any revision of one pull request has held.
+ * Selects every review unit any revision of one pull request has held,
+ * optionally only those of one file.
  *
  * A comment stays published when the pull request moves on, but the unit it
  * was recorded against belongs to the revision it was written on. Who wrote a
  * provider comment is therefore a question about the pull request, never
  * about whichever revision happens to be current.
  */
-export function pullRequestUnitIds(db: Database, pullRequestId: string) {
+export function pullRequestUnitIds(
+  db: Database,
+  pullRequestId: string,
+  path?: string,
+) {
   return db
     .select({ id: reviewUnits.id })
     .from(reviewUnits)
     .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
-    .where(eq(reviewSnapshots.pullRequestId, pullRequestId));
+    .where(
+      path === undefined
+        ? eq(reviewSnapshots.pullRequestId, pullRequestId)
+        : and(
+            eq(reviewSnapshots.pullRequestId, pullRequestId),
+            eq(reviewUnits.path, path),
+          ),
+    );
+}
+
+/**
+ * Names a reply the way the ledger records it.
+ *
+ * Azure DevOps numbers the comments of every thread from one, so a reply id
+ * repeats across the threads of one pull request and is recorded together
+ * with its thread. Other providers' comment ids are unique on their own.
+ */
+export function ledgerReplyId(
+  provider: ProviderName,
+  threadExternalId: string,
+  commentExternalId: string,
+) {
+  return provider === "azure_devops"
+    ? `${threadExternalId}/${commentExternalId}`
+    : commentExternalId;
+}
+
+/**
+ * Matches the reply rows recorded for some comments of one thread.
+ *
+ * An Azure DevOps reply row that holds only the comment's own id could belong
+ * to any thread, so it matches only on this thread's file and line.
+ */
+function replyRows(
+  db: Database,
+  scope: CommentLedgerScope,
+  thread: LedgerThread,
+  commentIds: readonly string[],
+) {
+  const recorded = inArray(
+    reviewComments.providerCommentExternalId,
+    commentIds.map((id) =>
+      ledgerReplyId(scope.provider, thread.externalId, id),
+    ),
+  );
+  if (scope.provider !== "azure_devops") return recorded;
+  return or(
+    recorded,
+    and(
+      inArray(reviewComments.providerCommentExternalId, [...commentIds]),
+      eq(reviewComments.line, thread.line),
+      inArray(
+        reviewComments.unitId,
+        pullRequestUnitIds(db, scope.pullRequestId, thread.path),
+      ),
+    ),
+  );
 }
 
 /**
@@ -133,19 +222,17 @@ export function pullRequestUnitIds(db: Database, pullRequestId: string) {
  */
 export function publishedCommentRows(
   db: Database,
-  pullRequestId: string,
-  thread: { comments: { externalId: string }[]; externalId: string },
+  scope: CommentLedgerScope,
+  thread: LedgerThread,
   commentExternalId: string,
 ) {
   const conversationId = publishedCommentId(thread, commentExternalId);
+  const reply = replyRows(db, scope, thread, [commentExternalId]);
   return and(
-    inArray(reviewComments.unitId, pullRequestUnitIds(db, pullRequestId)),
+    inArray(reviewComments.unitId, pullRequestUnitIds(db, scope.pullRequestId)),
     conversationId
-      ? or(
-          eq(reviewComments.providerCommentExternalId, commentExternalId),
-          eq(reviewComments.providerExternalId, conversationId),
-        )
-      : eq(reviewComments.providerCommentExternalId, commentExternalId),
+      ? or(reply, eq(reviewComments.providerExternalId, conversationId))
+      : reply,
   );
 }
 
@@ -178,8 +265,8 @@ export function publishedCommentId(
  */
 export async function publishedCommentLedger(
   db: typeof database,
-  pullRequestId: string,
-  thread: { comments: { externalId: string }[]; externalId: string },
+  scope: CommentLedgerScope,
+  thread: LedgerThread,
   commentExternalId: string,
 ) {
   const [owned] = await db
@@ -191,7 +278,7 @@ export async function publishedCommentLedger(
     .where(
       and(
         eq(reviewComments.status, "published"),
-        publishedCommentRows(db, pullRequestId, thread, commentExternalId),
+        publishedCommentRows(db, scope, thread, commentExternalId),
       ),
     )
     .limit(1);
@@ -208,13 +295,13 @@ export async function publishedCommentLedger(
 export async function assertCommentIsTheReviewersToChange(
   db: typeof database,
   userId: string,
-  pullRequestId: string,
-  thread: { comments: { externalId: string }[]; externalId: string },
+  scope: CommentLedgerScope,
+  thread: LedgerThread,
   commentExternalId: string,
 ) {
   const ledger = await publishedCommentLedger(
     db,
-    pullRequestId,
+    scope,
     thread,
     commentExternalId,
   );
@@ -237,7 +324,8 @@ export async function assertCommentIsTheReviewersToChange(
  */
 export async function forgetPublishedComments(
   db: typeof database,
-  pullRequestId: string,
+  scope: CommentLedgerScope,
+  thread: LedgerThread,
   gone: {
     commentIds?: readonly (string | undefined)[];
     conversationIds?: readonly (string | undefined)[];
@@ -255,16 +343,17 @@ export async function forgetPublishedComments(
     ...(conversationIds.length
       ? [inArray(reviewComments.providerExternalId, conversationIds)]
       : []),
-    ...(commentIds.length
-      ? [inArray(reviewComments.providerCommentExternalId, commentIds)]
-      : []),
+    ...(commentIds.length ? [replyRows(db, scope, thread, commentIds)] : []),
   ];
   if (named.length === 0) return;
   await db
     .delete(reviewComments)
     .where(
       and(
-        inArray(reviewComments.unitId, pullRequestUnitIds(db, pullRequestId)),
+        inArray(
+          reviewComments.unitId,
+          pullRequestUnitIds(db, scope.pullRequestId),
+        ),
         or(...named),
       ),
     );

@@ -611,6 +611,8 @@ describe("who may change a provider comment", () => {
   const colleague = "reviewer-two";
   const thread = {
     externalId: "thread-1",
+    path: "src/index.ts",
+    line: 3,
     comments: [{ externalId: "thread-1" }, { externalId: "reply-9" }],
   };
 
@@ -635,14 +637,17 @@ describe("who may change a provider comment", () => {
       }),
     } as unknown as typeof database;
   }
-  const pullRequestId = "pull-request-1";
+  const scope = {
+    provider: "github" as const,
+    pullRequestId: "pull-request-1",
+  };
 
   it("refuses one reviewer's change to another's comment", async () => {
     await expect(
       assertCommentIsTheReviewersToChange(
         createOwnershipDb([{ userId: colleague }]),
         reviewer,
-        pullRequestId,
+        scope,
         thread,
         "reply-9",
       ),
@@ -654,7 +659,7 @@ describe("who may change a provider comment", () => {
       assertCommentIsTheReviewersToChange(
         createOwnershipDb([{ userId: reviewer }]),
         reviewer,
-        pullRequestId,
+        scope,
         thread,
         "thread-1",
       ),
@@ -668,7 +673,7 @@ describe("who may change a provider comment", () => {
       assertCommentIsTheReviewersToChange(
         createOwnershipDb([]),
         reviewer,
-        pullRequestId,
+        scope,
         thread,
         "reply-9",
       ),
