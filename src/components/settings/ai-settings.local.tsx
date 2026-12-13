@@ -230,20 +230,17 @@ export function LocalAiSettings({
                   ? `Fix the advanced headers. ${headersProblem}`
                   : null))));
   const byokIsValid = missingRequirement === null;
-  const connectionDirty = savedDraft
-    ? draft.provider !== savedDraft.provider ||
-      draft.model !== savedDraft.model ||
-      draft.baseUrl !== savedDraft.baseUrl ||
+  const startingDraft =
+    savedDraft ?? (preset ? presetConnectionDraft(preset) : null);
+  const connectionDirty = startingDraft
+    ? draft.provider !== startingDraft.provider ||
+      draft.model !== startingDraft.model ||
+      draft.baseUrl !== startingDraft.baseUrl ||
       draft.apiKey !== "" ||
       draft.headers.trim() !== "{}" ||
       draft.clearApiKey ||
       draft.clearHeaders
-    : Boolean(
-        draft.model ||
-          draft.apiKey ||
-          draft.headers.trim() !== "{}" ||
-          (preset === "custom" && (draft.provider || draft.baseUrl)),
-      );
+    : false;
   const connectionFingerprint = JSON.stringify(draft);
   const isVerified = verification?.fingerprint === connectionFingerprint;
   const visibleFailure =

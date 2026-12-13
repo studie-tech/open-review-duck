@@ -475,6 +475,27 @@ describe("LocalAiSettings", () => {
     ).toBeInTheDocument();
   });
 
+  it("counts an edited preset base URL as unsaved before any provider is saved", async () => {
+    const user = userEvent.setup();
+    render(
+      <LocalAiSettings
+        initialConfiguration={localConfiguration({ configuration: null })}
+      />,
+    );
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "Provider" }),
+      "ollama",
+    );
+    expect(screen.getByText("Not ready to test")).toBeVisible();
+
+    const baseUrl = screen.getByRole("textbox", { name: "Base URL" });
+    await user.clear(baseUrl);
+    await user.type(baseUrl, "http://gpu-box:11434/v1");
+
+    expect(screen.getByText("Unsaved changes")).toBeVisible();
+  });
+
   it("disables preferences while they save", () => {
     mocks.preferencesPending = true;
     render(
