@@ -438,8 +438,10 @@ export function usePrivateWorkspaceSourceHydration(
     retainSourcePath,
     settledUnitIds,
     setUnits,
+    // Until the restored review position starts loading, the active source is
+    // still on its way: report it as pending rather than as unavailable.
     sourceHydrationPending:
-      intentReady &&
+      Boolean(store) &&
       Boolean(plan.activePath) &&
       (activeStatus === "idle" ||
         activeStatus === "queued" ||

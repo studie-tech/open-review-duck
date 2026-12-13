@@ -247,6 +247,7 @@ import {
   initialReviewSessionState,
   reviewSessionReducer,
 } from "./review-session-machine";
+import { reviewSourcePlaceholderHeight } from "./review-source-placeholder";
 import {
   REVIEW_TOOLBAR_BUTTON_CLASS,
   ReviewSyncStatusButton,
@@ -1475,6 +1476,14 @@ export function ReviewWorkspace({
   );
   const sideBySideVisible =
     !documentPreviewVisible && showDiff && diffAvailable;
+  // While private source is still loading, keep the code-view controls in
+  // place (disabled) so the toolbar does not reflow once it arrives.
+  const diffControlsPending = Boolean(
+    activeSourceHydrationPending &&
+      !diffAvailable &&
+      activeUnit &&
+      activeUnit.kind !== "binary",
+  );
   const importsVisible = activeUnit
     ? importContextUnitIds.has(activeUnit.id)
     : false;
@@ -5414,6 +5423,10 @@ export function ReviewWorkspace({
   /** Renders direct AI controls without hiding their distinct scopes in a menu. */
   function renderAiActionButtons() {
     const aiDisabled = aiConfiguration.data?.mode === "off";
+    // Hold the review button's place until AI access is known, so the panel
+    // below does not jump when it appears.
+    const aiReviewAccessPending =
+      aiConfiguration.isPending && !pullRequestReview.data;
     return (
       <div className="grid w-full min-w-0 grid-cols-1 gap-2">
         <Button
@@ -5430,7 +5443,9 @@ export function ReviewWorkspace({
             className="ml-auto hidden sm:inline-flex"
           />
         </Button>
-        {(deepReviewAvailable || pullRequestReview.data) && (
+        {(deepReviewAvailable ||
+          pullRequestReview.data ||
+          aiReviewAccessPending) && (
           <Button
             type="button"
             variant="secondary"
@@ -5452,7 +5467,9 @@ export function ReviewWorkspace({
             )}
             aria-label={aiReviewStatusLabel(pullRequestReview.data)}
             title={aiReviewStatusLabel(pullRequestReview.data)}
-            disabled={aiDisabled && !pullRequestReview.data}
+            disabled={
+              aiReviewAccessPending || (aiDisabled && !pullRequestReview.data)
+            }
             onClick={() => setAiReviewDialogOpen(true)}
           >
             {reviewRunning ? (
@@ -7022,26 +7039,16 @@ export function ReviewWorkspace({
                   </p>
                 </div>
                 <div className="flex w-full items-center justify-end gap-2 sm:w-auto">
-                  {(sourceHydrationPending || pendingSourceNavigation) && (
+                  {pendingSourceNavigation && (
                     <span
                       role="status"
-                      aria-label={
-                        pendingSourceNavigation
-                          ? "Preparing selected review source"
-                          : "Loading private review source"
-                      }
+                      aria-label="Preparing selected review source"
                       className="text-mist flex h-8 shrink-0 items-center gap-1.5 px-1.5 text-[10px]"
-                      title={
-                        pendingSourceNavigation
-                          ? "Keeping the current source visible until the selected file is ready"
-                          : "Loading and verifying the current review source"
-                      }
+                      title="Keeping the current source visible until the selected file is ready"
                     >
                       <LoaderCircle className="size-3.5 animate-spin" />
                       <span className="hidden lg:inline">
-                        {pendingSourceNavigation
-                          ? "Opening next source…"
-                          : "Loading source…"}
+                        Opening next source…
                       </span>
                     </span>
                   )}
@@ -7117,25 +7124,34 @@ export function ReviewWorkspace({
                       onChange={changeMarkdownView}
                     />
                   )}
-                  {diffAvailable && !documentPreviewVisible && (
-                    <ReviewCodeViewSwitch
-                      diffVisible={sideBySideVisible}
-                      onChange={(diffVisible) => {
-                        if (diffVisible === sideBySideVisible) return;
-                        setShowDiff(diffVisible);
-                        setContextBefore(0);
-                        setContextAfter(0);
-                      }}
-                    />
-                  )}
-                  {sideBySideVisible && (
+                  {(diffAvailable || diffControlsPending) &&
+                    !documentPreviewVisible && (
+                      <ReviewCodeViewSwitch
+                        diffVisible={
+                          diffControlsPending ? showDiff : sideBySideVisible
+                        }
+                        disabled={diffControlsPending}
+                        onChange={(diffVisible) => {
+                          if (diffVisible === sideBySideVisible) return;
+                          setShowDiff(diffVisible);
+                          setContextBefore(0);
+                          setContextAfter(0);
+                        }}
+                      />
+                    )}
+                  {(sideBySideVisible ||
+                    (diffControlsPending &&
+                      showDiff &&
+                      !documentPreviewVisible)) && (
                     <>
                       <ReviewWhitespaceToggle
                         checked={ignoreWhitespace}
+                        disabled={diffControlsPending}
                         onChange={setIgnoreWhitespace}
                       />
                       <ReviewMovedCodeToggle
                         checked={dimMovedCode}
+                        disabled={diffControlsPending}
                         onChange={changeDimMovedCode}
                       />
                     </>
@@ -7405,7 +7421,8 @@ export function ReviewWorkspace({
                   )}
                 >
                   {!selectedFileSourceExpanded &&
-                  activeFileCardSourceAvailable ? (
+                  (activeFileCardSourceAvailable ||
+                    activeFileCardHydrationPending) ? (
                     <ReviewFileCardSourcePlaceholder
                       deleted={activeFileIsDeleted}
                       framed
@@ -7542,16 +7559,29 @@ export function ReviewWorkspace({
                         }
                       />
                     )}
-                  {activeFileCardHydrationPending &&
+                  {selectedFileSourceExpanded &&
+                    activeFileCardHydrationPending &&
                     !activeFileCardSourceAvailable && (
                       <div
-                        className="min-h-72 animate-pulse bg-surface/10 px-5 py-6 font-sans"
+                        className="bg-surface/10 px-5 py-5 font-sans"
+                        style={{
+                          minHeight: reviewSourcePlaceholderHeight(
+                            activeFileCardMembers,
+                          ),
+                        }}
                         aria-live="polite"
                       >
-                        <span className="sr-only">
+                        <p className="text-mist mb-4 flex items-center gap-1.5 text-[10px]">
+                          <LoaderCircle
+                            className="size-3.5 animate-spin"
+                            aria-hidden="true"
+                          />
                           Loading and verifying private source…
-                        </span>
-                        <div aria-hidden="true" className="space-y-3">
+                        </p>
+                        <div
+                          aria-hidden="true"
+                          className="animate-pulse space-y-3"
+                        >
                           <div className="bg-line-strong h-2 w-2/5 rounded-full" />
                           <div className="bg-line h-2 w-4/5 rounded-full" />
                           <div className="bg-line h-2 w-3/5 rounded-full" />
@@ -8498,9 +8528,11 @@ export function ReviewWorkspace({
                 </div>
               )}
             {renderDeepReviewPanel()}
-            {aiUsage.data && (
+            {/* Rendered while loading too, so the sections below keep their place. */}
+            {(aiUsage.data || aiUsage.isPending) && (
               <section
                 aria-label="AI usage for this pull request"
+                aria-busy={!aiUsage.data}
                 className="mt-5 border-t border-line pt-4"
               >
                 <div className="flex items-end justify-between gap-3">
@@ -8509,12 +8541,15 @@ export function ReviewWorkspace({
                       AI usage · this PR
                     </p>
                     <p className="text-mist mt-1 text-[10px]">
-                      {aiUsage.data.runs}{" "}
-                      {aiUsage.data.runs === 1 ? "run" : "runs"}
+                      {aiUsage.data
+                        ? `${aiUsage.data.runs} ${aiUsage.data.runs === 1 ? "run" : "runs"}`
+                        : "Loading…"}
                     </p>
                   </div>
                   <p className="text-cloud font-mono text-lg leading-none font-medium">
-                    {formatTokenCount(aiUsage.data.totalTokens)}
+                    {aiUsage.data
+                      ? formatTokenCount(aiUsage.data.totalTokens)
+                      : "–"}
                     <span className="text-fog ml-1 font-sans text-[9px] font-normal">
                       total
                     </span>
@@ -8522,15 +8557,17 @@ export function ReviewWorkspace({
                 </div>
                 <dl className="mt-3 grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-line bg-line">
                   {[
-                    ["Input", aiUsage.data.inputTokens],
-                    ["Output", aiUsage.data.outputTokens],
-                    ["Cache read", aiUsage.data.cacheReadTokens],
-                    ["Cache write", aiUsage.data.cacheWriteTokens],
+                    ["Input", aiUsage.data?.inputTokens],
+                    ["Output", aiUsage.data?.outputTokens],
+                    ["Cache read", aiUsage.data?.cacheReadTokens],
+                    ["Cache write", aiUsage.data?.cacheWriteTokens],
                   ].map(([label, value]) => (
                     <div key={label} className="bg-surface/80 px-3 py-2.5">
                       <dt className="text-fog text-[9px]">{label}</dt>
                       <dd className="text-cloud mt-1 font-mono text-[11px]">
-                        {Number(value).toLocaleString("en-US")}
+                        {value === undefined
+                          ? "–"
+                          : Number(value).toLocaleString("en-US")}
                       </dd>
                     </div>
                   ))}
