@@ -115,21 +115,32 @@ export function markReviewStatsStale(tx: Transaction) {
  * sign-off locks are released. Refreshes for one reviewer queue behind each
  * other, and one that finds a newer recomputation already counted everything
  * committed before it started returns without repeating that work.
+ *
+ * The sign-offs it counts are already committed, so a failed refresh is
+ * logged rather than reported as a failed sign-off; the reviewer's next
+ * sign-off recomputes the statistics again.
  */
 export async function refreshReviewStats(db: Database, userId: string) {
-  await db.transaction(async (tx) => {
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtext(${`review-stats:${userId}`}))`,
-    );
-    const [reviewer] = await tx
-      .select({
-        current: sql<boolean>`coalesce(${users.reviewStatsComputedAt} >= transaction_timestamp(), false)`,
-      })
-      .from(users)
-      .where(eq(users.id, userId));
-    if (!reviewer || reviewer.current) return;
-    await recomputeReviewStats(tx, userId);
-  });
+  try {
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${`review-stats:${userId}`}))`,
+      );
+      const [reviewer] = await tx
+        .select({
+          current: sql<boolean>`coalesce(${users.reviewStatsComputedAt} >= transaction_timestamp(), false)`,
+        })
+        .from(users)
+        .where(eq(users.id, userId));
+      if (!reviewer || reviewer.current) return;
+      await recomputeReviewStats(tx, userId);
+    });
+  } catch (cause) {
+    console.error("Review statistics could not be refreshed", {
+      userId,
+      cause,
+    });
+  }
 }
 
 /**

@@ -51,6 +51,27 @@ describe("reviewStatsTransaction", () => {
     expect(transaction).toHaveBeenCalledOnce();
   });
 
+  it("keeps a committed sign-off when the statistics refresh fails", async () => {
+    const { db, tx, transaction } = fakeDatabase();
+    transaction.mockImplementationOnce(async (work) => work(tx));
+    transaction.mockRejectedValueOnce(new Error("refresh failed"));
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await expect(
+      reviewStatsTransaction(db, "reviewer", async (scope) => {
+        markReviewStatsStale(scope);
+        return "signed";
+      }),
+    ).resolves.toBe("signed");
+
+    expect(transaction).toHaveBeenCalledTimes(2);
+    expect(logged).toHaveBeenCalledWith(
+      "Review statistics could not be refreshed",
+      expect.objectContaining({ userId: "reviewer" }),
+    );
+    logged.mockRestore();
+  });
+
   it("refuses to mark a transaction it does not manage", () => {
     expect(() => markReviewStatsStale({} as never)).toThrow(
       "reviewStatsTransaction",
