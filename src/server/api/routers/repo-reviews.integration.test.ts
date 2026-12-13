@@ -12,6 +12,9 @@ import {
   repositoryBranchMonitors,
   repositoryBranchSyncRuns,
   reviewSnapshots,
+  reviewUnits,
+  signOffs,
+  snapshotFiles,
   users,
   workspaceMembers,
   workspaces,
@@ -251,6 +254,74 @@ describe("repoReviews.get", () => {
     await expect(
       caller(fixture.otherUserId).get({ monitorId: fixture.monitorId }),
     ).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
+});
+
+describe("repoReviews.list", () => {
+  it("counts the snapshot's units, sign-offs and files per monitor", async () => {
+    const reviewableFileId = randomUUID();
+    const unitIds = [randomUUID(), randomUUID(), randomUUID()];
+    await db.insert(snapshotFiles).values([
+      {
+        id: reviewableFileId,
+        snapshotId: fixture.snapshotId,
+        path: "src/reviewable.ts",
+        language: "typescript",
+        changeType: "modified",
+      },
+      {
+        snapshotId: fixture.snapshotId,
+        path: "assets/logo.png",
+        language: "binary",
+        changeType: "added",
+      },
+    ]);
+    await db.insert(reviewUnits).values(
+      unitIds.map((id, index) => ({
+        id,
+        snapshotId: fixture.snapshotId,
+        snapshotFileId: reviewableFileId,
+        stableKey: `list-unit-${index}`,
+        path: "src/reviewable.ts",
+        language: "typescript",
+        kind: index === 2 ? ("file" as const) : ("function" as const),
+        name: `unit${index}`,
+        startLine: 1,
+        endLine: 10,
+        contentHash: "c".repeat(64),
+        semanticHash: "d".repeat(64),
+        reviewOrder: index,
+        requiresReReview: index === 0,
+      })),
+    );
+    await db.insert(signOffs).values([
+      { unitId: unitIds[0] ?? "", userId: fixture.userId, semanticHash: "d" },
+      {
+        unitId: unitIds[1] ?? "",
+        userId: fixture.otherUserId,
+        semanticHash: "d",
+      },
+      { unitId: unitIds[2] ?? "", userId: fixture.userId, semanticHash: "d" },
+    ]);
+    try {
+      const [monitor] = await caller(fixture.userId).list();
+
+      expect(monitor?.progress).toEqual({
+        total: 2,
+        signed: 1,
+        unseen: 1,
+        changed: 1,
+      });
+      expect(monitor?.coverage).toEqual({
+        files: 2,
+        reviewableFiles: 1,
+        nonReviewableFiles: 1,
+      });
+    } finally {
+      await db
+        .delete(snapshotFiles)
+        .where(eq(snapshotFiles.snapshotId, fixture.snapshotId));
+    }
   });
 });
 

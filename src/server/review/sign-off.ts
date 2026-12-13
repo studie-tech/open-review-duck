@@ -24,7 +24,7 @@ import { providerForConnection } from "~/server/providers/credentials";
 import { providerSyncErrorMessage } from "~/server/sync/error";
 import type { SignOffInput, UnreviewInput } from "~/validators/review";
 import { reviewCompletionCounts } from "./completion";
-import { recomputeReviewStats, reviewExperience } from "./experience";
+import { markReviewStatsStale, reviewExperience } from "./experience";
 import {
   assignProviderThreadsToUnits,
   providerActivityForUnit,
@@ -680,7 +680,7 @@ export async function finalizeSignOffs(
 ) {
   const added = writes.filter((write) => write.added);
   if (added.length === 0) return;
-  await recomputeReviewStats(tx, userId);
+  markReviewStatsStale(tx);
 
   const sessionGroups = new Map<string, PersistedSignOff[]>();
   for (const write of added) {
@@ -962,7 +962,7 @@ export async function finalizeUnreviews(
       })
       .where(eq(reviewSessions.id, session.id));
   }
-  await recomputeReviewStats(tx, userId);
+  markReviewStatsStale(tx);
 }
 
 /**

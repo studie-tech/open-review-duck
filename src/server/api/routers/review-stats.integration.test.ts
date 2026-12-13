@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { setTimeout as delay } from "node:timers/promises";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   providerConnections,
@@ -355,5 +356,70 @@ describe("review achievement recomputation", () => {
       longestStreak: 1,
       lastReviewDate: new Date(today - 2 * dayMs),
     });
+  });
+
+  it("commits the sign-off before the statistics recomputation waits for its turn", async () => {
+    const userId = `integration-${randomUUID()}`;
+    await db.insert(users).values({ id: userId });
+    let releaseStats!: () => void;
+    const statsReleased = new Promise<void>((resolve) => {
+      releaseStats = resolve;
+    });
+    let statsHeld!: () => void;
+    const holdingStats = new Promise<void>((resolve) => {
+      statsHeld = resolve;
+    });
+    const statsHolder = db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${`review-stats:${userId}`}))`,
+      );
+      statsHeld();
+      await statsReleased;
+    });
+    try {
+      await db.insert(workspaceMembers).values({
+        workspaceId: fixture.workspaceId,
+        userId,
+        role: "member",
+      });
+      await holdingStats;
+      const signedOff = createCaller({
+        db,
+        auth: { userId, has: () => true },
+        headers: new Headers(),
+      }).signOff({ unitId: signedUnits.latest.id, durationSeconds: 900 });
+      /** Counts the reviewer's committed, still-standing sign-offs. */
+      const committed = async () =>
+        (
+          await db
+            .select({ id: signOffs.id })
+            .from(signOffs)
+            .where(
+              and(eq(signOffs.userId, userId), isNull(signOffs.invalidatedAt)),
+            )
+        ).length;
+      for (let attempt = 0; attempt < 100 && (await committed()) === 0; ) {
+        attempt++;
+        await delay(20);
+      }
+      expect(await committed()).toBe(1);
+      expect(await statsOf(userId)).toMatchObject({ experiencePoints: 0 });
+
+      releaseStats();
+      await statsHolder;
+      await expect(signedOff).resolves.toMatchObject({
+        unitId: signedUnits.latest.id,
+      });
+      expect(await statsOf(userId)).toEqual({
+        experiencePoints: signedUnits.latest.experience,
+        currentStreak: 1,
+        longestStreak: 1,
+        lastReviewDate: expect.any(Date),
+      });
+    } finally {
+      releaseStats();
+      await statsHolder;
+      await db.delete(users).where(eq(users.id, userId));
+    }
   });
 });

@@ -201,7 +201,7 @@ import {
 } from "./merged-review-notice";
 import { ProviderLifecycle } from "./provider-lifecycle";
 import { ProviderReviewDecision } from "./provider-review-decision";
-import { findNextReview, ReviewCompletion } from "./review-completion";
+import { ReviewCompletion } from "./review-completion";
 import {
   isOpenProviderDiscussion,
   type ProviderDiscussionThread,
@@ -1279,12 +1279,15 @@ export function ReviewWorkspace({
     () => new Set(units.map(({ path }) => path)).size,
     [units],
   );
-  const reviewQueue = api.review.dashboard.useQuery(undefined, {
-    enabled: reviewComplete || reviewCaughtUp,
-    refetchOnMount: "always",
-    refetchOnWindowFocus: true,
-    staleTime: 0,
-  });
+  const reviewQueue = api.review.nextReview.useQuery(
+    { pullRequestId: initialData.pullRequest.id },
+    {
+      enabled: reviewComplete || reviewCaughtUp,
+      refetchOnMount: "always",
+      refetchOnWindowFocus: true,
+      staleTime: 0,
+    },
+  );
   const probedPullRequestState = useProbedPullRequestState(
     initialData.pullRequest.id,
   );
@@ -1414,10 +1417,7 @@ export function ReviewWorkspace({
       });
     },
   });
-  const nextReview = useMemo(
-    () => findNextReview(reviewQueue.data, initialData.pullRequest.id),
-    [initialData.pullRequest.id, reviewQueue.data],
-  );
+  const nextReview = reviewQueue.data ?? undefined;
   useReviewExitPrefetch(router, {
     nextReviewId: nextReview?.id,
     reviewEnded: reviewComplete || reviewCaughtUp,

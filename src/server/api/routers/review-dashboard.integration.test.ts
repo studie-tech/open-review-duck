@@ -203,6 +203,51 @@ describe("dashboard review progress", () => {
   });
 });
 
+describe("next review", () => {
+  it("picks an unfinished queued review other than the current one", async () => {
+    const caller = createCaller({
+      db,
+      auth: { userId: fixture.userId, has: () => true },
+      headers: new Headers(),
+    });
+
+    await expect(
+      caller.nextReview({ pullRequestId: fixture.freshPullRequestId }),
+    ).resolves.toMatchObject({
+      id: fixture.reviewedPullRequestId,
+      totalUnits: 3,
+      signedUnits: 2,
+    });
+    // The only other queued pull request has no reviewable units yet.
+    await expect(
+      caller.nextReview({ pullRequestId: fixture.reviewedPullRequestId }),
+    ).resolves.toBeNull();
+  });
+
+  it("skips pull requests the reviewer removed from the queue", async () => {
+    await db
+      .update(reviewQueueItems)
+      .set({ state: "removed", removedAt: new Date() })
+      .where(eq(reviewQueueItems.pullRequestId, fixture.reviewedPullRequestId));
+    try {
+      await expect(
+        createCaller({
+          db,
+          auth: { userId: fixture.userId, has: () => true },
+          headers: new Headers(),
+        }).nextReview({ pullRequestId: fixture.freshPullRequestId }),
+      ).resolves.toBeNull();
+    } finally {
+      await db
+        .update(reviewQueueItems)
+        .set({ state: "active", removedAt: null })
+        .where(
+          eq(reviewQueueItems.pullRequestId, fixture.reviewedPullRequestId),
+        );
+    }
+  });
+});
+
 describe("achievement totals", () => {
   it("totals the reviewer's own distinct active sign-offs", async () => {
     const stats = await createCaller({

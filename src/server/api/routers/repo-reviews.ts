@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   aiJobs,
   providerConnections,
@@ -10,9 +10,6 @@ import {
   repositoryBranchSyncRuns,
   repositoryReviewRules,
   reviewSnapshots,
-  reviewUnits,
-  signOffs,
-  snapshotFiles,
 } from "@/drizzle/schema";
 import { managedAiPlanTier } from "~/server/ai/plan";
 import { createAiJob, scheduleAiJob } from "~/server/ai/service";
@@ -30,6 +27,10 @@ import {
   repositoryRuleDigest,
 } from "~/server/repo-reviews/rules";
 import { deepReviewRunPayload } from "~/server/review/deep/payload";
+import {
+  snapshotFileCounts,
+  snapshotReviewProgress,
+} from "~/server/review/progress";
 import { enforceRateLimit } from "~/server/security/rate-limit";
 import { startRepositoryBranchSync } from "~/server/workflows/service";
 import { ensurePersonalWorkspace } from "~/server/workspaces/service";
@@ -221,65 +222,16 @@ export const repoReviewsRouter = createTRPCRouter({
     const monitorIds = rows.map(({ id }) => id);
     const snapshots = await latestMonitorSnapshots(ctx.db, pullRequestIds);
     const snapshotIds = snapshots.map(({ id }) => id);
-    const [units, files, activeSyncs, jobs, signed] = await Promise.all([
-      snapshotIds.length
-        ? ctx.db
-            .select({
-              id: reviewUnits.id,
-              snapshotId: reviewUnits.snapshotId,
-              snapshotFileId: reviewUnits.snapshotFileId,
-              requiresReReview: reviewUnits.requiresReReview,
-            })
-            .from(reviewUnits)
-            .where(
-              and(
-                inArray(reviewUnits.snapshotId, snapshotIds),
-                ne(reviewUnits.kind, "file"),
-              ),
-            )
-        : Promise.resolve([]),
-      snapshotIds.length
-        ? ctx.db
-            .select({
-              id: snapshotFiles.id,
-              snapshotId: snapshotFiles.snapshotId,
-            })
-            .from(snapshotFiles)
-            .where(inArray(snapshotFiles.snapshotId, snapshotIds))
-        : Promise.resolve([]),
-      activeMonitorSyncs(ctx.db, monitorIds),
-      latestMonitorRuns(ctx.db, ctx.auth.userId, pullRequestIds, snapshotIds),
-      snapshotIds.length
-        ? ctx.db
-            .select({ unitId: signOffs.unitId })
-            .from(signOffs)
-            .innerJoin(reviewUnits, eq(signOffs.unitId, reviewUnits.id))
-            .where(
-              and(
-                eq(signOffs.userId, ctx.auth.userId),
-                inArray(reviewUnits.snapshotId, snapshotIds),
-                ne(reviewUnits.kind, "file"),
-                isNull(signOffs.invalidatedAt),
-              ),
-            )
-        : Promise.resolve([]),
-    ]);
+    const [progressBySnapshot, filesBySnapshot, activeSyncs, jobs] =
+      await Promise.all([
+        snapshotReviewProgress(ctx.db, ctx.auth.userId, snapshotIds),
+        snapshotFileCounts(ctx.db, snapshotIds),
+        activeMonitorSyncs(ctx.db, monitorIds),
+        latestMonitorRuns(ctx.db, ctx.auth.userId, pullRequestIds, snapshotIds),
+      ]);
     const snapshotByPullRequest = new Map(
       snapshots.map((snapshot) => [snapshot.pullRequestId, snapshot]),
     );
-    const unitsBySnapshot = new Map<string, typeof units>();
-    for (const unit of units) {
-      const grouped = unitsBySnapshot.get(unit.snapshotId) ?? [];
-      grouped.push(unit);
-      unitsBySnapshot.set(unit.snapshotId, grouped);
-    }
-    const filesBySnapshot = new Map<string, typeof files>();
-    for (const file of files) {
-      const grouped = filesBySnapshot.get(file.snapshotId) ?? [];
-      grouped.push(file);
-      filesBySnapshot.set(file.snapshotId, grouped);
-    }
-    const signedIds = new Set(signed.map(({ unitId }) => unitId));
     const activeSyncByMonitor = new Map(
       activeSyncs.map((run) => [run.monitorId, run]),
     );
@@ -287,18 +239,14 @@ export const repoReviewsRouter = createTRPCRouter({
 
     return rows.map((row) => {
       const snapshot = snapshotByPullRequest.get(row.pullRequestId);
-      const snapshotUnits = snapshot
-        ? (unitsBySnapshot.get(snapshot.id) ?? [])
-        : [];
-      const snapshotFileRows = snapshot
-        ? (filesBySnapshot.get(snapshot.id) ?? [])
-        : [];
+      const progress = snapshot
+        ? progressBySnapshot.get(snapshot.id)
+        : undefined;
+      const files = snapshot ? (filesBySnapshot.get(snapshot.id) ?? 0) : 0;
+      const total = progress?.total ?? 0;
+      const signed = progress?.signed ?? 0;
+      const reviewableFiles = progress?.reviewableFiles ?? 0;
       const activeSync = activeSyncByMonitor.get(row.id);
-      const reviewableFileCount = new Set(
-        snapshotUnits.flatMap(({ snapshotFileId }) =>
-          snapshotFileId ? [snapshotFileId] : [],
-        ),
-      ).size;
       return {
         ...row,
         snapshot: snapshot
@@ -310,17 +258,15 @@ export const repoReviewsRouter = createTRPCRouter({
             }
           : null,
         progress: {
-          total: snapshotUnits.length,
-          signed: snapshotUnits.filter(({ id }) => signedIds.has(id)).length,
-          unseen: snapshotUnits.filter(({ id }) => !signedIds.has(id)).length,
-          changed: snapshotUnits.filter(
-            ({ requiresReReview }) => requiresReReview,
-          ).length,
+          total,
+          signed,
+          unseen: total - signed,
+          changed: progress?.changed ?? 0,
         },
         coverage: {
-          files: snapshotFileRows.length,
-          reviewableFiles: reviewableFileCount,
-          nonReviewableFiles: snapshotFileRows.length - reviewableFileCount,
+          files,
+          reviewableFiles,
+          nonReviewableFiles: files - reviewableFiles,
         },
         activeSync: syncProgressView(activeSync),
         latestCodeRun:

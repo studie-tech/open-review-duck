@@ -1,6 +1,5 @@
-import { and, eq, ne, sql } from "drizzle-orm";
-import { reviewUnits, signOffs } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import { snapshotReviewProgress } from "./progress";
 
 type Database = Pick<typeof database, "select">;
 
@@ -10,18 +9,8 @@ export async function reviewCompletionCounts(
   snapshotId: string,
   userId: string,
 ) {
-  const [completion] = await db
-    .select({
-      total: sql<number>`count(distinct ${reviewUnits.id})`,
-      signed: sql<number>`count(distinct case when ${signOffs.userId} = ${userId} and ${signOffs.invalidatedAt} is null then ${signOffs.unitId} end)`,
-    })
-    .from(reviewUnits)
-    .leftJoin(signOffs, eq(signOffs.unitId, reviewUnits.id))
-    .where(
-      and(eq(reviewUnits.snapshotId, snapshotId), ne(reviewUnits.kind, "file")),
-    );
-  return {
-    total: Number(completion?.total ?? 0),
-    signed: Number(completion?.signed ?? 0),
-  };
+  const progress = (await snapshotReviewProgress(db, userId, [snapshotId])).get(
+    snapshotId,
+  );
+  return { total: progress?.total ?? 0, signed: progress?.signed ?? 0 };
 }

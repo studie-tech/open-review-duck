@@ -113,21 +113,6 @@ export function useReviewDialogFocus() {
   return { dialogRef, initialFocusRef };
 }
 
-/** Selects the first ready, unfinished pull request after a review completes. */
-export function findNextReview<T extends ReviewCompletionCandidate>(
-  pullRequests: T[] | undefined,
-  currentPullRequestId: string,
-) {
-  return pullRequests?.find(
-    (pullRequest) =>
-      pullRequest.id !== currentPullRequestId &&
-      (pullRequest.queueState ?? "active") === "active" &&
-      ["open", "draft"].includes(pullRequest.state ?? "open") &&
-      pullRequest.totalUnits > 0 &&
-      pullRequest.signedUnits < pullRequest.totalUnits,
-  );
-}
-
 /** Presents a completed review as a full-pane workspace page with useful next actions. */
 export function ReviewCompletion({
   completedFiles,
