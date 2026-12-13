@@ -1,12 +1,13 @@
 "use client";
 
 import { ArrowRight, Check, CheckCheck, GitPullRequest } from "lucide-react";
-import { type ReactNode, useEffect, useRef } from "react";
+import type { ReactNode } from "react";
 import { usePendingNavigation } from "~/components/navigation-progress";
 import { Spinner } from "~/components/ui/spinner";
 import type { KeyboardShortcut } from "~/lib/keyboard-shortcuts";
 import { cn } from "~/lib/utils";
 import { ReviewExitActions } from "./review-exit-actions";
+import { useReviewDialogFocus } from "./use-review-dialog-focus";
 
 export interface ReviewCompletionCandidate {
   id: string;
@@ -36,83 +37,6 @@ interface ReviewCompletionProps {
   onNextReview: () => void;
 }
 
-const reviewDialogFocusableSelector = [
-  "button:not([disabled])",
-  "[href]",
-  "input:not([disabled])",
-  "select:not([disabled])",
-  "textarea:not([disabled])",
-  "[tabindex]:not([tabindex='-1'])",
-].join(", ");
-
-/** Returns controls that can participate in a completion dialog's tab order. */
-function reviewDialogControls(dialog: HTMLElement) {
-  return [
-    ...dialog.querySelectorAll<HTMLElement>(reviewDialogFocusableSelector),
-  ];
-}
-
-/** Keeps focus inside a review completion overlay and restores it on close. */
-export function useReviewDialogFocus() {
-  const dialogRef = useRef<HTMLElement>(null);
-  const initialFocusRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    const mountedDialog = dialogRef.current;
-    if (!mountedDialog) return;
-    const dialog: HTMLElement = mountedDialog;
-    const previousFocus =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : undefined;
-
-    /** Focuses the preferred dismiss action, falling back inside the dialog. */
-    function focusInitialControl() {
-      const target =
-        initialFocusRef.current ?? reviewDialogControls(dialog)[0] ?? dialog;
-      target.focus();
-    }
-
-    /** Wraps Tab and Shift+Tab at the dialog boundaries. */
-    function trapTab(event: KeyboardEvent) {
-      if (event.key !== "Tab") return;
-      const controls = reviewDialogControls(dialog);
-      const first = controls[0] ?? dialog;
-      const last = controls.at(-1) ?? dialog;
-      const active = document.activeElement;
-      if (event.shiftKey && (active === first || !dialog.contains(active))) {
-        event.preventDefault();
-        last.focus();
-      } else if (
-        !event.shiftKey &&
-        (active === last || !dialog.contains(active))
-      ) {
-        event.preventDefault();
-        first.focus();
-      }
-    }
-
-    /** Redirects programmatic or pointer focus that lands behind the overlay. */
-    function containFocus(event: FocusEvent) {
-      if (event.target instanceof Node && !dialog.contains(event.target)) {
-        focusInitialControl();
-      }
-    }
-
-    document.addEventListener("keydown", trapTab, true);
-    document.addEventListener("focusin", containFocus, true);
-    focusInitialControl();
-
-    return () => {
-      document.removeEventListener("keydown", trapTab, true);
-      document.removeEventListener("focusin", containFocus, true);
-      previousFocus?.focus();
-    };
-  }, []);
-
-  return { dialogRef, initialFocusRef };
-}
-
 /** Presents a completed review as a full-pane workspace page with useful next actions. */
 export function ReviewCompletion({
   completedFiles,
@@ -129,7 +53,9 @@ export function ReviewCompletion({
   onDismiss,
   onNextReview,
 }: ReviewCompletionProps) {
-  const { dialogRef, initialFocusRef } = useReviewDialogFocus();
+  // A page in the workspace rather than a modal: the review header above it
+  // stays visible and usable, so focus only starts on the dismiss action.
+  const { dialogRef, initialFocusRef } = useReviewDialogFocus({ trap: false });
   const { pending: navigationPending } = usePendingNavigation();
   const nextReviewProgress = nextReview
     ? Math.round((nextReview.signedUnits / nextReview.totalUnits) * 100)
