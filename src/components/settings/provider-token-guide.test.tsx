@@ -3,7 +3,10 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { ProviderTokenGuide } from "./provider-token-guide";
+import {
+  PersonalTokenRequirements,
+  ProviderTokenGuide,
+} from "./provider-token-guide";
 
 afterEach(cleanup);
 
@@ -89,6 +92,47 @@ describe("ProviderTokenGuide", () => {
     ).toHaveAttribute(
       "href",
       "https://dev.azure.com/reviewduck/_usersSettings/tokens",
+    );
+  });
+
+  it("asks GitHub for the commit-status access CI results need", () => {
+    render(<ProviderTokenGuide provider="github" />);
+
+    expect(screen.getByText("Commit statuses")).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: "Open GitHub token settings" }),
+    ).toHaveAttribute("href", expect.stringContaining("statuses=read"));
+  });
+
+  it("describes each Azure DevOps step once", () => {
+    render(<ProviderTokenGuide provider="azure_devops" />);
+
+    expect(screen.getAllByText(/New Token/)).toHaveLength(1);
+    expect(screen.getAllByText(/Code: Read & write/)).toHaveLength(1);
+  });
+
+  it("can start collapsed", () => {
+    const { container } = render(
+      <ProviderTokenGuide provider="gitlab" defaultOpen={false} />,
+    );
+
+    expect(container.querySelector("details")).not.toHaveAttribute("open");
+  });
+
+  it("lists what a personal token needs and links to the host's token page", () => {
+    render(
+      <PersonalTokenRequirements
+        provider="gitlab"
+        baseUrl="https://gitlab.corp.example/api/v4"
+      />,
+    );
+
+    expect(screen.getByText("api")).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: /Open GitLab token settings/ }),
+    ).toHaveAttribute(
+      "href",
+      "https://gitlab.corp.example/-/user_settings/personal_access_tokens",
     );
   });
 });

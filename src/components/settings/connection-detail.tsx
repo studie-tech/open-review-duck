@@ -89,6 +89,8 @@ export function ConnectionDetail({
         intakeLastAttemptAt: repository.intakeLastAttemptAt,
         intakeLastReconciledAt: repository.intakeLastReconciledAt,
         intakeLastError: repository.intakeLastError,
+        sourceRetentionDays: repository.sourceRetentionDays,
+        sourceRetentionSnapshots: repository.sourceRetentionSnapshots,
       });
     },
     onError: (error) => toast.error(error.message),
@@ -141,12 +143,12 @@ export function ConnectionDetail({
   );
 
   return (
-    <div className="flex min-w-0 flex-col gap-5">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+    <div className="@container flex min-w-0 flex-col gap-5">
+      <div className="flex flex-col gap-4 @xl:flex-row @xl:items-start @xl:justify-between">
         <div className="min-w-0">
-          <p className="text-fog flex flex-wrap items-center gap-2 text-xs">
+          <p className="text-mist flex flex-wrap items-center gap-2 text-xs">
             {providerLabel(connection.provider)}
-            <span className="border-line bg-surface-subtle text-fog rounded-full border px-2 py-0.5 text-[9px] font-medium uppercase">
+            <span className="border-line bg-surface-subtle text-mist rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase">
               {credentialLabel(connection.credentialKind)}
             </span>
             <span className={cn("flex items-center gap-1.5", status.tone)}>
@@ -154,7 +156,7 @@ export function ConnectionDetail({
               {status.label}
             </span>
           </p>
-          <h2 className="mt-2 truncate text-2xl font-medium tracking-[-.02em]">
+          <h2 className="mt-2 text-2xl font-medium tracking-[-.02em] wrap-anywhere">
             {connection.displayName}
           </h2>
           <p className="text-mist mt-1 text-xs">
@@ -167,7 +169,7 @@ export function ConnectionDetail({
                 } in this workspace.`}
           </p>
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 @xl:shrink-0">
           {canReauthorize && (
             <Button
               size="sm"
@@ -204,7 +206,7 @@ export function ConnectionDetail({
       {connectionError && (
         <div
           role="alert"
-          className="border-coral/25 bg-coral/[.055] flex flex-col gap-3 rounded-2xl border px-4 py-3 sm:flex-row sm:items-center"
+          className="border-coral/25 bg-coral/[.055] flex flex-col items-start gap-3 rounded-2xl border px-4 py-3 @lg:flex-row @lg:items-center"
         >
           <div className="flex min-w-0 flex-1 items-start gap-2.5">
             <CircleAlert className="text-coral mt-0.5 size-4 shrink-0" />
@@ -235,8 +237,8 @@ export function ConnectionDetail({
       )}
 
       <section className="bg-surface/70 rounded-2xl border border-line">
-        <div className="flex flex-col gap-3 border-b border-line px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
-          <div>
+        <div className="flex flex-col gap-3 border-b border-line px-5 py-4 @2xl:flex-row @2xl:items-center @2xl:justify-between">
+          <div className="min-w-0">
             <h3 className="text-sm font-medium">Add repositories</h3>
             <p className="text-mist mt-0.5 text-xs">
               Add only repositories that should be available in this workspace.
@@ -244,7 +246,7 @@ export function ConnectionDetail({
                 ` ${availableRepositories.data.length} available from this connection.`}
             </p>
           </div>
-          <div className="flex min-w-0 items-center gap-2 sm:shrink-0">
+          <div className="flex min-w-0 items-center gap-2 @2xl:shrink-0">
             <Button
               size="sm"
               variant="ghost"
@@ -266,12 +268,12 @@ export function ConnectionDetail({
               onChange={(event) => setRepositorySearch(event.target.value)}
               placeholder="Filter repositories"
               aria-label="Filter repositories"
-              className="bg-surface text-cloud focus:border-lime/40 h-9 min-w-0 w-full rounded-lg border border-line px-3 text-xs outline-none sm:w-44"
+              className="bg-surface text-cloud focus:border-lime/50 focus-visible:ring-2 focus-visible:ring-lime/40 h-9 min-w-0 w-full rounded-lg border border-line px-3 text-xs outline-none @2xl:w-52"
             />
           </div>
         </div>
         {isGitHubApp && (
-          <div className="flex flex-col gap-3 border-b border-line px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-col items-start gap-3 border-b border-line px-5 py-4 @xl:flex-row @xl:items-center @xl:justify-between">
             <div>
               <p className="text-sm font-medium">Missing a repository?</p>
               <p className="text-mist mt-1 max-w-prose text-xs leading-5">
@@ -316,7 +318,7 @@ export function ConnectionDetail({
         )}
         <div className="p-3">
           {localMode && connection.provider === "github" && (
-            <div className="border-cyan/15 bg-cyan/[.025] text-mist mb-2 flex flex-col gap-2 rounded-xl border px-3 py-2.5 text-[10px] leading-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="border-cyan/15 bg-cyan/[.025] text-mist mb-2 flex flex-col gap-2 rounded-xl border px-3 py-2.5 text-[11px] leading-4 @xl:flex-row @xl:items-center @xl:justify-between">
               <p>
                 Fine-grained tokens expose private repositories for one resource
                 owner. Add another connection for each additional user or
@@ -331,7 +333,7 @@ export function ConnectionDetail({
               </button>
             </div>
           )}
-          <div className="max-h-80 space-y-2 overflow-y-auto">
+          <div className="space-y-2">
             {availableRepositories.isLoading && (
               <Loader2 className="text-lime m-4 size-4 animate-spin" />
             )}
@@ -345,14 +347,15 @@ export function ConnectionDetail({
                   className="bg-surface-subtle flex items-center gap-3 rounded-xl border border-line px-4 py-2.5"
                 >
                   <GitPullRequest className="text-fog size-4 shrink-0" />
-                  <span className="min-w-0 flex-1 truncate text-sm">
+                  <span className="min-w-0 flex-1 text-sm wrap-anywhere">
                     {repository.owner}/{repository.name}
                   </span>
                   {imported ? (
                     <button
                       type="button"
                       onClick={() => onSelectRepository(imported.id)}
-                      className="text-success hover:text-cloud flex items-center gap-1.5 text-xs transition"
+                      aria-label={`Open ${repository.owner}/${repository.name}`}
+                      className="text-success hover:text-cloud flex shrink-0 items-center gap-1.5 text-xs transition"
                     >
                       <Check className="size-3.5" /> Added
                     </button>
@@ -360,6 +363,8 @@ export function ConnectionDetail({
                     <Button
                       size="sm"
                       variant="secondary"
+                      className="shrink-0"
+                      aria-label={`Add ${repository.owner}/${repository.name}`}
                       disabled={importRepository.isPending}
                       onClick={() =>
                         importRepository.mutate({

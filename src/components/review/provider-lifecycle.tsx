@@ -295,10 +295,17 @@ export function ProviderLifecycle({
                       </li>
                     ))}
                   </ul>
-                ) : (
+                ) : state.checksUnavailable ? null : (
                   <p className="text-mist text-[10px] leading-4">
                     {providerName} has not reported any checks or pipelines for
                     this revision yet.
+                  </p>
+                )}
+                {state.checksUnavailable && (
+                  <p className="text-mist mt-2 text-[11px] leading-4">
+                    CI status is incomplete: the connected token cannot read
+                    every check for this revision. Grant it Commit statuses:
+                    Read-only in {providerName}, then refresh.
                   </p>
                 )}
 

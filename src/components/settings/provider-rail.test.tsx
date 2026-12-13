@@ -133,3 +133,27 @@ describe("ProviderRail", () => {
     expect(screen.getByText(/Nothing matches/)).toBeVisible();
   });
 });
+
+describe("ProviderRail search", () => {
+  it("fits its placeholder and names the field in full", () => {
+    render(
+      <ProviderRail
+        connections={connections}
+        repositories={repositories}
+        selection={undefined}
+        search=""
+        onSearchChange={vi.fn()}
+        onSelect={vi.fn()}
+        onAddConnection={vi.fn()}
+      />,
+    );
+
+    const search = screen.getByRole("searchbox", {
+      name: "Find a connection or repository",
+    });
+    expect(search).toHaveAttribute("placeholder", "Search connections & repos");
+    expect(
+      screen.getByRole("button", { name: /^studie-tech.*1\s*repository$/ }),
+    ).toBeInTheDocument();
+  });
+});

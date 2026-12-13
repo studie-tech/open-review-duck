@@ -22,11 +22,11 @@ export function ProviderConnectionMethodPicker({
   provider: ManagedCodeProvider;
 }) {
   return (
-    <fieldset className="mt-6">
-      <legend className="text-fog text-[10px] font-semibold tracking-[.14em] uppercase">
+    <fieldset>
+      <legend className="text-cloud text-xs font-medium">
         Connection method
       </legend>
-      <div className="mt-3 grid gap-3 sm:grid-cols-2">
+      <div className="mt-2 grid gap-3 @md:grid-cols-2">
         <button
           type="button"
           aria-pressed={method === "managed"}
@@ -42,7 +42,7 @@ export function ProviderConnectionMethodPicker({
               <ShieldCheck className="text-cyan size-4" />
               {managedLabels[provider]}
             </span>
-            <span className="border-cyan/20 bg-cyan/[.06] text-cyan rounded-full border px-2 py-0.5 text-[9px] font-semibold tracking-wide uppercase">
+            <span className="border-cyan/20 bg-cyan/[.06] text-cyan rounded-full border px-2 py-0.5 text-[10px] font-semibold tracking-wide uppercase">
               Recommended
             </span>
           </div>

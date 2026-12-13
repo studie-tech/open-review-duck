@@ -27,7 +27,9 @@ evidence, chunks, and final results.
 
 SaaS source snapshots are pruned after 30 days or when more than five snapshots
 exist for a pull request by default. Operators can reduce both limits with
-`SOURCE_RETENTION_DAYS` and `SOURCE_RETENTION_SNAPSHOTS`. Unreferenced objects
+`SOURCE_RETENTION_DAYS` and `SOURCE_RETENTION_SNAPSHOTS`, and each repository's
+settings can lower them further or export its review records as JSON.
+Unreferenced objects
 are transactionally claimed, deleted, and reconciled daily.
 
 Sentry receives errors, sampled traces, releases, and redacted structured

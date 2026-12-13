@@ -9,7 +9,7 @@ import {
   UsersRound,
   X,
 } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "~/components/ui/button";
 import { modalSurfaceClassName } from "~/components/ui/modal-surface";
@@ -18,6 +18,7 @@ import { supportsManagedReauthorization } from "~/lib/provider-credential-recove
 import { providerLabel } from "~/lib/provider-labels";
 import { cn } from "~/lib/utils";
 import { api } from "~/trpc/react";
+import { PersonalTokenRequirements } from "./provider-token-guide";
 
 /** Integrates the reviewer’s posting preference into the selected connection. */
 export function CommentIdentity({
@@ -54,15 +55,27 @@ export function CommentIdentity({
   const [authorizationPending, setAuthorizationPending] = useState(false);
   const [patConnectionId, setPatConnectionId] = useState<string>();
 
-  if (!identity.data || identity.data.connections.length === 0) {
-    return null;
+  const connection = identity.data?.connections.find(
+    (item) => item.connectionId === connectionId,
+  );
+  if (!identity.data || !connection) {
+    // A connection added a moment ago appears once the identity list refetches.
+    return identity.isPending || identity.isFetching ? (
+      <div
+        role="status"
+        aria-label="Loading provider identity"
+        className="flex items-center gap-3 rounded-2xl border border-line bg-surface/70 px-4 py-3.5"
+      >
+        <span className="size-9 shrink-0 animate-pulse rounded-xl bg-surface-subtle" />
+        <span className="grid flex-1 gap-2">
+          <span className="h-3 w-32 animate-pulse rounded bg-surface-subtle" />
+          <span className="h-3 w-2/3 animate-pulse rounded bg-surface-subtle" />
+        </span>
+      </div>
+    ) : null;
   }
 
   const { publishAsSelf, connections } = identity.data;
-  const connection = connections.find(
-    (item) => item.connectionId === connectionId,
-  );
-  if (!connection) return null;
   const missingOthers = connections.filter(
     (item) => item.connectionId !== connectionId && !item.identity,
   ).length;
@@ -83,9 +96,9 @@ export function CommentIdentity({
   return (
     <section
       aria-labelledby={headingId}
-      className="overflow-hidden rounded-2xl border border-line bg-surface/70"
+      className="@container overflow-hidden rounded-2xl border border-line bg-surface/70"
     >
-      <div className="flex items-center gap-3 px-4 py-3.5">
+      <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-1 px-4 py-3.5 @lg:grid-cols-[auto_minmax(0,1fr)_auto]">
         <span className="grid size-9 shrink-0 place-items-center rounded-xl border border-line bg-surface-subtle text-mist">
           {publishAsSelf ? (
             <UserRound className="size-4" />
@@ -93,14 +106,14 @@ export function CommentIdentity({
             <UsersRound className="size-4" />
           )}
         </span>
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <h3 id={headingId} className="text-sm font-medium text-cloud">
               Provider identity
             </h3>
             <span
               className={cn(
-                "rounded-md px-1.5 py-0.5 text-[10px]",
+                "rounded-md px-1.5 py-0.5 text-[11px]",
                 needsAccount
                   ? "bg-coral/10 text-coral"
                   : "bg-surface-subtle text-mist",
@@ -124,6 +137,7 @@ export function CommentIdentity({
         <Button
           size="sm"
           variant="ghost"
+          className="col-start-2 -ml-4 justify-self-start @lg:col-start-3 @lg:ml-0 @lg:justify-self-end"
           aria-expanded={expanded}
           aria-controls={optionsId}
           onClick={() => setExpanded((open) => !open)}
@@ -140,11 +154,11 @@ export function CommentIdentity({
             <legend className="text-xs font-medium text-cloud">
               Who should your posts appear as?
             </legend>
-            <p className="mt-1 text-[11px] leading-5 text-fog">
+            <p className="mt-1 text-[11px] leading-5 text-mist">
               Your preference applies to all connections in this workspace.
               Other members keep their own preference.
             </p>
-            <div className="mt-3 grid gap-2 sm:grid-cols-2">
+            <div className="mt-3 grid gap-2 @md:grid-cols-2">
               {[
                 {
                   value: false,
@@ -269,7 +283,7 @@ export function CommentIdentity({
             </div>
           </div>
           {publishAsSelf && missingOthers > 0 && (
-            <p className="mt-3 flex items-start gap-2 text-[11px] leading-5 text-fog">
+            <p className="mt-3 flex items-start gap-2 text-[11px] leading-5 text-mist">
               <CircleAlert className="mt-1 size-3 shrink-0" />
               {missingOthers} other{" "}
               {missingOthers === 1
@@ -308,6 +322,7 @@ export function PersonalTokenDialog({
         connectionId: string;
         provider: "github" | "gitlab" | "azure_devops";
         displayName: string;
+        baseUrl?: string | null;
       }
     | undefined;
   localMode: boolean;
@@ -317,7 +332,11 @@ export function PersonalTokenDialog({
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const utils = api.useUtils();
+  const tokenId = useId();
   const [token, setToken] = useState("");
+  // A double click submits twice before the pending state renders; this flag
+  // is set synchronously so the second submission is dropped.
+  const submitting = useRef(false);
   const connect = api.provider.connectPersonalCredential.useMutation({
     onSuccess: async () => {
       await utils.provider.commentIdentity.invalidate();
@@ -325,20 +344,37 @@ export function PersonalTokenDialog({
       onConnected?.();
       onClose();
     },
+    onSettled: () => {
+      submitting.current = false;
+    },
   });
 
   useEffect(() => {
     const element = dialog.current;
+    const previousFocus = document.activeElement as HTMLElement | null;
     if (element && !element.open) {
       if (typeof element.showModal === "function") element.showModal();
       else element.setAttribute("open", "");
     }
     return () => {
       if (element?.open && typeof element.close === "function") element.close();
+      previousFocus?.focus();
     };
   }, []);
 
   if (!connection) return null;
+
+  /** Verifies the token once, however often the form is submitted. */
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!connection || !token.trim() || connect.isPending) return;
+    if (submitting.current) return;
+    submitting.current = true;
+    connect.mutate({
+      connectionId: connection.connectionId,
+      accessToken: token.trim(),
+    });
+  }
 
   return (
     <dialog
@@ -353,7 +389,11 @@ export function PersonalTokenDialog({
         if (!connect.isPending) onClose();
       }}
     >
-      <div className="bg-panel relative w-full max-w-lg overflow-hidden rounded-2xl border border-line-strong shadow-2xl shadow-black/30">
+      <form
+        noValidate
+        onSubmit={submit}
+        className="bg-panel relative flex max-h-[88dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-line-strong shadow-2xl shadow-black/30"
+      >
         <div className="flex items-start justify-between gap-4 border-b border-line px-5 py-4">
           <div>
             <h2 id={titleId} className="text-cloud text-base font-semibold">
@@ -370,32 +410,45 @@ export function PersonalTokenDialog({
             aria-label="Close"
             disabled={connect.isPending}
             onClick={onClose}
-            className="text-fog hover:text-cloud grid size-9 shrink-0 place-items-center rounded-full transition hover:bg-white/[.04]"
+            className="text-mist hover:text-cloud grid size-9 shrink-0 place-items-center rounded-full transition hover:bg-surface-hover focus-visible:ring-2 focus-visible:ring-lime/45 focus-visible:outline-none"
           >
             <X className="size-4" />
           </button>
         </div>
-        <div className="grid gap-4 px-5 py-5">
-          <label className="text-mist grid gap-2 text-xs">
-            Personal access token
+        <div className="grid min-h-0 gap-4 overflow-y-auto px-5 py-5">
+          <div className="grid gap-2">
+            <label htmlFor={tokenId} className="text-cloud text-xs font-medium">
+              Personal access token
+            </label>
             <input
+              id={tokenId}
               type="password"
               autoComplete="off"
+              spellCheck={false}
               value={token}
+              disabled={connect.isPending}
+              aria-describedby={`${tokenId}-hint`}
               onChange={(event) => {
                 setToken(event.target.value);
                 connect.reset();
               }}
               placeholder="Paste the token value"
-              className="bg-surface text-cloud focus:border-lime/40 h-11 rounded-xl border border-line px-4 font-mono text-sm outline-none"
+              className="bg-surface text-cloud focus:border-lime/50 focus-visible:ring-2 focus-visible:ring-lime/40 h-11 rounded-xl border border-line px-4 font-mono text-sm outline-none transition disabled:opacity-60"
             />
-            <span className="text-fog text-[10px] leading-4">
+            <p
+              id={`${tokenId}-hint`}
+              className="text-mist text-[11px] leading-4"
+            >
               {localMode
                 ? "Stored encrypted in your local data volume."
                 : "Stored with workspace-bound AES-256-GCM encryption."}{" "}
               ReviewDuck never displays the token after connection.
-            </span>
-          </label>
+            </p>
+          </div>
+          <PersonalTokenRequirements
+            provider={connection.provider}
+            baseUrl={connection.baseUrl ?? undefined}
+          />
           {connect.error && (
             <div
               role="alert"
@@ -411,28 +464,21 @@ export function PersonalTokenDialog({
             </div>
           )}
         </div>
-        <div className="flex justify-end gap-2 border-t border-line px-5 py-4">
+        <div className="flex shrink-0 justify-end gap-2 border-t border-line px-5 py-4">
           <Button
+            type="button"
             variant="ghost"
             disabled={connect.isPending}
             onClick={onClose}
           >
             Cancel
           </Button>
-          <Button
-            disabled={!token || connect.isPending}
-            onClick={() =>
-              connect.mutate({
-                connectionId: connection.connectionId,
-                accessToken: token,
-              })
-            }
-          >
+          <Button type="submit" disabled={!token.trim() || connect.isPending}>
             {connect.isPending && <Loader2 className="size-4 animate-spin" />}
             Verify & connect
           </Button>
         </div>
-      </div>
+      </form>
     </dialog>
   );
 }

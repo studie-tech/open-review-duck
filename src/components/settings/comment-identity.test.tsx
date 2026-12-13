@@ -6,7 +6,15 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CommentIdentity } from "./comment-identity";
 
-const { disconnectOnSuccess, saveMutate, identityData } = vi.hoisted(() => ({
+const {
+  connectMutate,
+  disconnectOnSuccess,
+  identityQuery,
+  saveMutate,
+  identityData,
+} = vi.hoisted(() => ({
+  connectMutate: vi.fn(),
+  identityQuery: { isPending: false, isFetching: false, loaded: true },
   disconnectOnSuccess: {
     current: undefined as
       | ((result: { remoteRevokeComplete: boolean }) => void | Promise<void>)
@@ -48,7 +56,11 @@ vi.mock("~/trpc/react", () => ({
     }),
     provider: {
       commentIdentity: {
-        useQuery: () => ({ data: identityData }),
+        useQuery: () => ({
+          data: identityQuery.loaded ? identityData : undefined,
+          isPending: identityQuery.isPending,
+          isFetching: identityQuery.isFetching,
+        }),
       },
       saveCommentIdentity: {
         useMutation: () => ({ isPending: false, mutate: saveMutate }),
@@ -64,7 +76,7 @@ vi.mock("~/trpc/react", () => ({
       connectPersonalCredential: {
         useMutation: () => ({
           isPending: false,
-          mutate: vi.fn(),
+          mutate: connectMutate,
           error: null,
           reset: vi.fn(),
         }),
@@ -76,6 +88,12 @@ vi.mock("~/trpc/react", () => ({
 afterEach(() => {
   cleanup();
   saveMutate.mockReset();
+  connectMutate.mockReset();
+  Object.assign(identityQuery, {
+    isPending: false,
+    isFetching: false,
+    loaded: true,
+  });
   toast.error.mockReset();
   toast.success.mockReset();
   toast.warning.mockReset();
@@ -86,6 +104,43 @@ afterEach(() => {
 });
 
 describe("CommentIdentity", () => {
+  it("shows a placeholder while a new connection's identity loads", () => {
+    Object.assign(identityQuery, { isFetching: true });
+    render(<CommentIdentity localMode connectionId="connection-new" />);
+
+    expect(
+      screen.getByRole("status", { name: "Loading provider identity" }),
+    ).toBeInTheDocument();
+  });
+
+  it("verifies a personal token once and returns focus when closed", async () => {
+    render(<CommentIdentity localMode connectionId="connection-1" />);
+    await userEvent.click(
+      screen.getByRole("button", { name: "Connect account" }),
+    );
+    const opener = screen.getByRole("button", { name: "Connect my account" });
+    await userEvent.click(opener);
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent("The token needs");
+    await userEvent.type(
+      screen.getByLabelText(/Personal access token/),
+      " personal-token ",
+    );
+    await userEvent.dblClick(
+      screen.getByRole("button", { name: "Verify & connect" }),
+    );
+    expect(connectMutate).toHaveBeenCalledTimes(1);
+    expect(connectMutate).toHaveBeenCalledWith({
+      connectionId: "connection-1",
+      accessToken: "personal-token",
+    });
+
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(opener).toHaveFocus();
+  });
+
   it("saves the publish-as-myself preference", async () => {
     render(<CommentIdentity localMode connectionId="connection-1" />);
 
