@@ -349,47 +349,57 @@ export function ShortcutSequenceIndicator({
       : []),
   ];
 
+  const optionCount = visibleOptions.length + (sequence.fallbackLabel ? 1 : 0);
+
   return (
     <div
       role="status"
       aria-live="polite"
-      className="pointer-events-none fixed top-20 left-1/2 z-[65] w-[calc(100%-1.5rem)] max-w-fit -translate-x-1/2"
+      className="pointer-events-none fixed top-20 left-1/2 z-[65] w-max max-w-[calc(100%-1.5rem)] -translate-x-1/2"
     >
-      <div className="bg-panel/96 flex flex-wrap items-center justify-center gap-x-3 gap-y-2 rounded-xl border border-line-strong px-3 py-2.5 shadow-2xl backdrop-blur-xl sm:px-4">
-        <span className="text-cloud flex items-center gap-2 text-xs font-medium">
-          <ShortcutHint shortcut={sequence.prefix} />
-          {pullRequestNumber
-            ? `Pull request ${pullRequestNumber}`
-            : isGoSequence
-              ? "Go to…"
-              : isAiSequence
-                ? "Ask AI to…"
-                : "Continue with…"}
-        </span>
-        <span className="bg-line-strong hidden h-4 w-px sm:block" />
-        <span className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5">
+      <div className="bg-panel/96 rounded-xl border border-line-strong px-4 py-3 shadow-2xl backdrop-blur-xl">
+        <div className="flex items-center justify-between gap-6">
+          <span className="text-cloud flex items-center gap-2 text-xs font-medium">
+            <ShortcutHint shortcut={sequence.prefix} />
+            {pullRequestNumber
+              ? `Pull request ${pullRequestNumber}`
+              : isGoSequence
+                ? "Go to…"
+                : isAiSequence
+                  ? "Ask AI to…"
+                  : "Continue with…"}
+          </span>
+          <span className="text-fog hidden text-[11px] lg:inline">
+            Esc cancels
+          </span>
+        </div>
+        <ul
+          className={cn(
+            "mt-2.5 grid gap-x-5 gap-y-2 border-t border-line pt-2.5",
+            optionCount === 2 && "sm:grid-cols-2",
+            optionCount === 3 && "sm:grid-cols-3",
+            optionCount >= 4 && "grid-cols-2 lg:grid-cols-4",
+          )}
+        >
           {visibleOptions.map((option) => (
-            <span
+            <li
               key={`${option.stroke.key}-${option.label}`}
               className={cn(
-                "text-mist flex items-center gap-1.5 whitespace-nowrap text-[10px]",
+                "text-mist flex items-center gap-2 whitespace-nowrap text-xs",
                 option.disabled && "opacity-45",
               )}
             >
               <ShortcutHint shortcut={[option.stroke]} />
               {option.label.replace(/^Go to /, "")}
-            </span>
+            </li>
           ))}
           {sequence.fallbackLabel && (
-            <span className="text-mist flex items-center gap-1.5 whitespace-nowrap text-[10px]">
+            <li className="text-mist flex items-center gap-2 whitespace-nowrap text-xs">
               <ShortcutHint shortcut={[{ key: "Enter" }]} />
               Open now
-            </span>
+            </li>
           )}
-        </span>
-        <span className="text-fog hidden text-[9px] lg:inline">
-          Esc cancels
-        </span>
+        </ul>
       </div>
     </div>
   );
@@ -476,6 +486,17 @@ export function CommandCenter({
     setSelectedIndex(Math.max(0, firstEnabled));
   }, [selectedIndex, visibleCommands]);
 
+  const activeOptionId = visibleCommands[selectedIndex]
+    ? `${listboxId}-option-${selectedIndex}`
+    : undefined;
+
+  useEffect(() => {
+    if (!mode || !activeOptionId) return;
+    document
+      .getElementById(activeOptionId)
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [activeOptionId, mode]);
+
   if (!mode) return null;
 
   /** Closes the palette and executes an enabled command. */
@@ -498,10 +519,6 @@ export function CommandCenter({
       }
     }
   }
-
-  const activeOptionId = visibleCommands[selectedIndex]
-    ? `${listboxId}-option-${selectedIndex}`
-    : undefined;
 
   return (
     <dialog
@@ -594,14 +611,21 @@ export function CommandCenter({
               </p>
             </div>
           ) : (
-            groups.map(({ group, commands: groupCommands }) => (
-              <fieldset
+            groups.map(({ group, commands: groupCommands }, groupIndex) => (
+              // biome-ignore lint/a11y/useSemanticElements: a listbox may only own options and option groups, which a fieldset and its legend are not
+              <div
                 key={group}
-                className="m-0 mb-2 min-w-0 border-0 p-0 last:mb-0"
+                role="group"
+                aria-labelledby={`${listboxId}-group-${groupIndex}`}
+                className="mb-2 last:mb-0"
               >
-                <legend className="text-fog block w-full px-3 py-2 text-[9px] font-semibold tracking-[.14em] uppercase">
+                <div
+                  id={`${listboxId}-group-${groupIndex}`}
+                  aria-hidden="true"
+                  className="text-fog px-3 py-2 text-[9px] font-semibold tracking-[.14em] uppercase"
+                >
                   {group}
-                </legend>
+                </div>
                 {groupCommands.map((command) => {
                   const index = visibleCommands.indexOf(command);
                   const selected = index === selectedIndex;
@@ -611,6 +635,7 @@ export function CommandCenter({
                       id={`${listboxId}-option-${index}`}
                       type="button"
                       role="option"
+                      tabIndex={-1}
                       aria-selected={selected}
                       disabled={command.disabled}
                       onMouseMove={() => setSelectedIndex(index)}
@@ -656,11 +681,11 @@ export function CommandCenter({
                     </button>
                   );
                 })}
-              </fieldset>
+              </div>
             ))
           )}
         </div>
-        <footer className="text-fog flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-line px-4 py-3 text-[9px]">
+        <footer className="text-fog flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-line px-4 py-3 text-[9px] pointer-coarse:hidden">
           <span className="flex items-center gap-1.5">
             <ShortcutHint
               shortcut={[{ key: "ArrowUp" }, { key: "ArrowDown" }]}
