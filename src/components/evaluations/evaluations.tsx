@@ -211,7 +211,7 @@ export function Evaluations({ findingId }: { findingId?: string }) {
         </form>
       )}
       {datasets.error && (
-        <p role="alert" className="text-red-500">
+        <p role="alert" className="text-coral">
           {userFacingErrorMessage(datasets.error)}
         </p>
       )}
@@ -355,7 +355,7 @@ export function Evaluations({ findingId }: { findingId?: string }) {
             </p>
           )}
           {detail.error && (
-            <p role="alert" className="text-red-500">
+            <p role="alert" className="text-coral">
               {userFacingErrorMessage(detail.error)}
             </p>
           )}
@@ -685,7 +685,7 @@ function CaseEditor({
         </label>
       </details>
       {error && (
-        <p role="alert" className="text-red-500 text-sm">
+        <p role="alert" className="text-coral text-sm">
           {error}
         </p>
       )}
