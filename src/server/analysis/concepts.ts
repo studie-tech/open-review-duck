@@ -460,6 +460,17 @@ function withinTwoStrongHops(
   return members.every((key) => reached.has(key));
 }
 
+/** Adds one value to the set a key holds, creating the set on first use. */
+function appendToSet<Key, Value>(
+  index: Map<Key, Set<Value>>,
+  key: Key,
+  value: Value,
+) {
+  const values = index.get(key);
+  if (values) values.add(value);
+  else index.set(key, new Set([value]));
+}
+
 /** Creates deterministic, constrained concepts from atomic review units. */
 export function clusterReviewConcepts(
   allUnits: AnalyzedUnit[],
@@ -481,17 +492,33 @@ export function clusterReviewConcepts(
     return root;
   };
 
-  /** Lists the other groups whose units one group's units depend on. */
-  const groupDependencies = (root: string) => {
-    const targets = new Set<string>();
-    for (const key of members.get(root) ?? []) {
-      for (const dependency of byKey.get(key)?.dependencies ?? []) {
-        if (!byKey.has(dependency)) continue;
-        const target = find(dependency);
-        if (target !== root) targets.add(target);
-      }
+  // The groups each group depends on and is depended on by, kept current as
+  // groups merge so a cycle check never rereads every member's dependencies.
+  const dependsOn = new Map<string, Set<string>>();
+  const dependedOnBy = new Map<string, Set<string>>();
+  for (const unit of units) {
+    for (const dependency of unit.dependencies) {
+      if (!byKey.has(dependency) || dependency === unit.stableKey) continue;
+      appendToSet(dependsOn, unit.stableKey, dependency);
+      appendToSet(dependedOnBy, dependency, unit.stableKey);
     }
-    return targets;
+  }
+  /** Folds one group's dependency edges into the group it merges into. */
+  const mergeGroupDependencies = (root: string, child: string) => {
+    for (const target of dependsOn.get(child) ?? []) {
+      dependedOnBy.get(target)?.delete(child);
+      if (target === root) continue;
+      appendToSet(dependsOn, root, target);
+      appendToSet(dependedOnBy, target, root);
+    }
+    for (const source of dependedOnBy.get(child) ?? []) {
+      dependsOn.get(source)?.delete(child);
+      if (source === root) continue;
+      appendToSet(dependsOn, source, root);
+      appendToSet(dependedOnBy, root, source);
+    }
+    dependsOn.delete(child);
+    dependedOnBy.delete(child);
   };
   /**
    * Reports whether one group depends on another by way of a third.
@@ -503,12 +530,14 @@ export function clusterReviewConcepts(
    */
   const reachesThroughAnotherGroup = (from: string, to: string) => {
     const seen = new Set([from, to]);
-    const pending = [...groupDependencies(from)].filter((root) => root !== to);
+    const pending = [...(dependsOn.get(from) ?? [])].filter(
+      (root) => root !== to,
+    );
     for (const root of pending) seen.add(root);
     while (pending.length > 0) {
       const root = pending.pop();
       if (root === undefined) break;
-      for (const next of groupDependencies(root)) {
+      for (const next of dependsOn.get(root) ?? []) {
         if (next === to) return true;
         if (seen.has(next)) continue;
         seen.add(next);
@@ -523,12 +552,6 @@ export function clusterReviewConcepts(
     const leftRoot = find(edge.left);
     const rightRoot = find(edge.right);
     if (leftRoot === rightRoot) continue;
-    if (
-      reachesThroughAnotherGroup(leftRoot, rightRoot) ||
-      reachesThroughAnotherGroup(rightRoot, leftRoot)
-    ) {
-      continue;
-    }
     const proposed = [
       ...(members.get(leftRoot) ?? []),
       ...(members.get(rightRoot) ?? []),
@@ -545,7 +568,9 @@ export function clusterReviewConcepts(
         proposed,
         internalEdges(proposed, edges, incident),
         byKey,
-      )
+      ) ||
+      reachesThroughAnotherGroup(leftRoot, rightRoot) ||
+      reachesThroughAnotherGroup(rightRoot, leftRoot)
     ) {
       continue;
     }
@@ -554,6 +579,7 @@ export function clusterReviewConcepts(
     parent.set(child, root);
     members.set(root, proposed.sort());
     members.delete(child);
+    mergeGroupDependencies(root, child);
   }
 
   const groups = [...new Set(units.map((unit) => find(unit.stableKey)))].map(
