@@ -398,8 +398,7 @@ export function RunResults({
             ))}
           </ul>
           {failures.some(
-            (output) =>
-              !output.failure || describeEvalFailure(output.failure).settings,
+            (output) => describeEvalFailure(output.failure).settings,
           ) && (
             <Button asChild variant="secondary" size="sm">
               <Link href="/settings/ai">
