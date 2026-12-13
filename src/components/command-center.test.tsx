@@ -10,7 +10,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   CommandCenter,
   type CommandCenterItem,
@@ -498,6 +498,46 @@ describe("CommandCenter", () => {
 
     fireEvent.keyDown(document, { key: "r" });
     expect(onSync).toHaveBeenCalledOnce();
+  });
+
+  it("keeps focus in the search field and scrolls the active option into view", async () => {
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+    onTestFinished(() => {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    });
+    const user = userEvent.setup();
+    const commands: CommandCenterItem[] = Array.from(
+      { length: 12 },
+      (_, index) => ({
+        id: `command-${index}`,
+        label: `Command ${index}`,
+        group: index < 6 ? "First group" : "Second group",
+        onSelect: vi.fn(),
+      }),
+    );
+    render(
+      <CommandCenter commands={commands} mode="commands" onClose={vi.fn()} />,
+    );
+    const search = await screen.findByRole("combobox", {
+      name: "Search commands",
+    });
+    await act(async () => {});
+
+    expect(
+      screen.getByRole("group", { name: "Second group" }),
+    ).toBeInTheDocument();
+    for (const option of screen.getAllByRole("option")) {
+      expect(option).toHaveAttribute("tabindex", "-1");
+    }
+
+    scrollIntoView.mockClear();
+    await user.keyboard("{ArrowDown}".repeat(8));
+    const selected = screen.getByRole("option", { name: /Command 8/ });
+    expect(search).toHaveAttribute("aria-activedescendant", selected.id);
+    expect(scrollIntoView.mock.contexts.at(-1)).toBe(selected);
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "nearest" });
   });
 
   it("keeps large switcher lists hidden until the user searches", async () => {
