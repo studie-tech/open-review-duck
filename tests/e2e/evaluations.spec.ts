@@ -432,7 +432,7 @@ test("curates cases, runs both stages, compares snapshots and handles failure", 
     animations: "disabled",
     style: "nextjs-portal { visibility: hidden; }",
   });
-  await page.getByRole("button", { name: "Toggle color theme" }).click();
+  await page.getByRole("button", { name: "Dark theme" }).click();
   await captureScreenshot(page, "responsive-cases-dark-390.png");
   await page.getByRole("button", { name: /^Experiments/ }).click();
   await page
@@ -447,5 +447,5 @@ test("curates cases, runs both stages, compares snapshots and handles failure", 
     ),
   ).toBe(true);
   await captureScreenshot(page, "responsive-results-dark-390.png");
-  await page.getByRole("button", { name: "Toggle color theme" }).click();
+  await page.getByRole("button", { name: "Dark theme" }).click();
 });
