@@ -5,7 +5,6 @@ import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  findNextReview,
   ReviewCompletion,
   type ReviewCompletionCandidate,
 } from "./review-completion";
@@ -62,40 +61,6 @@ const reviews: ReviewCompletionCandidate[] = [
     totalUnits: 9,
   },
 ];
-
-describe("findNextReview", () => {
-  it("selects the first prepared, unfinished review other than the current PR", () => {
-    expect(findNextReview(reviews, "current")?.id).toBe("next");
-  });
-
-  it("skips removed and provider-closed pull requests", () => {
-    const unfinished = reviews[3];
-    if (!unfinished) throw new Error("Missing unfinished review fixture");
-    expect(
-      findNextReview(
-        [
-          {
-            ...unfinished,
-            id: "removed",
-            queueState: "removed",
-          },
-          {
-            ...unfinished,
-            id: "merged",
-            state: "merged",
-          },
-          {
-            ...unfinished,
-            id: "available",
-            queueState: "active",
-            state: "open",
-          },
-        ],
-        "current",
-      )?.id,
-    ).toBe("available");
-  });
-});
 
 describe("ReviewCompletion", () => {
   it("presents the finished review as a page rather than a modal", () => {

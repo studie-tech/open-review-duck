@@ -12,11 +12,18 @@ export function reviewExperience(complexity: number, durationSeconds: number) {
   );
 }
 
+type Database = typeof database;
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+
 /** Recalculates review achievements and streaks from persisted activity. */
-export async function recomputeReviewStats(
-  tx: Parameters<Parameters<(typeof database)["transaction"]>[0]>[0],
-  userId: string,
-) {
+async function recomputeReviewStats(tx: Transaction, userId: string) {
+  // Read committed takes each statement's snapshot when it starts, so the
+  // aggregate below sees every sign-off committed before this instant.
+  const {
+    rows: [clock],
+  } = await tx.execute<{ computedAt: string }>(
+    sql`select clock_timestamp() as "computedAt"`,
+  );
   const events = tx
     .selectDistinct({
       semanticHash: signOffs.semanticHash,
@@ -83,6 +90,67 @@ export async function recomputeReviewStats(
       currentStreak,
       longestStreak,
       lastReviewDate,
+      reviewStatsComputedAt: clock ? new Date(clock.computedAt) : null,
     })
     .where(eq(users.id, userId));
+}
+
+/** Transactions whose writes changed a reviewer's sign-off history. */
+const staleReviewStats = new WeakMap<Transaction, boolean>();
+
+/** Records that this transaction changed the reviewer's sign-off history. */
+export function markReviewStatsStale(tx: Transaction) {
+  if (!staleReviewStats.has(tx)) {
+    throw new Error(
+      "Review statistics can only be marked stale inside reviewStatsTransaction",
+    );
+  }
+  staleReviewStats.set(tx, true);
+}
+
+/**
+ * Brings a reviewer's statistics up to date with their committed sign-offs.
+ *
+ * The recomputation reads the reviewer's whole history, so it runs after the
+ * sign-off locks are released. Refreshes for one reviewer queue behind each
+ * other, and one that finds a newer recomputation already counted everything
+ * committed before it started returns without repeating that work.
+ */
+export async function refreshReviewStats(db: Database, userId: string) {
+  await db.transaction(async (tx) => {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtext(${`review-stats:${userId}`}))`,
+    );
+    const [reviewer] = await tx
+      .select({
+        current: sql<boolean>`coalesce(${users.reviewStatsComputedAt} >= transaction_timestamp(), false)`,
+      })
+      .from(users)
+      .where(eq(users.id, userId));
+    if (!reviewer || reviewer.current) return;
+    await recomputeReviewStats(tx, userId);
+  });
+}
+
+/**
+ * Runs a sign-off transaction and refreshes the reviewer's statistics once it
+ * has committed, if it marked them stale.
+ */
+export async function reviewStatsTransaction<T>(
+  db: Database,
+  userId: string,
+  work: (tx: Transaction) => Promise<T>,
+) {
+  let stale = false;
+  const result = await db.transaction(async (tx) => {
+    staleReviewStats.set(tx, false);
+    try {
+      return await work(tx);
+    } finally {
+      stale = staleReviewStats.get(tx) ?? false;
+      staleReviewStats.delete(tx);
+    }
+  });
+  if (stale) await refreshReviewStats(db, userId);
+  return result;
 }

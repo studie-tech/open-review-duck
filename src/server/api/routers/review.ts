@@ -90,11 +90,17 @@ import {
 import { reviewCompletionCounts } from "~/server/review/completion";
 import { deepReviewRunPayload } from "~/server/review/deep/payload";
 import {
-  recomputeReviewStats,
+  markReviewStatsStale,
+  refreshReviewStats,
   reviewExperience,
+  reviewStatsTransaction,
 } from "~/server/review/experience";
 import { reviewFileSizes } from "~/server/review/file-sizes";
 import { snapshotMovedCode } from "~/server/review/moved-code";
+import {
+  latestReviewSnapshots,
+  snapshotReviewProgress,
+} from "~/server/review/progress";
 import { projectImportMaps } from "~/server/review/project-import-maps";
 import {
   accessiblePullRequest,
@@ -243,59 +249,14 @@ export const reviewRouter = createTRPCRouter({
       .where(eq(workspaceMembers.userId, ctx.auth.userId))
       .orderBy(desc(pullRequests.updatedAt));
     if (rows.length === 0) return [];
-    const snapshots = await ctx.db
-      .selectDistinctOn([reviewSnapshots.pullRequestId], {
-        id: reviewSnapshots.id,
-        pullRequestId: reviewSnapshots.pullRequestId,
-      })
-      .from(reviewSnapshots)
-      .where(
-        inArray(
-          reviewSnapshots.pullRequestId,
-          rows.map(({ id }) => id),
-        ),
-      )
-      .orderBy(reviewSnapshots.pullRequestId, desc(reviewSnapshots.version));
-    const listed =
-      snapshots.length === 0
-        ? rows.map((row) => ({
-            ...row,
-            totalUnits: 0,
-            signedUnits: 0,
-            carriedSignOffs: 0,
-          }))
-        : null;
-    if (listed) {
-      return withViewerInvolvement(ctx.db, ctx.auth.userId, listed);
-    }
-    const progress = await ctx.db
-      .select({
-        snapshotId: reviewUnits.snapshotId,
-        totalUnits: sql<number>`count(distinct ${reviewUnits.id})`,
-        signedUnits: sql<number>`count(distinct ${signOffs.unitId})`,
-        carriedSignOffs: sql<number>`count(distinct ${signOffs.unitId}) filter (where ${signOffs.signedOffAt} < ${reviewUnits.createdAt})`,
-      })
-      .from(reviewUnits)
-      .leftJoin(
-        signOffs,
-        and(
-          eq(signOffs.unitId, reviewUnits.id),
-          eq(signOffs.userId, ctx.auth.userId),
-          isNull(signOffs.invalidatedAt),
-        ),
-      )
-      .where(
-        and(
-          inArray(
-            reviewUnits.snapshotId,
-            snapshots.map(({ id }) => id),
-          ),
-          ne(reviewUnits.kind, "file"),
-        ),
-      )
-      .groupBy(reviewUnits.snapshotId);
-    const progressBySnapshot = new Map(
-      progress.map((counts) => [counts.snapshotId, counts]),
+    const snapshots = await latestReviewSnapshots(
+      ctx.db,
+      rows.map(({ id }) => id),
+    );
+    const progressBySnapshot = await snapshotReviewProgress(
+      ctx.db,
+      ctx.auth.userId,
+      snapshots.map(({ id }) => id),
     );
     const snapshotByPullRequest = new Map(
       snapshots.map((snapshot) => [snapshot.pullRequestId, snapshot.id]),
@@ -309,13 +270,77 @@ export const reviewRouter = createTRPCRouter({
         );
         return {
           ...row,
-          totalUnits: Number(counts?.totalUnits ?? 0),
-          signedUnits: Number(counts?.signedUnits ?? 0),
-          carriedSignOffs: Number(counts?.carriedSignOffs ?? 0),
+          totalUnits: counts?.total ?? 0,
+          signedUnits: counts?.signed ?? 0,
+          carriedSignOffs: counts?.carried ?? 0,
         };
       }),
     );
   }),
+
+  nextReview: protectedProcedure
+    .input(reviewWorkspaceSchema)
+    .query(async ({ ctx, input }) => {
+      // Only open, queued pull requests can be next, so the reviewer's
+      // closed and removed history is never counted here.
+      const candidates = await ctx.db
+        .select({
+          id: pullRequests.id,
+          number: pullRequests.number,
+          title: pullRequests.title,
+          state: pullRequests.state,
+          repositoryOwner: repositories.owner,
+          repositoryName: repositories.name,
+          queueState: reviewQueueItems.state,
+        })
+        .from(pullRequests)
+        .innerJoin(
+          reviewQueueItems,
+          and(
+            eq(reviewQueueItems.pullRequestId, pullRequests.id),
+            eq(reviewQueueItems.userId, ctx.auth.userId),
+            eq(reviewQueueItems.state, "active"),
+          ),
+        )
+        .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))
+        .innerJoin(
+          workspaceMembers,
+          eq(repositories.workspaceId, workspaceMembers.workspaceId),
+        )
+        .where(
+          and(
+            eq(workspaceMembers.userId, ctx.auth.userId),
+            inArray(pullRequests.state, ["open", "draft"]),
+            ne(pullRequests.id, input.pullRequestId),
+          ),
+        )
+        .orderBy(desc(pullRequests.updatedAt));
+      const snapshots = await latestReviewSnapshots(
+        ctx.db,
+        candidates.map(({ id }) => id),
+      );
+      const progress = await snapshotReviewProgress(
+        ctx.db,
+        ctx.auth.userId,
+        snapshots.map(({ id }) => id),
+      );
+      const snapshotByPullRequest = new Map(
+        snapshots.map((snapshot) => [snapshot.pullRequestId, snapshot.id]),
+      );
+      for (const candidate of candidates) {
+        const counts = progress.get(
+          snapshotByPullRequest.get(candidate.id) ?? "",
+        );
+        if (counts && counts.signed < counts.total) {
+          return {
+            ...candidate,
+            totalUnits: counts.total,
+            signedUnits: counts.signed,
+          };
+        }
+      }
+      return null;
+    }),
 
   removeFromQueue: protectedProcedure
     .input(reviewWorkspaceSchema)
@@ -1399,9 +1424,9 @@ export const reviewRouter = createTRPCRouter({
               isNull(reviewSessions.completedAt),
             ),
           );
-        await recomputeReviewStats(tx, ctx.auth.userId);
         return activeSignOffs.length;
       });
+      if (invalidated > 0) await refreshReviewStats(ctx.db, ctx.auth.userId);
 
       return {
         invalidated,
@@ -3314,7 +3339,7 @@ export const reviewRouter = createTRPCRouter({
   signOffConcept: protectedProcedure
     .input(signOffConceptSchema)
     .mutation(async ({ ctx, input }) =>
-      ctx.db.transaction(async (tx) => {
+      reviewStatsTransaction(ctx.db, ctx.auth.userId, async (tx) => {
         const snapshotId = await conceptLayoutSnapshotId(tx, input.layoutId);
         await lockConceptLayoutScope(tx, ctx.auth.userId, snapshotId);
         const concept = await conceptMembersForMutation(
@@ -3388,7 +3413,7 @@ export const reviewRouter = createTRPCRouter({
   unreviewConcept: protectedProcedure
     .input(unreviewConceptSchema)
     .mutation(async ({ ctx, input }) =>
-      ctx.db.transaction(async (tx) => {
+      reviewStatsTransaction(ctx.db, ctx.auth.userId, async (tx) => {
         const snapshotId = await conceptLayoutSnapshotId(tx, input.layoutId);
         await lockConceptLayoutScope(tx, ctx.auth.userId, snapshotId);
         await assertSnapshotIsCurrent(
@@ -3462,7 +3487,7 @@ export const reviewRouter = createTRPCRouter({
               .where(eq(reviewSessions.id, session.id));
           }
         }
-        await recomputeReviewStats(tx, ctx.auth.userId);
+        markReviewStatsStale(tx);
         return {
           unreviewed: true,
           unitIds: active.map(({ unitId }) => unitId),
@@ -3473,7 +3498,7 @@ export const reviewRouter = createTRPCRouter({
   signOffFile: protectedProcedure
     .input(reviewFileActionSchema)
     .mutation(async ({ ctx, input }) =>
-      ctx.db.transaction(async (tx) => {
+      reviewStatsTransaction(ctx.db, ctx.auth.userId, async (tx) => {
         const file = await currentSnapshotFileForMember(
           tx,
           ctx.auth.userId,
@@ -3580,7 +3605,7 @@ export const reviewRouter = createTRPCRouter({
   unreviewFile: protectedProcedure
     .input(unreviewFileSchema)
     .mutation(async ({ ctx, input }) =>
-      ctx.db.transaction(async (tx) => {
+      reviewStatsTransaction(ctx.db, ctx.auth.userId, async (tx) => {
         const file = await currentSnapshotFileForMember(
           tx,
           ctx.auth.userId,
@@ -3685,7 +3710,7 @@ export const reviewRouter = createTRPCRouter({
               .where(eq(reviewSessions.id, session.id));
           }
         }
-        await recomputeReviewStats(tx, ctx.auth.userId);
+        markReviewStatsStale(tx);
         return {
           snapshotFileId: file.id,
           unreviewedUnitIds: active.map(({ unitId }) => unitId),
@@ -3696,7 +3721,7 @@ export const reviewRouter = createTRPCRouter({
   signOff: protectedProcedure
     .input(signOffSchema)
     .mutation(async ({ ctx, input }) =>
-      ctx.db.transaction(async (tx) => {
+      reviewStatsTransaction(ctx.db, ctx.auth.userId, async (tx) => {
         const outcome = (
           await persistSignOffs(tx, ctx.auth.userId, [input])
         ).get(input.unitId);
@@ -3710,7 +3735,7 @@ export const reviewRouter = createTRPCRouter({
   signOffBatch: protectedProcedure
     .input(signOffBatchSchema)
     .mutation(async ({ ctx, input }) =>
-      ctx.db.transaction(async (tx) => {
+      reviewStatsTransaction(ctx.db, ctx.auth.userId, async (tx) => {
         const writes: PersistedSignOff[] = [];
         const results = new Map<
           string,
@@ -3758,7 +3783,7 @@ export const reviewRouter = createTRPCRouter({
   unreview: protectedProcedure
     .input(unreviewSchema)
     .mutation(async ({ ctx, input }) =>
-      ctx.db.transaction(async (tx) => {
+      reviewStatsTransaction(ctx.db, ctx.auth.userId, async (tx) => {
         const outcome = (
           await persistUnreviews(tx, ctx.auth.userId, [input])
         ).get(input.unitId);
@@ -3780,7 +3805,7 @@ export const reviewRouter = createTRPCRouter({
   unreviewBatch: protectedProcedure
     .input(unreviewBatchSchema)
     .mutation(async ({ ctx, input }) =>
-      ctx.db.transaction(async (tx) => {
+      reviewStatsTransaction(ctx.db, ctx.auth.userId, async (tx) => {
         const outcomes = await persistUnreviews(
           tx,
           ctx.auth.userId,
