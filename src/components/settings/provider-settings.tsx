@@ -2,6 +2,7 @@
 
 import {
   ArrowLeft,
+  ArrowRight,
   Download,
   Loader2,
   PlugZap,
@@ -10,6 +11,7 @@ import {
   Users,
   WandSparkles,
 } from "lucide-react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
@@ -40,6 +42,7 @@ import {
   supportsManagedReauthorization,
   supportsTokenReplacement,
 } from "~/lib/provider-credential-recovery";
+import { safeImportReturnPath } from "~/lib/pull-request-link";
 import { cn } from "~/lib/utils";
 import { api, type RouterOutputs } from "~/trpc/react";
 
@@ -123,6 +126,7 @@ export function ProviderSettings({
     mode: IntakeMode;
   }>();
   const [deepLinkApplied, setDeepLinkApplied] = useState(false);
+  const [returnTo, setReturnTo] = useState<string>();
 
   const selectedConnection =
     selection?.kind === "connection"
@@ -145,6 +149,14 @@ export function ProviderSettings({
       );
     }
   }, [selection, selectedConnection, selectedRepository, connections]);
+
+  useEffect(() => {
+    setReturnTo(
+      safeImportReturnPath(
+        new URLSearchParams(window.location.search).get("returnTo"),
+      ),
+    );
+  }, []);
 
   useEffect(() => {
     if (deepLinkApplied) return;
@@ -352,7 +364,9 @@ export function ProviderSettings({
     try {
       await startHostedProviderAuthorization(
         authorizationProvider,
-        "/settings/providers",
+        returnTo
+          ? `/settings/providers?returnTo=${encodeURIComponent(returnTo)}`
+          : "/settings/providers",
       );
     } catch (cause) {
       setAuthorizationPending(false);
@@ -460,6 +474,20 @@ export function ProviderSettings({
             ? "Access tokens are encrypted before they are stored in your local data volume."
             : "Use the provider's authorization flow, or connect with an encrypted access token when organization policy requires it."}
         </p>
+        {returnTo && (
+          <div className="border-cyan/25 bg-cyan/[.06] mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3">
+            <p className="text-mist min-w-0 flex-1 text-sm">
+              Connect the pull request’s repository here, then continue where
+              you left off.
+            </p>
+            <Button asChild size="sm">
+              <Link href={returnTo}>
+                Continue to pull request
+                <ArrowRight className="size-4" aria-hidden="true" />
+              </Link>
+            </Button>
+          </div>
+        )}
       </div>
 
       {connections.length === 0 ? (

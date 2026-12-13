@@ -1,7 +1,14 @@
 "use client";
 
-import { CircleAlert, GitPullRequest, Loader2, RefreshCw } from "lucide-react";
+import {
+  CircleAlert,
+  GitPullRequest,
+  Loader2,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import Link from "next/link";
+import { useState } from "react";
 import { SyncProgressMeter } from "~/components/review/sync-progress-meter";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -14,19 +21,41 @@ import type { RouterOutputs } from "~/trpc/react";
 type ActiveSyncs = RouterOutputs["review"]["activeSyncs"];
 type FailedSyncs = RouterOutputs["review"]["recentSyncFailures"];
 
+/** Failed preparations listed before the rest fold behind "Show more". */
+export const VISIBLE_FAILED_PREPARATIONS = 3;
+
+/** Whether retrying the same preparation could succeed without other changes. */
+export function preparationRetryable(failureKind: string) {
+  return failureKind !== "not_found";
+}
+
+/** Whether the provider connection, not the pull request, needs attention. */
+export function preparationNeedsConnection(failureKind: string) {
+  return ["unauthorized", "forbidden", "sso"].includes(failureKind);
+}
+
 /** Renders preparation progress and failures as first-class inbox entries. */
 export function ReviewPreparationList({
+  dismissingIds,
   failedSyncs,
+  onDismiss,
   onRetry,
   retryingKeys,
   synchronizing,
 }: {
+  dismissingIds?: ReadonlySet<string>;
   failedSyncs: FailedSyncs;
+  onDismiss: (sync: FailedSyncs[number]) => void;
   onRetry: (sync: FailedSyncs[number]) => void;
   retryingKeys?: ReadonlySet<string>;
   synchronizing: ActiveSyncs;
 }) {
+  const [showAllFailures, setShowAllFailures] = useState(false);
   if (failedSyncs.length + synchronizing.length === 0) return null;
+  const listedFailures = showAllFailures
+    ? failedSyncs
+    : failedSyncs.slice(0, VISIBLE_FAILED_PREPARATIONS);
+  const foldedFailures = failedSyncs.length - listedFailures.length;
 
   return (
     <section
@@ -41,9 +70,11 @@ export function ReviewPreparationList({
           tone="failure"
         />
       )}
-      {failedSyncs.map((sync) => {
+      {listedFailures.map((sync) => {
         const key = `${sync.repositoryId}:${sync.pullRequestNumber}`;
         const retrying = retryingKeys?.has(key) ?? false;
+        const dismissing = dismissingIds?.has(sync.id) ?? false;
+        const retryable = preparationRetryable(sync.failureKind);
         return (
           <article
             key={sync.id}
@@ -55,7 +86,7 @@ export function ReviewPreparationList({
               </span>
               <div className="min-w-0 flex-1">
                 <PreparationIdentity
-                  className="pr-11 @xl/prep:pr-0"
+                  className={cn("@xl/prep:pr-0", retryable ? "pr-20" : "pr-11")}
                   sync={sync}
                 />
                 <p className="mt-1.5 text-sm leading-5 font-medium">
@@ -65,33 +96,58 @@ export function ReviewPreparationList({
                   Failed at {sync.progress}% while{" "}
                   {syncProgressLabel("running", sync.progress).toLowerCase()}.{" "}
                   {sync.message}{" "}
-                  <Link
-                    href="/settings/providers"
-                    className="text-coral inline-flex items-center gap-1 font-medium hover:underline"
-                  >
-                    Review connection
-                    <LinkPendingSpinner className="size-3" />
-                  </Link>
+                  {preparationNeedsConnection(sync.failureKind) && (
+                    <Link
+                      href="/settings/providers"
+                      className="text-coral inline-flex items-center gap-1 font-medium hover:underline"
+                    >
+                      Review connection
+                      <LinkPendingSpinner className="size-3" />
+                    </Link>
+                  )}
                 </p>
               </div>
             </div>
-            <div className="absolute top-3 right-3 @xl/prep:static @xl/prep:flex @xl/prep:shrink-0 @xl/prep:items-center @xl/prep:border-l @xl/prep:border-line @xl/prep:px-3">
+            <div className="absolute top-3 right-3 flex items-center gap-1 @xl/prep:static @xl/prep:shrink-0 @xl/prep:gap-1.5 @xl/prep:border-l @xl/prep:border-line @xl/prep:px-3">
+              {retryable && (
+                <Button
+                  aria-label="Retry"
+                  size="sm"
+                  variant="secondary"
+                  disabled={retrying || dismissing}
+                  onClick={() => onRetry(sync)}
+                >
+                  <RefreshCw
+                    className={retrying ? "size-3.5 animate-spin" : "size-3.5"}
+                  />
+                  <span className="hidden @xl/prep:inline">Retry</span>
+                </Button>
+              )}
               <Button
-                aria-label="Retry"
+                aria-label={`Dismiss ${sync.repositoryOwner}/${sync.repositoryName} #${sync.pullRequestNumber}`}
                 size="sm"
-                variant="secondary"
+                variant="ghost"
+                loading={dismissing}
                 disabled={retrying}
-                onClick={() => onRetry(sync)}
+                onClick={() => onDismiss(sync)}
               >
-                <RefreshCw
-                  className={retrying ? "size-3.5 animate-spin" : "size-3.5"}
-                />
-                <span className="hidden @xl/prep:inline">Retry</span>
+                {!dismissing && <X className="size-3.5" />}
+                <span className="hidden @xl/prep:inline">Dismiss</span>
               </Button>
             </div>
           </article>
         );
       })}
+      {foldedFailures > 0 && (
+        <button
+          type="button"
+          onClick={() => setShowAllFailures(true)}
+          className="text-coral hover:bg-coral/[.05] w-full border-b border-line px-5 py-2.5 text-left text-xs font-medium last:border-b-0"
+        >
+          Show {foldedFailures} more{" "}
+          {foldedFailures === 1 ? "failed preparation" : "failed preparations"}
+        </button>
+      )}
 
       {synchronizing.length > 0 && (
         <PreparationGroupHeading

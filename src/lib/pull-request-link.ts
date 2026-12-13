@@ -57,3 +57,39 @@ export function matchesPullRequestRepository(
     return false;
   }
 }
+
+const UNSUPPORTED_HOSTS: readonly [RegExp, string][] = [
+  [/(^|\.)bitbucket\.(org|com)$|^bitbucket\./, "Bitbucket"],
+  [/(^|\.)gitea\.(com|io)$|^gitea\./, "Gitea"],
+  [/(^|\.)codeberg\.org$/, "Codeberg"],
+  [/(^|\.)sourcehut\.org$|(^|\.)sr\.ht$/, "SourceHut"],
+];
+
+/** Names a known code host ReviewDuck cannot import from, if the link is one. */
+export function unsupportedPullRequestHost(value: string) {
+  try {
+    const host = new URL(value).hostname.toLowerCase();
+    return UNSUPPORTED_HOSTS.find(([pattern]) => pattern.test(host))?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+/** The in-app path that imports a provider pull request link. */
+export function pullRequestImportPath(value: string) {
+  return `/review/import?url=${encodeURIComponent(value)}`;
+}
+
+/** Accepts only an in-app import path, so a return link cannot leave the app. */
+export function safeImportReturnPath(value: string | null | undefined) {
+  if (!value?.startsWith("/review/import?")) return undefined;
+  try {
+    const url = new URL(value, "https://reviewduck.invalid");
+    return url.origin === "https://reviewduck.invalid" &&
+      url.pathname === "/review/import"
+      ? `${url.pathname}${url.search}`
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}

@@ -44,6 +44,7 @@ const queryState = vi.hoisted(() => ({
   removeMutate: vi.fn(),
   restoreMutate: vi.fn(),
   syncMutate: vi.fn(),
+  dismissMutate: vi.fn(),
   unimported: {
     pullRequests: [] as Array<Record<string, unknown>>,
     errors: [] as Array<Record<string, unknown>>,
@@ -57,6 +58,7 @@ const queryState = vi.hoisted(() => ({
   aiConfiguration: {
     deepReviewAvailable: true,
     mode: "on_demand",
+    ready: true,
     reviewPullRequests: false,
   },
 }));
@@ -76,6 +78,7 @@ vi.mock("~/trpc/react", () => ({
           invalidate: queryState.dashboardInvalidate,
         },
         activeSyncs: { invalidate: vi.fn() },
+        recentSyncFailures: { setData: vi.fn(), invalidate: vi.fn() },
       },
       provider: {
         listUnimportedPullRequests: {
@@ -114,6 +117,9 @@ vi.mock("~/trpc/react", () => ({
           data: queryState.recentSyncFailures,
           refetch: queryState.failuresRefetch,
         })),
+      },
+      dismissSyncFailure: {
+        useMutation: vi.fn(() => ({ mutate: queryState.dismissMutate })),
       },
       dashboard: {
         useQuery: vi.fn((_input, options) => ({
@@ -215,6 +221,7 @@ afterEach(() => {
   queryState.removeMutate.mockReset();
   queryState.restoreMutate.mockReset();
   queryState.syncMutate.mockReset();
+  queryState.dismissMutate.mockReset();
   queryState.unimportedRefetch.mockReset();
   queryState.unimportedInvalidate.mockReset();
   queryState.unimported = {
@@ -228,6 +235,7 @@ afterEach(() => {
   queryState.aiConfiguration = {
     deepReviewAvailable: true,
     mode: "on_demand",
+    ready: true,
     reviewPullRequests: false,
   };
 });
@@ -357,6 +365,7 @@ describe("PullRequestsContent", () => {
         title: "Track Chat AI token usage per user and model",
         message:
           "Azure DevOps denied access while loading this pull request. Reconnect a token with Code: Read & write access to this repository.",
+        failureKind: "forbidden",
       },
     ];
 
@@ -402,6 +411,7 @@ describe("PullRequestsContent", () => {
         provider: "azure_devops",
         title: "Track Chat AI token usage per user and model",
         message: "Azure DevOps denied access while loading this pull request.",
+        failureKind: "forbidden",
       },
     ];
 
@@ -430,6 +440,7 @@ describe("PullRequestsContent", () => {
         provider: "github",
         title: "First failed review",
         message: "The first preparation failed.",
+        failureKind: "unknown",
       },
       {
         id: "sync-failed-b",
@@ -442,6 +453,7 @@ describe("PullRequestsContent", () => {
         provider: "github",
         title: "Second failed review",
         message: "The second preparation failed.",
+        failureKind: "unknown",
       },
     ];
 
@@ -470,6 +482,72 @@ describe("PullRequestsContent", () => {
     });
   });
 
+  it("dismisses a failure that cannot be retried and keeps it out of the review count", async () => {
+    const user = userEvent.setup();
+    queryState.activeSyncs = [];
+    queryState.recentSyncFailures = [
+      {
+        id: "sync-missing",
+        repositoryId: "repository-missing",
+        pullRequestNumber: 99,
+        progress: 10,
+        completedAt: new Date(),
+        repositoryOwner: "mock-org",
+        repositoryName: "acme-web",
+        provider: "github",
+        title: null,
+        message: "GitHub could not find this pull request.",
+        failureKind: "not_found",
+      },
+    ];
+
+    render(
+      <PullRequestsContent initialPullRequests={[]} fetchedAt={Date.now()} />,
+    );
+
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(
+      screen.queryByRole("link", { name: "Review connection" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Needs review, 0" }),
+    ).toBeVisible();
+    await user.click(
+      screen.getByRole("button", { name: "Dismiss mock-org/acme-web #99" }),
+    );
+    expect(queryState.dismissMutate).toHaveBeenCalledWith({
+      syncId: "sync-missing",
+    });
+  });
+
+  it("folds failures past the first few behind a count instead of dropping them", async () => {
+    const user = userEvent.setup();
+    queryState.activeSyncs = [];
+    queryState.recentSyncFailures = [1, 2, 3, 4, 5].map((number) => ({
+      id: `sync-${number}`,
+      repositoryId: `repository-${number}`,
+      pullRequestNumber: number,
+      progress: 10,
+      completedAt: new Date(),
+      repositoryOwner: "acme",
+      repositoryName: "web",
+      provider: "github",
+      title: `Failed review ${number}`,
+      message: "The preparation failed.",
+      failureKind: "unknown",
+    }));
+
+    render(
+      <PullRequestsContent initialPullRequests={[]} fetchedAt={Date.now()} />,
+    );
+
+    expect(screen.getAllByRole("button", { name: "Retry" })).toHaveLength(3);
+    await user.click(
+      screen.getByRole("button", { name: "Show 2 more failed preparations" }),
+    );
+    expect(screen.getAllByRole("button", { name: "Retry" })).toHaveLength(5);
+  });
+
   it("hides a stale failure while the same review is synchronizing", () => {
     queryState.recentSyncFailures = [
       {
@@ -483,6 +561,7 @@ describe("PullRequestsContent", () => {
         provider: "azure_devops",
         title: "Make synchronization visible",
         message: "The previous preparation failed.",
+        failureKind: "unknown",
       },
     ];
 
@@ -1188,11 +1267,35 @@ describe("PullRequestsContent", () => {
     }
   });
 
+  it("hides the inbox AI review action until a model is configured", () => {
+    queryState.activeSyncs = [];
+    queryState.aiConfiguration = {
+      deepReviewAvailable: true,
+      mode: "on_demand",
+      ready: false,
+      reviewPullRequests: false,
+    };
+    render(
+      <PullRequestsContent
+        fetchedAt={Date.now()}
+        initialPullRequests={[
+          pullRequest({ id: "ready", title: "Inventory improvements" }),
+        ]}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", {
+        name: "Review with AI: Inventory improvements",
+      }),
+    ).toBeNull();
+  });
+
   it("hides inbox AI review actions when deep review is unavailable", () => {
     queryState.activeSyncs = [];
     queryState.aiConfiguration = {
       deepReviewAvailable: false,
       mode: "on_demand",
+      ready: true,
       reviewPullRequests: false,
     };
     render(

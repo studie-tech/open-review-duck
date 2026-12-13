@@ -412,3 +412,56 @@ describe("ProviderSettings console", () => {
     expect(mocks.exportData).toHaveBeenCalled();
   });
 });
+
+describe("ProviderSettings return to an import", () => {
+  afterEach(() => window.history.replaceState(null, "", "/"));
+
+  it("offers the way back to the pull request that needed this repository", async () => {
+    const importPath =
+      "/review/import?url=https%3A%2F%2Fgithub.com%2Fa%2Fb%2Fpull%2F7";
+    window.history.replaceState(
+      null,
+      "",
+      `/settings/providers?returnTo=${encodeURIComponent(importPath)}`,
+    );
+    vi.mocked(startHostedProviderAuthorization).mockReturnValue(
+      new Promise(() => undefined),
+    );
+    render(
+      <ProviderSettings
+        initialConnections={[connection]}
+        initialRepositories={[]}
+        localMode={false}
+        retentionLimits={{ days: 30, snapshots: 5 }}
+      />,
+    );
+
+    expect(
+      await screen.findByRole("link", { name: /Continue to pull request/ }),
+    ).toHaveAttribute("href", importPath);
+    await userEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    expect(startHostedProviderAuthorization).toHaveBeenCalledWith(
+      "github",
+      `/settings/providers?returnTo=${encodeURIComponent(importPath)}`,
+    );
+  });
+
+  it("ignores a return path outside the import flow", () => {
+    window.history.replaceState(
+      null,
+      "",
+      `/settings/providers?returnTo=${encodeURIComponent("https://evil.example")}`,
+    );
+    render(
+      <ProviderSettings
+        initialConnections={[connection]}
+        initialRepositories={[]}
+        localMode={false}
+        retentionLimits={{ days: 30, snapshots: 5 }}
+      />,
+    );
+    expect(
+      screen.queryByRole("link", { name: /Continue to pull request/ }),
+    ).toBeNull();
+  });
+});

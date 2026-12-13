@@ -2,15 +2,26 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PullRequestImport } from "./pull-request-import";
+import {
+  importStatusPollInterval,
+  PullRequestImport,
+} from "./pull-request-import";
 
 const state = vi.hoisted(() => ({
+  push: vi.fn(),
   replace: vi.fn(),
   mutate: vi.fn(),
   refetch: vi.fn(),
   target: undefined as
     | undefined
-    | { repositoryId: string; repositoryName: string; number: number },
+    | {
+        repositoryId: string;
+        repositoryName: string;
+        number: number;
+        destination:
+          | { kind: "import" | "missing" }
+          | { kind: "prepared"; pullRequestId: string };
+      },
   targetError: undefined as
     | undefined
     | { message: string; data?: { code: string } },
@@ -21,10 +32,11 @@ const state = vi.hoisted(() => ({
         progress: number;
         pullRequestId: string | null;
         error?: string;
+        failureKind?: string;
       },
   onSuccess: undefined as undefined | ((result: { syncId: string }) => void),
 }));
-const router = { replace: state.replace };
+const router = { push: state.push, replace: state.replace };
 vi.mock("next/navigation", () => ({ useRouter: () => router }));
 vi.mock("~/trpc/react", () => ({
   api: {
@@ -56,6 +68,7 @@ beforeEach(() => {
     repositoryId: "repository-id",
     repositoryName: "team/repo",
     number: 42,
+    destination: { kind: "import" },
   };
   state.targetError = undefined;
   state.status = undefined;
@@ -108,7 +121,7 @@ describe("linked pull request import", () => {
     expect(state.mutate).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
     expect(screen.getByText("Manage repositories").getAttribute("href")).toBe(
-      "/settings/providers",
+      `/settings/providers?returnTo=${encodeURIComponent(`/review/import?url=${encodeURIComponent(url)}`)}`,
     );
   });
   it("allows a failed job to be retried without redirecting", () => {
@@ -131,5 +144,80 @@ describe("linked pull request import", () => {
       "valid GitHub pull request",
     );
     expect(state.mutate).not.toHaveBeenCalled();
+  });
+  it("opens an already prepared review without starting an import", () => {
+    state.target = {
+      repositoryId: "repository-id",
+      repositoryName: "team/repo",
+      number: 42,
+      destination: { kind: "prepared", pullRequestId: "prepared-pr" },
+    };
+    render(<PullRequestImport url={url} />);
+    expect(state.replace).toHaveBeenCalledWith("/review/prepared-pr");
+    expect(state.mutate).not.toHaveBeenCalled();
+    expect(screen.getByText("Your review is ready")).toBeTruthy();
+  });
+  it("names a missing pull request and offers a corrected link instead of a retry", () => {
+    state.target = {
+      repositoryId: "repository-id",
+      repositoryName: "team/repo",
+      number: 99,
+      destination: { kind: "missing" },
+    };
+    render(<PullRequestImport url={url} />);
+    expect(screen.getByRole("alert").textContent).toBe(
+      "Pull request #99 was not found in team/repo. Check the number in the link.",
+    );
+    expect(state.mutate).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    const field = screen.getByLabelText("Pull request link");
+    fireEvent.change(field, {
+      target: { value: "https://github.com/team/repo/pull/41" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    expect(state.push).toHaveBeenCalledWith(
+      `/review/import?url=${encodeURIComponent("https://github.com/team/repo/pull/41")}`,
+    );
+  });
+  it.each([
+    ["not_found", null],
+    ["unauthorized", "Review connection"],
+  ])(
+    "does not offer a retry that cannot succeed after a %s failure",
+    (failureKind, action) => {
+      state.status = {
+        status: "failed",
+        progress: 10,
+        error: "GitHub could not find this pull request.",
+        failureKind,
+        pullRequestId: null,
+      };
+      render(<PullRequestImport url={url} />);
+      expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+      if (action) expect(screen.getByText(action)).toBeTruthy();
+    },
+  );
+  it("names unsupported hosts and lets an empty link be filled in", () => {
+    state.target = undefined;
+    const { unmount } = render(
+      <PullRequestImport url="https://bitbucket.org/foo/bar/pull-requests/3" />,
+    );
+    expect(screen.getByText("Bitbucket isn’t supported")).toBeTruthy();
+    expect(screen.getByLabelText("Pull request link")).toBeTruthy();
+    unmount();
+    render(<PullRequestImport url="" />);
+    expect(screen.getByText("Open a pull request")).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: "Open" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+  });
+});
+
+describe("importStatusPollInterval", () => {
+  it("polls quickly at first, then backs off", () => {
+    expect(importStatusPollInterval(0)).toBe(250);
+    expect(importStatusPollInterval(5)).toBe(750);
+    expect(importStatusPollInterval(20)).toBe(1_500);
   });
 });

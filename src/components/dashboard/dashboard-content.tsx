@@ -24,6 +24,7 @@ import {
   LinkNavigationStatus,
   LinkPendingSpinner,
 } from "~/components/ui/link-status";
+import { aiAvailability } from "~/lib/ai-availability";
 import {
   dashboardFilters,
   rememberDashboardFilters,
@@ -204,14 +205,38 @@ export function PullRequestsContent({
     });
   const aiConfiguration = api.ai.configuration.useQuery();
   const canStartAiReview = aiConfiguration.data?.deepReviewAvailable ?? false;
-  const aiReviewDisabled = aiConfiguration.data?.mode === "off";
+  const aiReviewDisabled = aiAvailability(aiConfiguration.data) !== "ready";
   const [pendingPreparationKeys, setPendingPreparationKeys] = useState(
+    () => new Set<string>(),
+  );
+  const [dismissingSyncIds, setDismissingSyncIds] = useState(
     () => new Set<string>(),
   );
   const hadActiveSync = useRef(false);
   const reviews = pullRequests.data ?? initialPullRequests;
   const synchronizing = activeSyncs.data ?? [];
   const failedSyncs = recentSyncFailures.data ?? [];
+  const dismissSyncFailure = api.review.dismissSyncFailure.useMutation({
+    onMutate: ({ syncId }) =>
+      setDismissingSyncIds((current) => new Set(current).add(syncId)),
+    onSuccess: (_result, { syncId }) => {
+      utils.review.recentSyncFailures.setData(undefined, (current) =>
+        current?.filter((sync) => sync.id !== syncId),
+      );
+    },
+    onError: (error) =>
+      toast.error("Could not dismiss this preparation", {
+        description: error.message,
+      }),
+    onSettled: (_result, _error, { syncId }) => {
+      setDismissingSyncIds((current) => {
+        const next = new Set(current);
+        next.delete(syncId);
+        return next;
+      });
+      void utils.review.recentSyncFailures.invalidate();
+    },
+  });
 
   /** Updates one queue item immediately while the server mutation settles. */
   function setQueueState(
@@ -1065,6 +1090,10 @@ export function PullRequestsContent({
                         failedSyncs={visibleFailedSyncs}
                         synchronizing={visibleSynchronizing}
                         retryingKeys={pendingPreparationKeys}
+                        dismissingIds={dismissingSyncIds}
+                        onDismiss={(sync) =>
+                          dismissSyncFailure.mutate({ syncId: sync.id })
+                        }
                         onRetry={(sync) =>
                           prepareReview.mutate({
                             repositoryId: sync.repositoryId,
