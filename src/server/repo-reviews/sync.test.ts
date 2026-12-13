@@ -4,8 +4,10 @@ import type { db as database } from "~/server/db";
 import type { PullRequestProvider } from "~/server/providers/types";
 import {
   downloadRepositoryFiles,
+  ensureTimeRemaining,
   MAX_REPOSITORY_FILE_BYTES,
   REPOSITORY_SOURCE_BUDGET_BYTES,
+  RepositorySyncTimeBudgetError,
   repositoryChangedFileCount,
   snapshotReadsHead,
 } from "./sync";
@@ -211,5 +213,21 @@ describe("repository snapshot reuse", () => {
 
   it("reads a branch that has no snapshot yet", () => {
     expect(snapshotReadsHead(undefined, "abc")).toBe(false);
+  });
+});
+
+describe("repository sync time budget", () => {
+  it("fails a stage it cannot finish before the invocation is stopped", () => {
+    const deadline = Date.now() + 60_000;
+    expect(() =>
+      ensureTimeRemaining(undefined, "saving", 100_000),
+    ).not.toThrow();
+    expect(() => ensureTimeRemaining(deadline, "analyzing", 100)).not.toThrow();
+    expect(() => ensureTimeRemaining(deadline, "saving", 12_000)).toThrow(
+      new RepositorySyncTimeBudgetError("saving", 12_000),
+    );
+    expect(new RepositorySyncTimeBudgetError("saving", 12_000).message).toBe(
+      "This repository is too large to synchronize in one run: its 12,000 review units could not be saved before the run's time limit.",
+    );
   });
 });

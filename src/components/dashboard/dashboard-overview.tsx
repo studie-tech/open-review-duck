@@ -18,6 +18,7 @@ import { useEffect, useMemo, useRef } from "react";
 
 import { DashboardSyncPanel } from "~/components/dashboard/dashboard-panels";
 import { PageContainer } from "~/components/page-container";
+import { useLiveRepositoryProgress } from "~/components/repo-reviews/use-live-repository-progress";
 import { Button } from "~/components/ui/button";
 import {
   LinkNavigationStatus,
@@ -28,10 +29,7 @@ import { inboxViewHref } from "~/lib/inbox-view";
 import { countLabel } from "~/lib/plural";
 import { prioritizeInbox } from "~/lib/priority-inbox";
 import { formatRelativeTime, useRelativeClock } from "~/lib/relative-time";
-import {
-  activeRunStatuses,
-  followActiveRepositorySyncs,
-} from "~/lib/repository-run-progress";
+import { activeRunStatuses } from "~/lib/repository-run-progress";
 import { partitionReviewQueue } from "~/lib/review-queue";
 import {
   type SidebarGuidanceCard,
@@ -151,10 +149,10 @@ export function DashboardOverview({
     undefined,
     hydratedQueryOptions(initialPullRequests, fetchedAt),
   );
-  const monitorsQuery = api.repoReviews.list.useQuery(undefined, {
-    ...hydratedQueryOptions(initialMonitors, fetchedAt),
-    refetchInterval: followActiveRepositorySyncs,
-  });
+  const monitorsQuery = api.repoReviews.list.useQuery(
+    undefined,
+    hydratedQueryOptions(initialMonitors, fetchedAt),
+  );
   const hadActiveSync = useRef(false);
   useEffect(() => {
     const hasActiveSync = (activeSyncs.data?.length ?? 0) > 0;
@@ -166,6 +164,7 @@ export function DashboardOverview({
   }, [activeSyncs.data, monitorsQuery, pullRequestsQuery]);
   const pullRequests = pullRequestsQuery.data ?? initialPullRequests;
   const monitors = monitorsQuery.data ?? initialMonitors;
+  useLiveRepositoryProgress(monitors);
   const { needsReview, reviewed } = useMemo(
     () => partitionReviewQueue(pullRequests),
     [pullRequests],

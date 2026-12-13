@@ -62,6 +62,7 @@ import { enforceRateLimit } from "~/server/security/rate-limit";
 import { assertSafeRemoteUrl } from "~/server/security/remote-url";
 import { sealVaultSecret } from "~/server/security/vault";
 import { pruneExpiredReviewSnapshots } from "~/server/sync/retention";
+import { recoverAbandonedPullRequestSyncs } from "~/server/workflows/recovery";
 import {
   requirePersonalWorkspaceAdministrator,
   requireWorkspaceMembership,
@@ -1356,11 +1357,15 @@ export const providerRouter = createTRPCRouter({
 
   reconcileWorkspaceIntake: protectedProcedure.mutation(async ({ ctx }) => {
     const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
-    return reconcileWorkspaceIntake(
+    const recovered = await recoverAbandonedPullRequestSyncs(ctx.db, {
+      workspaceId: workspace.id,
+    });
+    const result = await reconcileWorkspaceIntake(
       ctx.db,
       workspace.id,
       isLocalDeployment() ? { intakeOwnerId: ctx.auth.userId } : undefined,
     );
+    return { ...result, stateChanges: result.stateChanges + recovered };
   }),
 
   exportRepositoryData: protectedProcedure

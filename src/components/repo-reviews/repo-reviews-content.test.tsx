@@ -26,6 +26,8 @@ type UpdateInput = {
   title?: string;
 };
 
+const syncMutation = vi.hoisted(() => ({ mutate: vi.fn() }));
+
 const ruleCache = vi.hoisted(() => ({
   aiMode: "on_demand" as "off" | "on_demand" | "automatic",
   branches: undefined as
@@ -126,7 +128,12 @@ vi.mock("~/trpc/react", async () => {
           }),
         },
         rules: { useQuery: () => ({ data: useRules(), isLoading: false }) },
-        sync: { useMutation: idleMutation },
+        sync: {
+          useMutation: () => ({
+            ...idleMutation(),
+            mutate: syncMutation.mutate,
+          }),
+        },
         remove: {
           useMutation: () => ({
             isPending: false,
@@ -296,6 +303,37 @@ describe("repository revision labels", () => {
     );
 
     expect(screen.getByText("Waiting")).toBeVisible();
+  });
+});
+
+describe("failed synchronization", () => {
+  it("shows why a stopped sync failed and retries it in place", async () => {
+    const message =
+      "Repository synchronization stopped before it finished. Check again to retry.";
+    render(
+      <RepoReviewsContent
+        initialMonitors={
+          [
+            { ...monitor, snapshot: null, lastError: message },
+          ] as unknown as ContentProps["initialMonitors"]
+        }
+        initialRepositories={[] as ContentProps["initialRepositories"]}
+        fetchedAt={Date.now()}
+      />,
+    );
+
+    const alert = screen.getByRole("alert");
+    expect(within(alert).getByText(message)).toBeVisible();
+    expect(screen.getByText("No snapshot")).toBeVisible();
+    expect(screen.getByRole("button", { name: /^Check now/ })).toBeVisible();
+    expect(screen.queryByText("Checking…")).not.toBeInTheDocument();
+
+    await userEvent
+      .setup()
+      .click(within(alert).getByRole("button", { name: "Check again" }));
+    expect(syncMutation.mutate).toHaveBeenCalledWith({
+      monitorId: monitor.id,
+    });
   });
 });
 

@@ -295,6 +295,14 @@ export async function createAiJob(
     throw new Error(DEEP_REVIEW_UNENTITLED_MESSAGE);
   }
   const scope = await jobScope(db, input);
+  if (input.kind === "review" && !input.unitId) {
+    // A review whose workflow died stays live forever and would be returned
+    // to every later request for the same pull request instead of a new run.
+    const { recoverAbandonedAiJobs } = await import(
+      "~/server/workflows/recovery"
+    );
+    await recoverAbandonedAiJobs(db, { pullRequestId: input.pullRequestId });
+  }
   const storedUnits = await db.query.reviewUnits.findMany({
     where: input.unitId
       ? and(

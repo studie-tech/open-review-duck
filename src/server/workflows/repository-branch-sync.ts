@@ -1,5 +1,5 @@
 import { and, eq, inArray } from "drizzle-orm";
-import { getWorkflowMetadata } from "workflow";
+import { FatalError, getWorkflowMetadata } from "workflow";
 import {
   repositoryBranchMonitors,
   repositoryBranchSyncRuns,
@@ -9,6 +9,7 @@ import { db } from "~/server/db";
 import { ProviderError } from "~/server/providers/types";
 import {
   REPOSITORY_SYNC_PROGRESS,
+  RepositorySyncTimeBudgetError,
   syncRepositoryBranch,
 } from "~/server/repo-reviews/sync";
 import { reviewSyncFailureDetails } from "~/server/sync/error";
@@ -20,6 +21,17 @@ function failureText(cause: unknown) {
   if (!(cause instanceof Error)) return "Repository synchronization failed";
   const { message, code } = reviewSyncFailureDetails(cause);
   return (code ? `${message} (${code})` : message).slice(0, 300);
+}
+
+/** Reads when the platform stops this invocation, where the world knows it. */
+async function invocationDeadline() {
+  try {
+    const { getWorld } = await import("workflow/runtime");
+    const deadline = await (await getWorld()).getRuntimeDeadline?.();
+    return deadline?.getTime();
+  } catch {
+    return undefined;
+  }
 }
 
 /** Durably captures one monitored repository branch. */
@@ -112,6 +124,7 @@ async function executeRepositoryBranchSync(
   try {
     const result = await syncRepositoryBranch(db, run.monitorId, {
       force: run.force,
+      deadline: await invocationDeadline(),
       onProgress: async (progress) => {
         await db
           .update(repositoryBranchSyncRuns)
@@ -147,6 +160,10 @@ async function executeRepositoryBranchSync(
       .update(workflowRuns)
       .set({ status: "failed", error, completedAt: new Date() })
       .where(eq(workflowRuns.id, workflow.id));
+    // Another attempt would run out of time at the same stage again.
+    if (cause instanceof RepositorySyncTimeBudgetError) {
+      throw new FatalError(error);
+    }
     throw cause;
   }
 }

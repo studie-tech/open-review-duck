@@ -1,0 +1,460 @@
+import "server-only";
+
+import { and, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { getRun } from "workflow/api";
+import { WorkflowRunNotFoundError } from "workflow/internal/errors";
+import {
+  aiJobs,
+  aiReviewItems,
+  repositoryBranchMonitors,
+  repositoryBranchSyncRuns,
+  syncRuns,
+  workflowRuns,
+} from "@/drizzle/schema";
+import type { db as database } from "~/server/db";
+import { type WorkflowKind, workflowStartLockKey } from "./run-link";
+
+type Database = typeof database;
+
+/**
+ * How long a run is left alone before its liveness is examined at all.
+ *
+ * A run is created before its durable workflow is linked, so a younger run
+ * without a link is ordinarily a start still in progress rather than a loss.
+ */
+export const WORKFLOW_RECOVERY_GRACE_MS = 2 * 60_000;
+
+/**
+ * How long a synchronization may go without starting a new attempt.
+ *
+ * One attempt runs inside one function invocation, which the platform stops
+ * after at most thirty minutes, and every retry stamps a new start time. A run
+ * that has neither finished nor restarted for this long is not coming back,
+ * whatever the durable world still reports for it.
+ */
+export const SYNC_RUN_MAX_SILENCE_MS = 2 * 60 * 60_000;
+
+/** How long an AI run may stay live; long deep reviews finish well inside it. */
+export const AI_JOB_MAX_AGE_MS = 24 * 60 * 60_000;
+
+const RECOVERY_BATCH_SIZE = 50;
+
+export const ABANDONED_REPOSITORY_SYNC_MESSAGE =
+  "Repository synchronization stopped before it finished, usually because the repository took longer than one run allows. Check again to retry.";
+export const ABANDONED_PULL_REQUEST_SYNC_MESSAGE =
+  "Synchronization stopped before it finished. Sync again to retry.";
+export const ABANDONED_AI_JOB_MESSAGE =
+  "The AI run stopped before it finished. Start it again to retry.";
+
+export type WorkflowLiveness = "alive" | "ended" | "unknown";
+
+/** Asks the durable world whether a run can still make progress. */
+export async function workflowRunLiveness(
+  providerRunId: string,
+): Promise<WorkflowLiveness> {
+  try {
+    const status = await getRun(providerRunId).status;
+    return status === "pending" || status === "running" ? "alive" : "ended";
+  } catch (cause) {
+    return WorkflowRunNotFoundError.is(cause) ? "ended" : "unknown";
+  }
+}
+
+interface RecoveryCandidate {
+  providerRunId: string | null;
+  workflowStartLeaseExpiresAt: Date | null;
+  lastActivityAt: Date;
+}
+
+/**
+ * Decides whether an application run has lost the workflow that drives it.
+ *
+ * The durable world is authoritative when it says a run ended, because the
+ * application row is then a mirror nothing will ever update again. When it
+ * reports the run alive, or cannot be reached, only a bounded silence ends
+ * it: a killed invocation leaves the world's run open while every retry would
+ * still have restarted the attempt.
+ */
+export async function runIsAbandoned(
+  candidate: RecoveryCandidate,
+  options: {
+    now: Date;
+    maxSilenceMs: number;
+    liveness?: (providerRunId: string) => Promise<WorkflowLiveness>;
+  },
+) {
+  const silentFor = options.now.getTime() - candidate.lastActivityAt.getTime();
+  if (!candidate.providerRunId) {
+    // An unlinked run is only abandoned once no starter holds its lease.
+    return (
+      !candidate.workflowStartLeaseExpiresAt ||
+      candidate.workflowStartLeaseExpiresAt <= options.now
+    );
+  }
+  if (silentFor >= options.maxSilenceMs) return true;
+  const liveness = await (options.liveness ?? workflowRunLiveness)(
+    candidate.providerRunId,
+  );
+  return liveness === "ended";
+}
+
+/** Stops a durable run that outlived its silence bound, if it still exists. */
+async function cancelQuietly(providerRunId: string | null) {
+  if (!providerRunId) return;
+  try {
+    await getRun(providerRunId).cancel();
+  } catch {
+    // The run may already have ended; the application row is closed either way.
+  }
+}
+
+/** Marks the mirrored workflow row of an abandoned application run failed. */
+async function failWorkflowMirror(
+  tx: Parameters<Parameters<Database["transaction"]>[0]>[0],
+  workflowRunId: string | null,
+  error: string,
+) {
+  if (!workflowRunId) return;
+  await tx
+    .update(workflowRuns)
+    .set({ status: "failed", error, completedAt: new Date() })
+    .where(
+      and(
+        eq(workflowRuns.id, workflowRunId),
+        inArray(workflowRuns.status, ["queued", "running"]),
+      ),
+    );
+}
+
+/** Takes the lock that orders recovery against starting and linking one run. */
+function lockWorkflowTarget(
+  tx: Parameters<Parameters<Database["transaction"]>[0]>[0],
+  kind: WorkflowKind,
+  targetId: string,
+) {
+  return tx.execute(
+    sql`select pg_advisory_xact_lock(hashtext(${workflowStartLockKey(kind, targetId)}))`,
+  );
+}
+
+/** Returns whether a row changed after it was judged abandoned. */
+function changedSince(
+  before: {
+    status: string;
+    workflowRunId: string | null;
+    workflowStartLeaseExpiresAt: Date | null;
+    startedAt: Date | null;
+  },
+  after:
+    | {
+        status: string;
+        workflowRunId: string | null;
+        workflowStartLeaseExpiresAt: Date | null;
+        startedAt: Date | null;
+      }
+    | undefined,
+) {
+  return (
+    !after ||
+    (after.status !== "queued" && after.status !== "running") ||
+    after.status !== before.status ||
+    after.workflowRunId !== before.workflowRunId ||
+    after.workflowStartLeaseExpiresAt?.getTime() !==
+      before.workflowStartLeaseExpiresAt?.getTime() ||
+    after.startedAt?.getTime() !== before.startedAt?.getTime()
+  );
+}
+
+/**
+ * Fails repository branch syncs whose durable workflow can no longer finish.
+ *
+ * A failed run releases its monitor, so the next scheduled check or a manual
+ * check starts a fresh synchronization instead of rejoining the lost one.
+ */
+export async function recoverAbandonedRepositorySyncs(
+  db: Database,
+  scope: { workspaceId?: string; monitorId?: string } = {},
+  options: {
+    now?: Date;
+    liveness?: (providerRunId: string) => Promise<WorkflowLiveness>;
+  } = {},
+) {
+  const now = options.now ?? new Date();
+  const candidates = await db
+    .select({
+      run: repositoryBranchSyncRuns,
+      providerRunId: workflowRuns.providerRunId,
+    })
+    .from(repositoryBranchSyncRuns)
+    .leftJoin(
+      workflowRuns,
+      eq(workflowRuns.id, repositoryBranchSyncRuns.workflowRunId),
+    )
+    .where(
+      and(
+        scope.workspaceId
+          ? eq(repositoryBranchSyncRuns.workspaceId, scope.workspaceId)
+          : undefined,
+        scope.monitorId
+          ? eq(repositoryBranchSyncRuns.monitorId, scope.monitorId)
+          : undefined,
+        inArray(repositoryBranchSyncRuns.status, ["queued", "running"]),
+        lt(
+          repositoryBranchSyncRuns.createdAt,
+          new Date(now.getTime() - WORKFLOW_RECOVERY_GRACE_MS),
+        ),
+      ),
+    )
+    .limit(RECOVERY_BATCH_SIZE);
+
+  let recovered = 0;
+  for (const { run, providerRunId } of candidates) {
+    const lastActivityAt = run.startedAt ?? run.createdAt;
+    const abandoned = await runIsAbandoned(
+      {
+        providerRunId,
+        workflowStartLeaseExpiresAt: run.workflowStartLeaseExpiresAt,
+        lastActivityAt,
+      },
+      { now, maxSilenceMs: SYNC_RUN_MAX_SILENCE_MS, ...options },
+    );
+    if (!abandoned) continue;
+    const failed = await db.transaction(async (tx) => {
+      await lockWorkflowTarget(tx, "sync_repository_branch", run.id);
+      const current = await tx.query.repositoryBranchSyncRuns.findFirst({
+        where: eq(repositoryBranchSyncRuns.id, run.id),
+      });
+      if (changedSince(run, current)) return false;
+      const completedAt = new Date();
+      await tx
+        .update(repositoryBranchSyncRuns)
+        .set({
+          status: "failed",
+          error: ABANDONED_REPOSITORY_SYNC_MESSAGE,
+          completedAt,
+          workflowStartLeaseExpiresAt: null,
+        })
+        .where(eq(repositoryBranchSyncRuns.id, run.id));
+      await tx
+        .update(repositoryBranchMonitors)
+        .set({ lastError: ABANDONED_REPOSITORY_SYNC_MESSAGE })
+        .where(eq(repositoryBranchMonitors.id, run.monitorId));
+      await failWorkflowMirror(
+        tx,
+        run.workflowRunId,
+        ABANDONED_REPOSITORY_SYNC_MESSAGE,
+      );
+      return true;
+    });
+    if (!failed) continue;
+    recovered += 1;
+    await cancelQuietly(providerRunId);
+  }
+  return recovered;
+}
+
+/** Fails pull-request syncs whose durable workflow can no longer finish. */
+export async function recoverAbandonedPullRequestSyncs(
+  db: Database,
+  scope: {
+    workspaceId?: string;
+    repositoryId?: string;
+    pullRequestNumber?: number;
+  } = {},
+  options: {
+    now?: Date;
+    liveness?: (providerRunId: string) => Promise<WorkflowLiveness>;
+  } = {},
+) {
+  const now = options.now ?? new Date();
+  const candidates = await db
+    .select({ run: syncRuns, providerRunId: workflowRuns.providerRunId })
+    .from(syncRuns)
+    .leftJoin(workflowRuns, eq(workflowRuns.id, syncRuns.workflowRunId))
+    .where(
+      and(
+        scope.workspaceId
+          ? eq(syncRuns.workspaceId, scope.workspaceId)
+          : undefined,
+        scope.repositoryId
+          ? eq(syncRuns.repositoryId, scope.repositoryId)
+          : undefined,
+        scope.pullRequestNumber === undefined
+          ? undefined
+          : eq(syncRuns.pullRequestNumber, scope.pullRequestNumber),
+        inArray(syncRuns.status, ["queued", "running"]),
+        lt(
+          syncRuns.createdAt,
+          new Date(now.getTime() - WORKFLOW_RECOVERY_GRACE_MS),
+        ),
+      ),
+    )
+    .limit(RECOVERY_BATCH_SIZE);
+
+  let recovered = 0;
+  for (const { run, providerRunId } of candidates) {
+    const abandoned = await runIsAbandoned(
+      {
+        providerRunId,
+        workflowStartLeaseExpiresAt: run.workflowStartLeaseExpiresAt,
+        lastActivityAt: run.startedAt ?? run.createdAt,
+      },
+      { now, maxSilenceMs: SYNC_RUN_MAX_SILENCE_MS, ...options },
+    );
+    if (!abandoned) continue;
+    const failed = await db.transaction(async (tx) => {
+      await lockWorkflowTarget(tx, "sync_pull_request", run.id);
+      const current = await tx.query.syncRuns.findFirst({
+        where: eq(syncRuns.id, run.id),
+      });
+      if (changedSince(run, current)) return false;
+      await tx
+        .update(syncRuns)
+        .set({
+          status: "failed",
+          error: ABANDONED_PULL_REQUEST_SYNC_MESSAGE,
+          completedAt: new Date(),
+          workflowStartLeaseExpiresAt: null,
+        })
+        .where(eq(syncRuns.id, run.id));
+      await failWorkflowMirror(
+        tx,
+        run.workflowRunId,
+        ABANDONED_PULL_REQUEST_SYNC_MESSAGE,
+      );
+      return true;
+    });
+    if (!failed) continue;
+    recovered += 1;
+    await cancelQuietly(providerRunId);
+  }
+  return recovered;
+}
+
+const LIVE_AI_JOB_STATUSES = [
+  "queued",
+  "running",
+  "waiting_for_provider",
+  "streaming",
+] as const;
+
+/**
+ * Fails workflow-driven AI runs whose durable workflow can no longer finish.
+ *
+ * Only runs linked to a durable workflow are examined: streamed answers are
+ * owned by the request that serves them, not by a workflow.
+ */
+export async function recoverAbandonedAiJobs(
+  db: Database,
+  scope: { pullRequestId?: string } = {},
+  options: {
+    now?: Date;
+    liveness?: (providerRunId: string) => Promise<WorkflowLiveness>;
+  } = {},
+) {
+  const now = options.now ?? new Date();
+  const candidates = await db
+    .select({ job: aiJobs, providerRunId: workflowRuns.providerRunId })
+    .from(aiJobs)
+    .innerJoin(workflowRuns, eq(workflowRuns.id, aiJobs.workflowRunId))
+    .where(
+      and(
+        scope.pullRequestId
+          ? eq(aiJobs.pullRequestId, scope.pullRequestId)
+          : undefined,
+        isNull(aiJobs.parentJobId),
+        isNotNull(aiJobs.workflowRunId),
+        inArray(aiJobs.status, [...LIVE_AI_JOB_STATUSES]),
+        lt(
+          aiJobs.createdAt,
+          new Date(now.getTime() - WORKFLOW_RECOVERY_GRACE_MS),
+        ),
+      ),
+    )
+    .limit(RECOVERY_BATCH_SIZE);
+
+  let recovered = 0;
+  for (const { job, providerRunId } of candidates) {
+    const abandoned = await runIsAbandoned(
+      {
+        providerRunId,
+        workflowStartLeaseExpiresAt: job.workflowStartLeaseExpiresAt,
+        lastActivityAt: job.createdAt,
+      },
+      { now, maxSilenceMs: AI_JOB_MAX_AGE_MS, ...options },
+    );
+    if (!abandoned) continue;
+    const owned = await db.transaction(async (tx) => {
+      await lockWorkflowTarget(tx, "ai_job", job.id);
+      const current = await tx.query.aiJobs.findFirst({
+        columns: { status: true, workflowRunId: true },
+        where: eq(aiJobs.id, job.id),
+      });
+      return (
+        current?.workflowRunId === job.workflowRunId &&
+        (LIVE_AI_JOB_STATUSES as readonly string[]).includes(current.status)
+      );
+    });
+    if (!owned) continue;
+    await cancelQuietly(providerRunId);
+    await closeAbandonedAiJob(db, job);
+    recovered += 1;
+  }
+  return recovered;
+}
+
+/**
+ * Ends an abandoned AI run and, for a deep review, the tree it owns.
+ *
+ * A deep review whose plan was sealed closes the way the workflow itself
+ * would after losing files: its unreviewed files are recorded as failed
+ * coverage and the run finalizes with that partial result. A run that never
+ * sealed a plan has nothing to report and fails outright. The quota settles
+ * last so it counts the children's tokens that finalize rolls up.
+ */
+async function closeAbandonedAiJob(
+  db: Database,
+  job: typeof aiJobs.$inferSelect,
+) {
+  const sealedPlan =
+    job.kind === "review" && job.unitId === null
+      ? await db.query.aiReviewItems.findFirst({
+          columns: { id: true },
+          where: eq(aiReviewItems.parentJobId, job.id),
+        })
+      : undefined;
+  if (sealedPlan) {
+    const { failDeepReviewTree } = await import("~/server/review/deep/cancel");
+    await failDeepReviewTree(db, job.id, ABANDONED_AI_JOB_MESSAGE);
+  } else {
+    const failed = {
+      status: "failed" as const,
+      completionReason: "provider_failure" as const,
+      error: ABANDONED_AI_JOB_MESSAGE,
+      completedAt: new Date(),
+    };
+    await db
+      .update(aiJobs)
+      .set(failed)
+      .where(
+        and(
+          eq(aiJobs.parentJobId, job.id),
+          inArray(aiJobs.status, [...LIVE_AI_JOB_STATUSES]),
+        ),
+      );
+    await db
+      .update(aiJobs)
+      .set(failed)
+      .where(
+        and(
+          eq(aiJobs.id, job.id),
+          inArray(aiJobs.status, [...LIVE_AI_JOB_STATUSES]),
+        ),
+      );
+  }
+  const { settleAiJobQuota } = await import("~/server/ai/service");
+  await settleAiJobQuota(db, job.id);
+  await db.transaction((tx) =>
+    failWorkflowMirror(tx, job.workflowRunId, ABANDONED_AI_JOB_MESSAGE),
+  );
+}

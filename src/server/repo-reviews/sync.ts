@@ -41,7 +41,10 @@ import {
   prepareSourceBlobs,
   readSourceText,
 } from "~/server/storage/source-blobs";
-import { persistSnapshotAnalysis } from "~/server/sync/persist-snapshot-analysis";
+import {
+  persistSnapshotAnalysis,
+  prepareSnapshotAnalysis,
+} from "~/server/sync/persist-snapshot-analysis";
 import { pruneExpiredReviewSnapshots } from "~/server/sync/retention";
 
 type Database = typeof database;
@@ -423,6 +426,68 @@ export function snapshotReadsHead<
   );
 }
 
+/**
+ * Analyzes a full tree with repository-stable semantic identity.
+ *
+ * PR analysis includes change type in semantic identity. A living repository
+ * snapshot instead keeps identity stable across its initial "added" capture
+ * and later "modified" captures, while still invalidating changed source. The
+ * hash is written onto the analyzed units rather than onto copies, so a large
+ * tree is not held twice while it is stored and published.
+ */
+function repositoryAnalysis(files: SourceFile[]) {
+  const analysis = analyzeFiles(files);
+  for (const unit of analysis.units) {
+    unit.semanticHash = sha256(
+      `${unit.language}\0${unit.kind}\0${unit.signature ?? ""}\0${unit.source}`,
+    );
+  }
+  return analysis;
+}
+
+/**
+ * Milliseconds of invocation time a stage needs per file or unit it handles,
+ * on top of a fixed allowance for its own round trips.
+ */
+const STAGE_TIME_PER_ITEM_MS = 5;
+const STAGE_TIME_BASE_MS = 30_000;
+
+const STAGE_WORK = {
+  analyzing: { noun: "files", verb: "analyzed" },
+  storing: { noun: "files", verb: "stored" },
+  saving: { noun: "review units", verb: "saved" },
+} as const;
+
+/** A synchronization that cannot finish before its invocation is stopped. */
+export class RepositorySyncTimeBudgetError extends Error {
+  /** Names the stage that would not finish and how much work it held. */
+  constructor(stage: keyof typeof STAGE_WORK, items: number) {
+    const { noun, verb } = STAGE_WORK[stage];
+    super(
+      `This repository is too large to synchronize in one run: its ${items.toLocaleString("en-US")} ${noun} could not be ${verb} before the run's time limit.`,
+    );
+    this.name = "RepositorySyncTimeBudgetError";
+  }
+}
+
+/**
+ * Stops a sync that would be killed before finishing its next stage.
+ *
+ * A platform-killed invocation records nothing, so a sync that runs out of
+ * time would otherwise vanish mid-stage. Failing here instead records why.
+ */
+export function ensureTimeRemaining(
+  deadline: number | undefined,
+  stage: keyof typeof STAGE_WORK,
+  items: number,
+) {
+  if (deadline === undefined) return;
+  const needed = STAGE_TIME_BASE_MS + items * STAGE_TIME_PER_ITEM_MS;
+  if (deadline - Date.now() < needed) {
+    throw new RepositorySyncTimeBudgetError(stage, items);
+  }
+}
+
 /** Synchronizes one monitored branch into a complete immutable review snapshot. */
 export async function syncRepositoryBranch(
   db: Database,
@@ -430,6 +495,8 @@ export async function syncRepositoryBranch(
   options?: {
     force?: boolean;
     onProgress?: (progress: number) => Promise<void>;
+    /** Epoch milliseconds at which the hosting invocation is stopped. */
+    deadline?: number;
   },
 ) {
   const [scope] = await db
@@ -505,27 +572,17 @@ export async function syncRepositoryBranch(
     );
   }
 
+  ensureTimeRemaining(options?.deadline, "analyzing", files.length);
   await options?.onProgress?.(REPOSITORY_SYNC_PROGRESS.analyzing);
-  const parsedAnalysis = await withPreparedTreeSitterLanguages(
+  const analysis = await withPreparedTreeSitterLanguages(
     files
       .map((file) => languageAdapterForFile(file)?.language)
       .filter((language): language is TreeSitterLanguage =>
         Boolean(language && language !== "text"),
       ),
-    () => analyzeFiles(files),
+    () => repositoryAnalysis(files),
   );
-  // PR analysis includes change type in semantic identity. A living repository
-  // snapshot instead keeps identity stable across its initial "added" capture
-  // and later "modified" captures, while still invalidating changed source.
-  const analysis = {
-    ...parsedAnalysis,
-    units: parsedAnalysis.units.map((unit) => ({
-      ...unit,
-      semanticHash: sha256(
-        `${unit.language}\0${unit.kind}\0${unit.signature ?? ""}\0${unit.source}`,
-      ),
-    })),
-  };
+  ensureTimeRemaining(options?.deadline, "storing", files.length);
   await options?.onProgress?.(REPOSITORY_SYNC_PROGRESS.storing);
   let storedFileCount = 0;
   let lastStorageProgress: number = REPOSITORY_SYNC_PROGRESS.storing;
@@ -610,6 +667,17 @@ export async function syncRepositoryBranch(
     ]);
   }
 
+  const storedFileByPath = new Map(
+    storedFiles.map((file) => [file.file.path, file]),
+  );
+  // Source ranges and the concept layout are pure computation over the
+  // analysis, so they are settled before publication holds the branch lock.
+  const preparedAnalysis = prepareSnapshotAnalysis(
+    analysis.units,
+    files,
+    storedFileByPath,
+  );
+  ensureTimeRemaining(options?.deadline, "saving", analysis.units.length);
   await options?.onProgress?.(REPOSITORY_SYNC_PROGRESS.saving);
   const result = await db.transaction(async (tx) => {
     await tx.execute(
@@ -744,12 +812,10 @@ export async function syncRepositoryBranch(
     const snapshotFileByPath = new Map(
       snapshotFileRows.map((file) => [file.path, file]),
     );
-    const storedFileByPath = new Map(
-      storedFiles.map((file) => [file.file.path, file]),
-    );
     const insertedUnits = await persistSnapshotAnalysis(tx, {
       snapshotId: snapshot.id,
       units: analysis.units,
+      prepared: preparedAnalysis,
       snapshotFileByPath,
       storedFileByPath,
       priorByKey,

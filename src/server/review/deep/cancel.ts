@@ -37,6 +37,42 @@ export async function cancelDeepReviewTree(
   db: Database,
   parentJobId: string,
 ): Promise<DeepReviewFinalizeResult> {
+  return closeDeepReviewTree(db, parentJobId, {
+    status: "cancelled",
+    failureClass: "cancelled",
+    reason: CANCELLED_ITEM_REASON,
+  });
+}
+
+/**
+ * Closes the tree of a deep review whose workflow stopped without finishing.
+ *
+ * Live children fail and unreviewed files become failed coverage. The parent
+ * is left open so finalization records the partial result on it exactly as a
+ * run that lost files would; the caller settles its quota afterwards.
+ */
+export async function failDeepReviewTree(
+  db: Database,
+  parentJobId: string,
+  reason: string,
+): Promise<DeepReviewFinalizeResult> {
+  return closeDeepReviewTree(db, parentJobId, {
+    status: "failed",
+    failureClass: "unknown",
+    reason,
+  });
+}
+
+/** Ends every live child and unreviewed item of one tree, then finalizes it. */
+async function closeDeepReviewTree(
+  db: Database,
+  parentJobId: string,
+  outcome: {
+    status: "cancelled" | "failed";
+    failureClass: "cancelled" | "unknown";
+    reason: string;
+  },
+): Promise<DeepReviewFinalizeResult> {
   await db.transaction(async (tx) => {
     // One writer per tree: the sweep and the item transition have to agree on
     // what was still live, and a concurrent finalize must not interleave.
@@ -48,12 +84,21 @@ export async function cancelDeepReviewTree(
     const now = new Date();
     await tx
       .update(aiJobs)
-      .set({
-        status: "cancelled",
-        completionReason: "cancelled",
-        cancelledAt: now,
-        completedAt: now,
-      })
+      .set(
+        outcome.status === "cancelled"
+          ? {
+              status: "cancelled",
+              completionReason: "cancelled",
+              cancelledAt: now,
+              completedAt: now,
+            }
+          : {
+              status: "failed",
+              completionReason: "provider_failure",
+              error: outcome.reason,
+              completedAt: now,
+            },
+      )
       .where(
         and(
           eq(aiJobs.parentJobId, parentJobId),
@@ -64,8 +109,8 @@ export async function cancelDeepReviewTree(
       .update(aiReviewItems)
       .set({
         state: "failed",
-        failureClass: "cancelled",
-        reason: CANCELLED_ITEM_REASON,
+        failureClass: outcome.failureClass,
+        reason: outcome.reason,
       })
       .where(
         and(
@@ -73,9 +118,8 @@ export async function cancelDeepReviewTree(
           or(
             eq(aiReviewItems.state, "selected"),
             // A concurrent finalize may already have swept leftovers as the
-            // generic unknown closer. Cancellation is the stated cause, so
-            // those rows have to be rewritten or the partition reads as if
-            // the run merely ended.
+            // generic unknown closer. The stated cause has to replace those
+            // rows or the partition reads as if the run merely ended.
             and(
               eq(aiReviewItems.state, "failed"),
               eq(aiReviewItems.failureClass, "unknown"),
@@ -86,7 +130,7 @@ export async function cancelDeepReviewTree(
       );
   });
   return await finalizeDeepReview(db, parentJobId, {
-    runFailure: { failureClass: "cancelled", cause: CANCELLED_ITEM_REASON },
+    runFailure: { failureClass: outcome.failureClass, cause: outcome.reason },
   });
 }
 

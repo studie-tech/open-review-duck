@@ -10,6 +10,10 @@ import { mapWithLimit } from "~/lib/concurrency";
 import type { db as database } from "~/server/db";
 import { providerConnectionErrorMessage } from "~/server/providers/connection-error";
 import { providerForConnection } from "~/server/providers/credentials";
+import {
+  recoverAbandonedAiJobs,
+  recoverAbandonedRepositorySyncs,
+} from "~/server/workflows/recovery";
 import { startRepositoryBranchSync } from "~/server/workflows/service";
 
 type Database = typeof database;
@@ -25,6 +29,34 @@ export const REPOSITORY_RECONCILE_INTERVAL_MS = 5 * 60_000;
  */
 const RECONCILE_PROVIDER_TIMEOUT_MS = 15_000;
 
+/**
+ * Releases monitors whose sync or repository review lost its workflow.
+ *
+ * Without this a dead run keeps its monitor "checking" and its page polling
+ * indefinitely, and every later check rejoins it instead of starting anew.
+ */
+async function recoverAbandonedMonitorRuns(
+  db: Database,
+  workspaceId: string | undefined,
+) {
+  const recoveredSyncs = await recoverAbandonedRepositorySyncs(db, {
+    workspaceId,
+  });
+  const monitored = await db
+    .select({ pullRequestId: repositoryBranchMonitors.pullRequestId })
+    .from(repositoryBranchMonitors)
+    .where(
+      workspaceId
+        ? eq(repositoryBranchMonitors.workspaceId, workspaceId)
+        : undefined,
+    );
+  let recoveredReviews = 0;
+  for (const { pullRequestId } of monitored) {
+    recoveredReviews += await recoverAbandonedAiJobs(db, { pullRequestId });
+  }
+  return recoveredSyncs + recoveredReviews;
+}
+
 /** Checks stale monitor heads and queues durable syncs without one failure stopping others. */
 export async function reconcileRepositoryBranchMonitors(
   db: Database,
@@ -35,6 +67,7 @@ export async function reconcileRepositoryBranchMonitors(
     limit?: number;
   } = {},
 ) {
+  const recovered = await recoverAbandonedMonitorRuns(db, options.workspaceId);
   const rows = await db
     .select({
       monitor: repositoryBranchMonitors,
@@ -124,6 +157,7 @@ export async function reconcileRepositoryBranchMonitors(
   });
 
   return {
+    recovered,
     checked: outcomes.filter((outcome) => outcome !== "deferred").length,
     queued: outcomes.filter((outcome) => outcome === "queued").length,
     failed: outcomes.filter((outcome) => outcome === "failed").length,

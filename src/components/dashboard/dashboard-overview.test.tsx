@@ -4,7 +4,6 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { followActiveRepositorySyncs } from "~/lib/repository-run-progress";
 import { api } from "~/trpc/react";
 import { DashboardOverview } from "./dashboard-overview";
 
@@ -37,7 +36,11 @@ vi.mock("~/trpc/react", () => ({
       list: {
         useQuery: vi.fn((_input, options) => ({ data: options.initialData })),
       },
+      runProgress: {
+        useQuery: vi.fn(() => ({ data: undefined })),
+      },
     },
+    useUtils: vi.fn(() => ({})),
   },
 }));
 
@@ -180,11 +183,13 @@ describe("DashboardOverview", () => {
         }),
       );
     }
-    expect(api.repoReviews.list.useQuery).toHaveBeenCalledWith(
+    expect(api.repoReviews.list.useQuery).not.toHaveBeenCalledWith(
       undefined,
-      expect.objectContaining({
-        refetchInterval: followActiveRepositorySyncs,
-      }),
+      expect.objectContaining({ refetchInterval: expect.anything() }),
+    );
+    expect(api.repoReviews.runProgress.useQuery).toHaveBeenLastCalledWith(
+      undefined,
+      expect.objectContaining({ enabled: false, refetchInterval: false }),
     );
   });
 

@@ -1,7 +1,10 @@
 import { PgDialect } from "drizzle-orm/pg-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ isLocalDeployment: vi.fn(() => false) }));
+const mocks = vi.hoisted(() => ({
+  isLocalDeployment: vi.fn(() => false),
+  recoverAbandonedAiJobs: vi.fn(async () => 0),
+}));
 
 vi.mock("~/server/ai/plan", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/server/ai/plan")>()),
@@ -10,6 +13,10 @@ vi.mock("~/server/ai/plan", async (importOriginal) => ({
 
 vi.mock("~/server/deployment", () => ({
   isLocalDeployment: mocks.isLocalDeployment,
+}));
+
+vi.mock("~/server/workflows/recovery", () => ({
+  recoverAbandonedAiJobs: mocks.recoverAbandonedAiJobs,
 }));
 
 import {
@@ -160,6 +167,10 @@ describe("active PR review reuse", () => {
         fixture.active,
       );
       expect(fixture.insert).not.toHaveBeenCalled();
+      // A run whose workflow died is closed before it can be reused.
+      expect(mocks.recoverAbandonedAiJobs).toHaveBeenCalledWith(fixture.db, {
+        pullRequestId: jobInput("review", true).pullRequestId,
+      });
       const where = fixture.lookup.mock.calls[0]?.[0].where;
       if (!where) throw new Error("Missing active review lookup");
       const predicate = new PgDialect().sqlToQuery(where);
