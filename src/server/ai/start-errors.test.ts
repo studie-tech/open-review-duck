@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { DEEP_REVIEW_UNENTITLED_MESSAGE } from "~/server/ai/service";
+import {
+  AI_ASSISTANCE_OFF_MESSAGE,
+  DEEP_REVIEW_UNENTITLED_MESSAGE,
+} from "~/server/ai/service";
 import { mapAiStartError, SAFE_AI_START_MESSAGES } from "./start-errors";
 
 const fallback = "Could not start the AI assistant. Try again.";
@@ -12,6 +15,12 @@ describe("mapAiStartError", () => {
     expect(
       mapAiStartError(new Error(DEEP_REVIEW_UNENTITLED_MESSAGE), fallback),
     ).toBe(DEEP_REVIEW_UNENTITLED_MESSAGE);
+  });
+
+  it("tells the caller that AI assistance is turned off", () => {
+    expect(
+      mapAiStartError(new Error(AI_ASSISTANCE_OFF_MESSAGE), fallback),
+    ).toBe(AI_ASSISTANCE_OFF_MESSAGE);
   });
 
   it("forwards shared policy failures from either start path", () => {

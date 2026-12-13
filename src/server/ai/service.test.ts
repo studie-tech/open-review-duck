@@ -13,6 +13,7 @@ vi.mock("~/server/deployment", () => ({
 }));
 
 import {
+  AI_ASSISTANCE_OFF_MESSAGE,
   createAiJob,
   DEEP_REVIEW_UNENTITLED_MESSAGE,
   deepReviewAvailable,
@@ -173,4 +174,63 @@ describe("active PR review reuse", () => {
       );
     },
   );
+});
+
+/** Supplies a member workspace whose AI assistance mode the test chooses. */
+function databaseWithAssistanceMode(
+  workspaceMode: "off" | "on_demand" | "automatic",
+  preferenceMode?: "off" | "on_demand" | "automatic",
+) {
+  const chain = {
+    from: () => chain,
+    innerJoin: () => chain,
+    where: () => chain,
+    limit: async () => [
+      { workspace: { id: "workspace-1", aiMode: workspaceMode } },
+    ],
+  };
+  const findMany = vi.fn(async () => [{ id: "unit-1" }]);
+  const db = {
+    select: () => chain,
+    query: {
+      reviewSnapshots: { findFirst: async () => ({ id: "snapshot-1" }) },
+      aiPreferences: {
+        findFirst: async () =>
+          preferenceMode ? { mode: preferenceMode } : undefined,
+      },
+      reviewUnits: { findMany },
+    },
+  };
+  return {
+    db: db as unknown as Parameters<typeof createAiJob>[0],
+    findMany,
+  };
+}
+
+describe("AI assistance mode", () => {
+  it.each(["explain", "review"] as const)(
+    "refuses a %s job while the workspace preference is off",
+    async (kind) => {
+      const fixture = databaseWithAssistanceMode("on_demand", "off");
+      await expect(
+        createAiJob(fixture.db, jobInput(kind, true)),
+      ).rejects.toThrow(AI_ASSISTANCE_OFF_MESSAGE);
+      expect(fixture.findMany).not.toHaveBeenCalled();
+    },
+  );
+
+  it("falls back to the workspace default when no preference is stored", async () => {
+    const fixture = databaseWithAssistanceMode("off");
+    await expect(
+      createAiJob(fixture.db, jobInput("explain", true)),
+    ).rejects.toThrow(AI_ASSISTANCE_OFF_MESSAGE);
+  });
+
+  it("lets a stored preference turn AI back on over an off default", async () => {
+    const fixture = databaseWithAssistanceMode("off", "on_demand");
+    await expect(
+      createAiJob(fixture.db, jobInput("explain", true)),
+    ).rejects.not.toThrow(AI_ASSISTANCE_OFF_MESSAGE);
+    expect(fixture.findMany).toHaveBeenCalled();
+  });
 });
