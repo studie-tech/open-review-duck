@@ -1,6 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, inArray, isNull, lte, or } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  inArray,
+  isNull,
+  lte,
+  notExists,
+  or,
+} from "drizzle-orm";
 import { reviewComments, reviewSnapshots, reviewUnits } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import type {
@@ -218,7 +227,9 @@ function replyRows(
  * Matches the ledger rows recorded for one provider comment of a pull request.
  *
  * A root comment is recorded against the conversation it opened and a reply
- * against itself, so a root comment is found under either key.
+ * against itself. The first comment of a conversation is found under either
+ * key, but a reply that leads it because the provider dropped a deleted root
+ * keeps its own row, so the conversation's row counts only without one.
  */
 export function publishedCommentRows(
   db: Database,
@@ -227,12 +238,25 @@ export function publishedCommentRows(
   commentExternalId: string,
 ) {
   const conversationId = publishedCommentId(thread, commentExternalId);
-  const reply = replyRows(db, scope, thread, [commentExternalId]);
+  const reply = and(
+    inArray(reviewComments.unitId, pullRequestUnitIds(db, scope.pullRequestId)),
+    replyRows(db, scope, thread, [commentExternalId]),
+  );
+  if (!conversationId) return reply;
   return and(
     inArray(reviewComments.unitId, pullRequestUnitIds(db, scope.pullRequestId)),
-    conversationId
-      ? or(reply, eq(reviewComments.providerExternalId, conversationId))
-      : reply,
+    or(
+      reply,
+      and(
+        eq(reviewComments.providerExternalId, conversationId),
+        notExists(
+          db
+            .select({ id: reviewComments.id })
+            .from(reviewComments)
+            .where(reply),
+        ),
+      ),
+    ),
   );
 }
 
