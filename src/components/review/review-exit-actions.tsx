@@ -34,20 +34,26 @@ export function ReviewExitActions({
   const { pending: navigationPending } = usePendingNavigation();
 
   return (
-    <div className="flex w-full flex-col-reverse gap-2 sm:flex-row sm:items-center">
+    // Phones keep the forward action on its own row and put the two
+    // secondary actions side by side, rather than stacking three rows.
+    <div className="grid w-full grid-cols-[minmax(0,1fr)_auto] gap-2 sm:flex sm:items-center">
       <Button
         ref={dismissButtonRef}
         type="button"
         variant="ghost"
-        className="sm:mr-auto"
+        className="min-w-0 px-3 sm:mr-auto sm:px-5"
         onClick={onDismiss}
       >
-        {dismissLabel}
-        <ShortcutHint shortcut={dismissShortcut} />
+        <span className="truncate">{dismissLabel}</span>
+        <ShortcutHint
+          shortcut={dismissShortcut}
+          className="hidden sm:inline-flex"
+        />
       </Button>
       <Button
         type="button"
         variant="secondary"
+        className="min-w-0 px-3 sm:px-5"
         loading={navigationPending}
         onClick={onDashboard}
       >
@@ -61,6 +67,7 @@ export function ReviewExitActions({
       {onNextReview ? (
         <Button
           type="button"
+          className="col-span-2 -order-1 sm:order-none"
           loading={navigationPending}
           onClick={onNextReview}
         >
@@ -72,7 +79,11 @@ export function ReviewExitActions({
           />
         </Button>
       ) : queueLoading ? (
-        <Button type="button" disabled>
+        <Button
+          type="button"
+          className="col-span-2 -order-1 sm:order-none"
+          disabled
+        >
           <LoaderCircle className="size-4 animate-spin" />
           Checking review queue…
         </Button>
