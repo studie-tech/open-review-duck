@@ -2,7 +2,7 @@ import "~/styles/globals.css";
 
 import { ClerkProvider } from "@clerk/nextjs";
 import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
+import { Geist, Geist_Mono, Newsreader } from "next/font/google";
 import { cookies, headers } from "next/headers";
 
 import { AppToaster } from "~/components/app-toaster";
@@ -45,6 +45,12 @@ const geistMono = Geist_Mono({
   variable: "--font-geist-mono",
 });
 
+const newsreader = Newsreader({
+  subsets: ["latin"],
+  style: ["normal", "italic"],
+  variable: "--font-newsreader",
+});
+
 /** Renders the root layout interface. */
 export default async function RootLayout({
   children,
@@ -66,7 +72,7 @@ export default async function RootLayout({
     <html
       lang="en"
       data-scroll-behavior="smooth"
-      className={`${geist.variable} ${geistMono.variable}${savedTheme === "dark" ? " dark" : ""}`}
+      className={`${geist.variable} ${geistMono.variable} ${newsreader.variable}${savedTheme === "dark" ? " dark" : ""}`}
       suppressHydrationWarning
     >
       <head>

@@ -1,7 +1,7 @@
 import "~/styles/globals.css";
 
 import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
+import { Geist, Geist_Mono, Newsreader } from "next/font/google";
 import { cookies, headers } from "next/headers";
 import { AppToaster } from "~/components/app-toaster";
 import { NavigationProgressProvider } from "~/components/navigation-progress";
@@ -34,6 +34,12 @@ const geistMono = Geist_Mono({
   variable: "--font-geist-mono",
 });
 
+const newsreader = Newsreader({
+  subsets: ["latin"],
+  style: ["normal", "italic"],
+  variable: "--font-newsreader",
+});
+
 /** Renders the telemetry-free root of the local appliance. */
 export default async function LocalRootLayout({
   children,
@@ -47,7 +53,7 @@ export default async function LocalRootLayout({
     <html
       lang="en"
       data-scroll-behavior="smooth"
-      className={`${geist.variable} ${geistMono.variable}${savedTheme === "dark" ? " dark" : ""}`}
+      className={`${geist.variable} ${geistMono.variable} ${newsreader.variable}${savedTheme === "dark" ? " dark" : ""}`}
       suppressHydrationWarning
     >
       <head>
