@@ -265,9 +265,13 @@ export function AiPromptEditor() {
                   className="bg-surface text-cloud focus:border-violet/40 min-h-[22rem] w-full flex-1 resize-y border-0 border-b border-line px-5 py-4 font-mono text-xs leading-5 outline-none sm:px-6"
                 />
                 <div className="flex flex-wrap items-center justify-end gap-2 px-5 py-4 sm:px-6">
+                  <span aria-live="polite" className="sr-only">
+                    {tooLong
+                      ? `The prompt is over the ${MAX_AI_PROMPT_LENGTH.toLocaleString("en-US")} character limit.`
+                      : ""}
+                  </span>
                   <p
                     id="ai-prompt-length"
-                    aria-live="polite"
                     className={cn(
                       "mr-auto text-xs tabular-nums",
                       tooLong ? "text-red-700 dark:text-red-300" : "text-fog",
