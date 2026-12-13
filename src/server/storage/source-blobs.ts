@@ -11,6 +11,7 @@ import { sourceObjectStore } from "./index";
 type Database = typeof database;
 const UPLOAD_LEASE_MILLISECONDS = 4 * 60_000;
 const DELETION_LEASE_MILLISECONDS = 15 * 60_000;
+const DELETION_CONCURRENCY = 8;
 const CONCURRENT_UPLOAD_POLL_MILLISECONDS = 250;
 const CONCURRENT_UPLOAD_WAIT_MILLISECONDS = 30_000;
 const READY_BLOB_REVALIDATE_MILLISECONDS = 24 * 60 * 60_000;
@@ -349,8 +350,14 @@ export async function persistSourceBlob(
   }
 }
 
+/** The columns needed to read and verify one stored source object. */
+type ReadableSourceBlob = Pick<
+  typeof sourceBlobs.$inferSelect,
+  "state" | "objectKey" | "digest" | "encoding"
+>;
+
 /** Reads a ready source object and verifies its digest before returning it. */
-export async function readSourceBlob(blob: typeof sourceBlobs.$inferSelect) {
+export async function readSourceBlob(blob: ReadableSourceBlob) {
   if (blob.state !== "ready" || !blob.objectKey) {
     throw new Error("Source blob is not ready");
   }
@@ -362,7 +369,7 @@ export async function readSourceBlob(blob: typeof sourceBlobs.$inferSelect) {
 }
 
 /** Decodes one ready source object as UTF-8 text. */
-export async function readSourceText(blob: typeof sourceBlobs.$inferSelect) {
+export async function readSourceText(blob: ReadableSourceBlob) {
   if (blob.encoding !== "utf-8") {
     throw new Error(`Unsupported source encoding: ${blob.encoding}`);
   }
@@ -393,7 +400,8 @@ export async function pruneOrphanSourceBlobs(
     }>(sql`
       select blob.id, blob.state
       from open_review_duck_source_blob blob
-      where (
+      where blob."updatedAt" < now() - interval '1 hour'
+        and (
           blob.state in ('ready', 'failed')
           or (
             blob.state = 'uploading'
@@ -406,7 +414,11 @@ export async function pruneOrphanSourceBlobs(
         )
         and not exists (
           select 1 from open_review_duck_snapshot_file file
-          where file."currentBlobId" = blob.id or file."previousBlobId" = blob.id
+          where file."currentBlobId" = blob.id
+        )
+        and not exists (
+          select 1 from open_review_duck_snapshot_file file
+          where file."previousBlobId" = blob.id
         )
         and not exists (
           select 1 from open_review_duck_semantic_artifact artifact
@@ -420,10 +432,9 @@ export async function pruneOrphanSourceBlobs(
           select 1 from open_review_duck_sync_artifact artifact
           where artifact."sourceBlobId" = blob.id and artifact."expiresAt" > now()
         )
-        and blob."updatedAt" < now() - interval '1 hour'
       order by blob."updatedAt"
       limit ${maximum}
-      for update skip locked
+      for update of blob skip locked
     `);
     if (candidates.rows.length === 0) return [];
     const ids = candidates.rows.map(({ id }) => id);
@@ -442,7 +453,7 @@ export async function pruneOrphanSourceBlobs(
           Date.now() + DELETION_LEASE_MILLISECONDS,
         ),
       })
-      .where(sql`${sourceBlobs.id} = any(${ids}::uuid[])`)
+      .where(inArray(sourceBlobs.id, ids))
       .returning();
     return rows.map((blob) => ({
       ...blob,
@@ -466,12 +477,8 @@ export async function pruneOrphanSourceBlobs(
         ),
       );
   };
-  let deleted = 0;
-  for (const [index, blob] of claimed.entries()) {
-    if (Date.now() >= deadline) {
-      await Promise.all(claimed.slice(index).map(release));
-      break;
-    }
+  /** Deletes one claimed object and then its row, unless the claim was lost. */
+  const remove = async (blob: (typeof claimed)[number]) => {
     try {
       const owned = await db.query.sourceBlobs.findFirst({
         columns: { id: true },
@@ -481,7 +488,7 @@ export async function pruneOrphanSourceBlobs(
           eq(sourceBlobs.deletionLeaseToken, deletionLeaseToken),
         ),
       });
-      if (!owned) continue;
+      if (!owned) return false;
       const store = await sourceObjectStore();
       if (blob.objectKey) {
         await store.delete(blob.objectKey);
@@ -498,7 +505,7 @@ export async function pruneOrphanSourceBlobs(
           ),
         )
         .returning({ id: sourceBlobs.id });
-      if (removed) deleted += 1;
+      return Boolean(removed);
     } catch (cause) {
       await db
         .update(sourceBlobs)
@@ -516,8 +523,29 @@ export async function pruneOrphanSourceBlobs(
             eq(sourceBlobs.deletionLeaseToken, deletionLeaseToken),
           ),
         );
+      return false;
     }
-  }
+  };
+  // Object-store deletes are network round trips, so a few run at once to
+  // drain a backlog within one maintenance invocation.
+  let deleted = 0;
+  let next = 0;
+  /** Takes claimed blobs in order until the batch or the deadline runs out. */
+  const worker = async () => {
+    for (let blob = claimed[next++]; blob; blob = claimed[next++]) {
+      if (Date.now() >= deadline) {
+        await release(blob);
+      } else if (await remove(blob)) {
+        deleted += 1;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from(
+      { length: Math.min(DELETION_CONCURRENCY, claimed.length) },
+      worker,
+    ),
+  );
   return deleted;
 }
 

@@ -1,6 +1,7 @@
 import "server-only";
 
-import { and, desc, eq, gt, lt } from "drizzle-orm";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { and, eq, gt, inArray, lt } from "drizzle-orm";
 import { sourceBlobs, syncArtifacts } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import {
@@ -10,7 +11,8 @@ import {
 } from "~/server/storage/source-blobs";
 
 const CACHE_LIFETIME_MS = 7 * 86_400_000;
-const MAX_CACHE_ENTRIES = 6_000;
+/** Keeps one key lookup well under PostgreSQL's bind-parameter ceiling. */
+const LOOKUP_CHUNK_SIZE = 5_000;
 const CHECKPOINT_BYTE_BUDGET = {
   source: 20_000_000,
   analysis: 40_000_000,
@@ -21,7 +23,20 @@ export function syncArtifactKey(kind: string, identity: unknown) {
   return sourceDigest(Buffer.from(JSON.stringify([kind, identity])));
 }
 
-/** Loads private checkpoints once per run; missing objects always fall back to fresh work. */
+/** The source-blob columns a checkpoint read needs. */
+const checkpointColumns = {
+  id: sourceBlobs.id,
+  state: sourceBlobs.state,
+  objectKey: sourceBlobs.objectKey,
+  digest: sourceBlobs.digest,
+  encoding: sourceBlobs.encoding,
+};
+type Checkpoint = Pick<
+  typeof sourceBlobs.$inferSelect,
+  keyof typeof checkpointColumns
+>;
+
+/** Reads private checkpoints on demand; missing objects always fall back to fresh work. */
 export async function createSyncArtifactCache(
   db: typeof database,
   repositoryId: string,
@@ -32,21 +47,10 @@ export async function createSyncArtifactCache(
     CACHE_LIFETIME_MS,
     Math.max(0, retentionDays) * 86_400_000,
   );
-  const entries = await db
-    .select({ key: syncArtifacts.cacheKey, blob: sourceBlobs })
-    .from(syncArtifacts)
-    .innerJoin(sourceBlobs, eq(syncArtifacts.sourceBlobId, sourceBlobs.id))
-    .where(
-      and(
-        eq(syncArtifacts.repositoryId, repositoryId),
-        eq(sourceBlobs.workspaceId, workspaceId),
-        gt(syncArtifacts.expiresAt, new Date()),
-        gt(syncArtifacts.createdAt, new Date(Date.now() - lifetime)),
-      ),
-    )
-    .orderBy(desc(syncArtifacts.expiresAt))
-    .limit(MAX_CACHE_ENTRIES);
-  const known = new Map(entries.map(({ key, blob }) => [key, blob]));
+  // Each key resolves once per run: to its checkpoint, or to null once it is
+  // known to have none or its object proved unreadable.
+  const known = new Map<string, Checkpoint | null>();
+  let batch: { keys: Set<string>; loaded: Promise<void> } | undefined;
   const pending = new Map<string, Promise<string | undefined>>();
   const checkpointBytes = { source: 0, analysis: 0 };
   const metrics = {
@@ -56,14 +60,58 @@ export async function createSyncArtifactCache(
     analysisExtracted: 0,
   };
 
+  /** Loads the live checkpoints of one batch of keys. */
+  async function loadCheckpoints(keys: string[]) {
+    for (let start = 0; start < keys.length; start += LOOKUP_CHUNK_SIZE) {
+      const chunk = keys.slice(start, start + LOOKUP_CHUNK_SIZE);
+      const rows = await db
+        .select({ key: syncArtifacts.cacheKey, blob: checkpointColumns })
+        .from(syncArtifacts)
+        .innerJoin(sourceBlobs, eq(syncArtifacts.sourceBlobId, sourceBlobs.id))
+        .where(
+          and(
+            eq(syncArtifacts.repositoryId, repositoryId),
+            inArray(syncArtifacts.cacheKey, chunk),
+            eq(sourceBlobs.workspaceId, workspaceId),
+            gt(syncArtifacts.expiresAt, new Date()),
+            gt(syncArtifacts.createdAt, new Date(Date.now() - lifetime)),
+          ),
+        );
+      const found = new Map(rows.map(({ key, blob }) => [key, blob]));
+      for (const key of chunk) {
+        if (!known.has(key)) known.set(key, found.get(key) ?? null);
+      }
+    }
+  }
+
+  /**
+   * Resolves one key's checkpoint. Keys asked for in the same turn of the
+   * event loop share one query, since a sync reads many files at once.
+   */
+  async function checkpoint(key: string) {
+    if (!known.has(key)) {
+      if (!batch) {
+        const keys = new Set<string>();
+        const loaded = nextTurn().then(() => {
+          batch = undefined;
+          return loadCheckpoints([...keys]);
+        });
+        batch = { keys, loaded };
+      }
+      batch.keys.add(key);
+      await batch.loaded;
+    }
+    return known.get(key) ?? undefined;
+  }
+
   /** Reads and verifies the private checkpoint, treating absent or corrupt data as a miss. */
   async function read(key: string) {
-    const blob = known.get(key);
+    const blob = await checkpoint(key);
     if (!blob) return undefined;
     try {
       return await readSourceText(blob);
     } catch {
-      known.delete(key);
+      known.set(key, null);
       // A failed read must not let the recent-verification shortcut reuse a
       // missing object when fresh work is checkpointed. The normal writer
       // will probe it and distinguish absence from a storage outage.
