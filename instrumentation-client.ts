@@ -1,6 +1,9 @@
 import * as Sentry from "@sentry/nextjs";
 
-import { redactSentryEvent } from "./src/lib/sentry-safety";
+import {
+  redactSentryEvent,
+  sentryDataCollection,
+} from "./src/lib/sentry-safety";
 
 if (
   process.env.NEXT_PUBLIC_DEPLOYMENT_MODE === "saas" &&
@@ -9,11 +12,9 @@ if (
   Sentry.init({
     dsn: process.env.NEXT_PUBLIC_SENTRY_DSN,
     environment: process.env.NEXT_PUBLIC_SENTRY_ENVIRONMENT,
-    enableLogs: true,
-    profilesSampleRate: 0,
     replaysSessionSampleRate: 0,
     replaysOnErrorSampleRate: 0,
-    sendDefaultPii: false,
+    dataCollection: sentryDataCollection,
     tracesSampler: ({ name }) => {
       if (name.includes("/health") || name.includes("/tree-sitter/")) return 0;
       if (

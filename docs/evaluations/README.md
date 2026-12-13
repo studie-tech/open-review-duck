@@ -15,10 +15,10 @@ The case editor supports corrections, relabeling and moving examples between spl
 
 ## What each mode measures
 
-| Mode | Production components reused | Model input | Scoring |
-| --- | --- | --- | --- |
-| Frozen-file discovery | Repository scout system prompt, scout user-prompt assembler and report-finding schema | Frozen file and path. No target finding, case title, human label or rationale | Completed empty output is “did not report.” Nonempty output needs human matching. Measures case-level recall, precision and false-positive rate. |
-| Finding verification | Refuter system prompt, refuter user-prompt assembler, vote parser and evidence policy | Frozen current/previous source and the target finding. No human label or rationale | Production refutation policy determines report/suppress. Unusable decisions are execution failures. Reports **bug retention**, not discovery recall. |
+| Mode                  | Production components reused                                                          | Model input                                                                        | Scoring                                                                                                                                              |
+| --------------------- | ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Frozen-file discovery | Repository scout system prompt, scout user-prompt assembler and report-finding schema | Frozen file and path. No target finding, case title, human label or rationale      | Completed empty output is “did not report.” Nonempty output needs human matching. Measures case-level recall, precision and false-positive rate.     |
+| Finding verification  | Refuter system prompt, refuter user-prompt assembler, vote parser and evidence policy | Frozen current/previous source and the target finding. No human label or rationale | Production refutation policy determines report/suppress. Unusable decisions are execution failures. Reports **bug retention**, not discovery recall. |
 
 Discovery is a bounded, offline file-scout evaluation, **not a replay of the full repository/PR orchestration**. It does not run planning, relocation, cross-file survey, deduplication, repository rulebooks, production anchoring or downstream refutation. Only the captured file is available through the read tool. This keeps examples portable and avoids silently fetching changed code, but users must include enough context for their target issue. Cross-file findings require a manually curated example; automatic capture rejects them rather than pretending a single file is enough. Original source that has been pruned cannot be silently replaced with the latest revision.
 

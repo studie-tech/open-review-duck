@@ -4,7 +4,7 @@
  */
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { withSentryConfig } from "@sentry/nextjs";
+import { withSentryConfig } from "@sentry/nextjs/config";
 import { withWorkflow } from "workflow/next";
 import { env } from "./src/env.js";
 import { validateDeploymentConfiguration } from "./src/server/deployment-validation.js";
@@ -46,6 +46,7 @@ const config = {
   output: "standalone",
   outputFileTracingExcludes: {
     "/api/*": ["**/route_client-reference-manifest.js"],
+    "/{robots.txt,sitemap.xml}": ["**/route_client-reference-manifest.js"],
   },
   outputFileTracingIncludes: {
     "/.well-known/workflow/v1/flow": ["./public/tree-sitter/**/*.wasm"],

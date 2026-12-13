@@ -45,6 +45,15 @@ function renderLoadedViewer(size = { width: 2000, height: 1000 }) {
   return { image, onClose };
 }
 
+/** Reads the pan offset from the image's leading translate, whose omitted y is 0. */
+function panOffset(image: HTMLElement) {
+  const match = /^translate\((-?[\d.]+)px(?:,\s*(-?[\d.]+)px)?\)/.exec(
+    image.style.transform,
+  );
+  if (!match) throw new Error(`Unexpected transform ${image.style.transform}`);
+  return { x: Number(match[1]), y: Number(match[2] ?? 0) };
+}
+
 describe("DiscussionImageViewer", () => {
   it("keeps the modal accessible when its discussion pane hides on mobile", () => {
     render(
@@ -90,9 +99,9 @@ describe("DiscussionImageViewer", () => {
     expect(screen.getByLabelText("Zoom level")).toHaveTextContent("400%");
     expect(screen.getByRole("button", { name: "Zoom in" })).toBeDisabled();
     fireEvent.keyDown(dialog, { key: "ArrowRight" });
-    expect(image.style.transform).toContain("translate(-80px, 0px)");
+    expect(panOffset(image)).toEqual({ x: -80, y: 0 });
     fireEvent.keyDown(dialog, { key: "0" });
-    expect(image.style.transform).toContain("translate(0px, 0px)");
+    expect(panOffset(image)).toEqual({ x: 0, y: 0 });
     for (let index = 0; index < 20; index++)
       fireEvent.keyDown(dialog, { key: "-" });
     expect(screen.getByLabelText("Zoom level")).toHaveTextContent("10%");

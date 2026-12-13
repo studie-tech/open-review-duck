@@ -363,11 +363,8 @@ export function nearbyReviewFilePaths(
   const selectedIndex = activePath
     ? cards.findIndex((card) => card.path === activePath)
     : 0;
-  const start = Math.max(0, (selectedIndex < 0 ? 0 : selectedIndex) - radius);
-  const end = Math.min(
-    cards.length,
-    (selectedIndex < 0 ? 0 : selectedIndex) + radius + 1,
-  );
+  const start = Math.max(0, Math.max(selectedIndex, 0) - radius);
+  const end = Math.min(cards.length, Math.max(selectedIndex, 0) + radius + 1);
   return new Set(cards.slice(start, end).map(({ path }) => path));
 }
 
