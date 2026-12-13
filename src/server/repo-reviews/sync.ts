@@ -409,6 +409,20 @@ async function previousAnalysisUnits(
   );
 }
 
+/**
+ * Reports whether a snapshot already reads this head with the current
+ * analysis. A snapshot of the same head from an older analysis does not: the
+ * branch is read again so it picks up the newer segmentation.
+ */
+export function snapshotReadsHead<
+  Snapshot extends { analysisVersion: number; headSha: string },
+>(snapshot: Snapshot | undefined, headSha: string): snapshot is Snapshot {
+  return (
+    snapshot?.headSha === headSha &&
+    snapshot.analysisVersion === CURRENT_ANALYSIS_VERSION
+  );
+}
+
 /** Synchronizes one monitored branch into a complete immutable review snapshot. */
 export async function syncRepositoryBranch(
   db: Database,
@@ -446,11 +460,7 @@ export async function syncRepositoryBranch(
     scope.repository.externalId,
     scope.monitor.branch,
   );
-  if (
-    !options?.force &&
-    previousSnapshot?.headSha === branch.sha &&
-    previousSnapshot.analysisVersion === CURRENT_ANALYSIS_VERSION
-  ) {
+  if (!options?.force && snapshotReadsHead(previousSnapshot, branch.sha)) {
     await db
       .update(repositoryBranchMonitors)
       .set({ lastCheckedAt: new Date(), lastError: null })
@@ -622,7 +632,7 @@ export async function syncRepositoryBranch(
       where: eq(reviewSnapshots.pullRequestId, latestMonitor.pullRequestId),
       orderBy: [desc(reviewSnapshots.version)],
     });
-    if (currentSnapshot?.headSha === confirmed.sha && !options?.force) {
+    if (!options?.force && snapshotReadsHead(currentSnapshot, confirmed.sha)) {
       return {
         pullRequestId: latestMonitor.pullRequestId,
         snapshotId: currentSnapshot.id,

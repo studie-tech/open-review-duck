@@ -620,13 +620,15 @@ export function PullRequestsContent({
       (availableUnimported.length > 0 || unimportedPullRequests.isLoading)
     ) &&
     !hasUnimportedQueryError;
+  // Needs review also lists preparations and un-imported pull requests, so
+  // it has something to filter even before any pull request is imported.
+  const viewHasItems =
+    viewItems.length > 0 ||
+    (workView === "all" &&
+      (hasPreparationWork || availableUnimported.length > 0));
   const showListFilters =
     filtersActive ||
-    (workView === "unimported"
-      ? hasConnectedRepositories
-      : viewItems.length > 0 ||
-        (workView === "all" &&
-          (hasPreparationWork || availableUnimported.length > 0)));
+    (workView === "unimported" ? hasConnectedRepositories : viewHasItems);
   const listKind = isHistoryView(workView) ? workView : "active";
   const sectionTitle = workCopy[workView];
   const listedCount =
@@ -902,7 +904,7 @@ export function PullRequestsContent({
                       value={involvement}
                     />
                     <div className="flex flex-wrap items-center gap-2">
-                      <label className="relative order-1 min-w-0 flex-1 basis-40">
+                      <label className="relative order-1 min-w-0 flex-1 basis-32">
                         <span className="sr-only">Search pull requests</span>
                         <Search className="text-fog pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2" />
                         <input
@@ -1002,7 +1004,7 @@ export function PullRequestsContent({
                       unimportedPullRequests.isLoading)
                   ) ? (
                   <div className="bg-surface/45 grid min-h-56 place-items-center rounded-2xl border border-dashed border-line-strong p-6 text-center">
-                    {viewItems.length === 0 ? (
+                    {!viewHasItems ? (
                       <div>
                         <GitPullRequest className="text-fog mx-auto size-5" />
                         <h3 className="mt-3 text-sm font-medium">
