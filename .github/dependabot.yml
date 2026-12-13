@@ -9,10 +9,23 @@ updates:
         dependency-type: production
       development-dependencies:
         dependency-type: development
+    ignore:
+      # web-tree-sitter 0.26 and later only load grammars that use the
+      # `dylink.0` WebAssembly section. The grammars taken from
+      # tree-sitter-wasms still use the legacy `dylink` section, so the runtime
+      # can move only together with replacement builds of those grammars.
+      - dependency-name: web-tree-sitter
+        versions: [">=0.26.0"]
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # The local appliance keeps its PostgreSQL cluster in the /data volume,
+      # and a new major version cannot open a cluster created by the previous
+      # one. Major upgrades need a pg_upgrade step in the entrypoint first.
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
