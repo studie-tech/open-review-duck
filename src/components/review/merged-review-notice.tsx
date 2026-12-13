@@ -15,11 +15,14 @@ export function MergedReviewFooter({
   totalCount,
   navigationPending,
   onBack,
+  onNextReview,
 }: {
   signedCount: number;
   totalCount: number;
   navigationPending: boolean;
   onBack: () => void;
+  /** Opens the next prepared review, when the queue has one. */
+  onNextReview?: () => void;
 }) {
   return (
     <div className="border-violet/25 bg-violet/[.06] flex flex-wrap items-center justify-between gap-3 border-t px-3 py-3 sm:px-7 sm:py-4">
@@ -32,10 +35,25 @@ export function MergedReviewFooter({
           Personal review: {signedCount}/{totalCount} units signed off
         </p>
       </div>
-      <Button variant="secondary" loading={navigationPending} onClick={onBack}>
-        Back to pull requests
-        {!navigationPending && <ChevronRight className="size-4" />}
-      </Button>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          variant={onNextReview ? "ghost" : "secondary"}
+          disabled={navigationPending}
+          loading={navigationPending && !onNextReview}
+          onClick={onBack}
+        >
+          Back to pull requests
+          {!onNextReview && !navigationPending && (
+            <ChevronRight className="size-4" />
+          )}
+        </Button>
+        {onNextReview && (
+          <Button loading={navigationPending} onClick={onNextReview}>
+            Review next PR
+            {!navigationPending && <ChevronRight className="size-4" />}
+          </Button>
+        )}
+      </div>
     </div>
   );
 }

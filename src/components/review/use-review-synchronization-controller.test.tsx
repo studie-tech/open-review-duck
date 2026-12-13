@@ -3,6 +3,7 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { acknowledgedReviewRevision } from "~/lib/review-revision";
 import { useReviewSynchronizationController } from "./use-review-synchronization-controller";
 import { useStagedReviewWorkspace } from "./use-staged-review-workspace";
 
@@ -145,6 +146,22 @@ describe("review synchronization", () => {
     expect(onBeforeLoad).toHaveBeenCalledOnce();
     expect(state.refresh).toHaveBeenCalledOnce();
     expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("records the revision on screen before an automatic load so the new one is announced", async () => {
+    window.localStorage.clear();
+    const { rerender } = renderHook(() =>
+      useReviewSynchronizationController(input),
+    );
+    await settle();
+    state.status = { status: "completed", resultSnapshotId: "new-snapshot" };
+    rerender();
+    await settle();
+    // The workspace compares the loaded snapshot with this record and shows
+    // "Pull request updated" whenever they differ.
+    expect(
+      acknowledgedReviewRevision(window.localStorage, "pr")?.snapshotId,
+    ).toBe("loaded");
   });
 
   it("automatically resumes loading after a draft or save finishes", async () => {
