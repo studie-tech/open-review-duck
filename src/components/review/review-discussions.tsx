@@ -385,7 +385,11 @@ export function ReviewDiscussionsPanel({
   const selectedThreadId = selected?.externalId;
   const hasFilters = Boolean(query || path || author || imagesOnly);
   // Nothing to search, filter or sort: one empty state replaces both panes.
-  const empty = totalCount === 0 && !loading;
+  // Only the first load shows the loading panes; a background refresh of an
+  // empty list keeps the empty state in place.
+  const [loadedOnce, setLoadedOnce] = useState(!loading);
+  if (!loading && !loadedOnce) setLoadedOnce(true);
+  const empty = totalCount === 0 && loadedOnce;
   const providerName = providerLabel(pullRequest.provider);
   const filterClass =
     "border-line bg-surface text-mist focus:border-cyan h-8 min-w-0 rounded-lg border px-2 text-[11px]! outline-none focus-visible:ring-2 focus-visible:ring-cyan/30";

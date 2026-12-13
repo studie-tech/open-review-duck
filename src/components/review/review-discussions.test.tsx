@@ -745,6 +745,33 @@ describe("ReviewDiscussionsPanel without discussions", () => {
     );
     expect(onClose).toHaveBeenCalledOnce();
   });
+
+  it("keeps the empty state while an empty list refreshes", () => {
+    const props = {
+      pullRequest,
+      threads: [],
+      onClose: vi.fn(),
+      onOpenThread: vi.fn(),
+      onRefresh: vi.fn(),
+    };
+    const { rerender } = render(
+      <ReviewDiscussionsPanel {...props} loading={true} />,
+    );
+    expect(
+      screen.queryByText("No discussions on this pull request yet"),
+    ).not.toBeInTheDocument();
+
+    rerender(<ReviewDiscussionsPanel {...props} loading={false} />);
+    expect(
+      screen.getByText("No discussions on this pull request yet"),
+    ).toBeVisible();
+
+    rerender(<ReviewDiscussionsPanel {...props} loading={true} />);
+    expect(
+      screen.getByText("No discussions on this pull request yet"),
+    ).toBeVisible();
+    expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
+  });
 });
 
 /** Mounts the browser with reusable provider callbacks for interaction tests. */

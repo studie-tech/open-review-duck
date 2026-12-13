@@ -622,13 +622,13 @@ export function ProviderConversation({
                         keep resolved
                       </span>
                     )}
-                    <span className="pointer-coarse:hidden">
+                    <span>
                       {replyBody.trim()
                         ? "· Esc closes and keeps the draft"
                         : "· Esc cancels"}
                     </span>
                   </div>
-                  <div className="flex justify-end gap-2">
+                  <div className="flex flex-wrap justify-end gap-2">
                     {replyBody.trim() && (
                       <Button
                         size="sm"

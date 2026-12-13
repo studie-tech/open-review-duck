@@ -587,7 +587,7 @@ export function InlineCommentComposer({
             {draft.trim() ? "Esc closes and keeps the draft" : "Esc cancels"}
           </span>
         </div>
-        <div className="flex justify-end gap-2">
+        <div className="flex flex-wrap justify-end gap-2">
           {onDiscard && draft.trim() && (
             <Button
               size="sm"

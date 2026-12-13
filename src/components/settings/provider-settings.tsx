@@ -476,7 +476,7 @@ export function ProviderSettings({
         </p>
         {returnTo && (
           <div className="border-cyan/25 bg-cyan/[.06] mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3">
-            <p className="text-mist min-w-0 flex-1 text-sm">
+            <p className="text-mist min-w-0 flex-[1_1_16rem] text-sm">
               Connect the pull request’s repository here, then continue where
               you left off.
             </p>
