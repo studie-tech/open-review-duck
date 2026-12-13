@@ -199,6 +199,8 @@ describe("ReviewScrollOverview", () => {
         left: 0,
         width: 100,
       }) as DOMRect;
+    // Synthetic events create no active pointer, so capture would throw.
+    slider.setPointerCapture = vi.fn();
     fireEvent.pointerDown(slider, { button: 0, clientX: 75 });
     expect(onSeek).toHaveBeenCalledWith(0.75);
   });

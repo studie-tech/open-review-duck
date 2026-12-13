@@ -72,11 +72,10 @@ describe("persisted review-unit source ranges", () => {
 
 describe("indexed source ranges", () => {
   it("matches UTF-8 slices across thousands of ranges, CRLF and trailing empty lines", () => {
-    const source =
-      Array.from(
-        { length: 10000 },
-        (_, index) => `line ${index}: 🦆 café\r`,
-      ).join("\n") + "\n";
+    const source = `${Array.from(
+      { length: 10000 },
+      (_, index) => `line ${index}: 🦆 café\r`,
+    ).join("\n")}\n`;
     const boundaries = indexSourceLines(source);
     const lines = source.match(/[^\n]*(?:\n|$)/g) ?? [];
     for (let index = 0; index < 1000; index++) {

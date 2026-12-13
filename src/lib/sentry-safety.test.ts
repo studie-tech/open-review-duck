@@ -2,11 +2,23 @@ import { describe, expect, it } from "vitest";
 
 import {
   redactSentryEvent,
+  sentryDataCollection,
   sentryIngestOrigin,
   tracesSampler,
 } from "./sentry-safety";
 
 describe("Sentry telemetry safety", () => {
+  it("keeps identity, payloads and AI content out of SDK-collected data", () => {
+    expect(sentryDataCollection).toMatchObject({
+      userInfo: false,
+      cookies: false,
+      httpBodies: [],
+      genAI: { inputs: false, outputs: false },
+      databaseQueryData: false,
+      stackFrameVariables: false,
+    });
+  });
+
   it("allows only the configured HTTPS ingest origin", () => {
     expect(
       sentryIngestOrigin("https://public@example.ingest.sentry.io/123"),

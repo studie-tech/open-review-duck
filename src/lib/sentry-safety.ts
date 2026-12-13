@@ -1,9 +1,28 @@
+import type { NodeOptions } from "@sentry/nextjs";
+
 const SENSITIVE_FIELD =
   /authorization|cookie|token|secret|source|prompt|output|signed.?url|file.?key|custom.?id|oauth.?code|request.?body|repository.?path/i;
 const SENSITIVE_ROUTE =
   /(?:\/api\/(?:integrations|webhooks)\/|\/(?:github|gitlab|azure-devops)\/complete(?:[/?#]|$))/i;
 const ROUTE_PAYLOAD_FIELD =
   /(?:^|[._-])(?:body|data|query|query_string|querystring)(?:$|[._-])/i;
+
+/**
+ * Limits what the SDK collects on its own to request metadata. User identity,
+ * cookies, bodies, local variables, database parameters and AI prompts or
+ * completions may carry repository content or credentials, so they stay off.
+ */
+export const sentryDataCollection: NonNullable<NodeOptions["dataCollection"]> =
+  {
+    userInfo: false,
+    cookies: false,
+    httpBodies: [],
+    genAI: { inputs: false, outputs: false },
+    mcp: { inputs: false, outputs: false },
+    databaseQueryData: false,
+    queues: false,
+    stackFrameVariables: false,
+  };
 
 /** Returns the HTTPS ingest origin that browser telemetry may contact. */
 export function sentryIngestOrigin(dsn: string | undefined) {

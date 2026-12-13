@@ -1,5 +1,5 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.5.10/schema.json",
+  "$schema": "https://biomejs.dev/schemas/2.6.10/schema.json",
   "vcs": {
     "enabled": true,
     "clientKind": "git",
@@ -24,14 +24,13 @@
     "domains": {
       "next": "recommended",
       "react": "recommended",
-      "test": "recommended"
+      "test": "recommended",
+      "playwright": "none"
     },
     "rules": {
       "preset": "recommended",
       "suspicious": {
-        "noArrayIndexKey": "off"
-      },
-      "nursery": {
+        "noArrayIndexKey": "off",
         "noDrizzleDeleteWithoutWhere": {
           "level": "error",
           "options": {
@@ -47,6 +46,26 @@
       }
     }
   },
+  "overrides": [
+    {
+      "includes": ["tests/e2e/**"],
+      "linter": {
+        "domains": {
+          "playwright": "recommended"
+        }
+      }
+    },
+    {
+      "includes": ["**/*.test.tsx"],
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noComponentHookFactories": "off"
+          }
+        }
+      }
+    }
+  ],
   "javascript": {
     "formatter": {
       "quoteStyle": "double"
