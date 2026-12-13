@@ -40,11 +40,54 @@ describe("review analysis engine", () => {
       },
     ]).units.filter(({ kind }) => kind !== "file");
 
-    expect(units).toHaveLength(1);
-    expect(units[0]?.source).toContain("first");
-    expect(units[0]?.source).toContain("second");
+    expect(units.map(({ name }) => name)).toEqual(["first", "second"]);
     expect(units.every(({ changedLineCount }) => changedLineCount === 0)).toBe(
       true,
+    );
+  });
+
+  it("segments an unchanged whole-file read the same way as its first read", () => {
+    const content = [
+      'import { useMemo, useState } from "react";',
+      "",
+      "export function useCart(initial: number[] = []) {",
+      "  const [lines, setLines] = useState<number[]>(initial);",
+      "  const [promotionPercent] = useState(0);",
+      "  const totals = useMemo(",
+      "    () => lines.length * promotionPercent,",
+      "    [lines, promotionPercent],",
+      "  );",
+      "  return { lines, totals, setLines };",
+      "}",
+    ].join("\n");
+    /** Reduces non-file units to their names and stable keys. */
+    const unitShape = (
+      units: ReturnType<typeof analyzeFiles>["units"],
+    ): Array<[string, string]> =>
+      units
+        .filter(({ kind }) => kind !== "file")
+        .map(({ name, stableKey }) => [name, stableKey]);
+    const firstRead = analyzeFiles([
+      {
+        path: "src/hooks/useCart.ts",
+        content,
+        changeType: "added",
+        reviewWholeFile: true,
+      },
+    ]).units;
+    const laterRead = analyzeFiles([
+      {
+        path: "src/hooks/useCart.ts",
+        content,
+        previousContent: content,
+        changeType: "modified",
+        reviewWholeFile: true,
+      },
+    ]).units;
+
+    expect(unitShape(laterRead)).toEqual(unitShape(firstRead));
+    expect(laterRead.some(({ name }) => name.includes("related changes"))).toBe(
+      false,
     );
   });
 

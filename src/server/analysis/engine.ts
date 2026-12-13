@@ -1800,6 +1800,10 @@ function mergeConceptUnits(file: SourceFile, members: UnitSymbolProfile[]) {
  *
  * The algorithm is language-neutral after Tree-sitter adapters normalize
  * identifiers, definitions, references, and lexical scope chains.
+ *
+ * A file reviewed whole is read declaration by declaration, not as a diff, so
+ * its units must not depend on whether a previous revision exists: the same
+ * source has to segment the same way in every snapshot.
  */
 function clusterRelatedChangeUnits(
   file: SourceFile,
@@ -1808,6 +1812,7 @@ function clusterRelatedChangeUnits(
 ) {
   if (
     language === "text" ||
+    file.reviewWholeFile ||
     !revisionComparesSides(file) ||
     !file.previousContent ||
     units.length < 2

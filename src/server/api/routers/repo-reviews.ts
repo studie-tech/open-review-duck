@@ -569,10 +569,12 @@ export const repoReviewsRouter = createTRPCRouter({
         30,
         10 * 60_000,
       );
+      // A manual check is the same check the schedule runs: an unchanged head
+      // at the current analysis version keeps its snapshot, because the same
+      // source must never be re-read as a new revision.
       return startRepositoryBranchSync(ctx.db, {
         workspaceId: scope.workspace.id,
         monitorId: input.monitorId,
-        force: true,
       });
     }),
 
