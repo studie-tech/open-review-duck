@@ -16,6 +16,7 @@ import {
   formatShortcut,
   type KeyboardShortcut,
 } from "~/lib/keyboard-shortcuts";
+import { countLabel } from "~/lib/plural";
 import { formatReviewSourceBytes } from "~/lib/review-source-display";
 import {
   sourceByteOffsetLine,
@@ -31,6 +32,29 @@ type ReviewCardMemberState = {
   revisionState?: string;
   status: string;
 };
+
+/** Whether a card reads a diff or a whole file from a branch snapshot. */
+export type ReviewSourceMode = "changes" | "snapshot";
+
+/**
+ * Counts the source lines a card's units cover. Units nest (a section and
+ * its subsections, a class and its methods), so overlapping ranges count once.
+ */
+export function coveredLineCount(
+  members: readonly { startLine: number; endLine: number }[],
+) {
+  const ranges = [...members].sort(
+    (left, right) => left.startLine - right.startLine,
+  );
+  let total = 0;
+  let coveredUntil = 0;
+  for (const { startLine, endLine } of ranges) {
+    const from = Math.max(startLine, coveredUntil + 1);
+    if (endLine >= from) total += endLine - from + 1;
+    coveredUntil = Math.max(coveredUntil, endLine);
+  }
+  return total;
+}
 
 /** Signed-off units start compact; a reviewer can still reopen any of them. */
 export function reviewUnitStartsCollapsed(member: ReviewCardMemberState) {
@@ -343,6 +367,7 @@ export function ReviewFileCardHeader({
   fileSizeBytes,
   fileContents,
   onResumeWaiting,
+  sourceMode = "changes",
 }: {
   members: readonly ReviewUnit[];
   /** Whole-file status from the file manifest, independent of member deletions. */
@@ -360,6 +385,12 @@ export function ReviewFileCardHeader({
   fileSizeBytes?: number | null;
   fileContents?: string | null;
   onResumeWaiting?: () => void;
+  /**
+   * `changes` sizes the card by its changed lines, as a diff review does.
+   * `snapshot` sizes it by its source lines, for a whole-file read where
+   * nothing has necessarily changed.
+   */
+  sourceMode?: ReviewSourceMode;
 }) {
   const first = members[0];
   if (!first) return null;
@@ -372,6 +403,10 @@ export function ReviewFileCardHeader({
     (total, member) => total + member.changedLineCount,
     0,
   );
+  const lineSummary =
+    sourceMode === "snapshot"
+      ? countLabel(coveredLineCount(members), "line")
+      : countLabel(changedLines, "changed line");
   const itemName = itemLabel.toLowerCase();
   const fileName = first.path.split("/").at(-1) ?? first.path;
   const estimatedBytes = first.kind === "binary" ? undefined : sourceBytes;
@@ -422,9 +457,8 @@ export function ReviewFileCardHeader({
           subtitle={
             deleted ? (
               <>
-                Last version before removal · {members.length}{" "}
-                {members.length === 1 ? "unit" : "units"} · {changedLines}{" "}
-                changed {changedLines === 1 ? "line" : "lines"}
+                Last version before removal ·{" "}
+                {countLabel(members.length, "unit")} · {lineSummary}
                 {itemLabel !== "File" && sourceBytes
                   ? ` · ${formatReviewSourceBytes(sourceBytes)}`
                   : null}
@@ -433,7 +467,7 @@ export function ReviewFileCardHeader({
               <>
                 Reviewing {members.length} individual{" "}
                 {members.length === 1 ? "unit" : "units"} in this {itemName} ·{" "}
-                {changedLines} changed {changedLines === 1 ? "line" : "lines"}
+                {lineSummary}
                 {itemLabel !== "File" && sourceBytes
                   ? ` · ${formatReviewSourceBytes(sourceBytes)}`
                   : null}
@@ -529,6 +563,7 @@ export function ReviewFileUnitMarker({
   onToggleCollapsed,
   reviewActionDisabled = false,
   reviewActionPending = false,
+  sourceMode = "changes",
 }: {
   collapsed?: boolean;
   member: ReviewUnit;
@@ -538,8 +573,13 @@ export function ReviewFileUnitMarker({
   onToggleCollapsed?: () => void;
   reviewActionDisabled?: boolean;
   reviewActionPending?: boolean;
+  /** In a whole-file read only code updated since the last snapshot changed. */
+  sourceMode?: ReviewSourceMode;
 }) {
   const range = relatedRange ?? member;
+  const showChangedLines =
+    member.changedLineCount > 0 &&
+    (sourceMode === "changes" || member.revisionState === "updated");
   const lineLabel =
     range.endLine > range.startLine
       ? `L${range.startLine}–${range.endLine}`
@@ -588,16 +628,15 @@ export function ReviewFileUnitMarker({
           className="text-cyan shrink-0 text-[9px]"
           title={`Related code reviewed with ${member.name}`}
         >
-          Related changes
+          {sourceMode === "snapshot" ? "Related code" : "Related changes"}
         </span>
       )}
-      {member.changedLineCount > 0 && (
+      {showChangedLines && (
         <span
           className="text-fog shrink-0 text-[9px]"
           title="Changes owned by this unit, including changes further down in its body"
         >
-          {member.changedLineCount} changed{" "}
-          {member.changedLineCount === 1 ? "line" : "lines"}
+          {countLabel(member.changedLineCount, "changed line")}
         </span>
       )}
       <span className="h-px min-w-3 flex-1 bg-line" />

@@ -29,7 +29,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { toast } from "sonner";
 import {
   type CommandCenterItem,
   ShortcutHint,
@@ -48,14 +47,19 @@ import { CONTEXT_PAGE_LINES } from "~/components/review/review-workspace-constan
 import { Button } from "~/components/ui/button";
 import { LinkPendingSpinner } from "~/components/ui/link-status";
 import { lockDocumentScroll } from "~/lib/document-scroll-lock";
+import { isolateOverlay } from "~/lib/overlay-isolation";
 import {
   hydratePrivateReviewSources,
   prioritizePrivateReviewSources,
 } from "~/lib/private-source-client";
 import {
+  firstUnreadUnit,
+  nextUnreadFile,
+  readingOrder,
+} from "~/lib/reading-path";
+import {
   outstandingReviewFileUnits,
   type ReviewFileEntry,
-  reviewFileEntries,
 } from "~/lib/review-files";
 import {
   optimisticallySignOffReviewUnits,
@@ -65,14 +69,20 @@ import { shortRevision } from "~/lib/review-revision";
 import { readerShortcuts } from "~/lib/review-shortcuts";
 import { reviewSourceByteLength } from "~/lib/review-source-display";
 import { knownLanguage, useHighlightedSource } from "~/lib/syntax-highlighting";
+import { useMediaQuery } from "~/lib/use-media-query";
 import {
   preservePrivateSourceReviewState,
   usePrivateSourceHydration,
 } from "~/lib/use-private-source-hydration";
+import { cn } from "~/lib/utils";
 import { api, type RouterOutputs } from "~/trpc/react";
+import { ReaderToaster, readerToast } from "./reader-toast";
 
 type Workspace = RouterOutputs["review"]["workspace"];
 type Monitor = RouterOutputs["repoReviews"]["get"];
+
+/** Where the review path fits beside the code instead of covering it. */
+const READER_COLUMN_QUERY = "(min-width: 768px)";
 type RuleSeverity = "critical" | "high" | "medium" | "low";
 
 /** Restores optimistic file-review fields without dropping later source hydration. */
@@ -145,13 +155,13 @@ export function RepositoryReader({
         failures.map(({ path }) => path).filter(Boolean),
       ).size;
       if (affectedFiles > 0) {
-        toast.error(
+        readerToast.error(
           `${affectedFiles} source file${affectedFiles === 1 ? "" : "s"} could not be loaded`,
         );
         return;
       }
       const cause = failures[0]?.cause;
-      toast.error("Repository source files could not be loaded", {
+      readerToast.error("Repository source files could not be loaded", {
         description:
           cause instanceof Error ? cause.message : "Please try again.",
       });
@@ -162,11 +172,25 @@ export function RepositoryReader({
     context: Workspace["fileContexts"][number];
   }>();
   const [activeId, setActiveId] = useState(
-    initialData.units.find(({ status }) => status !== "signed_off")?.id ??
+    () =>
+      firstUnreadUnit(readingOrder(initialData.files, initialData.units))?.id ??
       initialData.units[0]?.id,
   );
   const [search, setSearch] = useState("");
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  // "auto" shows the path as a column beside the code where there is room and
+  // keeps the phone drawer closed, decided by CSS so the first paint is right.
+  const [pathPanel, setPathPanel] = useState<"auto" | "open" | "closed">(
+    "auto",
+  );
+  const wideReader = useMediaQuery(READER_COLUMN_QUERY, true);
+  const sidebarOpen =
+    pathPanel === "open" || (pathPanel === "auto" && wideReader);
+  const readerRef = useRef<HTMLElement>(null);
+  /** Shows or hides the review path for the layout currently on screen. */
+  const togglePathPanel = useCallback(
+    () => setPathPanel(sidebarOpen ? "closed" : "open"),
+    [sidebarOpen],
+  );
   const [previousUnitId, setPreviousUnitId] = useState<string>();
   const [contextBefore, setContextBefore] = useState(0);
   const [contextAfter, setContextAfter] = useState(0);
@@ -190,8 +214,13 @@ export function RepositoryReader({
   );
   const active = units[activeIndex];
   // The reader takes over the viewport like the pull-request workspace, so
-  // the shell behind it must stop scrolling out of view.
+  // the shell behind it must stop scrolling out of view, and stop taking
+  // focus or being read out from behind it.
   useLayoutEffect(() => lockDocumentScroll(document), []);
+  useLayoutEffect(
+    () => (readerRef.current ? isolateOverlay(readerRef.current) : undefined),
+    [],
+  );
 
   // Full-file context can be much larger than the focused review units. Load
   // only the active path and replace it on navigation so the reader never
@@ -225,12 +254,12 @@ export function RepositoryReader({
             context: hydrated,
           });
         } else if (result.failures.length > 0) {
-          toast.error("Surrounding file context could not be loaded");
+          readerToast.error("Surrounding file context could not be loaded");
         }
       })
       .catch((cause: unknown) => {
         if (!live || controller.signal.aborted) return;
-        toast.error("Surrounding file context could not be loaded", {
+        readerToast.error("Surrounding file context could not be loaded", {
           description:
             cause instanceof Error ? cause.message : "Please try again.",
         });
@@ -242,7 +271,7 @@ export function RepositoryReader({
   }, [active?.path, hydrationPlan]);
 
   const reviewFiles = useMemo(
-    () => reviewFileEntries(initialData.files, units),
+    () => readingOrder(initialData.files, units),
     [initialData.files, units],
   );
   const activeFile = active
@@ -290,13 +319,13 @@ export function RepositoryReader({
       const members = units.filter(({ path }) => path === file.path);
       const member = actionableReviewCardMember(members);
       if (!member) {
-        toast.info("This file has no semantic review units");
+        readerToast.info("This file has no semantic review units");
         return;
       }
       selectUnit(member);
-      if (window.innerWidth < 768) setSidebarOpen(false);
+      if (!wideReader) setPathPanel("closed");
     },
-    [selectUnit, units],
+    [selectUnit, units, wideReader],
   );
 
   /** Releases one saved file without disturbing the others still in flight. */
@@ -314,11 +343,11 @@ export function RepositoryReader({
     onSuccess: () => {
       setRuleSelection(undefined);
       setRuleForm(newRuleForm(active?.path ?? "**/*"));
-      toast.success("Compliance rule added");
+      readerToast.success("Compliance rule added");
       void utils.repoReviews.rules.invalidate({ monitorId: monitor.id });
     },
     onError: (error) =>
-      toast.error("Could not save compliance rule", {
+      readerToast.error("Could not save compliance rule", {
         description: error.message,
       }),
   });
@@ -339,7 +368,7 @@ export function RepositoryReader({
         ),
       );
       resolvePendingFile(snapshotFileId);
-      toast.success("File reviewed", {
+      readerToast.success("File reviewed", {
         description: `${signedUnitIds.length} ${signedUnitIds.length === 1 ? "unit" : "units"} signed off together.`,
       });
     },
@@ -349,7 +378,7 @@ export function RepositoryReader({
         setUnits((current) => restoreFileToggleReviewState(current, rollback));
       }
       resolvePendingFile(snapshotFileId);
-      toast.error("Could not save file progress", {
+      readerToast.error("Could not save file progress", {
         description: error.message,
       });
     },
@@ -372,7 +401,7 @@ export function RepositoryReader({
         ),
       );
       resolvePendingFile(snapshotFileId);
-      toast.success("File returned to review");
+      readerToast.success("File returned to review");
     },
     onError: (error, { snapshotFileId }) => {
       const rollback = fileToggleRollbacks.current.get(snapshotFileId);
@@ -380,7 +409,7 @@ export function RepositoryReader({
         setUnits((current) => restoreFileToggleReviewState(current, rollback));
       }
       resolvePendingFile(snapshotFileId);
-      toast.error("Could not return file to review", {
+      readerToast.error("Could not return file to review", {
         description: error.message,
       });
     },
@@ -430,7 +459,7 @@ export function RepositoryReader({
   /** Advances to the next unread unit, wrapping once past the end. */
   const resumeQueue = useCallback(() => {
     if (pending.length === 0) {
-      toast.info("Everything in this snapshot is already read");
+      readerToast.info("Everything in this snapshot is already read");
       return;
     }
     const next =
@@ -458,7 +487,7 @@ export function RepositoryReader({
 
   /** Reveals the search field, opening the review path panel if needed. */
   const focusSearch = useCallback(() => {
-    setSidebarOpen(true);
+    setPathPanel("open");
     requestAnimationFrame(() => searchInputRef.current?.focus());
   }, []);
 
@@ -625,6 +654,8 @@ export function RepositoryReader({
     addRule.mutate({ monitorId: monitor.id, ...ruleForm });
   }, [addRule, monitor.id, ruleForm]);
 
+  const outstandingInActiveFile =
+    (activeFile?.totalUnits ?? 0) - (activeFile?.reviewedUnits ?? 0);
   const activeFilePending = Boolean(
     activeFile && pendingFiles.has(activeFile.id),
   );
@@ -637,10 +668,13 @@ export function RepositoryReader({
   const canUnreview = Boolean(
     activeFile && activeFile.state === "reviewed" && !activeFilePending,
   );
+  /** Signs off the open file and carries the reader to the next unread one. */
   const runSignOff = useCallback(() => {
     if (!activeFile || !canSignOff) return;
+    const next = nextUnreadFile(reviewFiles, activeFile.id);
     toggleReviewFile(activeFile);
-  }, [activeFile, canSignOff, toggleReviewFile]);
+    if (next) selectFile(next);
+  }, [activeFile, canSignOff, reviewFiles, selectFile, toggleReviewFile]);
   const runUnreview = useCallback(() => {
     if (!activeFile || !canUnreview) return;
     toggleReviewFile(activeFile);
@@ -762,7 +796,7 @@ export function RepositoryReader({
         group: "Reader actions",
         icon: <PanelLeftOpen className="size-4" />,
         shortcut: readerShortcuts.togglePathPanel,
-        onSelect: () => setSidebarOpen((value) => !value),
+        onSelect: togglePathPanel,
       },
       {
         id: "reader-sign-off",
@@ -811,6 +845,7 @@ export function RepositoryReader({
       showPrevious,
       signed,
       stepFile,
+      togglePathPanel,
       togglePreviousSource,
       toggleContext,
       units,
@@ -844,8 +879,13 @@ export function RepositoryReader({
   );
 
   return (
-    <div className="bg-ink fixed inset-0 z-40 flex flex-col overflow-clip">
-      <header className="bg-panel flex h-16 shrink-0 items-center gap-3 border-b border-line px-3 sm:px-5">
+    <main
+      ref={readerRef}
+      aria-label="Repository reader"
+      className="bg-ink fixed inset-0 z-40 flex flex-col overflow-clip"
+    >
+      <ReaderToaster />
+      <header className="bg-panel relative flex h-16 shrink-0 items-center gap-2 border-b border-line px-3 sm:gap-3 sm:px-5">
         <Button size="icon" variant="ghost" asChild>
           <Link href="/repo-reviews" aria-label="Back to repo reviews">
             <ArrowLeft className="size-4" />
@@ -857,13 +897,16 @@ export function RepositoryReader({
           variant="ghost"
           className="w-auto px-2.5"
           aria-label={sidebarOpen ? "Hide review path" : "Show review path"}
-          onClick={() => setSidebarOpen((value) => !value)}
+          onClick={togglePathPanel}
         >
           {sidebarOpen ? (
             <PanelLeftClose className="size-4 shrink-0" />
           ) : (
             <PanelLeftOpen className="size-4 shrink-0" />
           )}
+          <span className="text-xs md:hidden" aria-hidden="true">
+            Files
+          </span>
           <ShortcutHint
             shortcut={readerShortcuts.togglePathPanel}
             className="max-lg:hidden"
@@ -873,13 +916,17 @@ export function RepositoryReader({
           <div className="text-cloud truncate text-sm font-semibold">
             {monitor.repositoryOwner}/{monitor.repositoryName}
           </div>
-          <div className="text-mist mt-0.5 flex items-center gap-2 text-[11px]">
-            <GitBranch className="size-3" /> {monitor.branch}
+          <div className="text-mist mt-0.5 flex min-w-0 items-center gap-2 text-[11px]">
+            <GitBranch className="size-3 shrink-0" />
+            <span className="truncate">{monitor.branch}</span>
             <span>·</span>
             <span className="font-mono">
               {initialData.snapshot
                 ? shortRevision(initialData.snapshot.headSha)
                 : undefined}
+            </span>
+            <span className="shrink-0 whitespace-nowrap sm:hidden">
+              · {signed}/{units.length} read
             </span>
           </div>
         </div>
@@ -906,11 +953,25 @@ export function RepositoryReader({
             />
           </div>
         </div>
+        <div
+          aria-hidden="true"
+          className="bg-surface-subtle absolute inset-x-0 bottom-0 h-0.5 sm:hidden"
+        >
+          <div
+            className="bg-lime h-full transition-all"
+            style={{ width: `${percent}%` }}
+          />
+        </div>
       </header>
 
       <div className="flex min-h-0 flex-1">
-        {sidebarOpen && (
-          <aside className="bg-panel border-line flex w-[320px] shrink-0 flex-col overflow-hidden border-r max-md:absolute max-md:inset-y-16 max-md:left-0 max-md:z-20 max-md:shadow-2xl">
+        {pathPanel !== "closed" && (
+          <aside
+            className={cn(
+              "bg-panel border-line flex w-[320px] shrink-0 flex-col overflow-hidden border-r max-md:absolute max-md:inset-y-16 max-md:left-0 max-md:z-20 max-md:max-w-[calc(100%-3rem)] max-md:shadow-2xl",
+              pathPanel === "auto" && "max-md:hidden",
+            )}
+          >
             <div className="bg-panel border-line sticky top-0 z-10 border-b p-3">
               <label className="relative block">
                 <Search className="text-mist absolute top-1/2 left-3 size-4 -translate-y-1/2" />
@@ -1029,6 +1090,7 @@ export function RepositoryReader({
                       selected
                       sourceBytes={reviewSourceByteLength(activeFileContext)}
                       fileContents={fullFileSource}
+                      sourceMode="snapshot"
                     />
                     <ContextRevealControl
                       availableLines={availableBefore}
@@ -1053,6 +1115,7 @@ export function RepositoryReader({
                             <ReviewFileUnitMarker
                               key={member.id}
                               member={member}
+                              sourceMode="snapshot"
                             />
                           ))
                       }
@@ -1229,36 +1292,48 @@ export function RepositoryReader({
                   </>
                 )}
               </div>
-              <footer className="bg-panel border-line flex h-16 shrink-0 items-center justify-between gap-3 border-t px-4">
+              {/* The footer lays out against its own width, which the path
+                  column narrows: below ~36rem the file steps turn into
+                  icons so the sign-off keeps its full label. */}
+              <footer className="@container/footer bg-panel border-line flex h-16 shrink-0 items-center justify-between gap-2 border-t px-3 sm:px-4">
                 <Button
                   size="sm"
                   variant="ghost"
+                  aria-label="Previous file"
+                  className="max-@xl/footer:px-2.5"
                   disabled={activeFileIndex <= 0}
                   onClick={() => stepFile(-1)}
                 >
-                  <ChevronLeft className="size-4" /> Previous file
+                  <ChevronLeft className="size-4" />
+                  <span className="hidden @xl/footer:inline">
+                    Previous file
+                  </span>
                   <ShortcutHint
                     shortcut={readerShortcuts.previousUnit}
-                    className="max-md:hidden"
+                    className="hidden @3xl/footer:inline-flex"
                   />
                 </Button>
-                <div className="flex items-center gap-3">
+                <div className="flex min-w-0 flex-1 items-center justify-end gap-2 @xl/footer:flex-none @xl/footer:gap-3">
                   <Button
                     size="sm"
                     variant="ghost"
+                    aria-label="Next file"
+                    className="max-@xl/footer:px-2.5"
                     disabled={activeFileIndex >= reviewFiles.length - 1}
                     onClick={() => stepFile(1)}
                   >
-                    Next file <ChevronRight className="size-4" />
+                    <span className="hidden @xl/footer:inline">Next file</span>
+                    <ChevronRight className="size-4" />
                     <ShortcutHint
                       shortcut={readerShortcuts.nextUnit}
-                      className="max-md:hidden"
+                      className="hidden @3xl/footer:inline-flex"
                     />
                   </Button>
                   {activeFile?.state === "reviewed" ? (
                     <Button
                       size="sm"
                       variant="secondary"
+                      className="min-w-0 flex-1 @xl/footer:flex-none"
                       loading={activeFilePending}
                       disabled={!canUnreview}
                       onClick={runUnreview}
@@ -1266,22 +1341,25 @@ export function RepositoryReader({
                       <Undo2 className="size-4" /> Return file
                       <ShortcutHint
                         shortcut={readerShortcuts.undoSignOff}
-                        className="max-sm:hidden"
+                        className="hidden @xl/footer:inline-flex"
                       />
                     </Button>
                   ) : (
                     <Button
                       size="sm"
+                      className="min-w-0 flex-1 @xl/footer:flex-none"
                       loading={activeFilePending}
                       onClick={runSignOff}
                     >
-                      <Check className="size-4" /> Sign off file (
-                      {(activeFile?.totalUnits ?? 0) -
-                        (activeFile?.reviewedUnits ?? 0)}
-                      )
+                      <Check className="size-4" />
+                      <span className="whitespace-nowrap">
+                        Sign off
+                        <span className="hidden @xl/footer:inline"> file</span>{" "}
+                        ({outstandingInActiveFile})
+                      </span>
                       <ShortcutHint
                         shortcut={readerShortcuts.signOff}
-                        className="max-sm:hidden"
+                        className="hidden @xl/footer:inline-flex"
                       />
                       <ChevronRight className="size-3.5" />
                     </Button>
@@ -1304,6 +1382,6 @@ export function RepositoryReader({
           )}
         </section>
       </div>
-    </div>
+    </main>
   );
 }

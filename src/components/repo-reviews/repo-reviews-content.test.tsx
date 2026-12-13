@@ -27,6 +27,12 @@ type UpdateInput = {
 };
 
 const ruleCache = vi.hoisted(() => ({
+  aiMode: "on_demand" as "off" | "on_demand" | "automatic",
+  branches: undefined as
+    | Array<{ name: string; isDefault: boolean }>
+    | undefined,
+  removeMutate: vi.fn(),
+  startRunMutate: vi.fn(),
   rules: [] as Rule[],
   listeners: new Set<() => void>(),
   invalidate: vi.fn(),
@@ -86,6 +92,11 @@ vi.mock("~/trpc/react", async () => {
           rules: { invalidate: ruleCache.invalidate, setData: setRules },
         },
       }),
+      ai: {
+        configuration: {
+          useQuery: () => ({ data: { mode: ruleCache.aiMode } }),
+        },
+      },
       provider: {
         listImportedRepositories: {
           useQuery: (
@@ -103,13 +114,33 @@ vi.mock("~/trpc/react", async () => {
         },
         runProgress: { useQuery: () => ({ data: undefined }) },
         history: { useQuery: emptyQuery },
-        findings: { useQuery: emptyQuery },
-        listBranches: { useQuery: emptyQuery },
+        findings: {
+          useQuery: () => ({ data: undefined, error: null, isLoading: false }),
+        },
+        listBranches: {
+          useQuery: () => ({
+            data: ruleCache.branches,
+            error: null,
+            isError: false,
+            isLoading: ruleCache.branches === undefined,
+          }),
+        },
         rules: { useQuery: () => ({ data: useRules(), isLoading: false }) },
         sync: { useMutation: idleMutation },
-        remove: { useMutation: idleMutation },
+        remove: {
+          useMutation: () => ({
+            isPending: false,
+            mutate: ruleCache.removeMutate,
+          }),
+        },
         add: { useMutation: idleMutation },
-        startRun: { useMutation: idleMutation },
+        startRun: {
+          useMutation: () => ({
+            isPending: false,
+            mutate: ruleCache.startRunMutate,
+            variables: undefined,
+          }),
+        },
         addRule: { useMutation: idleMutation },
         archiveRule: { useMutation: idleMutation },
         deleteReport: { useMutation: idleMutation },
@@ -190,8 +221,46 @@ async function renderRulesSection() {
   return user;
 }
 
+/** Renders the cockpit for the fixture monitor. */
+function renderCockpit(props: Partial<ContentProps> = {}) {
+  const user = userEvent.setup();
+  render(
+    <RepoReviewsContent
+      initialMonitors={[monitor] as unknown as ContentProps["initialMonitors"]}
+      initialRepositories={[] as ContentProps["initialRepositories"]}
+      fetchedAt={Date.now()}
+      {...props}
+    />,
+  );
+  return user;
+}
+
+/** Opens a jsdom dialog the way a browser would, then restores the original. */
+function withBrowserShowModal() {
+  const original = Object.getOwnPropertyDescriptor(
+    HTMLDialogElement.prototype,
+    "showModal",
+  );
+  HTMLDialogElement.prototype.showModal = function showModal(
+    this: HTMLDialogElement,
+  ) {
+    this.setAttribute("open", "");
+  };
+  return () => {
+    if (original)
+      Object.defineProperty(HTMLDialogElement.prototype, "showModal", original);
+    else
+      delete (HTMLDialogElement.prototype as { showModal?: unknown }).showModal;
+  };
+}
+
 afterEach(() => {
   cleanup();
+  window.history.replaceState(null, "", "/");
+  ruleCache.aiMode = "on_demand";
+  ruleCache.branches = undefined;
+  ruleCache.removeMutate.mockReset();
+  ruleCache.startRunMutate.mockReset();
   ruleCache.rules = [];
   ruleCache.listeners.clear();
   ruleCache.updateOptions = undefined;
@@ -267,5 +336,178 @@ describe("compliance rules", () => {
     expect(ruleCache.invalidate).toHaveBeenCalledWith({
       monitorId: "monitor-1",
     });
+  });
+});
+
+describe("cockpit address", () => {
+  it("opens the section named in the address", () => {
+    renderCockpit({ initialSection: "history" });
+
+    expect(
+      screen.getByRole("button", { name: /history/i, current: "page" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", { name: "No review runs yet" }),
+    ).toBeVisible();
+  });
+
+  it("records the open section and follows Back", async () => {
+    window.history.replaceState(null, "", "/repo-reviews?monitor=monitor-1");
+    const user = renderCockpit({ initialMonitorId: "monitor-1" });
+    const sections = screen.getByRole("navigation", {
+      name: "Repository review sections",
+    });
+
+    await user.click(
+      within(sections).getByRole("button", { name: /findings/i }),
+    );
+    expect(window.location.search).toBe("?monitor=monitor-1&section=findings");
+
+    window.history.replaceState(null, "", "/repo-reviews?monitor=monitor-1");
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(
+      within(sections).getByRole("button", { name: /overview/i }),
+    ).toHaveAttribute("aria-current", "page");
+  });
+});
+
+describe("removing a monitor", () => {
+  it("asks in the app before deleting the branch's review data", async () => {
+    const restore = withBrowserShowModal();
+    try {
+      const user = renderCockpit();
+
+      await user.click(
+        screen.getByRole("button", { name: "Remove repository monitor" }),
+      );
+      expect(
+        screen.getByRole("heading", {
+          name: "Stop monitoring reviewduck/app · main?",
+        }),
+      ).toBeVisible();
+      await user.keyboard("{Escape}");
+      expect(ruleCache.removeMutate).not.toHaveBeenCalled();
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+      await user.click(
+        screen.getByRole("button", { name: "Remove repository monitor" }),
+      );
+      await user.click(screen.getByRole("button", { name: /Stop monitoring/ }));
+      expect(ruleCache.removeMutate).toHaveBeenCalledWith({
+        monitorId: "monitor-1",
+      });
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe("AI-backed runs", () => {
+  it("offers the first run from an empty Findings section", async () => {
+    const user = renderCockpit({ initialSection: "findings" });
+
+    expect(
+      screen.getByRole("heading", { name: "No findings yet" }),
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Run code audit" }));
+    expect(ruleCache.startRunMutate).toHaveBeenCalledWith({
+      monitorId: "monitor-1",
+      purpose: "code",
+    });
+  });
+
+  it("disables audits and points to Settings while AI assistance is off", () => {
+    ruleCache.aiMode = "off";
+    ruleCache.rules = [buildRule({ id: "rule-1" })];
+    renderCockpit();
+
+    expect(
+      screen.getByRole("button", { name: /Run code audit/ }),
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Check rules/ })).toBeDisabled();
+    expect(
+      screen.getByRole("link", { name: /Turn on AI in Settings/ }),
+    ).toHaveAttribute("href", "/settings/ai");
+  });
+
+  it("explains instead of offering runs on empty sections while AI is off", () => {
+    ruleCache.aiMode = "off";
+    renderCockpit({ initialSection: "history" });
+
+    expect(
+      screen.queryByRole("button", { name: /Run code audit/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: /Turn on AI in Settings/ }),
+    ).toBeVisible();
+  });
+});
+
+describe("adding a repository", () => {
+  const repository = {
+    id: "repository-1",
+    owner: "reviewduck",
+    name: "app",
+    provider: "github",
+  };
+
+  /** Opens the add dialog with the fixture repository selected. */
+  async function openAddDialog() {
+    const restore = withBrowserShowModal();
+    const user = renderCockpit({
+      initialRepositories: [
+        repository,
+      ] as unknown as ContentProps["initialRepositories"],
+    });
+    await user.click(screen.getByRole("button", { name: /Add repository/ }));
+    return restore;
+  }
+
+  it("says nothing about monitored branches while branches load", async () => {
+    const restore = await openAddDialog();
+    try {
+      expect(screen.queryByText(/already monitored\./)).not.toBeInTheDocument();
+    } finally {
+      restore();
+    }
+  });
+
+  it("only says every branch is monitored when that is true", async () => {
+    ruleCache.branches = [
+      { name: "main", isDefault: true },
+      { name: "release", isDefault: false },
+    ];
+    const restore = await openAddDialog();
+    try {
+      expect(screen.queryByText(/already monitored\./)).not.toBeInTheDocument();
+      cleanup();
+
+      ruleCache.branches = [{ name: "main", isDefault: true }];
+      await openAddDialog();
+      expect(
+        screen.getByText(
+          "Every branch in this repository is already monitored.",
+        ),
+      ).toBeInTheDocument();
+    } finally {
+      restore();
+    }
+  });
+
+  it("preselects the default branch when it is not monitored yet", async () => {
+    ruleCache.branches = [
+      { name: "feature", isDefault: false },
+      { name: "develop", isDefault: true },
+    ];
+    const restore = await openAddDialog();
+    try {
+      expect(screen.getByRole("combobox", { name: "Branch" })).toHaveValue(
+        "develop",
+      );
+    } finally {
+      restore();
+    }
   });
 });

@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   actionableReviewCardMember,
   CopyReviewPathButton,
+  coveredLineCount,
   ReviewFileCardHeader,
   ReviewFileUnitMarker,
   reviewCardRanges,
@@ -217,7 +218,42 @@ describe("reviewCardRanges", () => {
   });
 });
 
+describe("coveredLineCount", () => {
+  it("counts nested and overlapping unit ranges once", () => {
+    expect(
+      coveredLineCount([
+        { startLine: 1, endLine: 16 },
+        { startLine: 5, endLine: 10 },
+        { startLine: 10, endLine: 16 },
+      ]),
+    ).toBe(16);
+    expect(
+      coveredLineCount([
+        { startLine: 20, endLine: 24 },
+        { startLine: 1, endLine: 3 },
+      ]),
+    ).toBe(8);
+  });
+});
+
 describe("ReviewFileCardHeader", () => {
+  it("sizes a whole-file read by its source lines rather than changed lines", () => {
+    render(
+      <ReviewFileCardHeader
+        members={units as never}
+        index={0}
+        count={1}
+        selected
+        itemLabel="File"
+        sourceMode="snapshot"
+      />,
+    );
+
+    expect(
+      screen.getByText("Reviewing 2 individual units in this file · 2 lines"),
+    ).toBeInTheDocument();
+  });
+
   it("makes a deleted file card unmistakable", () => {
     render(
       <ReviewFileCardHeader
@@ -581,6 +617,32 @@ describe("ReviewFileUnitMarker", () => {
       "Changes owned by this unit, including changes further down in its body",
     );
     expect(screen.getByText("Not reviewed")).toBeInTheDocument();
+  });
+
+  it("only calls code changed in a whole-file read when it was updated", () => {
+    const member = {
+      id: "orders",
+      name: "orders",
+      startLine: 1,
+      endLine: 8,
+      changedLineCount: 8,
+      status: "pending",
+      revisionState: "unchanged",
+    };
+    const { rerender } = render(
+      <ReviewFileUnitMarker member={member as never} sourceMode="snapshot" />,
+    );
+    expect(screen.queryByText(/changed line/)).not.toBeInTheDocument();
+
+    rerender(
+      <ReviewFileUnitMarker
+        member={
+          { ...member, changedLineCount: 3, revisionState: "updated" } as never
+        }
+        sourceMode="snapshot"
+      />,
+    );
+    expect(screen.getByText("3 changed lines")).toBeInTheDocument();
   });
 
   it("labels the unit as a section with its line span instead of a card title", () => {
