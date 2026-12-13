@@ -106,59 +106,84 @@
   --syntax-variable: #d5e2ea;
 }
 
-* {
-  box-sizing: border-box;
+@layer base {
+  html {
+    background: var(--app-canvas);
+    scroll-behavior: smooth;
+  }
+  body {
+    background: var(--app-canvas);
+    color: var(--app-text);
+    min-width: 320px;
+    transition:
+      background-color 180ms ease,
+      color 180ms ease;
+  }
+  button,
+  a {
+    -webkit-tap-highlight-color: transparent;
+  }
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+  ::selection {
+    background: var(--app-selection);
+    color: var(--app-text);
+  }
+  /* Every element carries the ring colour up front, so color transitions never fade the ring in. */
+  * {
+    outline-color: var(--app-accent);
+    scrollbar-color: var(--app-border-strong) transparent;
+    scrollbar-width: thin;
+  }
+  :focus-visible {
+    outline: 2px solid var(--app-accent);
+    outline-offset: 2px;
+  }
 }
-html {
-  background: var(--app-canvas);
-  scroll-behavior: smooth;
+
+@layer components {
+  .form-input {
+    width: 100%;
+    height: 2.75rem;
+    border: 1px solid var(--app-border);
+    border-radius: 0.75rem;
+    background: var(--app-surface-subtle);
+    padding-inline: 0.75rem;
+    color: var(--app-text);
+    outline: none;
+  }
+  .form-input::placeholder {
+    color: var(--app-text-subtle);
+  }
+  .form-input:focus {
+    border-color: var(--app-accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--app-accent) 18%, transparent);
+  }
+  .form-input:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+  }
 }
-body {
-  background: var(--app-canvas);
-  color: var(--app-text);
-  min-width: 320px;
-  transition:
-    background-color 180ms ease,
-    color 180ms ease;
-}
-button,
-a {
-  -webkit-tap-highlight-color: transparent;
-}
-button,
-input,
-select,
-textarea {
-  font: inherit;
-}
-.form-input {
-  width: 100%;
-  height: 2.75rem;
-  border: 1px solid var(--app-border);
-  border-radius: 0.75rem;
-  background: var(--app-surface-subtle);
-  padding-inline: 0.75rem;
-  color: var(--app-text);
-  outline: none;
-}
-.form-input::placeholder {
-  color: var(--app-text-subtle);
-}
-.form-input:focus {
-  border-color: color-mix(in srgb, var(--app-accent) 55%, transparent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--app-accent) 12%, transparent);
-}
-.form-input:disabled {
-  cursor: not-allowed;
-  opacity: 0.55;
-}
-button:not(:disabled),
-[role="button"]:not([aria-disabled="true"]) {
-  cursor: pointer;
-}
-::selection {
-  background: var(--app-selection);
-  color: var(--app-text);
+
+/* Phone browsers zoom the page into text fields below 16px, so this outranks compact text utilities. */
+@media (pointer: coarse) and (width < 48rem) {
+  input:not(
+    [type="checkbox"],
+    [type="radio"],
+    [type="range"],
+    [type="color"],
+    [type="file"],
+    [type="button"],
+    [type="submit"],
+    [type="reset"],
+    [type="image"]
+  ),
+  select,
+  textarea {
+    font-size: 1rem;
+  }
 }
 .syntax-code .tok-keyword {
   color: var(--syntax-keyword);
@@ -292,13 +317,6 @@ button:not(:disabled),
     calc((var(--label-l) + var(--lighten-by)) * 1%),
     var(--border-alpha)
   );
-}
-:focus-visible {
-  outline-color: var(--app-accent);
-}
-* {
-  scrollbar-color: var(--app-border-strong) transparent;
-  scrollbar-width: thin;
 }
 @media (prefers-reduced-motion: reduce) {
   *,
