@@ -3,20 +3,23 @@ name: Create preview
 on:
   issue_comment:
     types: [created]
-  pull_request_target:
-    types: [closed]
+  # Snapshot branches of closed PRs are removed by a sweep from the default
+  # branch, because public repositories block pull_request_target by default.
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: create-preview-${{ github.event.issue.number || github.event.pull_request.number }}
+  group: create-preview-${{ github.event.issue.number || 'cleanup' }}
   cancel-in-progress: false
 
 jobs:
   preview:
     if: >-
-      github.event_name == 'pull_request_target' ||
+      github.event_name != 'issue_comment' ||
       (github.event.issue.pull_request && startsWith(github.event.comment.body, '/create-preview'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
