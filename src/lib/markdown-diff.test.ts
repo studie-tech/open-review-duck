@@ -42,4 +42,18 @@ describe("rehypeMarkdownSourceDetails", () => {
       { start: 9, end: undefined },
     ]);
   });
+
+  it("gives a document that renders no block one slot for all of its lines", () => {
+    const tree: Parameters<ReturnType<typeof rehypeMarkdownSourceDetails>>[0] =
+      { type: "root", children: [{ type: "text" }] };
+
+    rehypeMarkdownSourceDetails()(tree);
+
+    const slots = (tree.children ?? []).filter(
+      (child) => child.tagName === MARKDOWN_SOURCE_DETAILS_TAG,
+    );
+    expect(slots.map((slot) => markdownSourceDetailsRange(slot))).toEqual([
+      { start: 1, end: undefined },
+    ]);
+  });
 });

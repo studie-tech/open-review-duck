@@ -89,10 +89,11 @@ export const MARKDOWN_SOURCE_DETAILS_TAG = "markdown-source-details";
  *
  * Each slot owns the source lines from its block's first line up to the line
  * before the next block, and the first slot also owns any lines above its
- * block, so every source line lands in exactly one slot. Conversations and
- * composers for a line then render directly under the paragraph, heading,
- * list or table that shows it. Runs after sanitization, so the slots are
- * trusted.
+ * block, so every source line lands in exactly one slot. A document that
+ * renders no block, such as one holding only an HTML comment, gets a single
+ * slot for all of its lines. Conversations and composers for a line then
+ * render directly under the paragraph, heading, list or table that shows it.
+ * Runs after sanitization, so the slots are trusted.
  */
 export function rehypeMarkdownSourceDetails() {
   return (tree: MarkdownNode) => {
@@ -101,22 +102,38 @@ export function rehypeMarkdownSourceDetails() {
       (child) => child.type === "element" && child.position,
     );
     const next: MarkdownNode[] = [];
+    if (blocks.length === 0) {
+      children.push(markdownSourceDetailsSlot(1, undefined));
+      tree.children = children;
+      return;
+    }
+    let index = -1;
     for (const child of children) {
       next.push(child);
-      const index = blocks.indexOf(child);
-      if (index < 0) continue;
+      if (child !== blocks[index + 1]) continue;
+      index += 1;
       const following = blocks[index + 1]?.position?.start.line;
-      next.push({
-        type: "element",
-        tagName: MARKDOWN_SOURCE_DETAILS_TAG,
-        properties: {
-          dataSourceStart: index === 0 ? 1 : child.position?.start.line,
-          dataSourceEnd: following === undefined ? undefined : following - 1,
-        },
-        children: [],
-      });
+      next.push(
+        markdownSourceDetailsSlot(
+          index === 0 ? 1 : child.position?.start.line,
+          following === undefined ? undefined : following - 1,
+        ),
+      );
     }
     tree.children = next;
+  };
+}
+
+/** Builds one details slot owning a range of source lines. */
+function markdownSourceDetailsSlot(
+  start: number | undefined,
+  end: number | undefined,
+): MarkdownNode {
+  return {
+    type: "element",
+    tagName: MARKDOWN_SOURCE_DETAILS_TAG,
+    properties: { dataSourceStart: start, dataSourceEnd: end },
+    children: [],
   };
 }
 

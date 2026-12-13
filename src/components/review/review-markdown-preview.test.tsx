@@ -386,6 +386,26 @@ describe("ReviewMarkdownPreview", () => {
     expect(conversation.closest("#review-line-3")).not.toBeNull();
   });
 
+  it("keeps the composer for a document that renders no block", () => {
+    render(
+      <ReviewMarkdownPreview
+        path="docs/notes.md"
+        currentSource="<!-- review this -->"
+        lineActions={{
+          canCommentLine: () => true,
+          onCommentLine: vi.fn(),
+          selectedLine: 1,
+          renderLineDetails: (line) =>
+            line === 1 ? <form aria-label="Composer on line 1" /> : null,
+        }}
+      />,
+    );
+
+    expect(
+      screen.getByRole("form", { name: "Composer on line 1" }),
+    ).toBeInTheDocument();
+  });
+
   it("offers one comment action per table row instead of one per cell", () => {
     render(
       <ReviewMarkdownPreview
