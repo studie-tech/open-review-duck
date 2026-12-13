@@ -114,6 +114,59 @@ function appendExactRegion(
 }
 
 /**
+ * Splits a source into the lines a reader sees.
+ *
+ * A trailing newline terminates the final line rather than opening another,
+ * so it adds no line of its own, and an empty source has no lines at all.
+ */
+export function sourceLines(source: string) {
+  if (source.length === 0) return [];
+  const lines = source.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  return lines;
+}
+
+/** Counts the lines a reader sees in a source. */
+export function sourceLineCount(source: string) {
+  return sourceLines(source).length;
+}
+
+/**
+ * Marks a final line whose newline the other revision does not share.
+ *
+ * Git reports a line that gained or lost its terminating newline as changed
+ * even though its text is the same, and providers only accept comments on the
+ * lines their diff shows. A split line can never hold a newline, so the marker
+ * makes the line compare unequal without colliding with any real text.
+ */
+const MISSING_FINAL_NEWLINE = "\n";
+
+/**
+ * Splits two revisions into the line keys a diff compares.
+ *
+ * The keys index the same lines as {@link sourceLines}, so a diff over them
+ * never reports the empty element a trailing newline leaves behind.
+ */
+export function diffComparisonLines(
+  previousSource: string,
+  currentSource: string,
+) {
+  const previous = sourceLines(previousSource);
+  const current = sourceLines(currentSource);
+  const previousTerminated = previousSource.endsWith("\n");
+  const currentTerminated = currentSource.endsWith("\n");
+  if (
+    previous.length > 0 &&
+    current.length > 0 &&
+    previousTerminated !== currentTerminated
+  ) {
+    const unterminated = previousTerminated ? current : previous;
+    unterminated[unterminated.length - 1] += MISSING_FINAL_NEWLINE;
+  }
+  return { previous, current };
+}
+
+/**
  * Produces a language-neutral patience diff, using exact LCS only inside
  * ambiguous regions. Unique anchors prevent repeated braces and doc-comment
  * markers from pulling an insertion into the wrong declaration.
@@ -350,8 +403,8 @@ function alignedDiffRows(
   currentSource: string,
   ignoreWhitespace = false,
 ) {
-  const previousLines = previousSource ? previousSource.split("\n") : [];
-  const currentLines = currentSource ? currentSource.split("\n") : [];
+  const { previous: previousLines, current: currentLines } =
+    diffComparisonLines(previousSource, currentSource);
   /** Normalizes comparison keys while preserving original source indexes. */
   const comparisonLines = (lines: string[]) =>
     ignoreWhitespace
@@ -565,6 +618,49 @@ export function currentChangedLineIndexes(
       indexes.add(row.currentIndex);
     }
   }
+  return indexes;
+}
+
+/** The unchanged lines a unified diff shows on either side of a change. */
+export const UNIFIED_DIFF_CONTEXT_LINES = 3;
+
+/**
+ * Returns the zero-based head-side line indexes a unified diff's hunks show.
+ *
+ * A hunk holds the changed lines and the unchanged lines within
+ * {@link UNIFIED_DIFF_CONTEXT_LINES} of a change, counted in diff order, so
+ * the lines around a pure deletion belong to a hunk as well. These are the
+ * only lines GitHub accepts an inline comment on.
+ */
+export function currentHunkLineIndexes(
+  previousSource: string,
+  currentSource: string,
+  contextLines = UNIFIED_DIFF_CONTEXT_LINES,
+) {
+  const rows = sideBySideDiff(previousSource, currentSource);
+  const distance = new Array<number>(rows.length).fill(
+    Number.POSITIVE_INFINITY,
+  );
+  for (const direction of [1, -1] as const) {
+    let sinceChange = Number.POSITIVE_INFINITY;
+    for (
+      let index = direction === 1 ? 0 : rows.length - 1;
+      index >= 0 && index < rows.length;
+      index += direction
+    ) {
+      sinceChange = rows[index]?.kind === "unchanged" ? sinceChange + 1 : 0;
+      distance[index] = Math.min(distance[index] ?? sinceChange, sinceChange);
+    }
+  }
+  const indexes = new Set<number>();
+  rows.forEach((row, index) => {
+    if (
+      row.currentIndex !== undefined &&
+      (distance[index] ?? Number.POSITIVE_INFINITY) <= contextLines
+    ) {
+      indexes.add(row.currentIndex);
+    }
+  });
   return indexes;
 }
 

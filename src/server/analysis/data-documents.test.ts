@@ -92,7 +92,8 @@ describe("data documents", () => {
         kind: "module",
         name: path.split("/").at(-1),
         startLine: 1,
-        endLine: content.split("\n").length,
+        // The trailing newline ends the last line rather than opening another.
+        endLine: content.split("\n").length - 1,
       });
       expect(units[0]?.source).toBe(content);
     },

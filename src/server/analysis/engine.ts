@@ -12,7 +12,11 @@ import {
 } from "~/lib/import-navigation";
 import { appendToIndex } from "~/lib/keyed-index";
 import { reviewFoundationPriority } from "~/lib/review-priority";
-import { lineDiffOperations } from "~/lib/side-by-side-diff";
+import {
+  diffComparisonLines,
+  lineDiffOperations,
+  sourceLineCount,
+} from "~/lib/side-by-side-diff";
 import { languageAdapterForFile } from "./adapters";
 import { semanticSource, sha256, stableReviewKey } from "./hash";
 import {
@@ -24,7 +28,11 @@ import {
   type SemanticSymbolOccurrence,
   semanticSymbolOccurrences,
 } from "./parsers/tree-sitter-adapter";
-import { blockCloserLines, type TreeSitterLanguage } from "./tree-sitter";
+import {
+  blockCloserLines,
+  type TreeSitterLanguage,
+  withSyntaxTree,
+} from "./tree-sitter";
 import type {
   AnalysisResult,
   AnalyzedUnit,
@@ -34,8 +42,9 @@ import type {
   SupportedLanguage,
 } from "./types";
 
-// Rebuild snapshots that omitted files under the previous 20 MB source budget.
-export const CURRENT_ANALYSIS_VERSION = 48;
+// A file's closing newline is not a changed line, and a comment a new file adds
+// outside its declarations is a card of its own, so stored units rebuild.
+export const CURRENT_ANALYSIS_VERSION = 49;
 
 type CountedUnit = Omit<AnalyzedUnit, "depth" | "reviewOrder">;
 
@@ -51,13 +60,18 @@ interface LineChangeHunk {
   currentEnd?: number;
 }
 
-/** Computes changed-line masks from the shared language-neutral patience diff. */
+/**
+ * Computes changed-line masks from the shared language-neutral patience diff.
+ *
+ * Each mask holds one entry per displayed line, so the empty element a
+ * trailing newline leaves behind is never reported as a changed line.
+ */
 export function changedLineMasks(
   previousSource: string,
   currentSource: string,
 ) {
-  const previousLines = previousSource.split("\n");
-  const currentLines = currentSource.split("\n");
+  const { previous: previousLines, current: currentLines } =
+    diffComparisonLines(previousSource, currentSource);
   const masks: LineChangeMasks = {
     previous: new Array<boolean>(previousLines.length).fill(false),
     current: new Array<boolean>(currentLines.length).fill(false),
@@ -102,17 +116,11 @@ export function changedFileLineCounts(
   >,
 ) {
   if (file.isBinary || file.skipReason) return { additions: 0, deletions: 0 };
-  /** Displayed lines in one side of the file, without the trailing-newline phantom row. */
-  const lineCount = (source: string) => {
-    if (!source) return 0;
-    const lines = source.split("\n");
-    return lines.at(-1) === "" ? lines.length - 1 : lines.length;
-  };
   if (file.changeType === "deleted") {
-    return { additions: 0, deletions: lineCount(file.content) };
+    return { additions: 0, deletions: sourceLineCount(file.content) };
   }
   if (file.changeType === "added" || file.previousContent === undefined) {
-    return { additions: lineCount(file.content), deletions: 0 };
+    return { additions: sourceLineCount(file.content), deletions: 0 };
   }
   const masks = changedLineMasks(file.previousContent, file.content);
   return {
@@ -272,10 +280,11 @@ function changedLineHunks(previousSource: string, currentSource: string) {
     if (hunk) hunks.push(hunk);
     hunk = undefined;
   };
-  for (const operation of lineDiffOperations(
-    previousSource.split("\n"),
-    currentSource.split("\n"),
-  )) {
+  const { previous, current } = diffComparisonLines(
+    previousSource,
+    currentSource,
+  );
+  for (const operation of lineDiffOperations(previous, current)) {
     if (operation.side === "both") {
       finish();
       continue;
@@ -418,14 +427,14 @@ function wholeFileDeclaration(
         ? `Large file ${file.path}`
         : `File ${file.path}`,
     startLine: 1,
-    endLine: binary ? 1 : Math.max(1, source.split("\n").length),
+    endLine: binary ? 1 : Math.max(1, sourceLineCount(source)),
     source,
     previousSource: binary || oversized ? undefined : file.previousContent,
     previousStartLine: file.previousContent === undefined ? undefined : 1,
     previousEndLine:
       file.previousContent === undefined
         ? undefined
-        : Math.max(1, file.previousContent.split("\n").length),
+        : Math.max(1, sourceLineCount(file.previousContent)),
     contentHash: sha256(binary ? semanticContent : source),
     semanticHash: sha256(`${changeType}:${semanticContent}`),
     changeType,
@@ -547,14 +556,14 @@ function moduleReviewUnits(
         name: basename(file.path),
         signature: `Module ${file.path}`,
         startLine: 1,
-        endLine: Math.max(1, file.content.split("\n").length),
+        endLine: Math.max(1, sourceLineCount(file.content)),
         source: file.content,
         previousSource: file.previousContent,
         previousStartLine: file.previousContent === undefined ? undefined : 1,
         previousEndLine:
           file.previousContent === undefined
             ? undefined
-            : Math.max(1, file.previousContent.split("\n").length),
+            : Math.max(1, sourceLineCount(file.previousContent)),
         contentHash: sha256(file.content),
         semanticHash: sha256(
           `${changeType}:${semanticSource(file.content, language)}`,
@@ -1226,6 +1235,65 @@ function absorbNewDeclarationMembers(
     });
 }
 
+/** Reports whether a source holds a comment among its top-level nodes. */
+function holdsComment(source: string, language: TreeSitterLanguage) {
+  return withSyntaxTree(language, source, (tree) =>
+    tree.rootNode.namedChildren.some((node) =>
+      Boolean(node?.type.includes("comment")),
+    ),
+  );
+}
+
+/**
+ * Gives the comments a new file adds outside every declaration a card of their own.
+ *
+ * Declarations and module statements already hold a new file's code, and its
+ * imports, package header and blank separators are the context those cards
+ * are read with. A comment outside them — one closing the file, a banner
+ * between sections — is text no card renders, and crediting it to the nearest
+ * declaration would count a line the reviewer is never shown and keep that
+ * declaration signed off when a later revision appends to the file.
+ */
+function withAddedFileRemainder(
+  file: SourceFile,
+  language: SupportedLanguage,
+  units: RawUnit[],
+) {
+  if (language === "text" || file.isBinary || file.skipReason) return units;
+  const lines = file.content.split("\n");
+  const { current: changed } = changedLineMasks("", file.content);
+  const covered = new Array<boolean>(lines.length).fill(false);
+  for (const unit of units) {
+    for (const range of unitOwnershipRanges(unit, "current")) {
+      markSpanCovered(range, covered);
+    }
+  }
+  if (!changed.some((isChanged, index) => isChanged && !covered[index])) {
+    return units;
+  }
+  markContextualBlankChanges(lines, changed, covered);
+  for (const statement of parseImportStatements(file.content, language)) {
+    markSpanCovered(statement, covered);
+  }
+  markContextualBlockCloserChanges(file.content, language, changed, covered);
+  const isContextOnly =
+    languageAdapterForFile(file)?.isContextOnly ??
+    ((source: string) => isImportOnlySource(source, language));
+  const comments = uncoveredChangeFragments(
+    file,
+    language,
+    [],
+    lines,
+    [],
+    changed,
+    [],
+    covered,
+  ).filter(
+    ({ source }) => !isContextOnly(source) || holdsComment(source, language),
+  );
+  return [...units, ...comments];
+}
+
 /**
  * Whether a revision's two sides describe the same file, so its declarations
  * can be scoped to what actually changed between them.
@@ -1256,7 +1324,11 @@ function prScopedReviewUnits(
     // supplied, which is read as a modification and keeps its members.
     const whole =
       file.changeType === "added"
-        ? absorbNewDeclarationMembers(file, currentUnits, new Set())
+        ? withAddedFileRemainder(
+            file,
+            language,
+            absorbNewDeclarationMembers(file, currentUnits, new Set()),
+          )
         : currentUnits;
     return whole.length > 0 ||
       file.changeType === undefined ||
@@ -2146,7 +2218,7 @@ export function extractFileAnalysis(file: SourceFile): CountedUnit[] {
     name: basename(file.path),
     signature: `Module ${file.path}`,
     startLine: 1,
-    endLine: Math.max(1, file.content.split("\n").length),
+    endLine: Math.max(1, sourceLineCount(file.content)),
     source: fileContextSource,
     previousSource: file.isBinary ? undefined : file.previousContent,
     previousStartLine:
@@ -2154,7 +2226,7 @@ export function extractFileAnalysis(file: SourceFile): CountedUnit[] {
     previousEndLine:
       file.isBinary || file.previousContent === undefined
         ? undefined
-        : Math.max(1, file.previousContent.split("\n").length),
+        : Math.max(1, sourceLineCount(file.previousContent)),
     contentHash: sha256(file.binaryHash ?? fileContextSource),
     semanticHash: sha256(
       `${changeType}:${

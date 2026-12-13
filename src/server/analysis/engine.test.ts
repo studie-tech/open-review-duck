@@ -389,6 +389,73 @@ describe("review analysis engine", () => {
     );
   });
 
+  it("gives a comment appended to a new file a card instead of crediting it to the last declaration", () => {
+    const declarations = [
+      'import { toCents } from "./currency";',
+      "",
+      "/** Returns the discount in cents. */",
+      "export function discountFor(amount: number): number {",
+      "  return toCents(amount);",
+      "}",
+      "",
+    ].join("\n");
+    const appended = `${declarations}// Follow-up revision 2: address review feedback.\n`;
+    const before = analyzeFiles([
+      { path: "discountCodes.ts", content: declarations, changeType: "added" },
+    ]).units.filter(({ kind }) => kind !== "file");
+    const after = analyzeFiles([
+      { path: "discountCodes.ts", content: appended, changeType: "added" },
+    ]).units.filter(({ kind }) => kind !== "file");
+
+    expect(before.map(({ name }) => name)).toEqual(["discountFor"]);
+    expect(before[0]?.changedLineCount).toBe(6);
+    expect(after).toEqual([
+      expect.objectContaining({ name: "discountFor", changedLineCount: 6 }),
+      expect.objectContaining({
+        kind: "module",
+        name: "// Follow-up revision 2: address review feedback.",
+        startLine: 7,
+        endLine: 7,
+        changedLineCount: 1,
+      }),
+    ]);
+    expect(
+      reconcileSignOffs(before, after).map(({ unit, requiresReview }) => [
+        unit.name,
+        requiresReview,
+      ]),
+    ).toEqual([
+      ["discountFor", false],
+      ["// Follow-up revision 2: address review feedback.", true],
+    ]);
+  });
+
+  it("keeps the package header of a new file as context", () => {
+    const units = analyzeFiles([
+      {
+        path: "main.go",
+        content: "package main\n\nfunc main() {\n\tprintln(1)\n}\n",
+        changeType: "added",
+      },
+    ]).units.filter(({ kind }) => kind !== "file");
+
+    expect(units.map(({ name }) => name)).toEqual(["main"]);
+  });
+
+  it("does not count the newline that ends a file as a changed line", () => {
+    const content = "SELECT 1;\nSELECT 2;\n";
+    const units = analyzeFiles([
+      { path: "query.txt", content, changeType: "added" },
+    ]).units;
+
+    expect(units.find(({ kind }) => kind !== "file")).toMatchObject({
+      startLine: 1,
+      endLine: 2,
+      changedLineCount: 2,
+    });
+    expect(units.find(({ kind }) => kind === "file")?.endLine).toBe(2);
+  });
+
   it("keeps local variables inside their enclosing function unit", () => {
     const result = analyzeFiles([
       {

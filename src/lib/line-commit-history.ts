@@ -1,6 +1,7 @@
 import {
   type LineDiffOperation,
   lineDiffOperations,
+  sourceLines,
 } from "~/lib/side-by-side-diff";
 
 /** Highest number of file commits whose hunks are mapped onto lines. */
@@ -105,14 +106,6 @@ interface TrackedLine {
 }
 
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@/;
-
-/** Splits a source file into lines without a phantom trailing blank line. */
-function sourceLines(source: string) {
-  if (source.length === 0) return [];
-  const lines = source.split("\n");
-  if (lines.at(-1) === "") lines.pop();
-  return lines;
-}
 
 /** Parses unified-diff hunks, ignoring git headers and newline markers. */
 export function parseUnifiedHunks(patch: string): CommitHunk[] {
