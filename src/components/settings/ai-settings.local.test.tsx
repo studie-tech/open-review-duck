@@ -29,6 +29,7 @@ const configuredLocalAi: LocalConfiguration = {
   autoPublishFindings: false,
   maxReviewTokens: null,
   deepReviewAvailable: true,
+  ready: true,
   configuration: {
     provider: "openai",
     model: "gpt-4.1-mini",

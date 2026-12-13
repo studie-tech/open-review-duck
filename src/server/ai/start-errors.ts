@@ -1,3 +1,4 @@
+import { AI_PROVIDER_REQUIRED_MESSAGE } from "~/lib/ai-availability";
 import {
   AI_ASSISTANCE_OFF_MESSAGE,
   DEEP_REVIEW_UNENTITLED_MESSAGE,
@@ -21,7 +22,7 @@ export const SAFE_AI_START_MESSAGES = new Set([
   "Daily user AI request limit reached",
   "Monthly AI token limit reached",
   "The managed model is missing a current tool-capable catalog entry",
-  "Configure a local AI provider before using AI",
+  AI_PROVIDER_REQUIRED_MESSAGE,
   "Too many requests. Wait a moment and try again.",
 ]);
 

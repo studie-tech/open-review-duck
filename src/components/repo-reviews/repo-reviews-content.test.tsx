@@ -35,6 +35,7 @@ const ruleCache = vi.hoisted(() => ({
     | undefined,
   removeMutate: vi.fn(),
   startRunMutate: vi.fn(),
+  aiReady: true,
   rules: [] as Rule[],
   listeners: new Set<() => void>(),
   invalidate: vi.fn(),
@@ -96,7 +97,9 @@ vi.mock("~/trpc/react", async () => {
       }),
       ai: {
         configuration: {
-          useQuery: () => ({ data: { mode: ruleCache.aiMode } }),
+          useQuery: () => ({
+            data: { mode: ruleCache.aiMode, ready: ruleCache.aiReady },
+          }),
         },
       },
       provider: {
@@ -268,6 +271,7 @@ afterEach(() => {
   ruleCache.branches = undefined;
   ruleCache.removeMutate.mockReset();
   ruleCache.startRunMutate.mockReset();
+  ruleCache.aiReady = true;
   ruleCache.rules = [];
   ruleCache.listeners.clear();
   ruleCache.updateOptions = undefined;
@@ -334,6 +338,20 @@ describe("failed synchronization", () => {
     expect(syncMutation.mutate).toHaveBeenCalledWith({
       monitorId: monitor.id,
     });
+  });
+});
+
+describe("AI-backed repository runs", () => {
+  it("points to AI settings instead of a code audit that would be refused", () => {
+    ruleCache.aiReady = false;
+    renderCockpit();
+
+    expect(
+      screen.getAllByRole("link", { name: /Set up AI/ })[0],
+    ).toHaveAttribute("href", "/settings/ai");
+    expect(
+      screen.queryByRole("button", { name: /Run code audit/i }),
+    ).not.toBeInTheDocument();
   });
 });
 

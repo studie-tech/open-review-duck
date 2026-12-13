@@ -29,6 +29,7 @@ const freeConfiguration: SaasConfiguration = {
   autoPublishFindings: false,
   maxReviewTokens: null,
   deepReviewAvailable: false,
+  ready: true,
   configuration: {
     provider: "openrouter",
     model: "provider/model",

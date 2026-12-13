@@ -33,11 +33,16 @@ const state = vi.hoisted(() => ({
     ],
   },
   mutate: vi.fn(),
+  configuration: { mode: "on_demand", ready: true } as {
+    mode: string;
+    ready: boolean;
+  },
 }));
 vi.mock("~/trpc/react", () => ({
   api: {
     useUtils: () => ({}),
     ai: {
+      configuration: { useQuery: () => ({ data: state.configuration }) },
       reviewStatus: { useQuery: () => state.status },
       reviewHistory: {
         useQuery: () => ({
@@ -66,6 +71,7 @@ afterEach(() => {
   state.status.data.status = "running";
   state.run.status = "running";
   state.run.terminalState = null;
+  state.configuration = { mode: "on_demand", ready: true };
 });
 
 describe("persisted AI review dialog", () => {
@@ -100,6 +106,17 @@ describe("persisted AI review dialog", () => {
         name: "Review this pull request with AI?",
       }),
     ).toBeVisible();
+    expect(state.mutate).not.toHaveBeenCalled();
+  });
+  it("sends the reviewer to AI settings instead of starting without a model", () => {
+    state.configuration = { mode: "on_demand", ready: false };
+    state.status.data.status = "none";
+    const onClose = vi.fn();
+    render(<AiReviewStatusDialog pullRequestId="pr-1" onClose={onClose} />);
+    expect(screen.getByRole("link", { name: /Set up AI/ })).toHaveAttribute(
+      "href",
+      "/settings/ai",
+    );
     expect(state.mutate).not.toHaveBeenCalled();
   });
   it("does not offer to start before status loads or after a status error", () => {

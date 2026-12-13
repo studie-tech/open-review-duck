@@ -3,11 +3,12 @@
 import Link from "next/link";
 import { toast } from "sonner";
 import { ShortcutHint } from "~/components/command-center";
+import { isAiSetupError } from "~/lib/ai-availability";
 import { reviewShortcuts } from "~/lib/review-shortcuts";
 
 /** Displays a normalized error when an AI job cannot be started. */
 export function showAiStartError(error: { message: string }) {
-  if (error.message !== "Configure an AI provider first") {
+  if (!isAiSetupError(error.message)) {
     toast.error(error.message);
     return;
   }

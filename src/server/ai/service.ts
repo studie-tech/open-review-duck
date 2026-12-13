@@ -28,6 +28,7 @@ import {
   workspaces,
 } from "@/drizzle/schema";
 import { env } from "~/env";
+import { AI_PROVIDER_REQUIRED_MESSAGE } from "~/lib/ai-availability";
 import {
   constrainAnnotationToChangedLines,
   explanationChangedLineRanges,
@@ -144,7 +145,7 @@ async function jobScope(
   let provider: string;
   if (local) {
     if (!localConfiguration || selectedModel !== localConfiguration.model) {
-      throw new Error("Configure a local AI provider before using AI");
+      throw new Error(AI_PROVIDER_REQUIRED_MESSAGE);
     }
     provider = localConfiguration.provider;
   } else {

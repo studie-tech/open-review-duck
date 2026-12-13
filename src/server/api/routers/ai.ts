@@ -138,6 +138,17 @@ export const aiRouter = createTRPCRouter({
       deepReviewAvailable: deepReviewAvailable(
         managedAiPlanTier((feature) => ctx.auth.has({ feature })) !== "free",
       ),
+      // Whether a start can succeed at all. The appliance needs a stored
+      // provider whose model is the selected one, which is exactly what
+      // `createAiJob` refuses without; every AI entry point reads this so it
+      // can offer setup instead of an action that can only fail.
+      ready: local
+        ? Boolean(
+            localConfiguration &&
+              localSecret &&
+              managedModel === localConfiguration.model,
+          )
+        : true,
       managedModel,
       managedModels: [managedModel],
       configuration: local
