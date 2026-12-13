@@ -5,6 +5,7 @@ import { RepositoryReader } from "~/components/repo-reviews/repository-reader";
 import { isTrpcNotFoundError } from "~/lib/trpc-errors";
 import { protectApplicationRoute } from "~/server/auth";
 import { api } from "~/trpc/server";
+import { monitorIdSchema } from "~/validators/repo-reviews";
 
 type RepositoryReadPageProps = { params: Promise<{ monitorId: string }> };
 
@@ -17,8 +18,9 @@ const loadMonitor = cache((monitorId: string) =>
 export async function generateMetadata({
   params,
 }: RepositoryReadPageProps): Promise<Metadata> {
-  const { monitorId } = await params;
-  const monitor = await loadMonitor(monitorId).catch(() => null);
+  const input = monitorIdSchema.safeParse(await params);
+  if (!input.success) return {};
+  const monitor = await loadMonitor(input.data.monitorId).catch(() => null);
   if (!monitor) return {};
   return {
     title: `Read ${monitor.repositoryOwner}/${monitor.repositoryName} · ${monitor.branch}`,
@@ -30,8 +32,9 @@ export default async function RepositoryReadPage({
   params,
 }: RepositoryReadPageProps) {
   await protectApplicationRoute();
-  const { monitorId } = await params;
-  const monitor = await loadMonitor(monitorId).catch((cause) => {
+  const input = monitorIdSchema.safeParse(await params);
+  if (!input.success) notFound();
+  const monitor = await loadMonitor(input.data.monitorId).catch((cause) => {
     if (isTrpcNotFoundError(cause)) notFound();
     throw cause;
   });

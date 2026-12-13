@@ -5,6 +5,7 @@ import { ReviewWorkspace } from "~/components/review/review-workspace";
 import { isTrpcNotFoundError } from "~/lib/trpc-errors";
 import { protectApplicationRoute } from "~/server/auth";
 import { api } from "~/trpc/server";
+import { reviewWorkspaceSchema } from "~/validators/review";
 
 type ReviewPageProps = { params: Promise<{ pullRequestId: string }> };
 
@@ -17,8 +18,11 @@ const loadReviewWorkspace = cache((pullRequestId: string) =>
 export async function generateMetadata({
   params,
 }: ReviewPageProps): Promise<Metadata> {
-  const { pullRequestId } = await params;
-  const data = await loadReviewWorkspace(pullRequestId).catch(() => null);
+  const input = reviewWorkspaceSchema.safeParse(await params);
+  if (!input.success) return {};
+  const data = await loadReviewWorkspace(input.data.pullRequestId).catch(
+    () => null,
+  );
   if (!data) return {};
   return {
     title: `${data.pullRequest.title} · #${data.pullRequest.number}`,
@@ -28,10 +32,13 @@ export async function generateMetadata({
 /** Renders the review page interface. */
 export default async function ReviewPage({ params }: ReviewPageProps) {
   await protectApplicationRoute();
-  const { pullRequestId } = await params;
-  const data = await loadReviewWorkspace(pullRequestId).catch((cause) => {
-    if (isTrpcNotFoundError(cause)) notFound();
-    throw cause;
-  });
+  const input = reviewWorkspaceSchema.safeParse(await params);
+  if (!input.success) notFound();
+  const data = await loadReviewWorkspace(input.data.pullRequestId).catch(
+    (cause) => {
+      if (isTrpcNotFoundError(cause)) notFound();
+      throw cause;
+    },
+  );
   return <ReviewWorkspace key={data.pullRequest.id} initialData={data} />;
 }

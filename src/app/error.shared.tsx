@@ -5,10 +5,10 @@ import { RecoveryError } from "~/components/recovery-error";
 /** Handles recoverable failures from authenticated application layouts and pages. */
 export default function ApplicationError({
   error,
-  reset,
+  retry,
 }: {
-  error: Error & { digest?: string };
-  reset: () => void;
+  error: unknown;
+  retry: () => void;
 }) {
   return (
     <RecoveryError
@@ -18,7 +18,7 @@ export default function ApplicationError({
       error={error}
       eyebrow="ReviewDuck temporarily unavailable"
       logLabel="Application failed to load"
-      reset={reset}
+      retry={retry}
       title="We couldn’t load your workspace."
     />
   );

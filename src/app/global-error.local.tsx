@@ -7,10 +7,10 @@ import { RecoveryError } from "~/components/recovery-error";
 /** Provides an entirely local recovery UI for otherwise-unhandled React failures. */
 export default function LocalGlobalError({
   error,
-  reset,
+  retry,
 }: {
-  error: Error & { digest?: string };
-  reset: () => void;
+  error: unknown;
+  retry: () => void;
 }) {
   return (
     <html lang="en">
@@ -22,7 +22,7 @@ export default function LocalGlobalError({
           error={error}
           eyebrow="ReviewDuck temporarily unavailable"
           logLabel="Local application failed to load"
-          reset={reset}
+          retry={retry}
           title="We couldn’t load your workspace."
         />
       </body>

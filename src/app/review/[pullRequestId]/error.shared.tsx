@@ -5,10 +5,10 @@ import { RecoveryError } from "~/components/recovery-error";
 /** Presents a recoverable review-loading failure without misreporting a 404. */
 export default function ReviewError({
   error,
-  reset,
+  retry,
 }: {
-  error: Error & { digest?: string };
-  reset: () => void;
+  error: unknown;
+  retry: () => void;
 }) {
   return (
     <RecoveryError
@@ -18,7 +18,7 @@ export default function ReviewError({
       error={error}
       eyebrow="Review temporarily unavailable"
       logLabel="Review workspace failed to load"
-      reset={reset}
+      retry={retry}
       title="We couldn’t load this review."
     />
   );
