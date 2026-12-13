@@ -1,6 +1,9 @@
+import type { Metadata } from "next";
 import { RepoReviewsContent } from "~/components/repo-reviews/repo-reviews-content";
 import { protectApplicationRoute } from "~/server/auth";
 import { api } from "~/trpc/server";
+
+export const metadata: Metadata = { title: "Repo reviews" };
 
 /** Renders the monitored-repository cockpit. */
 export default async function RepoReviewsPage({

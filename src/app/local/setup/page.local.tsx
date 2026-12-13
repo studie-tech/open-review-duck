@@ -1,8 +1,11 @@
 import { KeyRound, TerminalSquare } from "lucide-react";
+import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { BrandMark } from "~/components/brand-mark";
 import { ThemeToggle } from "~/components/theme-toggle";
 import { applicationAuth } from "~/server/auth";
+
+export const metadata: Metadata = { title: "Authorize this browser" };
 
 /** Explains how a local owner authorizes a new browser session. */
 export default async function LocalSetupPage() {

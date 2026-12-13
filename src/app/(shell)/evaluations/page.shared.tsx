@@ -1,6 +1,9 @@
+import type { Metadata } from "next";
 import { Evaluations } from "~/components/evaluations/evaluations";
 import { protectApplicationRoute } from "~/server/auth";
 import { api } from "~/trpc/server";
+
+export const metadata: Metadata = { title: "Evaluations" };
 
 /** Gates the evaluation workspace before any dataset or prompt is loaded. */
 export default async function EvaluationsPage({
