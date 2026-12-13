@@ -127,7 +127,21 @@ describe("DashboardOverview", () => {
     expect(
       screen.getByRole("heading", { name: "Choose where to focus." }),
     ).toBeVisible();
-    expect(screen.getByText("2 areas need attention")).toBeVisible();
+    expect(screen.getByText("2 items need your attention")).toBeVisible();
+    expect(
+      screen.getByText("1 pull request and 1 monitored repository."),
+    ).toBeVisible();
+    expect(screen.getByRole("link", { name: "1 Need review" })).toHaveAttribute(
+      "href",
+      "/pullrequests",
+    );
+    expect(screen.getByRole("link", { name: "1 In progress" })).toHaveAttribute(
+      "href",
+      "/pullrequests?view=continue",
+    );
+    expect(
+      screen.getByRole("link", { name: "0 Awaiting merge" }),
+    ).toHaveAttribute("href", "/pullrequests?view=reviewed");
     expect(
       screen.getByRole("link", { name: /Next pull request/i }),
     ).toHaveAttribute("href", "/review/pull-request-1");

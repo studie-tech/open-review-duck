@@ -24,6 +24,8 @@ import {
   LinkPendingSpinner,
 } from "~/components/ui/link-status";
 import { hydratedQueryOptions } from "~/lib/hydration-clock";
+import { inboxViewHref } from "~/lib/inbox-view";
+import { countLabel } from "~/lib/plural";
 import { prioritizeInbox } from "~/lib/priority-inbox";
 import { formatRelativeTime, useRelativeClock } from "~/lib/relative-time";
 import {
@@ -210,6 +212,15 @@ export function DashboardOverview({
       ),
   ).length;
   const attentionCount = needsReview.length + repositoryAttentionCount;
+  const attentionParts = [
+    needsReview.length > 0 && countLabel(needsReview.length, "pull request"),
+    repositoryAttentionCount > 0 &&
+      countLabel(
+        repositoryAttentionCount,
+        "monitored repository",
+        "monitored repositories",
+      ),
+  ].filter((part): part is string => Boolean(part));
   // The shell already loaded the onboarding state, so this reads its cache.
   const guidanceQuery = api.workspace.guidance.useQuery();
   const guidance = guidanceQuery.data
@@ -257,12 +268,12 @@ export function DashboardOverview({
             <div>
               <p className="text-sm font-medium">
                 {attentionCount > 0
-                  ? `${attentionCount} ${attentionCount === 1 ? "area needs" : "areas need"} attention`
+                  ? `${countLabel(attentionCount, "item")} ${attentionCount === 1 ? "needs" : "need"} your attention`
                   : "Your workspace is caught up"}
               </p>
               <p className="mt-1 text-xs leading-5 text-mist">
                 {attentionCount > 0
-                  ? `${needsReview.length} pull ${needsReview.length === 1 ? "request" : "requests"} and ${repositoryAttentionCount} monitored ${repositoryAttentionCount === 1 ? "repository" : "repositories"}.`
+                  ? `${attentionParts.join(" and ")}.`
                   : "New pull requests and repository changes will surface here."}
               </p>
             </div>
@@ -290,9 +301,9 @@ export function DashboardOverview({
             }
             accent="coral"
             metrics={[
-              [needsReview.length, "Need review"],
-              [inProgressCount, "In progress"],
-              [reviewed.length, "Awaiting merge"],
+              [needsReview.length, "Need review", inboxViewHref("all")],
+              [inProgressCount, "In progress", inboxViewHref("continue")],
+              [reviewed.length, "Awaiting merge", inboxViewHref("reviewed")],
             ]}
           >
             {nextPullRequest ? (
@@ -349,9 +360,15 @@ export function DashboardOverview({
             }
             accent="lime"
             metrics={[
-              [monitors.length, "Monitored"],
-              [unreadUnits, "Unread units"],
-              [activeRepositoryWork, "Running now"],
+              [monitors.length, "Monitored", "/repo-reviews"],
+              [
+                unreadUnits,
+                "Unread units",
+                nextMonitor
+                  ? `/repo-reviews?monitor=${encodeURIComponent(nextMonitor.id)}`
+                  : "/repo-reviews",
+              ],
+              [activeRepositoryWork, "Running now", "/repo-reviews"],
             ]}
           >
             {nextMonitor ? (
@@ -483,7 +500,7 @@ function ReviewModeCard({
   href: string;
   action: string;
   accent: "coral" | "lime";
-  metrics: Array<readonly [number, string]>;
+  metrics: Array<readonly [value: number, label: string, href: string]>;
   children: React.ReactNode;
 }) {
   // A row of zeros says nothing the empty state below does not already say.
@@ -514,14 +531,31 @@ function ReviewModeCard({
       >
         {showMetrics && (
           <div className="grid grid-cols-3 gap-2">
-            {metrics.map(([value, label]) => (
-              <div
+            {metrics.map(([value, label, metricHref]) => (
+              <Link
                 key={label}
-                className="min-w-0 rounded-2xl border border-line bg-ink/25 p-3"
+                href={metricHref}
+                aria-label={`${value} ${label}`}
+                className={cn(
+                  "group/metric min-w-0 rounded-2xl border border-line bg-ink/25 p-3 transition hover:bg-surface-hover",
+                  accent === "coral"
+                    ? "hover:border-coral/30"
+                    : "hover:border-lime/30",
+                )}
               >
-                <p className="text-xl font-semibold tabular-nums">{value}</p>
-                <p className="mt-1 text-[10px] leading-4 text-mist">{label}</p>
-              </div>
+                <span className="flex items-start justify-between gap-1">
+                  <span className="text-xl font-semibold tabular-nums">
+                    {value}
+                  </span>
+                  <ArrowRight
+                    aria-hidden="true"
+                    className="mt-1.5 size-3 shrink-0 text-fog transition group-hover/metric:translate-x-0.5 group-hover/metric:text-cloud"
+                  />
+                </span>
+                <span className="mt-1 block text-[10px] leading-4 text-mist">
+                  {label}
+                </span>
+              </Link>
             ))}
           </div>
         )}

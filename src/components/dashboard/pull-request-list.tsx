@@ -28,7 +28,6 @@ import {
 } from "~/components/review/ai-review-status-dialog";
 import { aiJobActive } from "~/components/review/review-workspace-hooks";
 import { Badge } from "~/components/ui/badge";
-import { ConfirmationDialog } from "~/components/ui/confirmation-dialog";
 import { LinkNavigationStatus } from "~/components/ui/link-status";
 import { Spinner } from "~/components/ui/spinner";
 import {
@@ -98,8 +97,6 @@ export function PullRequestList({
 }) {
   const now = useRelativeClock(fetchedAt);
   const { navigate } = usePendingNavigation();
-  const [pullRequestToRemove, setPullRequestToRemove] =
-    useState<PullRequests[number]>();
   const [pullRequestToReview, setPullRequestToReview] =
     useState<PullRequests[number]>();
   const showAiReview =
@@ -163,7 +160,10 @@ export function PullRequestList({
 
   return (
     <>
-      <div className="overflow-hidden rounded-2xl border border-line">
+      {/* Rows lay out against the list's own width: where a side column of
+          actions would squeeze the repository and branch, the actions share
+          the status line instead. */}
+      <div className="@container/prlist overflow-hidden rounded-2xl border border-line">
         {pullRequests.map((pullRequest, index) => {
           const position = String(index + 1);
           const matchesTypedPosition =
@@ -216,7 +216,7 @@ export function PullRequestList({
               )}
               <article
                 className={cn(
-                  "group bg-surface/70 hover:bg-surface-hover flex border-b border-line transition last-of-type:border-b-0",
+                  "group bg-surface/70 hover:bg-surface-hover relative flex border-b border-line transition last-of-type:border-b-0",
                   isChoosingPullRequest &&
                     !matchesTypedPosition &&
                     "opacity-45",
@@ -226,12 +226,14 @@ export function PullRequestList({
                   href={`/review/${pullRequest.id}`}
                   className={cn(
                     "grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2.5 p-4",
-                    compact ? "p-3" : "sm:flex sm:items-center sm:gap-4 sm:p-5",
+                    compact
+                      ? "p-3"
+                      : "@xl/prlist:flex @xl/prlist:items-center @xl/prlist:gap-4 @xl/prlist:p-5",
                   )}
                 >
                   <span
                     className={cn(
-                      "text-mist bg-surface-subtle grid size-9 shrink-0 place-items-center rounded-xl border border-transparent transition sm:size-10",
+                      "text-mist bg-surface-subtle grid size-9 shrink-0 place-items-center rounded-xl border border-transparent transition @xl/prlist:size-10",
                       isChoosingPullRequest &&
                         matchesTypedPosition &&
                         "border-coral/40 bg-coral/10 text-coral",
@@ -258,7 +260,9 @@ export function PullRequestList({
                       }
                     />
                   </span>
-                  <span className={cn("min-w-0", !compact && "sm:flex-1")}>
+                  <span
+                    className={cn("min-w-0", !compact && "@xl/prlist:flex-1")}
+                  >
                     <span className="flex min-w-0 items-center gap-2">
                       <Badge>{providerLabel(pullRequest.provider)}</Badge>
                       <span className="text-fog truncate text-xs">
@@ -266,12 +270,12 @@ export function PullRequestList({
                         {pullRequest.repositoryName} #{pullRequest.number}
                       </span>
                     </span>
-                    <span className="mt-1.5 block text-sm leading-5 font-medium sm:truncate">
+                    <span className="mt-1.5 block text-sm leading-5 font-medium @xl/prlist:truncate">
                       {pullRequest.title}
                     </span>
                     <span className="text-mist mt-1.5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[11px] leading-4">
                       <span
-                        className="flex min-w-0 max-w-full items-center gap-1.5 sm:max-w-[min(28rem,55%)]"
+                        className="flex min-w-0 max-w-full items-center gap-1.5 @xl/prlist:max-w-[min(28rem,55%)]"
                         title={`${pullRequest.sourceBranch} → ${pullRequest.targetBranch}`}
                       >
                         <GitBranch
@@ -287,7 +291,7 @@ export function PullRequestList({
                           className="size-3 shrink-0 text-fog"
                         />
                         <span className="sr-only">into target branch</span>
-                        <span className="max-w-[40%] shrink-0 truncate font-mono sm:max-w-28">
+                        <span className="max-w-[40%] shrink-0 truncate font-mono @xl/prlist:max-w-28">
                           {pullRequest.targetBranch}
                         </span>
                       </span>
@@ -326,18 +330,19 @@ export function PullRequestList({
                   </span>
                   <span
                     className={cn(
-                      "col-start-2 flex min-w-0 flex-col items-end text-right",
-                      !compact && "sm:col-auto sm:ml-auto sm:shrink-0",
+                      "col-start-2 flex min-h-9 min-w-0 flex-wrap items-center gap-x-3 gap-y-1 pr-20",
+                      !compact &&
+                        "@xl/prlist:col-auto @xl/prlist:ml-auto @xl/prlist:min-h-0 @xl/prlist:shrink-0 @xl/prlist:flex-col @xl/prlist:flex-nowrap @xl/prlist:items-end @xl/prlist:gap-0 @xl/prlist:pr-0 @xl/prlist:text-right",
                     )}
                   >
-                    <span className="text-mist flex items-center justify-end gap-2 text-[10px]">
-                      <span className="min-w-0 truncate">
+                    <span className="text-mist flex items-center justify-end gap-2 text-[11px] font-medium">
+                      <span className="min-w-0">
                         {progressLabel(pullRequest, kind)}
                       </span>
-                      <ArrowUpRight className="hidden size-3.5 shrink-0 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5 sm:block" />
+                      <ArrowUpRight className="hidden size-3.5 shrink-0 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5 @xl/prlist:block" />
                     </span>
                     {kind === "active" && (
-                      <span className="text-fog mt-1 block text-[10px]">
+                      <span className="text-fog block text-[11px] @xl/prlist:mt-1">
                         {pullRequest.totalUnits === 0
                           ? "No supported review units"
                           : pullRequest.signedUnits > 0
@@ -347,7 +352,7 @@ export function PullRequestList({
                     )}
                     {(kind === "reviewed" ||
                       (kind === "active" && pullRequest.signedUnits > 0)) && (
-                      <span className="bg-surface-subtle mt-2 block h-1.5 w-28 overflow-hidden rounded-full">
+                      <span className="bg-surface-subtle block h-1.5 w-28 overflow-hidden rounded-full @xl/prlist:mt-2">
                         <span
                           className={cn(
                             "block h-full rounded-full",
@@ -362,7 +367,7 @@ export function PullRequestList({
                   </span>
                 </Link>
 
-                <div className="flex shrink-0 items-start gap-0.5 border-l border-line px-1.5 pt-4 sm:items-center sm:px-2 sm:pt-0">
+                <div className="absolute right-2 bottom-4 flex items-center gap-0.5 @xl/prlist:static @xl/prlist:shrink-0 @xl/prlist:border-l @xl/prlist:border-line @xl/prlist:px-2">
                   {showAiReview && (
                     <button
                       type="button"
@@ -419,7 +424,7 @@ export function PullRequestList({
                       aria-label={`Remove ${pullRequest.title} from my queue`}
                       title="Remove from my queue"
                       disabled={pending}
-                      onClick={() => setPullRequestToRemove(pullRequest)}
+                      onClick={() => onRemove?.(pullRequest)}
                       className="text-mist hover:text-coral hover:bg-coral/[.06] grid size-9 place-items-center rounded-lg transition disabled:opacity-50"
                     >
                       {pending ? (
@@ -435,29 +440,6 @@ export function PullRequestList({
           );
         })}
       </div>
-      {pullRequestToRemove && (
-        <ConfirmationDialog
-          title="Remove this pull request from your queue?"
-          description={
-            <>
-              <span className="text-cloud font-medium">
-                {pullRequestToRemove.title}
-              </span>{" "}
-              stays under Removed and can be restored at any time. Automatic
-              intake may bring it back after a new revision.
-            </>
-          }
-          confirmLabel="Remove from queue"
-          confirmVariant="danger"
-          icon={<ArchiveX className="text-coral size-4" />}
-          onCancel={() => setPullRequestToRemove(undefined)}
-          onConfirm={() => {
-            const target = pullRequestToRemove;
-            setPullRequestToRemove(undefined);
-            onRemove?.(target);
-          }}
-        />
-      )}
       {pullRequestToReview && (
         <AiReviewStatusDialog
           pullRequestId={pullRequestToReview.id}

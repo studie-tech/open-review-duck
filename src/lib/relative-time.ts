@@ -18,16 +18,30 @@ export function formatRelativeTime(value: Date, now: number) {
   return formatter.format(Math.round(hours / 24), "day");
 }
 
+/** How often mounted relative phrases re-age while the page sits idle. */
+export const RELATIVE_CLOCK_TICK_MS = 10_000;
+
 /**
- * Keeps relative-time SSR stable, then uses the client clock after mount.
+ * Keeps relative-time SSR stable, then follows the client clock after mount.
  *
- * The first paint uses `fetchedAt`. Later renders read `Date.now()` so a
- * refetch that lands a newer timestamp cannot render as a future phrase.
+ * The first paint uses `fetchedAt`. After mount the hook re-renders its
+ * caller on a steady tick so an idle page keeps ageing its phrases, and every
+ * render reads `Date.now()` so a refetch that lands a newer timestamp cannot
+ * render as a future phrase.
  */
-export function useRelativeClock(fetchedAt: number) {
+export function useRelativeClock(
+  fetchedAt: number,
+  tickMs = RELATIVE_CLOCK_TICK_MS,
+) {
   const [mounted, setMounted] = useState(false);
+  const [, setTick] = useState(0);
   useEffect(() => {
     setMounted(true);
-  }, []);
+    const interval = window.setInterval(
+      () => setTick((tick) => tick + 1),
+      tickMs,
+    );
+    return () => window.clearInterval(interval);
+  }, [tickMs]);
   return mounted ? Date.now() : fetchedAt;
 }
