@@ -5,8 +5,6 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SideBySideUnitDiff } from "./review-workspace-diff";
-import { useInlineAiQuestionController } from "./use-inline-ai-question-controller";
 import {
   defaultMarkdownPreviewVersion,
   ReviewMarkdownPreview,
@@ -16,6 +14,8 @@ import {
   InlineAiQuestion,
   InlineLineActionSurface,
 } from "./review-workspace-ai-conversation";
+import { SideBySideUnitDiff } from "./review-workspace-diff";
+import { useInlineAiQuestionController } from "./use-inline-ai-question-controller";
 
 const previewDomApis = [
   { target: HTMLElement.prototype, key: "scrollIntoView" },
@@ -297,6 +297,90 @@ describe("ReviewMarkdownPreview", () => {
     );
     expect(screen.getByText("Composer on line 23")).toBeVisible();
     expect(screen.getByRole("heading", { name: "Guide" })).toBeVisible();
+  });
+
+  it("renders each line's conversations and composer under the block that shows it", () => {
+    render(
+      <ReviewMarkdownPreview
+        path="docs/pricing.md"
+        currentSource={[
+          "# Pricing",
+          "",
+          "Prices include tax.",
+          "",
+          "## Discount codes",
+          "",
+          "Codes take a fixed amount off.",
+          "",
+          "## Rounding",
+          "",
+          "Totals round half up.",
+        ].join("\n")}
+        lineActions={{
+          canCommentLine: () => true,
+          onCommentLine: vi.fn(),
+          selectedLine: 3,
+          renderLineDetails: (line) =>
+            line === 7 ? (
+              <article>Conversation on line 7</article>
+            ) : line === 3 ? (
+              <form aria-label="Composer on line 3" />
+            ) : null,
+        }}
+      />,
+    );
+
+    const conversation = screen.getByText("Conversation on line 7");
+    const composer = screen.getByRole("form", { name: "Composer on line 3" });
+    const discountText = screen.getByText("Codes take a fixed amount off.");
+    const roundingHeading = screen.getByRole("heading", { name: "Rounding" });
+    const pricingText = screen.getByText("Prices include tax.");
+    const discountHeading = screen.getByRole("heading", {
+      name: "Discount codes",
+    });
+
+    /** Reports whether the first node comes before the second in the page. */
+    const precedes = (first: Node, second: Node) =>
+      Boolean(
+        first.compareDocumentPosition(second) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+    expect(precedes(discountText, conversation)).toBe(true);
+    expect(precedes(conversation, roundingHeading)).toBe(true);
+    expect(precedes(pricingText, composer)).toBe(true);
+    expect(precedes(composer, discountHeading)).toBe(true);
+    expect(composer.closest("#review-line-3")).not.toBeNull();
+  });
+
+  it("offers one comment action per table row instead of one per cell", () => {
+    render(
+      <ReviewMarkdownPreview
+        path="docs/pricing.md"
+        currentSource={[
+          "| Kind | Effect | Example |",
+          "| --- | --- | --- |",
+          "| percent | Takes a share off | SAVE15 |",
+          "| fixed | Takes an amount off | FIVEOFF |",
+        ].join("\n")}
+        lineActions={{
+          canCommentLine: () => true,
+          onCommentLine: vi.fn(),
+        }}
+      />,
+    );
+
+    const rows = screen.getAllByRole("row");
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      expect(
+        row.querySelectorAll('button[aria-label^="Comment on current"]'),
+      ).toHaveLength(1);
+    }
+    expect(
+      screen.getByRole("button", {
+        name: "Comment on current Markdown lines 3–3",
+      }),
+    ).toBeVisible();
   });
 
   it("keeps previous and current comment anchors separate in compares", async () => {

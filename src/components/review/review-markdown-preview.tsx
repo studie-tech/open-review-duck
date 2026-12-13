@@ -2,6 +2,7 @@
 
 import { BookOpen, Columns2, FileCode2, MessageSquare } from "lucide-react";
 import {
+  Fragment,
   type ReactNode,
   useCallback,
   useEffect,
@@ -16,7 +17,10 @@ import {
 } from "~/lib/markdown-diff";
 import type { MarkdownReviewView } from "~/lib/review-files";
 import { cn } from "~/lib/utils";
-import { ProviderCommentBody } from "./provider-comment-body";
+import {
+  MarkdownSourceDetailsContext,
+  ProviderCommentBody,
+} from "./provider-comment-body";
 
 export type MarkdownPreviewVersion = "compare" | "current" | "previous";
 
@@ -152,18 +156,25 @@ export function ReviewMarkdownViewSwitch({
   );
 }
 
-/** Renders one Markdown revision as a sanitized document, or an empty note. */
+/**
+ * Renders one Markdown revision as a sanitized document, or an empty note.
+ *
+ * With `showsLineDetails`, the conversations and the composer for each source
+ * line render under the top-level block that shows that line.
+ */
 function MarkdownPreviewPane({
   body,
   emptyLabel,
   changes,
   lineActions,
+  showsLineDetails = false,
   startLine = 1,
 }: {
   body: string;
   emptyLabel: string;
   changes?: { lines: readonly number[]; side: "previous" | "current" };
   lineActions?: MarkdownPreviewLineActions;
+  showsLineDetails?: boolean;
   startLine?: number;
 }) {
   const [pickedBlock, setPickedBlock] = useState<{
@@ -199,6 +210,43 @@ function MarkdownPreviewPane({
     },
     [lineActions, side, sourceLines, startLine],
   );
+  const renderLineDetails = showsLineDetails
+    ? lineActions?.renderLineDetails
+    : undefined;
+  const selectedLine = lineActions?.selectedLine;
+  const renderBlockDetails = useCallback(
+    (start: number, end: number | undefined) => {
+      if (!renderLineDetails) return null;
+      const last = Math.min(end ?? sourceLines.length, sourceLines.length);
+      const details: ReactNode[] = [];
+      for (let local = start; local <= last; local += 1) {
+        const line = startLine + local - 1;
+        details.push(
+          line === selectedLine ? (
+            <div key={line} id={`review-line-${line}`}>
+              {renderLineDetails(line)}
+            </div>
+          ) : (
+            <Fragment key={line}>{renderLineDetails(line)}</Fragment>
+          ),
+        );
+      }
+      // Line details are laid out for a code gutter; under prose they align
+      // with the text column instead.
+      return (
+        <div className="-mx-2 font-sans text-xs leading-5 *:mx-0 *:*:mx-0">
+          {details}
+        </div>
+      );
+    },
+    [renderLineDetails, selectedLine, sourceLines.length, startLine],
+  );
+  // A selection the document has no block for still needs its composer.
+  const selectedOutsideDocument =
+    renderLineDetails !== undefined &&
+    selectedLine !== undefined &&
+    (selectedLine < startLine ||
+      selectedLine >= startLine + sourceLines.length);
   if (!body.trim()) {
     return (
       <p className="text-fog px-6 py-10 text-center text-xs leading-5">
@@ -208,13 +256,23 @@ function MarkdownPreviewPane({
   }
   return (
     <>
-      <ProviderCommentBody
-        body={body}
-        changes={changes}
-        variant="document"
-        className="mt-0 max-w-none px-6 py-5 sm:px-8"
-        renderSourceAction={lineActions ? renderSourceAction : undefined}
-      />
+      <MarkdownSourceDetailsContext.Provider
+        value={renderLineDetails ? renderBlockDetails : undefined}
+      >
+        <ProviderCommentBody
+          body={body}
+          changes={changes}
+          variant="document"
+          className="mt-0 max-w-none px-6 py-5 sm:px-8"
+          renderSourceAction={lineActions ? renderSourceAction : undefined}
+          sourceDetails={Boolean(renderLineDetails)}
+        />
+      </MarkdownSourceDetailsContext.Provider>
+      {selectedOutsideDocument && (
+        <div id={`review-line-${selectedLine}`}>
+          {renderLineDetails?.(selectedLine)}
+        </div>
+      )}
       {pickedBlock && lineActions && (
         <MarkdownCommentLinePicker
           side={side}
@@ -403,7 +461,7 @@ export function ReviewMarkdownPreview({
       )}
       {resolvedVersion === "compare" ? (
         <div className="grid lg:grid-cols-2">
-          <section className="border-b border-line lg:border-r lg:border-b-0">
+          <section className="min-w-0 border-b border-line lg:border-r lg:border-b-0">
             <h3 className="border-coral/20 bg-coral/[.06] text-coral px-6 py-2 text-[10px] font-medium tracking-[.04em] uppercase">
               Previous
             </h3>
@@ -415,7 +473,7 @@ export function ReviewMarkdownPreview({
               startLine={lineActions?.previousStartLine}
             />
           </section>
-          <section>
+          <section className="min-w-0">
             <h3 className="border-addition/20 bg-addition/[.06] text-addition px-6 py-2 text-[10px] font-medium tracking-[.04em] uppercase">
               Current
             </h3>
@@ -424,6 +482,7 @@ export function ReviewMarkdownPreview({
               changes={currentChanges}
               emptyLabel="This Markdown file is empty in the pull request."
               lineActions={lineActions}
+              showsLineDetails
               startLine={lineActions?.currentStartLine}
             />
           </section>
@@ -440,17 +499,13 @@ export function ReviewMarkdownPreview({
               : "This Markdown file is empty in the pull request."
           }
           lineActions={lineActions}
+          showsLineDetails
           startLine={
             resolvedVersion === "previous"
               ? lineActions?.previousStartLine
               : lineActions?.currentStartLine
           }
         />
-      )}
-      {lineActions?.selectedLine !== undefined && (
-        <div id={`review-line-${lineActions.selectedLine}`}>
-          {lineActions.renderLineDetails?.(lineActions.selectedLine)}
-        </div>
       )}
     </div>
   );
