@@ -12,7 +12,6 @@ Sentry.init({
   dataCollection: sentryDataCollection,
   tracesSampler,
   beforeSend: redactSentryEvent,
-  beforeSendTransaction: redactSentryEvent,
   beforeSendSpan: redactSentryEvent,
   beforeBreadcrumb: redactSentryEvent,
 });
