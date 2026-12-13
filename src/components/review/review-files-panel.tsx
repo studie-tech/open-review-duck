@@ -14,6 +14,7 @@ import {
   Folder,
   FolderOpen,
   FoldVertical,
+  GitCompareArrows,
   List,
   UnfoldVertical,
 } from "lucide-react";
@@ -55,9 +56,31 @@ function reviewFileAncestorPaths(path: string) {
   return segments.map((_, index) => segments.slice(0, index + 1).join("/"));
 }
 
+/**
+ * The ways the changed-file list narrows.
+ *
+ * "Changed" only means something once a later revision exists, so it is
+ * offered only while some file holds a unit that revision added or changed.
+ */
 const filters = [
-  { id: "all" as const, icon: List, label: "All" },
-  { id: "needs_review" as const, icon: CircleDot, label: "New" },
+  {
+    id: "all" as const,
+    icon: List,
+    label: "All",
+    title: "Every changed file in this pull request",
+  },
+  {
+    id: "needs_review" as const,
+    icon: CircleDot,
+    label: "To review",
+    title: "Files with units you have not signed off",
+  },
+  {
+    id: "attention" as const,
+    icon: GitCompareArrows,
+    label: "Changed",
+    title: "Files the latest revision added to or changed",
+  },
 ];
 
 /** Renders a folder decision separately from its expand/collapse button. */
@@ -566,7 +589,19 @@ export const ReviewFilesPanel = memo(function ReviewFilesPanel({
   onResumeWaiting?: (file: ReviewFileEntry) => void;
 }) {
   const pendingSelectionReveal = useRef(selectedPath);
-  const [filter, setFilter] = useState<ReviewFileFilter>("all");
+  const [chosenFilter, setFilter] = useState<ReviewFileFilter>("all");
+  const changedFileCount = useMemo(
+    () =>
+      files.filter((file) => file.newUnits > 0 || file.updatedUnits > 0).length,
+    [files],
+  );
+  const filter =
+    chosenFilter === "attention" && changedFileCount === 0
+      ? "all"
+      : chosenFilter;
+  const offeredFilters = filters.filter(
+    ({ id }) => id !== "attention" || changedFileCount > 0,
+  );
   // Only apply review progress to the initial outline; later sign-offs must
   // not collapse folders the reviewer is currently using.
   const [expanded, setExpanded] = useState(
@@ -749,29 +784,47 @@ export const ReviewFilesPanel = memo(function ReviewFilesPanel({
         <div className="flex items-center gap-1.5">
           <fieldset
             aria-label="Filter files"
-            className="bg-ink/55 m-0 flex min-w-0 flex-1 rounded-lg border border-line p-0.5 shadow-inner"
+            className="bg-ink/55 @container m-0 flex min-w-0 flex-1 rounded-lg border border-line p-0.5 shadow-inner"
           >
-            {filters.map((option) => {
+            {offeredFilters.map((option) => {
               const Icon = option.icon;
               const selected = filter === option.id;
+              const count =
+                option.id === "attention" ? changedFileCount : undefined;
               return (
                 <button
                   key={option.id}
                   type="button"
                   aria-pressed={selected}
+                  aria-label={
+                    count === undefined
+                      ? undefined
+                      : `${option.label}: ${count} ${count === 1 ? "file" : "files"}`
+                  }
+                  title={option.title}
                   onClick={() => setFilter(option.id)}
                   className={cn(
-                    "flex h-7 flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 text-[10px] font-medium transition",
+                    "flex h-7 min-w-fit flex-1 items-center justify-center gap-1.5 rounded-md px-1.5 text-[10px] font-medium whitespace-nowrap transition",
                     selected
                       ? "bg-surface text-cloud shadow-sm ring-1 ring-line-strong"
                       : "text-fog hover:bg-surface/60 hover:text-mist",
                   )}
                 >
+                  {/* Three labels fill a narrow sidebar, so icons wait for room. */}
                   <Icon
-                    className={cn("size-3", selected && "text-cyan")}
+                    className={cn(
+                      "size-3 shrink-0",
+                      offeredFilters.length > 2 && "hidden @[22rem]:block",
+                      selected && "text-cyan",
+                    )}
                     aria-hidden="true"
                   />
                   {option.label}
+                  {count !== undefined && (
+                    <span className="bg-cyan/12 text-cyan rounded px-1 text-[9px] leading-4 tabular-nums">
+                      {count}
+                    </span>
+                  )}
                 </button>
               );
             })}

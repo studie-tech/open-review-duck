@@ -390,7 +390,8 @@ export function nextOutstandingReviewFile<Unit extends FileReviewUnit>(
 
 /**
  * Filters the changed-file tree. All keeps empty and binary files visible.
- * Needs review hides signed-off files and files with no units to sign.
+ * Needs review hides signed-off files and files with no units to sign, and
+ * attention keeps the files a later revision added units to or changed.
  */
 export function filterReviewFiles(
   files: readonly ReviewFileEntry[],
