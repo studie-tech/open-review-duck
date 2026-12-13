@@ -4,25 +4,31 @@ export const inboxInvolvementChoices: readonly {
   description: string;
   id: InboxInvolvement;
   label: string;
+  /** Fits four choices across a phone-width filter. */
+  shortLabel: string;
 }[] = [
   {
     id: "all",
     label: "Anyone",
+    shortLabel: "Anyone",
     description: "No filter on who opened or is assigned the pull request",
   },
   {
     id: "assigned",
     label: "Assigned to me",
+    shortLabel: "Assigned",
     description: "You are a requested reviewer or an assignee",
   },
   {
     id: "created",
     label: "Created by me",
+    shortLabel: "Created",
     description: "You opened the pull request",
   },
   {
     id: "both",
     label: "Both",
+    shortLabel: "Both",
     description: "You opened it, and you are a reviewer or assignee",
   },
 ];

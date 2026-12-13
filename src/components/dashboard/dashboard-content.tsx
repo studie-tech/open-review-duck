@@ -30,6 +30,12 @@ import {
 } from "~/lib/dashboard-filters";
 import { hydratedQueryOptions } from "~/lib/hydration-clock";
 import {
+  INBOX_VIEW_PARAM,
+  type InboxView,
+  parseInboxView,
+} from "~/lib/inbox-view";
+import { countLabel } from "~/lib/plural";
+import {
   comparePriorityInboxText,
   filterPriorityInbox,
   type PriorityInboxItem,
@@ -43,8 +49,16 @@ import {
   type InboxInvolvement,
   inboxInvolvementEmptyDetail,
 } from "~/lib/pull-request-involvement";
-import { filterReviewPreparations } from "~/lib/review-preparation";
+import {
+  filterReviewPreparations,
+  type ReviewPreparationParticipant,
+  reviewPreparationKey,
+} from "~/lib/review-preparation";
 import { partitionReviewQueue } from "~/lib/review-queue";
+import {
+  useSearchParamsHistory,
+  writeSearchParams,
+} from "~/lib/search-param-state";
 import { followActiveReviewJobs } from "~/lib/sync-progress";
 import {
   filterUnimportedPullRequests,
@@ -78,12 +92,7 @@ type UnimportedInboxSectionProps = {
   pullRequests: UnimportedPullRequest[];
   totalCount: number;
 };
-type WorkView =
-  | PriorityInboxView
-  | "reviewed"
-  | "closed"
-  | "removed"
-  | "unimported";
+type WorkView = InboxView;
 
 const workCopy = {
   all: "Your priority inbox",
@@ -96,6 +105,44 @@ const workCopy = {
   unimported: "Un-imported PRs",
 } satisfies Record<WorkView, string>;
 
+/** Explains a My work or history view that has nothing in it yet. */
+const emptyViewCopy = {
+  all: {
+    title: "Nothing needs review",
+    detail: "New pull requests from your connected repositories appear here.",
+  },
+  continue: {
+    title: "Nothing in progress",
+    detail: "Pull requests you have started reviewing appear here.",
+  },
+  ready: {
+    title: "Nothing ready to start",
+    detail: "Prepared pull requests you have not opened yet appear here.",
+  },
+  unreviewable: {
+    title: "Everything here is reviewable",
+    detail: "Pull requests without supported review units would appear here.",
+  },
+  unimported: {
+    title: "No un-imported pull requests",
+    detail: "Open pull requests that are not in your queue appear here.",
+  },
+  reviewed: {
+    title: "Nothing awaiting merge",
+    detail:
+      "Pull requests you finish reviewing wait here until they merge or close.",
+  },
+  closed: {
+    title: "No closed pull requests",
+    detail: "Merged and closed pull requests from your queue appear here.",
+  },
+  removed: {
+    title: "Nothing removed from your queue",
+    detail:
+      "Pull requests you remove from your queue appear here, ready to restore.",
+  },
+} satisfies Record<WorkView, { title: string; detail: string }>;
+
 /** Returns whether the selected My work tab shows history instead of the inbox. */
 function isHistoryView(
   view: WorkView,
@@ -106,14 +153,26 @@ function isHistoryView(
 /** Renders live dashboard data and follows durable synchronization progress. */
 export function PullRequestsContent({
   initialPullRequests,
+  initialView = "all",
   fetchedAt,
 }: {
   initialPullRequests: DashboardPullRequests;
+  initialView?: WorkView;
   fetchedAt: number;
 }) {
   const utils = api.useUtils();
   const [pendingPullRequestId, setPendingPullRequestId] = useState<string>();
-  const [workView, setWorkView] = useState<WorkView>("all");
+  const [workView, setWorkViewState] = useState<WorkView>(initialView);
+  /** Shows one My work view and records it in the address bar. */
+  function setWorkView(view: WorkView) {
+    setWorkViewState(view);
+    writeSearchParams({
+      [INBOX_VIEW_PARAM]: view === "all" ? undefined : view,
+    });
+  }
+  useSearchParamsHistory((params) =>
+    setWorkViewState(parseInboxView(params.get(INBOX_VIEW_PARAM))),
+  );
   const [providerFilter, setProviderFilter] = useState<
     "all" | PriorityInboxItem["provider"]
   >("all");
@@ -321,13 +380,36 @@ export function PullRequestsContent({
       ),
     [preparationKeys, queuedKeys, unimportedSource],
   );
+  // Preparation rows know only a repository and a number, so who opened the
+  // pull request and who reviews it come from the queue and provider listings.
+  const preparationParticipants = useMemo(() => {
+    const participants = new Map<string, ReviewPreparationParticipant>();
+    for (const pullRequest of [...unimportedSource, ...reviews]) {
+      participants.set(
+        reviewPreparationKey({
+          ...pullRequest,
+          pullRequestNumber: pullRequest.number,
+        }),
+        pullRequest,
+      );
+    }
+    return participants;
+  }, [reviews, unimportedSource]);
   const preparationFilters = useMemo(
     () => ({
+      involvement,
+      participants: preparationParticipants,
       provider: providerFilter,
       repositories: repositoryFilter,
       search: searchQuery,
     }),
-    [providerFilter, repositoryFilter, searchQuery],
+    [
+      involvement,
+      preparationParticipants,
+      providerFilter,
+      repositoryFilter,
+      searchQuery,
+    ],
   );
   const inboxFilters = useMemo(
     () => ({
@@ -365,6 +447,17 @@ export function PullRequestsContent({
         ? closed
         : removed
     : prioritizedNeedsReview;
+  // The selected view's own pull requests before any filter, which is what
+  // its count and empty state describe.
+  const viewItems = useMemo(
+    () =>
+      isHistoryView(workView) || workView === "all"
+        ? sourceItems
+        : sourceItems.filter(
+            (pullRequest) => priorityInboxGroup(pullRequest).id === workView,
+          ),
+    [sourceItems, workView],
+  );
   const scopedItems = useMemo(
     () =>
       filterPriorityInbox(sourceItems, {
@@ -401,11 +494,10 @@ export function PullRequestsContent({
       ...inboxFilters,
       includeDrafts: showDrafts,
     });
+  // "Needs review" counts imported pull requests, as the dashboard does;
+  // preparations and un-imported pull requests carry their own counts.
   const workCounts = {
-    all:
-      applySharedFilters(prioritizedNeedsReview, "all").length +
-      visiblePreparationCount +
-      visibleUnimported.length,
+    all: applySharedFilters(prioritizedNeedsReview, "all").length,
     continue: applySharedFilters(prioritizedNeedsReview, "continue").length,
     ready: applySharedFilters(prioritizedNeedsReview, "ready").length,
     unreviewable: applySharedFilters(prioritizedNeedsReview, "unreviewable")
@@ -502,7 +594,6 @@ export function PullRequestsContent({
     }
   }, [repositories, repositoryFilter, unimportedPullRequests.isFetched]);
   const filtersActive =
-    workView !== "all" ||
     providerFilter !== "all" ||
     repositoryFilter.length > 0 ||
     searchQuery.trim().length > 0 ||
@@ -529,31 +620,19 @@ export function PullRequestsContent({
       (availableUnimported.length > 0 || unimportedPullRequests.isLoading)
     ) &&
     !hasUnimportedQueryError;
-  const showListFilters = isHistoryView(workView)
-    ? sourceItems.length > 0 || filtersActive
-    : workView === "unimported"
-      ? hasConnectedRepositories || filtersActive
-      : needsReview.length > 0 ||
-        hasPreparationWork ||
-        availableUnimported.length > 0;
+  const showListFilters =
+    filtersActive ||
+    (workView === "unimported"
+      ? hasConnectedRepositories
+      : viewItems.length > 0 ||
+        (workView === "all" &&
+          (hasPreparationWork || availableUnimported.length > 0)));
   const listKind = isHistoryView(workView) ? workView : "active";
   const sectionTitle = workCopy[workView];
   const listedCount =
-    workView === "unimported"
-      ? visibleUnimported.length
-      : visibleItems.length +
-        (workView === "all"
-          ? visiblePreparationCount + visibleUnimported.length
-          : 0);
+    workView === "unimported" ? visibleUnimported.length : visibleItems.length;
   const listedTotal =
-    workView === "unimported"
-      ? availableUnimported.length
-      : sourceItems.length +
-        (workView === "all"
-          ? synchronizing.length +
-            actionableFailedSyncs.length +
-            availableUnimported.length
-          : 0);
+    workView === "unimported" ? availableUnimported.length : viewItems.length;
   const filterScopeItems = useMemo(() => {
     if (workView === "unimported") {
       return filterUnimportedPullRequests(availableUnimported, {
@@ -583,9 +662,8 @@ export function PullRequestsContent({
             ...inboxFilters,
           }).some((pullRequest) => pullRequest.state === "draft")));
 
-  /** Resets My work to the full inbox and clears search filters. */
+  /** Clears the search and list filters while keeping the selected view. */
   function clearFilters() {
-    setWorkView("all");
     setProviderFilter("all");
     setRepositoryFilter([]);
     setSearchQuery("");
@@ -653,35 +731,61 @@ export function PullRequestsContent({
         </div>
       </div>
 
-      <section className="mt-8">
+      <section className="@container/inbox mt-8">
         <div
           className={cn(
             "grid items-start gap-4",
-            hasWorkNav && "xl:grid-cols-[15rem_minmax(0,1fr)]",
+            hasWorkNav && "@4xl/inbox:grid-cols-[15rem_minmax(0,1fr)]",
           )}
         >
           {hasWorkNav && (
-            <aside className="bg-surface/55 rounded-2xl border border-line p-2">
-              <p className="text-fog px-3 pt-2 pb-1 text-[10px] font-semibold tracking-[.1em] uppercase">
+            <aside
+              aria-label="Inbox views"
+              className="bg-surface/55 grid grid-cols-[repeat(auto-fit,minmax(6.5rem,1fr))] gap-1 rounded-2xl border border-line p-1.5 @4xl/inbox:block @4xl/inbox:p-2"
+            >
+              <p className="text-fog hidden px-3 pt-2 pb-1 text-[10px] font-semibold tracking-[.1em] uppercase @4xl/inbox:block">
                 My work
               </p>
-              <nav className="grid grid-cols-1 gap-0.5" aria-label="My work">
+              <nav
+                className="contents @4xl/inbox:grid @4xl/inbox:grid-cols-1 @4xl/inbox:gap-0.5"
+                aria-label="My work"
+              >
                 {(
                   [
-                    ["all", "Needs review", workCounts.all, "bg-lime"],
-                    ["continue", "In progress", workCounts.continue, "bg-lime"],
-                    ["ready", "Ready to start", workCounts.ready, "bg-cyan"],
+                    [
+                      "all",
+                      "Needs review",
+                      workCounts.all,
+                      "bg-lime",
+                      "Needs review",
+                    ],
+                    [
+                      "continue",
+                      "In progress",
+                      workCounts.continue,
+                      "bg-lime",
+                      "In progress",
+                    ],
+                    [
+                      "ready",
+                      "Ready to start",
+                      workCounts.ready,
+                      "bg-cyan",
+                      "Ready to start",
+                    ],
                     [
                       "unreviewable",
                       "Not reviewable here",
                       workCounts.unreviewable,
                       "bg-fog",
+                      "Not reviewable",
                     ],
                   ] as const
-                ).map(([view, label, count, dot]) => (
+                ).map(([view, label, count, dot, shortLabel]) => (
                   <WorkTab
                     key={view}
                     label={label}
+                    shortLabel={shortLabel}
                     count={count}
                     dot={dot}
                     selected={workView === view}
@@ -704,11 +808,11 @@ export function PullRequestsContent({
                 workView === "closed" ||
                 workView === "removed") && (
                 <>
-                  <p className="text-fog mt-2 px-3 pt-2 pb-1 text-[10px] font-semibold tracking-[.1em] uppercase">
+                  <p className="text-fog mt-2 hidden px-3 pt-2 pb-1 text-[10px] font-semibold tracking-[.1em] uppercase @4xl/inbox:block">
                     History
                   </p>
                   <nav
-                    className="grid grid-cols-1 gap-0.5"
+                    className="contents @4xl/inbox:grid @4xl/inbox:grid-cols-1 @4xl/inbox:gap-0.5"
                     aria-label="Review history"
                   >
                     {(reviewed.length > 0 || workView === "reviewed") && (
@@ -722,6 +826,7 @@ export function PullRequestsContent({
                     )}
                     <WorkTab
                       label="Closed history"
+                      shortLabel="Closed"
                       count={workCounts.closed}
                       dot="bg-cyan"
                       selected={workView === "closed"}
@@ -750,8 +855,8 @@ export function PullRequestsContent({
                 className="text-fog text-xs tabular-nums"
               >
                 {listedCount === listedTotal
-                  ? `${listedTotal} pull requests`
-                  : `${listedCount} of ${listedTotal} pull requests`}
+                  ? countLabel(listedTotal, "pull request")
+                  : `${listedCount} of ${countLabel(listedTotal, "pull request")}`}
               </span>
             </div>
             {showCatchUpEmpty ? (
@@ -791,13 +896,13 @@ export function PullRequestsContent({
             ) : (
               <>
                 {showListFilters && (
-                  <div className="bg-surface/55 mb-3 flex flex-col gap-2 rounded-2xl border border-line p-3">
+                  <div className="@container/filters bg-surface/55 mb-3 flex flex-col gap-2 rounded-2xl border border-line p-3">
                     <InvolvementFilter
                       onChange={setInvolvement}
                       value={involvement}
                     />
-                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                      <label className="relative min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="relative order-1 min-w-0 flex-1 basis-40">
                         <span className="sr-only">Search pull requests</span>
                         <Search className="text-fog pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2" />
                         <input
@@ -806,7 +911,7 @@ export function PullRequestsContent({
                           onChange={(event) =>
                             setSearchQuery(event.currentTarget.value)
                           }
-                          placeholder="Search PRs, repos, authors…"
+                          placeholder="Search"
                           className="bg-ink/35 placeholder:text-fog h-9 w-full rounded-xl border border-line py-2 pr-3 pl-9 text-xs outline-none transition focus:border-line-strong"
                         />
                       </label>
@@ -820,7 +925,7 @@ export function PullRequestsContent({
                               | PriorityInboxItem["provider"],
                           );
                         }}
-                        className="bg-ink/35 h-9 rounded-xl border border-line px-3 text-xs outline-none transition focus:border-line-strong sm:max-w-36"
+                        className="bg-ink/35 order-3 h-9 min-w-0 flex-1 basis-[calc(50%-0.25rem)] rounded-xl border border-line px-3 text-xs outline-none transition focus:border-line-strong @2xl/filters:order-2 @2xl/filters:max-w-36 @2xl/filters:flex-none @2xl/filters:basis-auto"
                       >
                         <option value="all">All providers</option>
                         {PROVIDER_NAMES.map((provider) => (
@@ -830,6 +935,7 @@ export function PullRequestsContent({
                         ))}
                       </select>
                       <RepositoryFilter
+                        className="order-3 flex-1 basis-[calc(50%-0.25rem)] @2xl/filters:order-2 @2xl/filters:max-w-52 @2xl/filters:flex-none @2xl/filters:basis-auto"
                         onChange={setRepositoryFilter}
                         providerFilter={providerFilter}
                         repositories={repositories}
@@ -846,7 +952,7 @@ export function PullRequestsContent({
                             : "Show draft pull requests"
                         }
                         onClick={() => setShowDrafts((current) => !current)}
-                        className="bg-ink/35 flex h-9 shrink-0 cursor-pointer items-center gap-2 rounded-xl border border-line px-3 text-xs outline-none transition hover:border-line-strong focus-visible:border-line-strong"
+                        className="bg-ink/35 order-2 flex h-9 shrink-0 cursor-pointer items-center gap-2 rounded-xl border border-line px-3 text-xs outline-none transition hover:border-line-strong focus-visible:border-line-strong @2xl/filters:order-4"
                       >
                         <span className="text-mist pointer-events-none">
                           Drafts
@@ -876,7 +982,7 @@ export function PullRequestsContent({
                           aria-label="Clear inbox filters"
                           title="Clear filters"
                           onClick={clearFilters}
-                          className="text-mist hover:bg-surface-subtle hover:text-cloud grid size-9 shrink-0 place-items-center self-end rounded-xl transition sm:self-auto"
+                          className="text-mist hover:bg-surface-subtle hover:text-cloud order-2 grid size-9 shrink-0 place-items-center rounded-xl transition @2xl/filters:order-5"
                         >
                           <X className="size-4" />
                         </button>
@@ -896,46 +1002,59 @@ export function PullRequestsContent({
                       unimportedPullRequests.isLoading)
                   ) ? (
                   <div className="bg-surface/45 grid min-h-56 place-items-center rounded-2xl border border-dashed border-line-strong p-6 text-center">
-                    <div>
-                      <Search className="text-fog mx-auto size-5" />
-                      <h3 className="mt-3 text-sm font-medium">
-                        {sourceItems.length === 0
-                          ? workView === "closed"
-                            ? "No closed pull requests"
-                            : workView === "reviewed"
-                              ? "Nothing awaiting merge"
-                              : "Nothing removed from your queue"
-                          : draftsHidden
-                            ? "Draft pull requests are hidden"
-                            : "No pull requests match"}
-                      </h3>
-                      <p className="text-mist mt-1 text-xs">
-                        {sourceItems.length === 0
-                          ? "This history stays here so you can return to it later."
-                          : draftsHidden
-                            ? "Turn on Drafts to include them in this list."
-                            : inboxInvolvementEmptyDetail(involvement)}
-                      </p>
-                      {draftsHidden ? (
-                        <button
-                          type="button"
-                          onClick={() => setShowDrafts(true)}
-                          className="text-lime mt-4 text-xs font-medium hover:underline"
-                        >
-                          Show drafts
-                        </button>
-                      ) : (
-                        filtersActive && (
+                    {viewItems.length === 0 ? (
+                      <div>
+                        <GitPullRequest className="text-fog mx-auto size-5" />
+                        <h3 className="mt-3 text-sm font-medium">
+                          {emptyViewCopy[workView].title}
+                        </h3>
+                        <p className="text-mist mx-auto mt-1 max-w-sm text-xs leading-5">
+                          {emptyViewCopy[workView].detail}
+                        </p>
+                        {workView !== "all" && workCounts.all > 0 && (
                           <button
                             type="button"
-                            onClick={clearFilters}
+                            onClick={() => setWorkView("all")}
                             className="text-lime mt-4 text-xs font-medium hover:underline"
                           >
-                            Clear filters
+                            Back to Needs review
                           </button>
-                        )
-                      )}
-                    </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div>
+                        <Search className="text-fog mx-auto size-5" />
+                        <h3 className="mt-3 text-sm font-medium">
+                          {draftsHidden
+                            ? "Draft pull requests are hidden"
+                            : "No pull requests match"}
+                        </h3>
+                        <p className="text-mist mt-1 text-xs">
+                          {draftsHidden
+                            ? "Turn on Drafts to include them in this list."
+                            : inboxInvolvementEmptyDetail(involvement)}
+                        </p>
+                        {draftsHidden ? (
+                          <button
+                            type="button"
+                            onClick={() => setShowDrafts(true)}
+                            className="text-lime mt-4 text-xs font-medium hover:underline"
+                          >
+                            Show drafts
+                          </button>
+                        ) : (
+                          filtersActive && (
+                            <button
+                              type="button"
+                              onClick={clearFilters}
+                              className="text-lime mt-4 text-xs font-medium hover:underline"
+                            >
+                              Clear filters
+                            </button>
+                          )
+                        )}
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="space-y-6">
@@ -1027,8 +1146,8 @@ function UnimportedInboxSection({
           <h3 className="text-base font-medium">Un-imported PRs</h3>
           <span className="text-fog text-xs tabular-nums">
             {pullRequests.length === totalCount
-              ? `${totalCount} pull requests`
-              : `${pullRequests.length} of ${totalCount} pull requests`}
+              ? countLabel(totalCount, "pull request")
+              : `${pullRequests.length} of ${countLabel(totalCount, "pull request")}`}
           </span>
         </div>
       )}
@@ -1130,15 +1249,23 @@ function UnimportedInboxSection({
   );
 }
 
-/** Renders one selectable My work or history view. */
+/**
+ * Renders one selectable My work or history view.
+ *
+ * In the side column it is a list row; where the views sit above the list it
+ * becomes a compact tile, count first, so every view fits in two short rows.
+ */
 function WorkTab({
   label,
+  shortLabel = label,
   count,
   dot,
   selected,
   onSelect,
 }: {
   label: string;
+  /** Fits a phone-width tile; defaults to `label`. */
+  shortLabel?: string;
   count: number;
   dot: string;
   selected: boolean;
@@ -1150,18 +1277,24 @@ function WorkTab({
       aria-label={`${label}, ${count}`}
       aria-pressed={selected}
       onClick={onSelect}
-      className={
+      className={cn(
+        "grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-1.5 gap-y-0.5 rounded-xl px-2.5 py-2 text-left text-xs @4xl/inbox:flex @4xl/inbox:gap-2 @4xl/inbox:px-3 @4xl/inbox:py-2.5",
         selected
-          ? "bg-surface-subtle text-cloud flex items-center gap-2 rounded-xl px-3 py-2.5 text-left text-xs font-medium"
-          : "text-mist hover:bg-surface-subtle/70 hover:text-cloud flex items-center gap-2 rounded-xl px-3 py-2.5 text-left text-xs transition"
-      }
+          ? "bg-surface-subtle text-cloud font-medium"
+          : "text-mist hover:bg-surface-subtle/70 hover:text-cloud transition",
+      )}
     >
       <span
         aria-hidden="true"
         className={`size-1.5 shrink-0 rounded-full ${dot}`}
       />
-      <span className="min-w-0 flex-1">{label}</span>
-      <span className="text-fog tabular-nums">{count}</span>
+      <span className="text-cloud order-1 text-sm font-semibold tabular-nums @4xl/inbox:text-fog @4xl/inbox:order-2 @4xl/inbox:text-xs @4xl/inbox:font-normal">
+        {count}
+      </span>
+      <span className="order-2 col-span-2 min-w-0 truncate text-[11px] @4xl/inbox:order-1 @4xl/inbox:flex-1 @4xl/inbox:text-xs @4xl/inbox:whitespace-normal">
+        <span className="@4xl/inbox:hidden">{shortLabel}</span>
+        <span className="hidden @4xl/inbox:inline">{label}</span>
+      </span>
     </button>
   );
 }

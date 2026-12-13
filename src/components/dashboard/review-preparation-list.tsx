@@ -8,6 +8,7 @@ import { Button } from "~/components/ui/button";
 import { LinkPendingSpinner } from "~/components/ui/link-status";
 import { providerLabel } from "~/lib/provider-labels";
 import { syncProgressLabel } from "~/lib/sync-progress";
+import { cn } from "~/lib/utils";
 import type { RouterOutputs } from "~/trpc/react";
 
 type ActiveSyncs = RouterOutputs["review"]["activeSyncs"];
@@ -31,7 +32,7 @@ export function ReviewPreparationList({
     <section
       aria-label="Review preparation status"
       aria-live="polite"
-      className="overflow-hidden rounded-2xl border border-line"
+      className="@container/prep overflow-hidden rounded-2xl border border-line"
     >
       {failedSyncs.length > 0 && (
         <PreparationGroupHeading
@@ -46,14 +47,17 @@ export function ReviewPreparationList({
         return (
           <article
             key={sync.id}
-            className="border-coral/15 bg-coral/[.035] flex border-b border-line last:border-b-0"
+            className="border-coral/15 bg-coral/[.035] relative flex border-b border-line last:border-b-0"
           >
-            <div className="grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 p-4 sm:flex sm:gap-4 sm:p-5">
-              <span className="text-coral bg-coral/10 grid size-9 shrink-0 place-items-center rounded-xl sm:size-10">
+            <div className="grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 p-4 @xl/prep:flex @xl/prep:gap-4 @xl/prep:p-5">
+              <span className="text-coral bg-coral/10 grid size-9 shrink-0 place-items-center rounded-xl @xl/prep:size-10">
                 <CircleAlert className="size-4" />
               </span>
               <div className="min-w-0 flex-1">
-                <PreparationIdentity sync={sync} />
+                <PreparationIdentity
+                  className="pr-11 @xl/prep:pr-0"
+                  sync={sync}
+                />
                 <p className="mt-1.5 text-sm leading-5 font-medium">
                   {sync.title ?? `Pull request #${sync.pullRequestNumber}`}
                 </p>
@@ -71,7 +75,7 @@ export function ReviewPreparationList({
                 </p>
               </div>
             </div>
-            <div className="flex shrink-0 items-start border-l border-line px-2 pt-4 sm:items-center sm:px-3 sm:pt-0">
+            <div className="absolute top-3 right-3 @xl/prep:static @xl/prep:flex @xl/prep:shrink-0 @xl/prep:items-center @xl/prep:border-l @xl/prep:border-line @xl/prep:px-3">
               <Button
                 aria-label="Retry"
                 size="sm"
@@ -82,8 +86,7 @@ export function ReviewPreparationList({
                 <RefreshCw
                   className={retrying ? "size-3.5 animate-spin" : "size-3.5"}
                 />
-                <span className="hidden sm:inline">Retry</span>
-                <span className="sr-only sm:hidden">Retry</span>
+                <span className="hidden @xl/prep:inline">Retry</span>
               </Button>
             </div>
           </article>
@@ -102,8 +105,8 @@ export function ReviewPreparationList({
           key={sync.id}
           className="bg-surface/70 flex border-b border-line last:border-b-0"
         >
-          <div className="grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 p-4 sm:flex sm:items-center sm:gap-4 sm:p-5">
-            <span className="text-cyan bg-cyan/10 grid size-9 shrink-0 place-items-center rounded-xl sm:size-10">
+          <div className="grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 p-4 @xl/prep:flex @xl/prep:items-center @xl/prep:gap-4 @xl/prep:p-5">
+            <span className="text-cyan bg-cyan/10 grid size-9 shrink-0 place-items-center rounded-xl @xl/prep:size-10">
               {sync.status === "queued" ? (
                 <GitPullRequest className="size-4" />
               ) : (
@@ -116,7 +119,7 @@ export function ReviewPreparationList({
                 {sync.title ?? `Pull request #${sync.pullRequestNumber}`}
               </p>
             </div>
-            <div className="col-start-2 min-w-0 sm:ml-auto sm:w-72 sm:shrink-0">
+            <div className="col-start-2 min-w-0 @xl/prep:ml-auto @xl/prep:w-72 @xl/prep:shrink-0">
               <SyncProgressMeter
                 label={`${sync.repositoryOwner}/${sync.repositoryName} #${sync.pullRequestNumber} synchronization progress`}
                 progress={sync.progress}
@@ -132,12 +135,14 @@ export function ReviewPreparationList({
 
 /** Renders the familiar provider and repository identity for a status row. */
 function PreparationIdentity({
+  className,
   sync,
 }: {
+  className?: string;
   sync: ActiveSyncs[number] | FailedSyncs[number];
 }) {
   return (
-    <div className="flex min-w-0 items-center gap-2">
+    <div className={cn("flex min-w-0 items-center gap-2", className)}>
       <Badge>{providerLabel(sync.provider)}</Badge>
       <span className="text-fog truncate text-xs">
         {sync.repositoryOwner}/{sync.repositoryName} #{sync.pullRequestNumber}

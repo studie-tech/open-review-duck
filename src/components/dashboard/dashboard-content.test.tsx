@@ -895,7 +895,7 @@ describe("PullRequestsContent", () => {
     expect(screen.getByText("size:L")).toBeVisible();
     expect(screen.getByText("Not in your queue")).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "Needs review, 2" }),
+      screen.getByRole("button", { name: "Needs review, 1" }),
     ).toBeVisible();
     expect(
       screen.getByLabelText("Merge blocked: conflicts with the target branch"),
@@ -1130,70 +1130,28 @@ describe("PullRequestsContent", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("asks for confirmation before removing a pull request from the queue", async () => {
-    const restore = withBrowserShowModal();
-    try {
-      queryState.activeSyncs = [];
-      const user = userEvent.setup();
-      render(
-        <PullRequestsContent
-          fetchedAt={Date.now()}
-          initialPullRequests={[
-            pullRequest({ id: "ready", title: "Inventory improvements" }),
-          ]}
-        />,
-      );
+  it("removes a pull request straight away, leaving Undo as the safety net", async () => {
+    queryState.activeSyncs = [];
+    const user = userEvent.setup();
+    render(
+      <PullRequestsContent
+        fetchedAt={Date.now()}
+        initialPullRequests={[
+          pullRequest({ id: "ready", title: "Inventory improvements" }),
+        ]}
+      />,
+    );
 
-      await user.click(
-        screen.getByRole("button", {
-          name: "Remove Inventory improvements from my queue",
-        }),
-      );
-      expect(queryState.removeMutate).not.toHaveBeenCalled();
-      expect(
-        screen.getByRole("heading", {
-          name: "Remove this pull request from your queue?",
-        }),
-      ).toBeVisible();
+    await user.click(
+      screen.getByRole("button", {
+        name: "Remove Inventory improvements from my queue",
+      }),
+    );
 
-      await user.keyboard("{Enter}");
-      expect(queryState.removeMutate).toHaveBeenCalledWith({
-        pullRequestId: "ready",
-      });
-    } finally {
-      restore();
-    }
-  });
-
-  it("keeps the pull request queued when removal is dismissed with Escape", async () => {
-    const restore = withBrowserShowModal();
-    try {
-      queryState.activeSyncs = [];
-      const user = userEvent.setup();
-      render(
-        <PullRequestsContent
-          fetchedAt={Date.now()}
-          initialPullRequests={[
-            pullRequest({ id: "ready", title: "Inventory improvements" }),
-          ]}
-        />,
-      );
-
-      await user.click(
-        screen.getByRole("button", {
-          name: "Remove Inventory improvements from my queue",
-        }),
-      );
-      await user.keyboard("{Escape}");
-      expect(queryState.removeMutate).not.toHaveBeenCalled();
-      expect(
-        screen.queryByRole("heading", {
-          name: "Remove this pull request from your queue?",
-        }),
-      ).not.toBeInTheDocument();
-    } finally {
-      restore();
-    }
+    expect(queryState.removeMutate).toHaveBeenCalledWith({
+      pullRequestId: "ready",
+    });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("starts an AI review from the inbox only after confirming its token usage", async () => {
@@ -1305,5 +1263,114 @@ describe("PullRequestsContent", () => {
 
     await user.click(screen.getByRole("radio", { name: "Anyone" }));
     expect(screen.getByText("Someone else's change")).toBeVisible();
+  });
+
+  it("counts and describes an empty view without offering to clear filters", async () => {
+    queryState.activeSyncs = [];
+    const user = userEvent.setup();
+    render(
+      <PullRequestsContent
+        fetchedAt={Date.now()}
+        initialPullRequests={[
+          pullRequest({ id: "ready", title: "Inventory improvements" }),
+        ]}
+      />,
+    );
+
+    expect(screen.getByText("1 pull request")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "In progress, 0" }));
+
+    expect(
+      screen.getByRole("heading", { name: "Nothing in progress" }),
+    ).toBeVisible();
+    expect(screen.getByText("0 pull requests")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Clear filters" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Clear inbox filters" }),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "Back to Needs review" }),
+    );
+    expect(screen.getByText("Inventory improvements")).toBeVisible();
+  });
+
+  it("keeps the selected view in the address bar and follows Back", async () => {
+    queryState.activeSyncs = [];
+    window.history.replaceState(null, "", "/pullrequests");
+    const user = userEvent.setup();
+    render(
+      <PullRequestsContent
+        fetchedAt={Date.now()}
+        initialPullRequests={[
+          pullRequest({ id: "open", title: "Inventory improvements" }),
+          pullRequest({
+            id: "closed",
+            number: 88,
+            title: "Merged settlement",
+            state: "merged",
+          }),
+        ]}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Closed history, 1" }));
+    expect(window.location.search).toBe("?view=closed");
+
+    window.history.replaceState(null, "", "/pullrequests");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    expect(
+      await screen.findByRole("heading", { name: "Your priority inbox" }),
+    ).toBeVisible();
+    expect(screen.getByText("Inventory improvements")).toBeVisible();
+  });
+
+  it("opens the view named in the address", () => {
+    queryState.activeSyncs = [];
+    render(
+      <PullRequestsContent
+        fetchedAt={Date.now()}
+        initialView="closed"
+        initialPullRequests={[
+          pullRequest({
+            id: "closed",
+            number: 88,
+            title: "Merged settlement",
+            state: "merged",
+          }),
+        ]}
+      />,
+    );
+
+    expect(
+      screen.getByRole("heading", { name: "Closed history" }),
+    ).toBeVisible();
+    expect(screen.getByText("Merged settlement")).toBeVisible();
+  });
+
+  it("applies the involvement filter to preparations it cannot attribute", async () => {
+    const user = userEvent.setup();
+    render(
+      <PullRequestsContent
+        fetchedAt={Date.now()}
+        initialPullRequests={[
+          pullRequest({
+            authoredByViewer: true,
+            id: "mine",
+            title: "My change",
+          }),
+        ]}
+      />,
+    );
+
+    expect(screen.getByText("Make synchronization visible")).toBeVisible();
+    await user.click(screen.getByRole("radio", { name: "Created by me" }));
+
+    expect(screen.getByText("My change")).toBeVisible();
+    expect(
+      screen.queryByText("Make synchronization visible"),
+    ).not.toBeInTheDocument();
   });
 });

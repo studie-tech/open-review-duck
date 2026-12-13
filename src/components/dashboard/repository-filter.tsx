@@ -28,11 +28,13 @@ export function repositoryFilterLabel(
 
 /** Renders a multi-select repository filter for the pull-request inbox. */
 export function RepositoryFilter({
+  className,
   onChange,
   providerFilter,
   repositories,
   selected,
 }: {
+  className?: string;
   onChange: (keys: string[]) => void;
   providerFilter: "all" | RepositoryFilterOption["provider"];
   repositories: readonly RepositoryFilterOption[];
@@ -82,7 +84,7 @@ export function RepositoryFilter({
   }
 
   return (
-    <div ref={rootRef} className="relative min-w-0 sm:max-w-52">
+    <div ref={rootRef} className={cn("relative min-w-0", className)}>
       <button
         type="button"
         aria-controls={listId}

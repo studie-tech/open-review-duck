@@ -1,8 +1,12 @@
 // @vitest-environment jsdom
 
-import { renderHook } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { formatRelativeTime, useRelativeClock } from "~/lib/relative-time";
+import {
+  formatRelativeTime,
+  RELATIVE_CLOCK_TICK_MS,
+  useRelativeClock,
+} from "~/lib/relative-time";
 
 describe("formatRelativeTime", () => {
   afterEach(() => {
@@ -37,5 +41,25 @@ describe("formatRelativeTime", () => {
     const { result } = renderHook(() => useRelativeClock(fetchedAt));
 
     expect(result.current).toBe(Date.parse("2026-08-31T18:00:00Z"));
+  });
+
+  it("keeps ageing while the page stays idle", () => {
+    vi.useFakeTimers();
+    const start = Date.parse("2026-08-31T18:00:00Z");
+    vi.setSystemTime(start);
+    const checkedAt = new Date(start - 1_000);
+
+    const { result, unmount } = renderHook(() =>
+      formatRelativeTime(checkedAt, useRelativeClock(start)),
+    );
+    expect(result.current).toBe("1 second ago");
+
+    act(() => {
+      vi.advanceTimersByTime(RELATIVE_CLOCK_TICK_MS * 6);
+    });
+    expect(result.current).toBe("1 minute ago");
+
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
