@@ -1,30 +1,37 @@
-/** Creates a command-requested snapshot and reports its Vercel deployment. */
-export async function runPreview({ github, context, core }) {
-  const repo = context.repo;
-  const number =
-    context.payload.issue?.number ?? context.payload.pull_request?.number;
-  const branch = `reviewduck-preview/pr-${number}`;
-  const token = process.env.PREVIEW_PUSH_TOKEN;
-  const write = (route, parameters) =>
-    github.request(route, {
+const previewBranchPrefix = "reviewduck-preview/pr-";
+
+/** Deletes the snapshot branches of pull requests that are no longer open. */
+async function removeClosedPreviewBranches({
+  github,
+  repo,
+  core,
+  write,
+  token,
+}) {
+  const refs = await github.paginate(github.rest.git.listMatchingRefs, {
+    ...repo,
+    ref: `heads/${previewBranchPrefix}`,
+    per_page: 100,
+  });
+  const closed = [];
+  for (const { ref } of refs) {
+    const branch = ref.slice("refs/heads/".length);
+    const number = Number(branch.slice(previewBranchPrefix.length));
+    if (!Number.isSafeInteger(number) || number <= 0) continue;
+    const { data: pr } = await github.rest.pulls.get({
       ...repo,
-      ...parameters,
-      headers: { authorization: `token ${token}` },
+      pull_number: number,
     });
-  if (context.eventName === "pull_request_target") {
-    if (context.payload.action !== "closed") return;
-    try {
-      await github.rest.git.getRef({ ...repo, ref: `heads/${branch}` });
-    } catch (error) {
-      if (error.status === 404) return;
-      throw error;
-    }
-    if (!token) {
-      core.setFailed(
-        "Configure PREVIEW_PUSH_TOKEN to clean up preview branches.",
-      );
-      return;
-    }
+    if (pr.state !== "open") closed.push(branch);
+  }
+  if (closed.length === 0) return;
+  if (!token) {
+    core.setFailed(
+      "Configure PREVIEW_PUSH_TOKEN to clean up preview branches.",
+    );
+    return;
+  }
+  for (const branch of closed) {
     try {
       await write("DELETE /repos/{owner}/{repo}/git/refs/{ref}", {
         ref: `heads/${branch}`,
@@ -32,6 +39,23 @@ export async function runPreview({ github, context, core }) {
     } catch (error) {
       if (error.status !== 404) throw error;
     }
+  }
+}
+
+/** Creates a command-requested snapshot and reports its Vercel deployment. */
+export async function runPreview({ github, context, core }) {
+  const repo = context.repo;
+  const number = context.payload.issue?.number;
+  const branch = `${previewBranchPrefix}${number}`;
+  const token = process.env.PREVIEW_PUSH_TOKEN;
+  const write = (route, parameters) =>
+    github.request(route, {
+      ...repo,
+      ...parameters,
+      headers: { authorization: `token ${token}` },
+    });
+  if (["schedule", "workflow_dispatch"].includes(context.eventName)) {
+    await removeClosedPreviewBranches({ github, repo, core, write, token });
     return;
   }
   const firstLine = (context.payload.comment?.body ?? "")

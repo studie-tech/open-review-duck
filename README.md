@@ -305,8 +305,8 @@ Vercel builds production from `main`. Ordinary PR branches do not deploy.
 A collaborator with write, maintain, or admin access can comment
 `/create-preview` as the first line of a PR comment to build its current head.
 The workflow posts the result URL. Later pushes do not refresh the preview;
-repeat the command when an updated preview is needed. Closing the PR deletes
-its `reviewduck-preview/pr-N` snapshot branch.
+repeat the command when an updated preview is needed. A daily sweep deletes the
+`reviewduck-preview/pr-N` snapshot branch of every closed PR.
 
 Configure the `PREVIEW_PUSH_TOKEN` Actions secret with a GitHub credential that
 can write repository contents. Like TheNinjaRPG's preview workflow, the snapshot

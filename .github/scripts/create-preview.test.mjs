@@ -120,15 +120,67 @@ describe("command-only previews", () => {
       expect.stringContaining("PREVIEW_PUSH_TOKEN"),
     );
   });
-  it("removes the reserved snapshot when the PR closes", async () => {
+});
+
+describe("preview branch cleanup", () => {
+  /** Lists one preview branch per PR number and reports each PR's state. */
+  function sweepFixture(states) {
     const f = fixture();
-    f.context.eventName = "pull_request_target";
-    f.context.payload.action = "closed";
+    f.context.eventName = "schedule";
+    f.context.payload = {};
+    f.github.paginate = vi.fn(async () =>
+      Object.keys(states).map((number) => ({
+        ref: `refs/heads/reviewduck-preview/pr-${number}`,
+      })),
+    );
+    f.github.rest.git.listMatchingRefs = vi.fn();
+    f.github.rest.pulls.get.mockImplementation(async ({ pull_number }) => ({
+      data: { state: states[pull_number] },
+    }));
+    return f;
+  }
+
+  it("deletes the snapshot branches of closed PRs only", async () => {
+    const f = sweepFixture({ 7: "closed", 8: "open" });
     await runPreview(f);
+    expect(f.github.paginate).toHaveBeenCalledWith(
+      f.github.rest.git.listMatchingRefs,
+      expect.objectContaining({ ref: "heads/reviewduck-preview/pr-" }),
+    );
+    expect(f.github.request).toHaveBeenCalledTimes(1);
     expect(f.github.request).toHaveBeenCalledWith(
       "DELETE /repos/{owner}/{repo}/git/refs/{ref}",
-      expect.objectContaining({ ref: "heads/reviewduck-preview/pr-42" }),
+      expect.objectContaining({ ref: "heads/reviewduck-preview/pr-7" }),
     );
     expect(f.github.rest.issues.createComment).not.toHaveBeenCalled();
+  });
+
+  it("ignores branches that do not name a PR", async () => {
+    const f = sweepFixture({});
+    f.github.paginate.mockResolvedValue([
+      { ref: "refs/heads/reviewduck-preview/pr-notes" },
+    ]);
+    await runPreview(f);
+    expect(f.github.rest.pulls.get).not.toHaveBeenCalled();
+    expect(f.github.request).not.toHaveBeenCalled();
+  });
+
+  it("reports missing credentials when a closed PR still has a snapshot", async () => {
+    const f = sweepFixture({ 7: "closed" });
+    vi.stubEnv("PREVIEW_PUSH_TOKEN", "");
+    await runPreview(f);
+    expect(f.github.request).not.toHaveBeenCalled();
+    expect(f.core.setFailed).toHaveBeenCalledWith(
+      expect.stringContaining("PREVIEW_PUSH_TOKEN"),
+    );
+  });
+
+  it("tolerates a branch deleted while the sweep runs", async () => {
+    const f = sweepFixture({ 7: "closed" });
+    f.github.request.mockRejectedValue(
+      Object.assign(new Error("Not Found"), { status: 404 }),
+    );
+    await expect(runPreview(f)).resolves.toBeUndefined();
+    expect(f.core.setFailed).not.toHaveBeenCalled();
   });
 });
