@@ -938,13 +938,18 @@ export interface SplitAction {
 /** Makes the two source representations explicit instead of hiding them in one icon. */
 export function ReviewCodeViewSwitch({
   diffVisible,
+  disabled = false,
   onChange,
 }: {
   diffVisible: boolean;
+  disabled?: boolean;
   onChange: (diffVisible: boolean) => void;
 }) {
   return (
-    <fieldset className="flex h-8 shrink-0 items-center rounded-lg border border-line bg-surface/25 p-0.5">
+    <fieldset
+      disabled={disabled}
+      className="flex h-8 shrink-0 items-center rounded-lg border border-line bg-surface/25 p-0.5 disabled:opacity-50"
+    >
       <legend className="sr-only">Code view</legend>
       <button
         type="button"

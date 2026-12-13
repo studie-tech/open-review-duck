@@ -218,11 +218,13 @@ describe("usePrivateWorkspaceSourceHydration", () => {
 
     await act(() => Promise.resolve());
     expect(hydrate).not.toHaveBeenCalled();
+    expect(result.current.sourceHydrationPending).toBe(true);
 
     rerender({ activeIndex: 40, intentReady: true });
     await waitFor(() =>
       expect(result.current.sourceStatus("src/40.ts")).toBe("ready"),
     );
+    expect(result.current.sourceHydrationPending).toBe(false);
     const firstCall = hydrate.mock.calls[0]?.[0] as Unit[] | undefined;
     expect(firstCall?.[0]?.path).toBe("src/40.ts");
     expect(
