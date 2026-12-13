@@ -126,12 +126,12 @@ describe("Dim moved code", () => {
     });
     expect(moved).toHaveClass("grayscale");
     expect(edited).not.toHaveClass("grayscale");
-    fireEvent.click(screen.getByRole("tab", { name: "Guided" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Guided" }));
     expect(toggle).toHaveAttribute("aria-pressed", "true");
     expect(
       screen.getByRole("button", { name: "Open actions for current line 1" }),
     ).toHaveClass("grayscale");
-    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Files" }));
     expect(toggle).toHaveAttribute("aria-pressed", "true");
     view.unmount();
     render(<DisplayHarness />);
@@ -214,7 +214,7 @@ describe("Dim moved code", () => {
     });
     render(<DisplayHarness />);
     fireEvent.click(screen.getByRole("button", { name: "Dim moved code" }));
-    fireEvent.click(screen.getByRole("tab", { name: "Guided" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Guided" }));
     expect(
       screen.getByRole("button", { name: "Dim moved code" }),
     ).toHaveAttribute("aria-pressed", "true");
