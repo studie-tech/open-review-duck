@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { localAiConfigurations, users, workspaces } from "@/drizzle/schema";
+import {
+  aiPreferences,
+  localAiConfigurations,
+  users,
+  workspaces,
+} from "@/drizzle/schema";
 import { createCaller } from "~/server/api/root";
 import { db } from "~/server/db";
 import { readLocalAiSecret } from "./local-configuration";
@@ -93,6 +98,47 @@ describe("local AI configuration persistence", () => {
       switched && (await readLocalAiSecret(switched.workspaceId, switched));
     expect(switchedSecret?.apiKey).toBeUndefined();
     expect(switchedSecret?.headers).toEqual({});
+  });
+
+  it("saves preferences and the connection independently", async () => {
+    await caller.ai.savePreferences({
+      mode: "off",
+      reviewPullRequests: false,
+      autoPublishFindings: true,
+      maxReviewTokens: 50_000,
+    });
+    /** Reads the fixture workspace's stored preference row. */
+    const storedPreference = async () => {
+      const workspace = await db.query.workspaces.findFirst({
+        where: eq(workspaces.ownerId, userId),
+      });
+      if (!workspace) throw new Error("Local workspace was not stored");
+      return db.query.aiPreferences.findFirst({
+        where: eq(aiPreferences.workspaceId, workspace.id),
+      });
+    };
+    expect(await storedPreference()).toMatchObject({
+      selectedModel: "example/model",
+      mode: "off",
+      autoPublishFindings: true,
+      maxReviewTokens: 50_000,
+    });
+
+    await caller.ai.saveConfiguration({
+      provider: "custom",
+      model: "next/model",
+      clearApiKey: false,
+      clearHeaders: false,
+      headers: {},
+      baseUrl: baseInput.baseUrl,
+      useManagedModels: false,
+    });
+    expect(await storedPreference()).toMatchObject({
+      selectedModel: "next/model",
+      mode: "off",
+      autoPublishFindings: true,
+      maxReviewTokens: 50_000,
+    });
   });
 
   it("returns setup state for an unreadable encrypted configuration", async () => {

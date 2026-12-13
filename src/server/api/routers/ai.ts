@@ -21,10 +21,7 @@ import {
   workspaceMembers,
 } from "@/drizzle/schema";
 import { env } from "~/env";
-import {
-  aiProviderCanVerifyModelFromList,
-  aiProviderRequiresApiKey,
-} from "~/lib/ai-provider-presets";
+import { aiProviderRequiresApiKey } from "~/lib/ai-provider-presets";
 import {
   readLocalAiSecret,
   resolveLocalAiCredentials,
@@ -36,6 +33,7 @@ import {
 } from "~/server/ai/plan";
 import { defaultAiPromptBody } from "~/server/ai/prompt-defaults";
 import { listAiPrompts, saveAiPrompt } from "~/server/ai/prompt-store";
+import { checkProviderConnection } from "~/server/ai/provider-check";
 import { providerTestFailureMessage } from "~/server/ai/provider-test-errors";
 import { withAiQuestionConversationIds } from "~/server/ai/question-threads";
 import {
@@ -63,6 +61,7 @@ import {
   deleteAiQuestionThreadSchema,
   restoreAiPromptSchema,
   saveAiConfigurationSchema,
+  saveAiPreferencesSchema,
   saveAiPromptSchema,
   startAiJobSchema,
   testAiConfigurationSchema,
@@ -70,10 +69,6 @@ import {
 import { createTRPCRouter, protectedProcedure } from "../trpc";
 
 const terminalStatuses = ["completed", "failed", "cancelled"] as const;
-
-const providerModelsSchema = z.object({
-  data: z.array(z.object({ id: z.string().min(1) })),
-});
 
 /** Projects a stored preference without returning any encrypted credentials. */
 function publicConfiguration(managedModel: string) {
@@ -183,7 +178,7 @@ export const aiRouter = createTRPCRouter({
         body: input.body,
         userId: ctx.auth.userId,
       });
-      return { ok: true as const };
+      return { ok: true as const, body: input.body };
     }),
 
   restorePrompt: protectedProcedure
@@ -242,45 +237,16 @@ export const aiRouter = createTRPCRouter({
           };
         }
         await assertSafeRemoteUrl(input.baseUrl, env.ALLOW_PRIVATE_AI_HOSTS);
-        const startedAt = performance.now();
-        const response = await safeRemoteFetch(
-          new URL(
-            "models",
-            input.baseUrl.endsWith("/") ? input.baseUrl : `${input.baseUrl}/`,
-          ).toString(),
+        return await checkProviderConnection(
           {
-            headers: apiKey
-              ? { ...headers, authorization: `Bearer ${apiKey}` }
-              : headers,
-            signal: AbortSignal.timeout(10_000),
+            provider: input.provider,
+            model: input.model,
+            baseUrl: input.baseUrl,
+            apiKey,
+            headers,
           },
-          env.ALLOW_PRIVATE_AI_HOSTS,
+          (url, init) => safeRemoteFetch(url, init, env.ALLOW_PRIVATE_AI_HOSTS),
         );
-        if (!response.ok) {
-          return {
-            ok: false as const,
-            error: `Provider returned HTTP ${response.status}`,
-          };
-        }
-        const availableModels = providerModelsSchema.parse(
-          await response.json(),
-        ).data;
-        const modelVerified = aiProviderCanVerifyModelFromList(input.provider);
-        if (
-          modelVerified &&
-          !availableModels.some(({ id }) => id === input.model)
-        ) {
-          return {
-            ok: false as const,
-            error: `Provider does not list model ${input.model}`,
-          };
-        }
-        return {
-          ok: true as const,
-          model: input.model,
-          modelVerified,
-          latencyMs: Math.max(1, Math.round(performance.now() - startedAt)),
-        };
       } catch (cause) {
         return {
           ok: false as const,
@@ -378,25 +344,71 @@ export const aiRouter = createTRPCRouter({
             },
           });
       }
+      // Preferences are optional here: the local page saves them on their own
+      // so that switching AI off never depends on a reachable provider.
+      const preferences = {
+        ...(input.mode !== undefined && { mode: input.mode }),
+        ...(input.reviewPullRequests !== undefined && {
+          reviewPullRequests: input.reviewPullRequests,
+        }),
+        ...(input.autoPublishFindings !== undefined && {
+          autoPublishFindings: input.autoPublishFindings,
+        }),
+        ...(input.maxReviewTokens !== undefined && {
+          maxReviewTokens: input.maxReviewTokens,
+        }),
+      };
       await ctx.db
         .insert(aiPreferences)
         .values({
           workspaceId: workspace.id,
           selectedModel,
-          mode: input.mode,
-          reviewPullRequests: input.reviewPullRequests,
-          autoPublishFindings: input.autoPublishFindings,
-          maxReviewTokens: input.maxReviewTokens ?? null,
+          mode: workspace.aiMode,
+          reviewPullRequests: workspace.aiReviewEnabled,
+          ...preferences,
         })
         .onConflictDoUpdate({
           target: aiPreferences.workspaceId,
-          set: {
-            selectedModel,
-            mode: input.mode,
-            reviewPullRequests: input.reviewPullRequests,
-            autoPublishFindings: input.autoPublishFindings,
-            maxReviewTokens: input.maxReviewTokens ?? null,
-          },
+          set: { selectedModel, ...preferences },
+        });
+      return { ok: true as const };
+    }),
+
+  savePreferences: protectedProcedure
+    .input(saveAiPreferencesSchema)
+    .mutation(async ({ ctx, input }) => {
+      const workspace = await requirePersonalWorkspaceAdministrator(
+        ctx.db,
+        ctx.auth.userId,
+      );
+      const local = isLocalDeployment();
+      // A local preference row created before any provider is saved carries
+      // the saved provider's model, or none, so it never selects a model the
+      // workspace has not configured.
+      const initialModel = local
+        ? ((
+            await ctx.db.query.localAiConfigurations.findFirst({
+              columns: { model: true },
+              where: eq(localAiConfigurations.workspaceId, workspace.id),
+            })
+          )?.model ?? "")
+        : managedSaasModel();
+      const preferences = {
+        mode: input.mode,
+        reviewPullRequests: input.reviewPullRequests,
+        autoPublishFindings: input.autoPublishFindings,
+        maxReviewTokens: input.maxReviewTokens ?? null,
+      };
+      await ctx.db
+        .insert(aiPreferences)
+        .values({
+          workspaceId: workspace.id,
+          selectedModel: initialModel,
+          ...preferences,
+        })
+        .onConflictDoUpdate({
+          target: aiPreferences.workspaceId,
+          set: preferences,
         });
       return { ok: true as const };
     }),

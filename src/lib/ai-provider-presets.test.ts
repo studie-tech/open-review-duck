@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   aiProviderCanVerifyModelFromList,
+  aiProviderCredentialCheckPath,
+  aiProviderDisplayName,
   aiProviderPresets,
   aiProviderRequiresApiKey,
   matchingAiProviderPreset,
@@ -8,10 +10,28 @@ import {
 
 describe("AI provider presets", () => {
   it("lists OpenCode Zen as an ordinary compatible endpoint", () => {
-    expect(aiProviderPresets.opencode).toEqual({
+    expect(aiProviderPresets.opencode).toMatchObject({
       label: "OpenCode Zen",
       baseUrl: "https://opencode.ai/zen/v1",
     });
+  });
+
+  it.each(["openai", "opencode", "openrouter"])(
+    "requires an API key for the hosted %s endpoint",
+    (provider) => {
+      expect(aiProviderRequiresApiKey(provider)).toBe(true);
+    },
+  );
+
+  it("checks OpenRouter keys against its key endpoint, whose model list is public", () => {
+    expect(aiProviderCredentialCheckPath("openrouter")).toBe("key");
+    expect(aiProviderCredentialCheckPath("openai")).toBeUndefined();
+    expect(aiProviderCredentialCheckPath("private-gateway")).toBeUndefined();
+  });
+
+  it("names built-in providers by label and custom ones by their ID", () => {
+    expect(aiProviderDisplayName("openrouter")).toBe("OpenRouter");
+    expect(aiProviderDisplayName("settings-gateway")).toBe("settings-gateway");
   });
 
   it("keeps arbitrary providers fully configurable", () => {

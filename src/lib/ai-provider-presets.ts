@@ -1,3 +1,9 @@
+/** Provider IDs are stored as identifiers, so they are lowercase and short. */
+export const AI_PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
+export const AI_PROVIDER_ID_MAX_LENGTH = 48;
+export const AI_PROVIDER_ID_RULE =
+  "Use lowercase letters, digits, hyphens, or underscores, starting with a letter or digit.";
+
 export interface AiProviderPresetDefinition {
   label: string;
   baseUrl: string;
@@ -7,6 +13,13 @@ export interface AiProviderPresetDefinition {
   apiKeyPlaceholder?: string;
   apiKeyRequired?: boolean;
   modelListUsesConfiguredIds?: boolean;
+  /**
+   * Path, relative to the base URL, of a read-only endpoint that rejects an
+   * invalid key. Used when the provider's model list is public.
+   */
+  credentialCheckPath?: string;
+  /** Where the user creates or finds an API key for this provider. */
+  apiKeyUrl?: string;
   connectionHelp?: string;
   documentationUrl?: string;
 }
@@ -15,14 +28,27 @@ export const aiProviderPresets = {
   opencode: {
     label: "OpenCode Zen",
     baseUrl: "https://opencode.ai/zen/v1",
+    apiKeyLabel: "OpenCode Zen API key",
+    apiKeyPlaceholder: "Paste an OpenCode Zen API key",
+    apiKeyRequired: true,
+    apiKeyUrl: "https://opencode.ai/docs/zen/",
   },
   openai: {
     label: "OpenAI",
     baseUrl: "https://api.openai.com/v1",
+    apiKeyLabel: "OpenAI API key",
+    apiKeyPlaceholder: "sk-…",
+    apiKeyRequired: true,
+    apiKeyUrl: "https://platform.openai.com/api-keys",
   },
   openrouter: {
     label: "OpenRouter",
     baseUrl: "https://openrouter.ai/api/v1",
+    apiKeyLabel: "OpenRouter API key",
+    apiKeyPlaceholder: "sk-or-…",
+    apiKeyRequired: true,
+    credentialCheckPath: "key",
+    apiKeyUrl: "https://openrouter.ai/settings/keys",
   },
   ollama: {
     label: "Ollama",
@@ -88,9 +114,25 @@ export function aiProviderCanVerifyModelFromList(provider: string) {
   );
 }
 
+/** The read-only endpoint that proves a key is valid, when the preset has one. */
+export function aiProviderCredentialCheckPath(provider: string) {
+  if (!(provider in aiProviderPresets)) return undefined;
+  return aiProviderPresetDefinition(provider as AiProviderPreset)
+    .credentialCheckPath;
+}
+
 /** Finds the known preset matching a stored provider identifier. */
 export function matchingAiProviderPreset(provider: string): AiProviderPreset {
   return provider in aiProviderPresets
     ? (provider as AiProviderPreset)
     : "custom";
+}
+
+/**
+ * Names a stored provider for display: the preset label for a built-in
+ * provider, otherwise the provider ID the user entered.
+ */
+export function aiProviderDisplayName(provider: string) {
+  const preset = matchingAiProviderPreset(provider);
+  return preset === "custom" ? provider : aiProviderPresets[preset].label;
 }
