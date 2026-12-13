@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { eq, inArray } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   providerConnections,
   pullRequests,
@@ -16,6 +16,7 @@ import {
 import { db } from "~/server/db";
 import {
   assertCommentIsTheReviewersToChange,
+  type CommentLedgerScope,
   forgetPublishedComments,
   publishedCommentLedger,
 } from "./comments";
@@ -39,8 +40,46 @@ const fixture = {
 /** A provider conversation whose root comment ReviewDuck published. */
 const thread = {
   externalId: "910009",
+  path: "src/lib/discountCodes.ts",
+  line: 36,
   comments: [{ externalId: "910009" }, { externalId: "910010" }],
 };
+
+const github: CommentLedgerScope = {
+  provider: "github",
+  pullRequestId: fixture.pullRequestId,
+};
+const azure: CommentLedgerScope = {
+  provider: "azure_devops",
+  pullRequestId: fixture.pullRequestId,
+};
+
+/** An Azure DevOps thread, whose comment ids restart at 1 in every thread. */
+function azureThread(externalId: string, line: number) {
+  return {
+    externalId,
+    path: "src/lib/discountCodes.ts",
+    line,
+    comments: [{ externalId: "1" }, { externalId: "2" }],
+  };
+}
+
+/** Builds one published ledger row on the first revision's unit. */
+function publishedRow(
+  userId: string,
+  keys: { providerCommentExternalId?: string; providerExternalId?: string },
+  line = 36,
+) {
+  return {
+    unitId: fixture.firstUnitId,
+    userId,
+    source: "user" as const,
+    body: "Comment",
+    line,
+    status: "published" as const,
+    ...keys,
+  };
+}
 
 /** Builds one review unit of a snapshot. */
 function unit(id: string, snapshotId: string) {
@@ -144,28 +183,30 @@ beforeAll(async () => {
       unit(fixture.secondUnitId, fixture.secondSnapshotId),
       unit(fixture.otherUnitId, fixture.otherSnapshotId),
     ]);
+});
+
+// Every test starts from the same ledger, so none depends on what another
+// test wrote or deleted.
+beforeEach(async () => {
+  await db
+    .delete(reviewComments)
+    .where(
+      inArray(reviewComments.unitId, [
+        fixture.firstUnitId,
+        fixture.secondUnitId,
+        fixture.otherUnitId,
+      ]),
+    );
   // The conversation was opened and answered while the first revision was
   // current, so both rows hang off that revision's unit.
   await db.insert(reviewComments).values([
     {
-      unitId: fixture.firstUnitId,
-      userId: fixture.authorId,
-      source: "user",
-      body: "Root",
-      line: 36,
-      status: "published",
+      ...publishedRow(fixture.authorId, {
+        providerExternalId: thread.externalId,
+      }),
       publishedAs: "reviewer",
-      providerExternalId: thread.externalId,
     },
-    {
-      unitId: fixture.firstUnitId,
-      userId: fixture.authorId,
-      source: "user",
-      body: "Reply",
-      line: 36,
-      status: "published",
-      providerCommentExternalId: "910010",
-    },
+    publishedRow(fixture.authorId, { providerCommentExternalId: "910010" }),
   ]);
 });
 
@@ -178,16 +219,21 @@ afterAll(async () => {
 describe("published comment ledger across revisions", () => {
   it("still names the author after the pull request moved to a new revision", async () => {
     await expect(
-      publishedCommentLedger(db, fixture.pullRequestId, thread, "910009"),
+      publishedCommentLedger(db, github, thread, "910009"),
     ).resolves.toEqual({ userId: fixture.authorId, publishedAs: "reviewer" });
     await expect(
-      publishedCommentLedger(db, fixture.pullRequestId, thread, "910010"),
+      publishedCommentLedger(db, github, thread, "910010"),
     ).resolves.toEqual({ userId: fixture.authorId, publishedAs: "workspace" });
   });
 
   it("reads nothing from another pull request that reused the provider ids", async () => {
     await expect(
-      publishedCommentLedger(db, fixture.otherPullRequestId, thread, "910009"),
+      publishedCommentLedger(
+        db,
+        { ...github, pullRequestId: fixture.otherPullRequestId },
+        thread,
+        "910009",
+      ),
     ).resolves.toBeUndefined();
   });
 
@@ -196,7 +242,7 @@ describe("published comment ledger across revisions", () => {
       assertCommentIsTheReviewersToChange(
         db,
         fixture.otherReviewerId,
-        fixture.pullRequestId,
+        github,
         thread,
         "910010",
       ),
@@ -204,7 +250,7 @@ describe("published comment ledger across revisions", () => {
   });
 
   it("forgets a deleted conversation recorded against an earlier revision", async () => {
-    await forgetPublishedComments(db, fixture.pullRequestId, {
+    await forgetPublishedComments(db, github, thread, {
       conversationIds: [thread.externalId],
       commentIds: ["910010"],
     });
@@ -215,5 +261,69 @@ describe("published comment ledger across revisions", () => {
         .from(reviewComments)
         .where(eq(reviewComments.unitId, fixture.firstUnitId)),
     ).resolves.toEqual([]);
+  });
+});
+
+describe("Azure DevOps replies, whose ids repeat across threads", () => {
+  const first = azureThread("71", 36);
+  const second = azureThread("72", 40);
+
+  it("names each reply's own author when two threads reuse its id", async () => {
+    await db
+      .insert(reviewComments)
+      .values([
+        publishedRow(fixture.authorId, { providerCommentExternalId: "71/2" }),
+        publishedRow(
+          fixture.otherReviewerId,
+          { providerCommentExternalId: "72/2" },
+          40,
+        ),
+      ]);
+
+    await expect(
+      publishedCommentLedger(db, azure, first, "2"),
+    ).resolves.toMatchObject({ userId: fixture.authorId });
+    await expect(
+      publishedCommentLedger(db, azure, second, "2"),
+    ).resolves.toMatchObject({ userId: fixture.otherReviewerId });
+  });
+
+  it("forgets only the deleted thread's reply", async () => {
+    await db
+      .insert(reviewComments)
+      .values([
+        publishedRow(fixture.authorId, { providerCommentExternalId: "71/2" }),
+        publishedRow(
+          fixture.otherReviewerId,
+          { providerCommentExternalId: "72/2" },
+          40,
+        ),
+      ]);
+
+    await forgetPublishedComments(db, azure, first, { commentIds: ["2"] });
+
+    await expect(
+      db
+        .select({ key: reviewComments.providerCommentExternalId })
+        .from(reviewComments)
+        .where(
+          inArray(reviewComments.providerCommentExternalId, ["71/2", "72/2"]),
+        ),
+    ).resolves.toEqual([{ key: "72/2" }]);
+  });
+
+  it("matches a reply row holding only its own id on its thread's line", async () => {
+    await db.insert(reviewComments).values(
+      publishedRow(fixture.otherReviewerId, {
+        providerCommentExternalId: "2",
+      }),
+    );
+
+    await expect(
+      publishedCommentLedger(db, azure, first, "2"),
+    ).resolves.toMatchObject({ userId: fixture.otherReviewerId });
+    await expect(
+      publishedCommentLedger(db, azure, second, "2"),
+    ).resolves.toBeUndefined();
   });
 });
