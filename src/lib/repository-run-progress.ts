@@ -11,21 +11,22 @@ type RunState = {
   latestComplianceRun: { status: string } | null;
 };
 
-/** Polls while at least one repository monitor is synchronizing source. */
-export function followActiveRepositorySyncs(query: {
-  state: { data?: readonly { activeSync: unknown }[] };
-}) {
-  return query.state.data?.some(({ activeSync }) => Boolean(activeSync))
-    ? 1_500
-    : false;
-}
-
 /** Reports whether any monitor still has an AI repository run in flight. */
 export function hasActiveRepositoryRun(monitors: readonly RunState[]) {
   return monitors.some(
     ({ latestCodeRun, latestComplianceRun }) =>
       activeRunStatuses.has(latestCodeRun?.status ?? "") ||
       activeRunStatuses.has(latestComplianceRun?.status ?? ""),
+  );
+}
+
+/** Reports whether any monitor is synchronizing source or running a review. */
+export function hasActiveRepositoryWork(
+  monitors: readonly (RunState & { activeSync: unknown })[],
+) {
+  return (
+    monitors.some(({ activeSync }) => Boolean(activeSync)) ||
+    hasActiveRepositoryRun(monitors)
   );
 }
 

@@ -25,7 +25,31 @@ import {
 type Database = typeof database;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
-const UNIT_INSERT_BATCH_SIZE = 100;
+// A review unit row has 27 columns; 500 rows stay well inside the protocol's
+// 65,535-parameter ceiling while a whole-repository snapshot of ten thousand
+// units needs about twenty round trips.
+const UNIT_INSERT_BATCH_SIZE = 500;
+
+/**
+ * The columns publication reads back from each inserted unit.
+ *
+ * A repository snapshot inserts tens of thousands of units, so reading back
+ * whole rows would hold every signature and related range a second time while
+ * the snapshot is published.
+ */
+const insertedReviewUnitColumns = {
+  id: reviewUnits.id,
+  stableKey: reviewUnits.stableKey,
+  kind: reviewUnits.kind,
+  semanticHash: reviewUnits.semanticHash,
+  contentHash: reviewUnits.contentHash,
+  requiresReReview: reviewUnits.requiresReReview,
+};
+
+type InsertedReviewUnit = Pick<
+  typeof reviewUnits.$inferSelect,
+  keyof typeof insertedReviewUnitColumns
+>;
 const DEPENDENCY_INSERT_BATCH_SIZE = 1_000;
 const CONCEPT_INSERT_BATCH_SIZE = 500;
 const CONCEPT_MEMBER_INSERT_BATCH_SIZE = 1_000;
@@ -160,7 +184,7 @@ export async function persistSnapshotAnalysis(
       requiresReReview: Boolean(prior && !unchanged),
     };
   });
-  const insertedUnits: (typeof reviewUnits.$inferSelect)[] = [];
+  const insertedUnits: InsertedReviewUnit[] = [];
   for (
     let offset = 0;
     offset < unitValues.length;
@@ -170,7 +194,7 @@ export async function persistSnapshotAnalysis(
       ...(await tx
         .insert(reviewUnits)
         .values(unitValues.slice(offset, offset + UNIT_INSERT_BATCH_SIZE))
-        .returning()),
+        .returning(insertedReviewUnitColumns)),
     );
   }
   const insertedByKey = new Map(

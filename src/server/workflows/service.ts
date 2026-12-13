@@ -15,6 +15,10 @@ import type { db as database } from "~/server/db";
 import type { ReviewQueueSource } from "~/server/review/queue";
 import { aiJobWorkflow } from "./ai-job";
 import { pullRequestReviewWorkflow } from "./pull-request-review";
+import {
+  recoverAbandonedPullRequestSyncs,
+  recoverAbandonedRepositorySyncs,
+} from "./recovery";
 import { repositoryBranchSyncWorkflow } from "./repository-branch-sync";
 import { ensureWorkflowRunLink, workflowStartLockKey } from "./run-link";
 import {
@@ -31,6 +35,11 @@ export async function startRepositoryBranchSync(
   db: Database,
   input: { workspaceId: string; monitorId: string; force?: boolean },
 ) {
+  // A run whose workflow died would otherwise be rejoined forever.
+  await recoverAbandonedRepositorySyncs(db, {
+    workspaceId: input.workspaceId,
+    monitorId: input.monitorId,
+  });
   return establishReservedWorkflow({
     reserve: () =>
       db.transaction(async (tx) => {
@@ -157,6 +166,12 @@ export async function startPullRequestSync(
   },
 ) {
   let recordedActiveId: string | undefined;
+  // A run whose workflow died would otherwise absorb every later request.
+  await recoverAbandonedPullRequestSyncs(db, {
+    workspaceId: input.workspaceId,
+    repositoryId: input.repositoryId,
+    pullRequestNumber: input.pullRequestNumber,
+  });
   return establishReservedWorkflow({
     reserve: () =>
       db.transaction(async (tx) => {

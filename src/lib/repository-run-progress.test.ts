@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  followActiveRepositorySyncs,
   hasActiveRepositoryRun,
+  hasActiveRepositoryWork,
   mergeRepositoryRunProgress,
 } from "./repository-run-progress";
 
@@ -10,21 +10,27 @@ const idle = {
   latestComplianceRun: null,
 };
 
-describe("followActiveRepositorySyncs", () => {
-  it("polls only while a monitor has an active source sync", () => {
-    expect(followActiveRepositorySyncs({ state: { data: [] } })).toBe(false);
+describe("hasActiveRepositoryWork", () => {
+  it("follows a monitor while it syncs source or runs a review", () => {
+    expect(hasActiveRepositoryWork([])).toBe(false);
+    expect(hasActiveRepositoryWork([{ ...idle, activeSync: null }])).toBe(
+      false,
+    );
     expect(
-      followActiveRepositorySyncs({
-        state: {
-          data: [{ activeSync: null }, { activeSync: { progress: 1 } }],
+      hasActiveRepositoryWork([
+        { ...idle, activeSync: null },
+        { ...idle, activeSync: { progress: 88 } },
+      ]),
+    ).toBe(true);
+    expect(
+      hasActiveRepositoryWork([
+        {
+          ...idle,
+          activeSync: null,
+          latestComplianceRun: { status: "running" },
         },
-      }),
-    ).toBe(1_500);
-    expect(
-      followActiveRepositorySyncs({
-        state: { data: [{ activeSync: null }] },
-      }),
-    ).toBe(false);
+      ]),
+    ).toBe(true);
   });
 });
 

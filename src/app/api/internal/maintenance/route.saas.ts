@@ -13,6 +13,10 @@ import { hasBearerToken } from "~/server/security/bearer-token";
 import { pruneExpiredRateLimits } from "~/server/security/rate-limit";
 import { pruneAllOrphanSourceBlobs } from "~/server/storage/source-blobs";
 import { pruneExpiredReviewSnapshots } from "~/server/sync/retention";
+import {
+  recoverAbandonedAiJobs,
+  recoverAbandonedPullRequestSyncs,
+} from "~/server/workflows/recovery";
 
 /** Enforces source-retention and limiter cleanup independently of user traffic. */
 export async function POST(request: NextRequest) {
@@ -28,6 +32,8 @@ export async function POST(request: NextRequest) {
         staleBefore: new Date(Date.now() - REPOSITORY_RECONCILE_INTERVAL_MS),
         deadline,
       }),
+    pullRequestSyncs: () => recoverAbandonedPullRequestSyncs(db),
+    aiRuns: () => recoverAbandonedAiJobs(db),
     snapshots: () => pruneExpiredReviewSnapshots(db, undefined, deadline),
     rateLimits: () => pruneExpiredRateLimits(db),
     streamLeases: () => pruneExpiredAiStreamLeases(db),

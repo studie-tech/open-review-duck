@@ -247,8 +247,11 @@ export function AppShell({
   const reconcileIntakeRef = useRef(reconcileIntake);
   const reconcileRepositories = api.repoReviews.reconcile.useMutation({
     onSuccess: (result) => {
-      if (result.queued === 0) return;
-      void utils.repoReviews.list.invalidate();
+      if (result.queued === 0 && result.recovered === 0) return;
+      void Promise.all([
+        utils.repoReviews.list.invalidate(),
+        utils.repoReviews.runProgress.invalidate(),
+      ]);
     },
   });
   const reconcileRepositoriesRef = useRef(reconcileRepositories);

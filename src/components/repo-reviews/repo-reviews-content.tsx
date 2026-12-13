@@ -60,12 +60,7 @@ import {
   repositoryReportFilename,
   repositoryReviewReport,
 } from "~/lib/repository-review-report";
-import {
-  activeRunStatuses,
-  followActiveRepositorySyncs,
-  hasActiveRepositoryRun,
-  mergeRepositoryRunProgress,
-} from "~/lib/repository-run-progress";
+import { activeRunStatuses } from "~/lib/repository-run-progress";
 import { repositorySyncActivity } from "~/lib/repository-sync-progress";
 import { shortRevision } from "~/lib/review-revision";
 import { cockpitShortcuts } from "~/lib/review-shortcuts";
@@ -75,6 +70,7 @@ import {
 } from "~/lib/search-param-state";
 import { cn } from "~/lib/utils";
 import { api, type RouterOutputs } from "~/trpc/react";
+import { useLiveRepositoryProgress } from "./use-live-repository-progress";
 
 type Monitors = RouterOutputs["repoReviews"]["list"];
 type Repositories = RouterOutputs["provider"]["listImportedRepositories"];
@@ -129,27 +125,12 @@ export function RepoReviewsContent({
 }) {
   const utils = api.useUtils();
   const now = useRelativeClock(fetchedAt);
-  const monitorsQuery = api.repoReviews.list.useQuery(undefined, {
-    ...hydratedQueryOptions(initialMonitors, fetchedAt),
-    refetchInterval: followActiveRepositorySyncs,
-  });
+  const monitorsQuery = api.repoReviews.list.useQuery(
+    undefined,
+    hydratedQueryOptions(initialMonitors, fetchedAt),
+  );
   const monitors = monitorsQuery.data ?? initialMonitors;
-  const runsActive = hasActiveRepositoryRun(monitors);
-  const runProgressQuery = api.repoReviews.runProgress.useQuery(undefined, {
-    enabled: runsActive,
-    refetchInterval: runsActive ? 1_500 : false,
-  });
-  const runProgress = runProgressQuery.data;
-  // `list` reads every review unit and snapshot file of every monitor, and an
-  // AI run stays live for minutes, so its status and percentage arrive through
-  // the narrow progress read and are folded into the same cache.
-  useEffect(() => {
-    if (!runProgress) return;
-    utils.repoReviews.list.setData(
-      undefined,
-      (cached) => cached && mergeRepositoryRunProgress(cached, runProgress),
-    );
-  }, [runProgress, utils]);
+  useLiveRepositoryProgress(monitors);
   const repositoriesQuery = api.provider.listImportedRepositories.useQuery(
     undefined,
     {
@@ -682,7 +663,9 @@ function RepositoryCockpit({
               <span className="font-mono">
                 {monitor.snapshot
                   ? shortRevision(monitor.snapshot.headSha)
-                  : "Waiting"}
+                  : monitor.lastError && !monitor.activeSync
+                    ? "No snapshot"
+                    : "Waiting"}
               </span>
               <span>
                 Checked{" "}
@@ -735,25 +718,35 @@ function RepositoryCockpit({
         {monitor.lastError && !monitor.activeSync && (
           <div
             role="alert"
-            className="border-coral/25 bg-coral/[.055] mt-4 flex flex-col gap-3 rounded-xl border px-4 py-3 sm:flex-row sm:items-center"
+            className="@container mt-4 rounded-xl border border-coral/25 bg-coral/[.055] px-4 py-3"
           >
-            <p className="text-coral flex min-w-0 flex-1 items-start gap-2 text-xs leading-5 [overflow-wrap:anywhere]">
-              <AlertTriangle
-                className="mt-0.5 size-3.5 shrink-0"
-                aria-hidden="true"
-              />
-              {monitor.lastError}
-            </p>
-            <Button
-              size="sm"
-              variant="secondary"
-              className="shrink-0 self-start sm:self-auto"
-              loading={sync.isPending}
-              onClick={checkNow}
-            >
-              <RefreshCw className="size-3.5" />
-              Check again
-            </Button>
+            <div className="flex flex-col gap-3 @lg:flex-row @lg:items-center">
+              <div className="flex min-w-0 flex-1 gap-3">
+                <AlertTriangle
+                  className="mt-0.5 size-4 shrink-0 text-coral"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0">
+                  <p className="text-xs font-medium">
+                    Synchronization needs attention
+                  </p>
+                  <p className="mt-1 text-[11px] leading-5 text-mist [overflow-wrap:anywhere]">
+                    {monitor.lastError}
+                  </p>
+                </div>
+              </div>
+              <Button
+                size="sm"
+                variant="secondary"
+                className="shrink-0 self-stretch @lg:self-auto"
+                loading={sync.isPending}
+                disabled={sync.isPending}
+                onClick={checkNow}
+              >
+                <RefreshCw className="size-3.5" />
+                Check again
+              </Button>
+            </div>
           </div>
         )}
         <nav
@@ -867,6 +860,8 @@ function Overview({
   const complianceRunning =
     runPendingPurpose === "compliance" ||
     activeRunStatuses.has(monitor.latestComplianceRun?.status ?? "");
+  const firstSyncFailed =
+    !monitor.snapshot && !monitor.activeSync && Boolean(monitor.lastError);
   return (
     <div className="@container/overview space-y-7">
       <div className="grid grid-cols-3 gap-2 @lg/overview:gap-3">
@@ -891,7 +886,9 @@ function Overview({
           detail={
             monitor.snapshot
               ? formatRelativeTime(monitor.snapshot.createdAt, now)
-              : "Preparing first snapshot"
+              : firstSyncFailed
+                ? "First snapshot not captured"
+                : "Preparing first snapshot"
           }
         />
       </div>
@@ -922,7 +919,7 @@ function Overview({
               </Button>
             ) : (
               <Button className="w-full" disabled>
-                Preparing repository…
+                {firstSyncFailed ? "No snapshot yet" : "Preparing repository…"}
               </Button>
             )
           }
