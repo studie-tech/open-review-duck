@@ -15,6 +15,7 @@ import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { hydratedQueryOptions } from "~/lib/hydration-clock";
 import { formatTokenCount } from "~/lib/token-usage";
+import { userFacingErrorMessage } from "~/lib/user-facing-error";
 import { cn } from "~/lib/utils";
 import { api, type RouterOutputs } from "~/trpc/react";
 
@@ -89,7 +90,7 @@ export function SaasAiSettings({
       router.refresh();
       toast.success("AI preferences saved");
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error) => toast.error(userFacingErrorMessage(error)),
   });
 
   return (

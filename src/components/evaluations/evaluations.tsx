@@ -8,6 +8,7 @@ import {
   Plus,
   Search,
   Trash2,
+  TriangleAlert,
 } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
@@ -15,7 +16,9 @@ import { toast } from "sonner";
 import { PageContainer } from "~/components/page-container";
 import { Button } from "~/components/ui/button";
 import { type EvalCase, evalCaseSchema } from "~/lib/evaluations";
+import { userFacingErrorMessage } from "~/lib/user-facing-error";
 import { cn } from "~/lib/utils";
+import { describeValidationIssues } from "~/lib/validation-messages";
 import { api, type RouterOutputs } from "~/trpc/react";
 
 const field =
@@ -65,6 +68,7 @@ export function Evaluations({ findingId }: { findingId?: string }) {
   const [name, setName] = useState("");
   const [creating, setCreating] = useState(false);
   const [captureSaved, setCaptureSaved] = useState(false);
+  const [captureDismissed, setCaptureDismissed] = useState(false);
   const [tab, setTab] = useState<"cases" | "experiment">("cases");
   const [editor, setEditor] = useState<(EvalCase & { id?: string }) | null>(
     null,
@@ -89,14 +93,14 @@ export function Evaluations({ findingId }: { findingId?: string }) {
       setName("");
       if (capture.data) setEditor(capture.data);
     },
-    onError: (e) => toast.error(e.message),
+    onError: (e) => toast.error(userFacingErrorMessage(e)),
   });
   const remove = api.evaluations.deleteCase.useMutation({
     onSuccess: () => {
       void detail.refetch();
       toast.success("Case removed. Past runs retain their snapshots.");
     },
-    onError: (e) => toast.error(e.message),
+    onError: (e) => toast.error(userFacingErrorMessage(e)),
   });
   const cases = detail.data?.cases ?? [];
   const visible = cases.filter(
@@ -144,7 +148,7 @@ export function Evaluations({ findingId }: { findingId?: string }) {
           className={cn(panel, "flex flex-wrap items-end gap-3")}
           onSubmit={(e) => {
             e.preventDefault();
-            create.mutate({ name });
+            create.mutate({ name: name.trim() });
           }}
         >
           <label className="min-w-0 basis-full text-sm text-mist sm:flex-1">
@@ -158,20 +162,67 @@ export function Evaluations({ findingId }: { findingId?: string }) {
               maxLength={120}
             />
           </label>
-          <Button loading={create.isPending} type="submit">
+          <Button
+            loading={create.isPending}
+            disabled={!name.trim()}
+            type="submit"
+          >
             Create dataset
           </Button>
         </form>
       )}
       {datasets.error && (
         <p role="alert" className="text-red-500">
-          {datasets.error.message}
+          {userFacingErrorMessage(datasets.error)}
         </p>
       )}
-      {capture.error && (
-        <p role="alert" className="text-red-500">
-          {capture.error.message}
-        </p>
+      {capture.error && !captureDismissed && (
+        <div
+          role="alert"
+          className={cn(
+            panel,
+            "flex flex-wrap items-center justify-between gap-3 border-coral/30",
+          )}
+        >
+          <div className="flex min-w-0 flex-1 basis-72 gap-3">
+            <TriangleAlert
+              className="text-coral mt-0.5 size-4 shrink-0"
+              aria-hidden="true"
+            />
+            <div className="min-w-0">
+              <p className="text-cloud font-medium">
+                This finding can’t be captured
+              </p>
+              <p className="text-mist mt-1 text-sm">
+                {capture.error.data?.zodError
+                  ? "The finding link is incomplete or malformed"
+                  : userFacingErrorMessage(capture.error)}
+              </p>
+            </div>
+          </div>
+          <div className="ml-auto flex flex-wrap gap-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setCaptureDismissed(true)}
+            >
+              Dismiss
+            </Button>
+            {selectedId && (
+              <Button
+                size="sm"
+                onClick={() => {
+                  setCaptureDismissed(true);
+                  setTab("cases");
+                  setEditor(emptyCase);
+                }}
+              >
+                <Plus className="size-4" aria-hidden="true" />
+                Add a case manually
+              </Button>
+            )}
+          </div>
+        </div>
       )}
       {capture.data && selectedId && !editor && !captureSaved && (
         <div
@@ -266,7 +317,7 @@ export function Evaluations({ findingId }: { findingId?: string }) {
           )}
           {detail.error && (
             <p role="alert" className="text-red-500">
-              {detail.error.message}
+              {userFacingErrorMessage(detail.error)}
             </p>
           )}
           {tab === "cases" &&
@@ -349,9 +400,10 @@ export function Evaluations({ findingId }: { findingId?: string }) {
                               );
                             } catch (error) {
                               toast.error(
-                                error instanceof Error
-                                  ? error.message
-                                  : "Could not load case",
+                                userFacingErrorMessage(
+                                  error,
+                                  "Could not load case",
+                                ),
                               );
                             }
                           }}
@@ -454,7 +506,7 @@ function CaseEditor({
       toast.success("Evaluation case saved");
       onSaved();
     },
-    onError: (e) => setError(e.message),
+    onError: (e) => setError(userFacingErrorMessage(e)),
   });
   return (
     <form
@@ -463,7 +515,7 @@ function CaseEditor({
         e.preventDefault();
         const parsed = evalCaseSchema.safeParse(draft);
         if (!parsed.success) {
-          setError(parsed.error.issues[0]?.message ?? "Check the case fields");
+          setError(describeValidationIssues(parsed.error.issues));
           return;
         }
         save.mutate({ datasetId, id: initial.id, example: parsed.data });
@@ -642,7 +694,7 @@ function Experiment({
       setRunId(run.id);
       onStarted();
     },
-    onError: (e) => toast.error(e.message),
+    onError: (e) => toast.error(userFacingErrorMessage(e)),
   });
   return (
     <div className="space-y-5">
@@ -681,7 +733,7 @@ function Experiment({
           className={cn(panel, "space-y-5")}
           onSubmit={(e) => {
             e.preventDefault();
-            start.mutate({ datasetId, name, mode, split, prompt });
+            start.mutate({ datasetId, name: name.trim(), mode, split, prompt });
           }}
         >
           <h2 className="text-cloud text-lg font-semibold">
@@ -806,7 +858,7 @@ function Experiment({
           )}
           <Button
             type="submit"
-            disabled={!count || count > 50 || !prompt}
+            disabled={!count || count > 50 || !prompt.trim() || !name.trim()}
             loading={start.isPending}
           >
             <Play className="size-4" />
@@ -882,20 +934,20 @@ function RunResults({
   );
   const grade = api.evaluations.grade.useMutation({
     onSuccess: () => void utils.evaluations.run.invalidate(),
-    onError: (e) => toast.error(e.message),
+    onError: (e) => toast.error(userFacingErrorMessage(e)),
   });
   const cancel = api.evaluations.cancel.useMutation({
     onSuccess: () => {
       void run.refetch();
       void utils.evaluations.detail.invalidate();
     },
-    onError: (e) => toast.error(e.message),
+    onError: (e) => toast.error(userFacingErrorMessage(e)),
   });
   const data = run.data;
   if (!data)
     return (
       <p className="text-mist" role="status">
-        {run.error?.message ?? "Loading experiment…"}
+        {run.error ? userFacingErrorMessage(run.error) : "Loading experiment…"}
       </p>
     );
   const pending = data.cases.filter((row) => !row.result).length;
@@ -1162,7 +1214,10 @@ function FrozenSource({
     >
       <summary className="cursor-pointer">Frozen source</summary>
       <pre className="bg-code mt-3 max-h-72 overflow-auto rounded-lg p-3">
-        {example.data?.source ?? example.error?.message ?? "Loading source…"}
+        {example.data?.source ??
+          (example.error
+            ? userFacingErrorMessage(example.error)
+            : "Loading source…")}
       </pre>
     </details>
   );
