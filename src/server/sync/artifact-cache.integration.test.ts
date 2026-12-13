@@ -78,6 +78,29 @@ describe("durable synchronization checkpoints", () => {
     });
   });
 
+  it("looks up the checkpoints a run reads together in one query", async () => {
+    const initial = await openCache();
+    for (let index = 0; index < 40; index++)
+      await initial.loadSource(`batched:${index}`, async () => `${index}`);
+    const next = await openCache();
+    const select = vi.spyOn(db, "select");
+    const download = vi.fn(async () => "fresh");
+    try {
+      const texts = await Promise.all(
+        Array.from({ length: 40 }, (_, index) =>
+          next.loadSource(`batched:${index}`, download),
+        ),
+      );
+      expect(texts).toEqual(
+        Array.from({ length: 40 }, (_, index) => `${index}`),
+      );
+      expect(select).toHaveBeenCalledOnce();
+      expect(download).not.toHaveBeenCalled();
+    } finally {
+      select.mockRestore();
+    }
+  });
+
   it("deduplicates concurrent loads and resumes work completed before a later failure", async () => {
     const initial = await openCache();
     const load = vi.fn(async () => "completed source");

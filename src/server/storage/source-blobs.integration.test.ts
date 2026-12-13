@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { sourceBlobs, users, workspaces } from "@/drizzle/schema";
 import { db } from "~/server/db";
+import { sourceObjectStore } from "./index";
 import {
   persistSourceBlob,
+  pruneOrphanSourceBlobs,
   readSourceBlob,
   sourceDigest,
 } from "./source-blobs";
@@ -135,5 +137,44 @@ describe("source blob persistence", () => {
     expect(ready.state).toBe("ready");
     expect(ready.error).toBeNull();
     expect(await readSourceBlob(ready)).toEqual(bytes);
+  });
+});
+
+describe("orphan source blob pruning", () => {
+  it("deletes unreferenced blobs past the grace period with their objects", async () => {
+    /** Stores one distinct blob in the fixture workspace. */
+    const persist = (label: string) =>
+      persistSourceBlob(db, {
+        workspaceId: fixture.workspaceId,
+        bytes: new TextEncoder().encode(`${label}-${randomUUID()}`),
+      });
+    const orphans = await Promise.all([persist("orphan"), persist("orphan")]);
+    const recent = await persist("recent");
+    await db
+      .update(sourceBlobs)
+      // Collection walks the oldest blobs first, so these lead the batch.
+      .set({ updatedAt: new Date(0) })
+      .where(
+        inArray(
+          sourceBlobs.id,
+          orphans.map(({ id }) => id),
+        ),
+      );
+
+    expect(await pruneOrphanSourceBlobs(db, 2)).toBe(2);
+
+    const remaining = await db.query.sourceBlobs.findMany({
+      columns: { id: true },
+      where: inArray(
+        sourceBlobs.id,
+        [...orphans, recent].map(({ id }) => id),
+      ),
+    });
+    expect(remaining.map(({ id }) => id)).toEqual([recent.id]);
+    const store = await sourceObjectStore();
+    for (const orphan of orphans) {
+      expect(await store.exists?.(orphan.objectKey ?? "")).toBe(false);
+    }
+    expect(await readSourceBlob(recent)).toBeTruthy();
   });
 });
