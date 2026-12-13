@@ -9,10 +9,10 @@ import { RecoveryError } from "~/components/recovery-error";
 /** Reports otherwise-unhandled React failures and provides a branded recovery UI. */
 export default function GlobalError({
   error,
-  reset,
+  retry,
 }: {
-  error: Error & { digest?: string };
-  reset: () => void;
+  error: unknown;
+  retry: () => void;
 }) {
   useEffect(() => {
     Sentry.captureException(error);
@@ -27,7 +27,7 @@ export default function GlobalError({
           error={error}
           eyebrow="ReviewDuck temporarily unavailable"
           logLabel="Application failed to load"
-          reset={reset}
+          retry={retry}
           title="We couldn’t load your workspace."
         />
       </body>
