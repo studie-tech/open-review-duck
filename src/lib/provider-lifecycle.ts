@@ -21,6 +21,7 @@ export function providerCheckSummary(
 /** Builds the provider lifecycle payload shared by GitHub, GitLab, and Azure. */
 export function buildProviderLifecycle(input: {
   checks: ProviderPullRequestCheck[];
+  checksUnavailable?: boolean;
   pullRequestState: ProviderPullRequestLifecycle["pullRequestState"];
   headSha: string;
   mergeable: boolean | null;

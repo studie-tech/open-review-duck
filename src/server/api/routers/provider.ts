@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
-import { and, eq, inArray, ne } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, notExists } from "drizzle-orm";
 import {
   credentialAuditEvents,
   localCredentials,
@@ -15,6 +15,7 @@ import {
 } from "@/drizzle/schema";
 import { env } from "~/env";
 import { priorityInboxRepositoryKey } from "~/lib/priority-inbox";
+import { parseProviderBaseUrl } from "~/lib/provider-base-url";
 import { supportsTokenReplacement } from "~/lib/provider-credential-recovery";
 import { viewerOwnsPullRequest } from "~/lib/pull-request-involvement";
 import type { PullRequestLabel } from "~/lib/pull-request-labels";
@@ -36,6 +37,7 @@ import {
   githubAppJwt,
   githubInstallationSettingsUrl,
 } from "~/server/providers/github-app-authorization";
+import { interactiveVerificationPolicy } from "~/server/providers/http";
 import { cachedInboxDiscovery } from "~/server/providers/inbox-cache";
 import {
   reconcileRepositoryIntake,
@@ -58,7 +60,10 @@ import {
   removeProviderWebhook,
 } from "~/server/providers/webhook-registration";
 import { shouldActivateQueueItem } from "~/server/review/queue-policy";
-import { enforceRateLimit } from "~/server/security/rate-limit";
+import {
+  enforceRateLimit,
+  formatRetryDelay,
+} from "~/server/security/rate-limit";
 import { assertSafeRemoteUrl } from "~/server/security/remote-url";
 import { sealVaultSecret } from "~/server/security/vault";
 import { pruneExpiredReviewSnapshots } from "~/server/sync/retention";
@@ -86,16 +91,32 @@ const PROVIDER_WEBHOOK_REGISTRATION_ERROR =
 const DUPLICATE_CONNECTION_TOKEN_ERROR =
   "Another connection in this workspace already uses this token. Remove that connection first, or supply a different token.";
 
+/** Number of matching pull requests an intake preview names individually. */
+const INTAKE_PREVIEW_LIMIT = 10;
+
+/** Refuses a new connection whose token and URL another connection already holds. */
+function duplicateConnectionError(displayName: string) {
+  return new TRPCError({
+    code: "BAD_REQUEST",
+    message: `This token is already connected as “${displayName}”. Select that connection in the list, or use a different token.`,
+  });
+}
+
+/** Explains when another verification attempt will be accepted. */
+function connectionAttemptLimitMessage(retryInMilliseconds: number) {
+  return `Too many connection attempts. Try again in ${formatRetryDelay(retryInMilliseconds)}.`;
+}
+
 type Transaction = Parameters<
   Parameters<(typeof database)["transaction"]>[0]
 >[0];
 
 /**
  * Frees the local-credential fingerprint a recovery is about to store on its own
- * credential row. Disconnecting removes only the connection, so the credential
- * it left behind still holds that token's fingerprint and would collide on the
- * unique index; a row another connection still points at is refused instead of
- * deleted, because deleting it would strip that connection of its credential.
+ * credential row. A credential no connection points at still holds its token's
+ * fingerprint and would collide on the unique index, so it is deleted; a row
+ * another connection still points at is refused instead, because deleting it
+ * would strip that connection of its credential.
  */
 async function releaseLocalCredentialFingerprint(
   tx: Transaction,
@@ -143,7 +164,8 @@ export const providerRouter = createTRPCRouter({
         createdAt: providerConnections.createdAt,
       })
       .from(providerConnections)
-      .where(eq(providerConnections.workspaceId, workspace.id));
+      .where(eq(providerConnections.workspaceId, workspace.id))
+      .orderBy(asc(providerConnections.createdAt), asc(providerConnections.id));
   }),
 
   commentIdentity: protectedProcedure.query(async ({ ctx }) => {
@@ -162,8 +184,13 @@ export const providerRouter = createTRPCRouter({
           provider: true,
           displayName: true,
           credentialKind: true,
+          baseUrl: true,
         },
         where: eq(providerConnections.workspaceId, workspace.id),
+        orderBy: [
+          asc(providerConnections.createdAt),
+          asc(providerConnections.id),
+        ],
       }),
       listUserProviderCredentials(ctx.db, ctx.auth.userId, workspace.id),
     ]);
@@ -177,6 +204,7 @@ export const providerRouter = createTRPCRouter({
         provider: connection.provider,
         displayName: connection.displayName,
         credentialKind: connection.credentialKind,
+        baseUrl: connection.baseUrl,
         identity: identityByConnection.get(connection.id) ?? null,
       })),
     };
@@ -202,12 +230,13 @@ export const providerRouter = createTRPCRouter({
 
   connectPersonalCredential: protectedProcedure
     .input(connectPersonalProviderSchema)
-    .mutation(async ({ ctx, input }) => {
+    .mutation(async ({ ctx, input, signal }) => {
       await enforceRateLimit(
         ctx.db,
         `personal-provider-connect:${input.connectionId}:${ctx.auth.userId}`,
         10,
         10 * 60_000,
+        { describe: connectionAttemptLimitMessage },
       );
       const connection = await ctx.db.query.providerConnections.findFirst({
         where: eq(providerConnections.id, input.connectionId),
@@ -223,6 +252,7 @@ export const providerRouter = createTRPCRouter({
           userId: ctx.auth.userId,
           connection,
           accessToken: input.accessToken,
+          signal,
         });
       } catch (cause) {
         throw new TRPCError({
@@ -257,17 +287,11 @@ export const providerRouter = createTRPCRouter({
 
   connect: protectedProcedure
     .input(connectProviderSchema)
-    .mutation(async ({ ctx, input }) => {
+    .mutation(async ({ ctx, input, signal }) => {
       const localMode = isLocalDeployment();
       const workspace = await requirePersonalWorkspaceAdministrator(
         ctx.db,
         ctx.auth.userId,
-      );
-      await enforceRateLimit(
-        ctx.db,
-        `provider-connect:${workspace.id}:${ctx.auth.userId}`,
-        10,
-        10 * 60_000,
       );
       const existingConnection = input.connectionId
         ? await ctx.db.query.providerConnections.findFirst({
@@ -294,7 +318,14 @@ export const providerRouter = createTRPCRouter({
             "This connection must be reauthorized with its original method.",
         });
       }
-      let baseUrl = input.baseUrl;
+      const parsedBaseUrl = parseProviderBaseUrl(input.baseUrl);
+      if (!parsedBaseUrl.ok) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: parsedBaseUrl.message,
+        });
+      }
+      let baseUrl = parsedBaseUrl.url;
       if (!localMode) {
         try {
           baseUrl = hostedPatBaseUrl(input.provider, baseUrl);
@@ -309,35 +340,52 @@ export const providerRouter = createTRPCRouter({
           });
         }
       }
+      // Counted only once the input is well formed: a typo in the URL should
+      // not use up an attempt, while every host lookup and token check does.
+      await enforceRateLimit(
+        ctx.db,
+        `provider-connect:${workspace.id}:${ctx.auth.userId}`,
+        10,
+        10 * 60_000,
+        { describe: connectionAttemptLimitMessage },
+      );
       if (baseUrl) {
-        await assertSafeRemoteUrl(
-          baseUrl,
-          localMode && env.ALLOW_PRIVATE_PROVIDER_HOSTS,
-        );
+        try {
+          await assertSafeRemoteUrl(
+            baseUrl,
+            localMode && env.ALLOW_PRIVATE_PROVIDER_HOSTS,
+          );
+        } catch (cause) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: providerConnectionErrorMessage(input.provider, cause),
+            cause,
+          });
+        }
       }
       const fingerprint = createHash("sha256")
         .update(
           `${workspace.id}\0${input.provider}\0${baseUrl ?? ""}\0${input.accessToken}`,
         )
         .digest("hex");
-      if (existingConnection) {
-        // The create path merges duplicates through onConflictDoUpdate, but
-        // recovery updates one row by id. Reject a token already bound to a
-        // sibling connection instead of failing on the unique index.
-        const conflicting = await ctx.db.query.providerConnections.findFirst({
-          where: and(
-            eq(providerConnections.workspaceId, workspace.id),
-            eq(providerConnections.provider, input.provider),
-            eq(providerConnections.credentialFingerprint, fingerprint),
-            ne(providerConnections.id, existingConnection.id),
-          ),
-        });
-        if (conflicting) {
-          throw new TRPCError({
-            code: "BAD_REQUEST",
-            message: DUPLICATE_CONNECTION_TOKEN_ERROR,
-          });
-        }
+      const conflicting = await ctx.db.query.providerConnections.findFirst({
+        columns: { displayName: true },
+        where: and(
+          eq(providerConnections.workspaceId, workspace.id),
+          eq(providerConnections.provider, input.provider),
+          eq(providerConnections.credentialFingerprint, fingerprint),
+          existingConnection
+            ? ne(providerConnections.id, existingConnection.id)
+            : undefined,
+        ),
+      });
+      if (conflicting) {
+        throw existingConnection
+          ? new TRPCError({
+              code: "BAD_REQUEST",
+              message: DUPLICATE_CONNECTION_TOKEN_ERROR,
+            })
+          : duplicateConnectionError(conflicting.displayName);
       }
       const provider = createProvider(
         input.provider,
@@ -347,12 +395,22 @@ export const providerRouter = createTRPCRouter({
       );
       let identity: Awaited<ReturnType<typeof provider.getConnectionIdentity>>;
       try {
-        identity = await provider.getConnectionIdentity();
+        identity = await provider.getConnectionIdentity({
+          ...interactiveVerificationPolicy,
+          signal,
+        });
       } catch (cause) {
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: providerConnectionErrorMessage(input.provider, cause),
           cause,
+        });
+      }
+      // A person who cancelled the check must not find a connection saved anyway.
+      if (signal?.aborted) {
+        throw new TRPCError({
+          code: "CLIENT_CLOSED_REQUEST",
+          message: "The connection check was cancelled.",
         });
       }
       if (!localMode) {
@@ -382,16 +440,22 @@ export const providerRouter = createTRPCRouter({
                   provider: input.provider,
                   ...connectionValues,
                 })
-                .onConflictDoUpdate({
+                .onConflictDoNothing({
                   target: [
                     providerConnections.workspaceId,
                     providerConnections.provider,
                     providerConnections.credentialFingerprint,
                   ],
-                  set: connectionValues,
                 })
                 .returning();
-          if (!connection) throw new Error("Could not persist PAT connection");
+          if (!connection) {
+            if (existingConnection) {
+              throw new Error("Could not persist PAT connection");
+            }
+            throw duplicateConnectionError(
+              input.displayName ?? identity.displayName,
+            );
+          }
           const encryptedToken = await sealProviderPat(
             {
               workspaceId: workspace.id,
@@ -534,17 +598,22 @@ export const providerRouter = createTRPCRouter({
                 provider: input.provider,
                 ...connectionValues,
               })
-              .onConflictDoUpdate({
+              .onConflictDoNothing({
                 target: [
                   providerConnections.workspaceId,
                   providerConnections.provider,
                   providerConnections.credentialFingerprint,
                 ],
-                set: connectionValues,
               })
               .returning(returningConnection);
-        if (!connection)
-          throw new Error("Could not persist provider connection");
+        if (!connection) {
+          if (existingConnection) {
+            throw new Error("Could not persist provider connection");
+          }
+          throw duplicateConnectionError(
+            input.displayName ?? identity.displayName,
+          );
+        }
         if (existingConnection) {
           await tx
             .delete(providerPatCredentials)
@@ -665,6 +734,26 @@ export const providerRouter = createTRPCRouter({
             ),
           )
           .returning({ id: providerConnections.id });
+        if (deleted && connection.localCredentialId) {
+          await tx
+            .delete(localCredentials)
+            .where(
+              and(
+                eq(localCredentials.id, connection.localCredentialId),
+                notExists(
+                  tx
+                    .select({ id: providerConnections.id })
+                    .from(providerConnections)
+                    .where(
+                      eq(
+                        providerConnections.localCredentialId,
+                        connection.localCredentialId,
+                      ),
+                    ),
+                ),
+              ),
+            );
+        }
         return deleted;
       });
       if (!removed) throw new TRPCError({ code: "NOT_FOUND" });
@@ -853,13 +942,20 @@ export const providerRouter = createTRPCRouter({
         intakeLastAttemptAt: repositories.intakeLastAttemptAt,
         intakeLastReconciledAt: repositories.intakeLastReconciledAt,
         intakeLastError: repositories.intakeLastError,
+        sourceRetentionDays: repositories.sourceRetentionDays,
+        sourceRetentionSnapshots: repositories.sourceRetentionSnapshots,
       })
       .from(repositories)
       .innerJoin(
         providerConnections,
         eq(repositories.connectionId, providerConnections.id),
       )
-      .where(eq(repositories.workspaceId, workspace.id));
+      .where(eq(repositories.workspaceId, workspace.id))
+      .orderBy(
+        asc(repositories.owner),
+        asc(repositories.name),
+        asc(repositories.id),
+      );
     return rows;
   }),
 
@@ -1162,6 +1258,7 @@ export const providerRouter = createTRPCRouter({
           alreadyPrepared: 0,
           keptRemoved: 0,
           newReviews: 0,
+          pullRequests: [],
         };
       }
       const connection = await ctx.db.query.providerConnections.findFirst({
@@ -1203,6 +1300,7 @@ export const providerRouter = createTRPCRouter({
             alreadyPrepared: 0,
             keptRemoved: 0,
             newReviews: 0,
+            pullRequests: [],
           };
         }
         const existing = await ctx.db
@@ -1233,10 +1331,17 @@ export const providerRouter = createTRPCRouter({
         );
         let alreadyPrepared = 0;
         let keptRemoved = 0;
+        const named: Array<{
+          number: number;
+          title: string;
+          outcome: "new" | "prepared" | "removed";
+        }> = [];
         for (const candidate of candidates) {
           const queueItem = existingByNumber.get(candidate.number);
+          let outcome: "new" | "prepared" | "removed" = "new";
           if (queueItem?.queueState === "active") {
             alreadyPrepared += 1;
+            outcome = "prepared";
           } else if (
             queueItem?.queueState === "removed" &&
             !shouldActivateQueueItem({
@@ -1247,6 +1352,14 @@ export const providerRouter = createTRPCRouter({
             })
           ) {
             keptRemoved += 1;
+            outcome = "removed";
+          }
+          if (named.length < INTAKE_PREVIEW_LIMIT) {
+            named.push({
+              number: candidate.number,
+              title: candidate.title,
+              outcome,
+            });
           }
         }
         return {
@@ -1254,6 +1367,7 @@ export const providerRouter = createTRPCRouter({
           alreadyPrepared,
           keptRemoved,
           newReviews: candidates.length - alreadyPrepared - keptRemoved,
+          pullRequests: named,
         };
       } catch (cause) {
         throw new TRPCError({
@@ -1434,6 +1548,15 @@ export const providerRouter = createTRPCRouter({
         ctx.db,
         ctx.auth.userId,
       );
+      if (
+        input.days > env.SOURCE_RETENTION_DAYS ||
+        input.snapshots > env.SOURCE_RETENTION_SNAPSHOTS
+      ) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `This deployment keeps source snapshots for at most ${env.SOURCE_RETENTION_DAYS} days and ${env.SOURCE_RETENTION_SNAPSHOTS} snapshots per pull request.`,
+        });
+      }
       const [updated] = await ctx.db
         .update(repositories)
         .set({

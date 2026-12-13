@@ -151,6 +151,8 @@ export interface ProviderPullRequestCheck {
 /** Live checks and mergeability for the pull request being reviewed. */
 export interface ProviderPullRequestLifecycle {
   checks: ProviderPullRequestCheck[];
+  /** True when the credential was refused some CI data, so checks may be incomplete. */
+  checksUnavailable?: boolean;
   summary: ProviderCheckSummary;
   pullRequestState: "open" | "draft" | "merged" | "closed";
   headSha: string;
@@ -168,10 +170,23 @@ export interface ProviderPullRequestLifecycle {
   hasMergePermission: boolean;
 }
 
+/** Bounds one provider request: how often it is tried and how long each try may take. */
+export interface ProviderRequestPolicy {
+  /** Total tries for an idempotent request; defaults to three. */
+  attempts?: number;
+  /** Lifetime of each try; defaults to the provider request timeout. */
+  timeoutMilliseconds?: number;
+}
+
+/** Options for checking a credential while a person waits for the answer. */
+export interface ConnectionIdentityOptions extends ProviderRequestPolicy {
+  signal?: AbortSignal;
+}
+
 export interface PullRequestProvider {
   readonly name: ProviderName;
   /** Fetches the account identity associated with the configured credential. */
-  getConnectionIdentity(): Promise<{
+  getConnectionIdentity(options?: ConnectionIdentityOptions): Promise<{
     externalAccountId: string;
     displayName: string;
   }>;

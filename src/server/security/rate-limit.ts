@@ -14,12 +14,24 @@ export async function pruneExpiredRateLimits(db: Database) {
   return deleted.length;
 }
 
+/** Spells out how long until a rate-limit window reopens, rounded up. */
+export function formatRetryDelay(milliseconds: number) {
+  const seconds = Math.max(1, Math.ceil(milliseconds / 1_000));
+  if (seconds < 60) return `${seconds} ${seconds === 1 ? "second" : "seconds"}`;
+  const minutes = Math.ceil(seconds / 60);
+  return `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+}
+
 /** Applies an atomic database-backed fixed-window rate limit. */
 export async function enforceRateLimit(
   db: Database,
   key: string,
   limit: number,
   windowMilliseconds: number,
+  options: {
+    /** Words the refusal for this limit from the time left in its window. */
+    describe?: (retryInMilliseconds: number) => string;
+  } = {},
 ) {
   const now = new Date();
   const expiresAt = new Date(now.getTime() + windowMilliseconds);
@@ -37,7 +49,9 @@ export async function enforceRateLimit(
   if (entry && entry.count > limit) {
     throw new TRPCError({
       code: "TOO_MANY_REQUESTS",
-      message: "Too many requests. Wait a moment and try again.",
+      message: options.describe
+        ? options.describe(new Date(entry.expiresAt).getTime() - now.getTime())
+        : "Too many requests. Wait a moment and try again.",
     });
   }
 }

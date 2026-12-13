@@ -1,23 +1,43 @@
 import { safeRemoteFetch } from "~/server/security/remote-url";
-import { ProviderError, type ProviderName } from "./types";
+import {
+  ProviderError,
+  type ProviderName,
+  type ProviderRequestPolicy,
+} from "./types";
 
 const PROVIDER_REQUEST_TIMEOUT_MS = 20_000;
 const PROVIDER_JSON_MAXIMUM_BYTES = 10_000_000;
 const PROVIDER_TEXT_MAXIMUM_BYTES = 2_000_000;
+/**
+ * One short try for a credential check a person is waiting on: an unreachable
+ * host should answer within seconds, not after three full request timeouts.
+ */
+export const interactiveVerificationPolicy = {
+  attempts: 1,
+  timeoutMilliseconds: 10_000,
+} as const satisfies ProviderRequestPolicy;
 const PROVIDER_USER_AGENT =
   "ReviewDuck.ai (+https://github.com/studie-tech/open-review-duck)";
 
 /** Performs a DNS-pinned provider request with a bounded lifetime. */
-async function requestProvider(url: string, init: RequestInit) {
+async function requestProvider(
+  url: string,
+  init: RequestInit,
+  policy: ProviderRequestPolicy = {},
+) {
   const headers = new Headers(init.headers);
   if (!headers.has("User-Agent")) {
     headers.set("User-Agent", PROVIDER_USER_AGENT);
   }
   const method = (init.method ?? "GET").toUpperCase();
   const retryableMethod = method === "GET" || method === "HEAD";
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const attempts = Math.max(1, policy.attempts ?? 3);
+  const lastAttempt = attempts - 1;
+  for (let attempt = 0; attempt < attempts; attempt++) {
     init.signal?.throwIfAborted();
-    const timeout = AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS);
+    const timeout = AbortSignal.timeout(
+      policy.timeoutMilliseconds ?? PROVIDER_REQUEST_TIMEOUT_MS,
+    );
     const signal = init.signal
       ? AbortSignal.any([init.signal, timeout])
       : timeout;
@@ -29,7 +49,7 @@ async function requestProvider(url: string, init: RequestInit) {
       );
       if (
         !retryableMethod ||
-        attempt === 2 ||
+        attempt === lastAttempt ||
         ![408, 425, 429, 500, 502, 503, 504].includes(response.status)
       ) {
         return response;
@@ -43,7 +63,7 @@ async function requestProvider(url: string, init: RequestInit) {
         init.signal,
       );
     } catch (cause) {
-      if (!retryableMethod || attempt === 2 || init.signal?.aborted)
+      if (!retryableMethod || attempt === lastAttempt || init.signal?.aborted)
         throw cause;
       await retryDelay(100 * 2 ** attempt, init.signal);
     }
@@ -161,8 +181,9 @@ export async function providerResponse<T>(
   provider: ProviderName,
   url: string,
   init: RequestInit,
+  policy?: ProviderRequestPolicy,
 ): Promise<ProviderResponse<T>> {
-  const response = await requestProvider(url, init);
+  const response = await requestProvider(url, init, policy);
   if (response.status >= 300 && response.status < 400) {
     await response.body?.cancel();
     throw new ProviderError(
@@ -211,8 +232,9 @@ export async function providerFetch<T>(
   provider: ProviderName,
   url: string,
   init: RequestInit,
+  policy?: ProviderRequestPolicy,
 ): Promise<T> {
-  return (await providerResponse<T>(provider, url, init)).data;
+  return (await providerResponse<T>(provider, url, init, policy)).data;
 }
 
 /** Performs a provider request whose successful response has no useful body. */
@@ -241,24 +263,39 @@ export async function providerVoid(
   await response.body?.cancel();
 }
 
-/** Fetches JSON and treats missing resources as absent. */
+/**
+ * Fetches optional JSON, treating a missing resource as absent and reporting
+ * whether the credential lacked permission to read it.
+ */
+export async function permissionAwareProviderFetch<T>(
+  provider: ProviderName,
+  url: string,
+  init: RequestInit,
+): Promise<{ data: T | undefined; forbidden: boolean }> {
+  try {
+    return {
+      data: await providerFetch<T>(provider, url, init),
+      forbidden: false,
+    };
+  } catch (cause) {
+    if (cause instanceof ProviderError && cause.status === 404) {
+      return { data: undefined, forbidden: false };
+    }
+    if (cause instanceof ProviderError && cause.status === 403) {
+      if (/rate limit|single sign-on/i.test(cause.message)) throw cause;
+      return { data: undefined, forbidden: true };
+    }
+    throw cause;
+  }
+}
+
+/** Fetches JSON and treats missing or forbidden resources as absent. */
 export async function optionalProviderFetch<T>(
   provider: ProviderName,
   url: string,
   init: RequestInit,
 ): Promise<T | undefined> {
-  try {
-    return await providerFetch<T>(provider, url, init);
-  } catch (cause) {
-    if (cause instanceof ProviderError && cause.status === 404) {
-      return undefined;
-    }
-    if (cause instanceof ProviderError && cause.status === 403) {
-      if (/rate limit|single sign-on/i.test(cause.message)) throw cause;
-      return undefined;
-    }
-    throw cause;
-  }
+  return (await permissionAwareProviderFetch<T>(provider, url, init)).data;
 }
 
 /** Performs a provider request and returns its text body within the size limit. */

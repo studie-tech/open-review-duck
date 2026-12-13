@@ -3,7 +3,8 @@ import { AzureDevOpsProvider } from "./azure-devops";
 import { GitHubProvider } from "./github";
 import { GitLabProvider } from "./gitlab";
 
-vi.mock("~/server/security/remote-url", () => ({
+vi.mock("~/server/security/remote-url", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/server/security/remote-url")>()),
   safeRemoteFetch: (url: string, init: RequestInit) =>
     globalThis.fetch(url, init),
 }));

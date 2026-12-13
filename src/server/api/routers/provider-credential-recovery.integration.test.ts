@@ -84,14 +84,18 @@ describe("local provider credential recovery", () => {
     });
     expect(credentials).toHaveLength(1);
   });
-  it("recovers a connection with a token an earlier disconnect abandoned", async () => {
+  it("recovers a connection with a token an orphaned credential still holds", async () => {
     const { caller, workspaceId } = await localReviewer();
-    const abandoned = await caller.provider.connect({
-      provider: "github",
-      accessToken: "recovery-abandoned-token",
-      displayName: "Abandoned",
+    // A credential no connection points at still claims its token's fingerprint.
+    await db.insert(localCredentials).values({
+      workspaceId,
+      kind: "github_pat",
+      label: "Abandoned",
+      encryptedPayload: "sealed-before-disconnect",
+      fingerprint: createHash("sha256")
+        .update(`${workspaceId}\0github\0\0recovery-abandoned-token`)
+        .digest("hex"),
     });
-    await caller.provider.disconnect({ connectionId: abandoned.id });
     const replacement = await caller.provider.connect({
       provider: "github",
       accessToken: "recovery-replacement-token",

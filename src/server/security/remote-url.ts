@@ -70,10 +70,52 @@ function isLinkLocalOrMetadataAddress(address: string) {
   );
 }
 
+/** Names the rule a remote URL broke, so callers can explain it to a person. */
+export type RemoteUrlProblem =
+  | "invalid"
+  | "credentials"
+  | "query"
+  | "insecure"
+  | "scheme"
+  | "private"
+  | "metadata"
+  | "unresolved";
+
+/** A remote URL that the SSRF guard refused before any request was sent. */
+export class RemoteUrlError extends Error {
+  readonly problem: RemoteUrlProblem;
+  readonly hostname?: string;
+
+  /** Records which guard rule refused the URL and, if known, its host. */
+  constructor(
+    problem: RemoteUrlProblem,
+    message: string,
+    options?: { hostname?: string; cause?: unknown },
+  ) {
+    super(message, { cause: options?.cause });
+    this.name = "RemoteUrlError";
+    this.problem = problem;
+    this.hostname = options?.hostname;
+  }
+}
+
 interface SafeRemoteTarget {
   url: URL;
   address: string;
   family: 4 | 6;
+}
+
+/** Resolves a hostname, reporting a lookup failure as an unresolved host. */
+async function resolveHostname(hostname: string) {
+  try {
+    return await lookup(hostname, { all: true, verbatim: true });
+  } catch (cause) {
+    throw new RemoteUrlError(
+      "unresolved",
+      `Remote host ${hostname} did not resolve`,
+      { hostname, cause },
+    );
+  }
 }
 
 /** Resolves and validates a remote target immediately before it is contacted. */
@@ -82,18 +124,31 @@ async function resolveSafeRemoteUrl(
   allowPrivateHosts: boolean,
   allowQuery = true,
 ): Promise<SafeRemoteTarget> {
-  const url = new URL(value);
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch (cause) {
+    throw new RemoteUrlError("invalid", "Remote URL is not a valid URL", {
+      cause,
+    });
+  }
   if (url.username || url.password) {
-    throw new Error("Remote URLs cannot contain credentials");
+    throw new RemoteUrlError(
+      "credentials",
+      "Remote URLs cannot contain credentials",
+    );
   }
   if ((!allowQuery && url.search) || url.hash) {
-    throw new Error("Remote base URLs cannot contain a query or fragment");
-  }
-  if (url.protocol !== "https:" && !allowPrivateHosts) {
-    throw new Error("Provider URLs must use HTTPS");
+    throw new RemoteUrlError(
+      "query",
+      "Remote base URLs cannot contain a query or fragment",
+    );
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new Error("Provider URLs must use HTTP or HTTPS");
+    throw new RemoteUrlError("scheme", "Provider URLs must use HTTP or HTTPS");
+  }
+  if (url.protocol !== "https:" && !allowPrivateHosts) {
+    throw new RemoteUrlError("insecure", "Provider URLs must use HTTPS");
   }
 
   const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
@@ -103,25 +158,41 @@ async function resolveSafeRemoteUrl(
       hostname.endsWith(".localhost") ||
       hostname.endsWith(".local"))
   ) {
-    throw new Error("Private provider hosts are disabled");
+    throw new RemoteUrlError("private", "Private provider hosts are disabled", {
+      hostname,
+    });
   }
 
   const resolved = isIP(hostname)
     ? [{ address: hostname, family: isIP(hostname) as 4 | 6 }]
-    : await lookup(hostname, { all: true, verbatim: true });
-  if (resolved.length === 0) throw new Error("Remote host did not resolve");
+    : await resolveHostname(hostname);
+  if (resolved.length === 0) {
+    throw new RemoteUrlError("unresolved", "Remote host did not resolve", {
+      hostname,
+    });
+  }
   if (resolved.some(({ address }) => isLinkLocalOrMetadataAddress(address))) {
-    throw new Error("Cloud metadata and link-local hosts are disabled");
+    throw new RemoteUrlError(
+      "metadata",
+      "Cloud metadata and link-local hosts are disabled",
+      { hostname },
+    );
   }
   if (
     !allowPrivateHosts &&
     resolved.some(({ address }) => isPrivateAddress(address))
   ) {
-    throw new Error("Private provider hosts are disabled");
+    throw new RemoteUrlError("private", "Private provider hosts are disabled", {
+      hostname,
+    });
   }
 
   const selected = resolved[0];
-  if (!selected) throw new Error("Remote host did not resolve");
+  if (!selected) {
+    throw new RemoteUrlError("unresolved", "Remote host did not resolve", {
+      hostname,
+    });
+  }
   return {
     url,
     address: selected.address,

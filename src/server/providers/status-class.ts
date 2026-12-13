@@ -17,10 +17,21 @@ export function classifyProviderFailure(
   if (cause instanceof ProviderError) {
     return classifyProviderHttpStatus(cause.status, cause.message);
   }
-  if (cause instanceof Error && cause.name === "TimeoutError") {
-    return "timeout";
-  }
+  if (isTimeoutFailure(cause)) return "timeout";
   return undefined;
+}
+
+/**
+ * True for a request that ran out of time. A Node socket aborted by
+ * `AbortSignal.timeout` rejects with an AbortError whose cause is the
+ * TimeoutError, so the cause chain is followed as well as the error itself.
+ */
+function isTimeoutFailure(cause: unknown, depth = 0): boolean {
+  if (!(cause instanceof Error) || depth > 3) return false;
+  if (cause.name === "TimeoutError") return true;
+  return (
+    cause.name === "AbortError" && isTimeoutFailure(cause.cause, depth + 1)
+  );
 }
 
 /** Classifies a persisted or free-text provider failure without trusting raw digits. */

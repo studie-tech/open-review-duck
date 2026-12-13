@@ -14,7 +14,7 @@ import { providerAccountIds } from "~/lib/pull-request-involvement";
 import { normalizePullRequestLabels } from "~/lib/pull-request-labels";
 import { providerConnectionErrorMessage } from "./connection-error";
 import {
-  optionalProviderFetch,
+  permissionAwareProviderFetch,
   providerBytes,
   providerFetch,
   providerResponse,
@@ -24,6 +24,7 @@ import {
 import { collectProviderSourceFiles, loadChangedSource } from "./source-budget";
 import {
   type ChangedFilesOptions,
+  type ConnectionIdentityOptions,
   type ProviderCheckState,
   ProviderError,
   type ProviderFileCommit,
@@ -311,12 +312,14 @@ export class GitHubProvider implements PullRequestProvider {
   }
 
   /** Fetches the account identity associated with a provider token. */
-  async getConnectionIdentity() {
+  async getConnectionIdentity(options: ConnectionIdentityOptions = {}) {
+    const { signal, ...policy } = options;
     if (this.installation) {
       const installation = await providerFetch<GitHubInstallation>(
         this.name,
         `${this.apiUrl}/installation`,
-        { headers: this.headers },
+        { headers: this.headers, signal },
+        policy,
       );
       return {
         externalAccountId: String(installation.account.id),
@@ -329,7 +332,8 @@ export class GitHubProvider implements PullRequestProvider {
     const user = await providerFetch<GitHubUser>(
       this.name,
       `${this.apiUrl}/user`,
-      { headers: this.headers },
+      { headers: this.headers, signal },
+      policy,
     );
     return {
       externalAccountId: String(user.id),
@@ -633,12 +637,12 @@ export class GitHubProvider implements PullRequestProvider {
     const pull = await this.pullRequestDetail(repositoryExternalId, number);
     const sha = pull.head.sha;
     const [checkRuns, combined, gate, mergeMethod] = await Promise.all([
-      optionalProviderFetch<GitHubCheckRuns>(
+      permissionAwareProviderFetch<GitHubCheckRuns>(
         this.name,
         `${this.apiUrl}/repositories/${repositoryExternalId}/commits/${encodeURIComponent(sha)}/check-runs?per_page=100`,
         { headers: this.headers },
       ),
-      optionalProviderFetch<GitHubCombinedStatus>(
+      permissionAwareProviderFetch<GitHubCombinedStatus>(
         this.name,
         `${this.apiUrl}/repositories/${repositoryExternalId}/commits/${encodeURIComponent(sha)}/status`,
         { headers: this.headers },
@@ -648,8 +652,8 @@ export class GitHubProvider implements PullRequestProvider {
     ]);
     const checks = applyCheckRequiredFlags(
       this.normalizeChecks(
-        checkRuns?.check_runs ?? [],
-        combined?.statuses ?? [],
+        checkRuns.data?.check_runs ?? [],
+        combined.data?.statuses ?? [],
       ),
       gate?.requiredByName ?? new Map(),
       gate?.requiredById,
@@ -697,6 +701,9 @@ export class GitHubProvider implements PullRequestProvider {
       githubMergeGate({ ...mergeInput, mergeableState: "clean" }).canMerge;
     return buildProviderLifecycle({
       checks,
+      ...(checkRuns.forbidden || combined.forbidden
+        ? { checksUnavailable: true }
+        : {}),
       pullRequestState: pull.merged_at
         ? "merged"
         : pull.draft
