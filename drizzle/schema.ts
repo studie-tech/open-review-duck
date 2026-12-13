@@ -204,6 +204,9 @@ export const users = createTable("user", {
   longestStreak: integer().notNull().default(0),
   experiencePoints: integer().notNull().default(0),
   lastReviewDate: timestamp({ withTimezone: true }),
+  // When the statistics above last read the sign-off history: every sign-off
+  // committed before this instant is counted in them.
+  reviewStatsComputedAt: timestamp({ withTimezone: true }),
   createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp({ withTimezone: true })
     .notNull()
@@ -734,6 +737,9 @@ export const sourceBlobs = createTable(
   (t) => [
     uniqueIndex("source_blob_digest_idx").on(t.workspaceId, t.digest),
     index("source_blob_state_idx").on(t.state, t.updatedAt),
+    // Orphan collection walks blobs oldest first across several states and
+    // stops at its batch size, which the state-led index cannot serve in order.
+    index("source_blob_updated_idx").on(t.updatedAt),
   ],
 );
 
@@ -849,6 +855,12 @@ export const reviewUnits = createTable(
     // has to prove no unit still references a blob. Without these the referential
     // triggers scan the whole unit table once per parent row.
     index("review_unit_snapshot_file_idx").on(t.snapshotFileId),
+    // Progress counts only read these columns of a snapshot's reviewable
+    // units, so they are answered from the index without touching the wide
+    // unit rows.
+    index("review_unit_progress_idx")
+      .on(t.snapshotId, t.id, t.createdAt, t.requiresReReview, t.snapshotFileId)
+      .where(sql`${t.kind} <> 'file'`),
     index("review_unit_current_blob_idx").on(t.currentBlobId),
     index("review_unit_previous_blob_idx").on(t.previousBlobId),
   ],
@@ -881,6 +893,9 @@ export const reviewConceptLayouts = createTable(
     // Membership carries the snapshot as well, and that copy is only
     // trustworthy if it can be tied back to the layout.
     uniqueIndex("review_concept_layout_scope_idx").on(t.id, t.snapshotId),
+    // The unique snapshot indexes are partial, so deleting a snapshot needs a
+    // plain one to find every layout it cascades to.
+    index("review_concept_layout_snapshot_idx").on(t.snapshotId),
   ],
 );
 
@@ -975,6 +990,8 @@ export const reviewConceptDependencies = createTable(
     // The primary key only covers the dependent side of the edge, so the
     // dependency side needs its own index for cascading concept deletes.
     index("review_concept_dependency_dependency_idx").on(t.dependencyId),
+    // Replacing or deleting a layout cascades to its edges by layout alone.
+    index("review_concept_dependency_layout_idx").on(t.layoutId),
     foreignKey({
       columns: [t.conceptId, t.layoutId],
       foreignColumns: [reviewConcepts.id, reviewConcepts.layoutId],
@@ -1217,6 +1234,10 @@ export const syncRuns = createTable(
       t.workspaceId,
       t.createdAt.desc(),
     ),
+    // Deleting a snapshot clears the runs that produced it.
+    index("sync_run_result_snapshot_idx")
+      .on(t.resultSnapshotId)
+      .where(sql`${t.resultSnapshotId} is not null`),
   ],
 );
 
@@ -1482,6 +1503,10 @@ export const aiJobEvidence = createTable(
       t.endByte,
     ),
     index("ai_job_evidence_path_idx").on(t.jobId, t.path),
+    // Snapshot-file deletion cascades here, and a source blob can only be
+    // collected once no evidence range still points at it.
+    index("ai_job_evidence_snapshot_file_idx").on(t.snapshotFileId),
+    index("ai_job_evidence_source_blob_idx").on(t.sourceBlobId),
     // A finding grounds itself on the ranges its own agent read, so the job a
     // range was recorded under has to be reachable through the range itself.
     uniqueIndex("ai_job_evidence_job_scope_idx").on(t.id, t.jobId),
@@ -1583,6 +1608,10 @@ export const aiReviewFindings = createTable(
     index("ai_review_finding_item_idx").on(t.itemId),
     index("ai_review_finding_job_idx").on(t.jobId),
     index("ai_review_finding_state_idx").on(t.itemId, t.state),
+    // Deleting a review unit detaches the findings anchored to it.
+    index("ai_review_finding_unit_idx")
+      .on(t.unitId)
+      .where(sql`${t.unitId} is not null`),
     foreignKey({
       columns: [t.mergedIntoId],
       foreignColumns: [t.id],
@@ -1725,6 +1754,8 @@ export const semanticArtifacts = createTable(
       t.repositoryId,
       t.commitSha,
     ),
+    // A source blob can only be collected once no artifact still points at it.
+    index("semantic_artifact_source_blob_idx").on(t.sourceBlobId),
   ],
 );
 
@@ -1877,6 +1908,8 @@ export const reviewSessions = createTable(
       t.userId,
       t.completedAt,
     ),
+    // Deleting a snapshot cascades to its sessions by snapshot alone.
+    index("review_session_snapshot_idx").on(t.snapshotId),
   ],
 );
 
