@@ -711,6 +711,28 @@ describe("ReviewFilesPanel", () => {
     }
   });
 
+  it("releases keyboard focus from the tree when a row is clicked", async () => {
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    render(
+      <ReviewFilesPanel
+        files={files}
+        search=""
+        selectedPath="src/review/workspace.ts"
+        onSelect={onSelect}
+        onToggle={vi.fn()}
+      />,
+    );
+
+    screen.getByRole("button", { name: /workspace\.ts/i }).focus();
+    await user.click(screen.getByRole("button", { name: /duck\.png/i }));
+
+    expect(onSelect).toHaveBeenCalledWith(
+      expect.objectContaining({ path: "public/duck.png" }),
+    );
+    expect(document.body).toHaveFocus();
+  });
+
   it("signs off the focused file with Space instead of opening it", async () => {
     const user = userEvent.setup();
     const onSelect = vi.fn();
@@ -883,6 +905,14 @@ describe("ReviewFilesPanel", () => {
     expect(onResumeWaiting).toHaveBeenCalledWith(
       expect.objectContaining({ id: "held-file" }),
     );
+
+    // Space on a row signs off what is outstanding, so resuming needs its
+    // own keyboard stop.
+    expect(
+      screen.getByRole("button", {
+        name: "Resume 1 waiting unit in src/review/constants.ts",
+      }).tabIndex,
+    ).toBe(0);
 
     onResumeWaiting.mockClear();
     await user.click(

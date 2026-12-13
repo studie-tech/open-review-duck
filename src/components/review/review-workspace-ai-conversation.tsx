@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import {
   type PointerEvent as ReactPointerEvent,
+  type RefObject,
   useCallback,
   useEffect,
   useMemo,
@@ -88,6 +89,32 @@ export const AI_QUICK_QUESTIONS = [
 
 const AI_CONVERSATION_VISIBILITY_KEY = "reviewduck:ai-conversation-visibility";
 
+/**
+ * Scrolls a newly opened inline card fully into the code pane.
+ *
+ * Choosing a line in another unit makes the workspace pin that unit's card
+ * after this card mounts, and the card can still grow while its contents
+ * load. Each of those moves the card, so it is revealed again whenever its
+ * size settles during the first moment it is open.
+ */
+function useRevealInlineCard(card: RefObject<HTMLElement | null>) {
+  useEffect(() => {
+    const element = card.current;
+    if (!element) return;
+    /** Brings the whole card into the pane without moving it otherwise. */
+    const reveal = () => element.scrollIntoView?.({ block: "nearest" });
+    reveal();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(element);
+    const settle = window.setTimeout(() => observer.disconnect(), 1000);
+    return () => {
+      observer.disconnect();
+      window.clearTimeout(settle);
+    };
+  }, [card]);
+}
+
 /** Lets Escape dismiss an active inline interaction from any of its controls. */
 function useInlineEscapeDismissal<ElementType extends HTMLElement>(
   onDismiss: () => void,
@@ -122,7 +149,7 @@ function useInlineEscapeDismissal<ElementType extends HTMLElement>(
       }
       if (
         activeElement instanceof Element &&
-        activeElement.closest("dialog[open]") &&
+        activeElement.closest('dialog[open], [role="menu"]') &&
         !element?.contains(activeElement)
       ) {
         return;
@@ -336,10 +363,10 @@ export function InlineLineActionChooser({
     (canComment ? commentButton : askButton).current?.focus({
       preventScroll: true,
     });
-    // The whole chooser, Cancel included, has to clear the bottom of the
-    // code pane, not only the button that takes focus.
-    escapeBoundary.current?.scrollIntoView?.({ block: "nearest" });
-  }, [canComment, escapeBoundary]);
+  }, [canComment]);
+  // The whole chooser has to clear the bottom of the code pane, not only the
+  // button that takes focus.
+  useRevealInlineCard(escapeBoundary);
   useEffect(() => {
     /** Routes the destination shortcuts even when the originating line kept focus. */
     function chooseDestination(event: KeyboardEvent) {
@@ -494,10 +521,10 @@ export function InlineCommentComposer({
 
   useEffect(() => {
     input.current?.focus({ preventScroll: true });
-    // Bring the post and cancel actions into view with the text box, so a
-    // composer opened near the bottom of the pane is not cut off.
-    escapeBoundary.current?.scrollIntoView?.({ block: "nearest" });
-  }, [escapeBoundary]);
+  }, []);
+  // Bring the post and cancel actions into view with the text box, so a
+  // composer opened near the bottom of the pane is not cut off.
+  useRevealInlineCard(escapeBoundary);
 
   return (
     <div

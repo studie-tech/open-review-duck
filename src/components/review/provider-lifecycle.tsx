@@ -378,51 +378,53 @@ export function ProviderLifecycle({
                   )}
               </div>
             ) : null}
-            {/* Merge sits with the checks it depends on. A bypass needs its
-                consent above the button, so it then follows that block. */}
-            {!bypassAvailable && mergeActions}
+            {/* Merge sits with the checks it depends on, after the bypass
+                consent it may need. */}
+            {bypassAvailable && (
+              <div className="mt-4 rounded-xl border border-coral/25 bg-coral/5 p-3">
+                <label className="text-coral flex cursor-pointer items-start gap-2 text-xs leading-5">
+                  <input
+                    type="checkbox"
+                    className="mt-1 accent-coral"
+                    checked={bypassSelected}
+                    disabled={loading || mutationPending}
+                    onChange={(event) =>
+                      setBypassSelected(event.target.checked)
+                    }
+                  />
+                  <span>
+                    Merge without waiting for requirements to be met (bypass
+                    rules)
+                  </span>
+                </label>
+                <p className="text-mist mt-1 pl-5 text-[10px] leading-4">
+                  {providerName} confirms that the connected credential can
+                  bypass requirements. Required checks, approvals, or branch
+                  policies may remain unmet.
+                </p>
+                {bypassNeedsReason && (
+                  <label className="text-mist mt-3 block text-xs">
+                    Reason for bypassing policies
+                    <textarea
+                      className="text-cloud mt-1 block w-full rounded-lg border border-line-strong bg-surface p-2 text-xs"
+                      maxLength={500}
+                      required
+                      rows={2}
+                      value={bypassReason}
+                      disabled={mutationPending || loading}
+                      onChange={(event) => setBypassReason(event.target.value)}
+                    />
+                    <span className="mt-1 block text-[10px]">
+                      Saved in Azure DevOps with the completion.
+                    </span>
+                  </label>
+                )}
+              </div>
+            )}
+            {mergeActions}
           </div>
           {approval && <div className="min-w-0">{approval}</div>}
         </div>
-        {bypassAvailable && (
-          <div className="mt-4 rounded-xl border border-coral/25 bg-coral/5 p-3">
-            <label className="text-coral flex cursor-pointer items-start gap-2 text-xs leading-5">
-              <input
-                type="checkbox"
-                className="mt-1 accent-coral"
-                checked={bypassSelected}
-                disabled={loading || mutationPending}
-                onChange={(event) => setBypassSelected(event.target.checked)}
-              />
-              <span>
-                Merge without waiting for requirements to be met (bypass rules)
-              </span>
-            </label>
-            <p className="text-mist mt-1 pl-5 text-[10px] leading-4">
-              {providerName} confirms that the connected credential can bypass
-              requirements. Required checks, approvals, or branch policies may
-              remain unmet.
-            </p>
-            {bypassNeedsReason && (
-              <label className="text-mist mt-3 block text-xs">
-                Reason for bypassing policies
-                <textarea
-                  className="text-cloud mt-1 block w-full rounded-lg border border-line-strong bg-surface p-2 text-xs"
-                  maxLength={500}
-                  required
-                  rows={2}
-                  value={bypassReason}
-                  disabled={mutationPending || loading}
-                  onChange={(event) => setBypassReason(event.target.value)}
-                />
-                <span className="mt-1 block text-[10px]">
-                  Saved in Azure DevOps with the completion.
-                </span>
-              </label>
-            )}
-          </div>
-        )}
-        {bypassAvailable && mergeActions}
       </section>
 
       {confirming && state && (

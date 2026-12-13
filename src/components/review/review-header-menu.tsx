@@ -140,7 +140,7 @@ export function ReviewHeaderMenu({
           role="menu"
           aria-label={label}
           onKeyDown={navigateItems}
-          className="border-line bg-panel absolute top-full right-0 z-50 mt-2 w-[min(18rem,calc(100vw-1.5rem))] overflow-hidden rounded-xl border p-1 shadow-xl"
+          className="border-line bg-panel absolute top-full right-0 z-50 mt-2 max-h-[calc(100dvh-5.5rem)] w-[min(18rem,calc(100vw-1.5rem))] overflow-y-auto overscroll-contain rounded-xl border p-1 shadow-xl"
         >
           {summary && (
             <div className="border-line text-mist mb-1 border-b px-3 pt-2 pb-2.5 text-[11px] leading-4">
@@ -170,7 +170,7 @@ export function ReviewHeaderMenu({
                   href={item.href}
                   target="_blank"
                   rel="noreferrer"
-                  onClick={() => setOpen(false)}
+                  onClick={close}
                   className={itemClass}
                 >
                   {content}

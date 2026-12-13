@@ -67,6 +67,14 @@ function reviewFileAncestorPaths(path: string) {
  */
 function keepPointerFocusOnCode(event: ReactMouseEvent<HTMLElement>) {
   event.preventDefault();
+  // A row may still hold focus from earlier keyboard use; release it too.
+  const focused = document.activeElement;
+  if (
+    focused instanceof HTMLElement &&
+    focused.closest("[data-review-file-path]")
+  ) {
+    focused.blur();
+  }
 }
 
 /** Finds the folder node for a path among the rendered tree nodes. */
@@ -359,7 +367,6 @@ function ReviewFileRow({
           aria-label={`Resume ${waitLabel} in ${file.path}`}
           title={`Resume ${waitLabel}`}
           disabled={pending}
-          tabIndex={-1}
           onClick={() => onResumeWaiting(file)}
           className="text-cyan hover:bg-cyan/10 flex shrink-0 items-center gap-0.5 rounded px-0.5 text-[8px] transition disabled:opacity-55"
         >
