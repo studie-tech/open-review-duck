@@ -319,7 +319,14 @@ describe("concurrent reservation and durable linking", () => {
       repositoryId: fixture.repositoryId,
       pullRequestNumber: 43,
     });
-    await untilAdvisoryLockWaits();
+    try {
+      await untilAdvisoryLockWaits();
+    } catch (cause) {
+      // Let both transactions finish so a failed wait leaves no session open.
+      releaseLink();
+      await Promise.allSettled([link, reservation]);
+      throw cause;
+    }
     releaseLink();
 
     await expect(link).resolves.toBeUndefined();
