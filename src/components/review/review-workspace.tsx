@@ -37,6 +37,7 @@ import { useRouter } from "next/navigation";
 import {
   type CSSProperties,
   Fragment,
+  startTransition,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -231,6 +232,10 @@ import {
   REVIEW_PATH_PANEL_WIDTHS,
   ReviewPanelResizeHandle,
 } from "./review-panel-resize-handle";
+import {
+  ReviewPathSearchInput,
+  useReviewPathSearch,
+} from "./review-path-search-input";
 import { ReviewProgressSummary } from "./review-progress-summary";
 import {
   overviewMarksFromDiffRows,
@@ -634,7 +639,8 @@ export function ReviewWorkspace({
     toggleFullFile,
     unitFoldOverrides,
   } = useReviewFileFolds();
-  const [pathSearch, setPathSearch] = useState("");
+  const { pathSearch, pathSearchRevision, setPathSearch, setTypedPathSearch } =
+    useReviewPathSearch();
   const [queueLimit, setQueueLimit] = useState(INITIAL_PATH_ITEMS);
   const [searchLimit, setSearchLimit] = useState(INITIAL_PATH_ITEMS);
   const [reviewedLimit, setReviewedLimit] = useState(INITIAL_PATH_ITEMS);
@@ -6391,38 +6397,18 @@ export function ReviewWorkspace({
                 initialData.concepts.length - signedConceptCount
               }
             />
-            <div className="relative mt-3">
-              <input
-                ref={pathSearchRef}
-                type="search"
-                value={pathSearch}
-                onChange={(event) => {
-                  setPathSearch(event.target.value);
+            <ReviewPathSearchInput
+              inputRef={pathSearchRef}
+              mode={reviewMode}
+              revision={pathSearchRevision}
+              value={pathSearch}
+              onSearch={(value) =>
+                startTransition(() => {
+                  setTypedPathSearch(value);
                   setSearchLimit(INITIAL_PATH_ITEMS);
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === "Escape") {
-                    setPathSearch("");
-                    event.currentTarget.blur();
-                  }
-                }}
-                aria-label={
-                  reviewMode === "path"
-                    ? "Filter review path"
-                    : "Filter changed files"
-                }
-                placeholder={
-                  reviewMode === "path"
-                    ? "Find a symbol or file"
-                    : "Find a file"
-                }
-                className="bg-surface text-cloud focus:border-cyan/45 h-9 w-full rounded-lg border border-line px-3 pr-9 text-xs outline-none"
-              />
-              <ShortcutHint
-                shortcut={reviewShortcuts.search}
-                className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2"
-              />
-            </div>
+                })
+              }
+            />
           </div>
           {reviewMode === "path" ? (
             <>
