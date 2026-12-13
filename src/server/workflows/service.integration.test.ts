@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { setTimeout as delay } from "node:timers/promises";
+import { and, eq, sql } from "drizzle-orm";
 import {
   afterAll,
   beforeAll,
@@ -19,9 +20,11 @@ import {
   reviewSnapshots,
   syncRuns,
   users,
+  workflowRuns,
   workspaces,
 } from "@/drizzle/schema";
 import { db } from "~/server/db";
+import { workflowStartLockKey } from "./run-link";
 import {
   startAiJob,
   startPullRequestSync,
@@ -252,5 +255,81 @@ describe("coalesced push requests", () => {
     expect(updated?.requestVersion).toBe((existing?.requestVersion ?? 0) + 3);
     expect(updated?.verifySources).toBe(true);
     expect(mocks.start).not.toHaveBeenCalled();
+  });
+});
+
+/** Resolves once some session is queued behind an advisory lock. */
+async function untilAdvisoryLockWaits() {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const { rows } = await db.execute<{ waiting: number }>(
+      sql`select count(*)::int as waiting from pg_locks where locktype = 'advisory' and not granted`,
+    );
+    if ((rows[0]?.waiting ?? 0) > 0) return;
+    await delay(50);
+  }
+  throw new Error("No session waited on an advisory lock");
+}
+
+describe("concurrent reservation and durable linking", () => {
+  it("takes the workflow-start lock before the run row so neither side deadlocks", async () => {
+    const [run] = await db
+      .insert(syncRuns)
+      .values({
+        workspaceId: fixture.workspaceId,
+        repositoryId: fixture.repositoryId,
+        pullRequestNumber: 43,
+        workflowStartToken: randomUUID(),
+        workflowStartLeaseExpiresAt: new Date(Date.now() + 60_000),
+      })
+      .returning();
+    if (!run) throw new Error("Could not create the sync run");
+    const providerRunId = `wrun_link_${run.id}`;
+    let linkLocked!: () => void;
+    const linkHoldsLock = new Promise<void>((resolve) => {
+      linkLocked = resolve;
+    });
+    let releaseLink!: () => void;
+    const reservationQueued = new Promise<void>((resolve) => {
+      releaseLink = resolve;
+    });
+    // Mirrors ensureWorkflowRunLink: the advisory lock first, then the row.
+    const link = db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${workflowStartLockKey("sync_pull_request", run.id)}))`,
+      );
+      linkLocked();
+      await reservationQueued;
+      const [created] = await tx
+        .insert(workflowRuns)
+        .values({
+          workspaceId: fixture.workspaceId,
+          providerRunId,
+          kind: "sync_pull_request",
+          targetId: run.id,
+        })
+        .returning();
+      await tx
+        .update(syncRuns)
+        .set({ workflowRunId: created?.id, workflowStartLeaseExpiresAt: null })
+        .where(eq(syncRuns.id, run.id));
+    });
+    await linkHoldsLock;
+    const reservation = startPullRequestSync(db, {
+      workspaceId: fixture.workspaceId,
+      repositoryId: fixture.repositoryId,
+      pullRequestNumber: 43,
+    });
+    await untilAdvisoryLockWaits();
+    releaseLink();
+
+    await expect(link).resolves.toBeUndefined();
+    await expect(reservation).resolves.toMatchObject({
+      syncId: run.id,
+      workflowRunId: providerRunId,
+    });
+    expect(mocks.start).not.toHaveBeenCalled();
+    await expect(
+      db.query.syncRuns.findFirst({ where: eq(syncRuns.id, run.id) }),
+    ).resolves.toMatchObject({ requestVersion: 2 });
   });
 });

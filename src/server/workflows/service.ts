@@ -185,6 +185,11 @@ export async function startPullRequestSync(
           ),
         });
         if (!repository) throw new Error("Repository not found");
+        /** Takes the advisory lock that guards starting and linking one run. */
+        const lockWorkflowStart = (syncId: string) =>
+          tx.execute(
+            sql`select pg_advisory_xact_lock(hashtext(${workflowStartLockKey("sync_pull_request", syncId)}))`,
+          );
         let active = await tx.query.syncRuns.findFirst({
           where: and(
             eq(syncRuns.repositoryId, input.repositoryId),
@@ -194,6 +199,9 @@ export async function startPullRequestSync(
           orderBy: [desc(syncRuns.createdAt)],
         });
         if (active) {
+          // Linking a durable run takes the workflow-start lock before it
+          // writes this row, so the reservation takes them in the same order.
+          await lockWorkflowStart(active.id);
           await tx.execute(
             sql`select id from ${syncRuns} where id = ${active.id} for update`,
           );
@@ -217,10 +225,7 @@ export async function startPullRequestSync(
             recordedActiveId = active.id;
           }
           return reserveWorkflowStart({
-            lock: () =>
-              tx.execute(
-                sql`select pg_advisory_xact_lock(hashtext(${workflowStartLockKey("sync_pull_request", active.id)}))`,
-              ),
+            lock: () => lockWorkflowStart(active.id),
             load: () =>
               tx.query.syncRuns.findFirst({
                 where: eq(syncRuns.id, active.id),
