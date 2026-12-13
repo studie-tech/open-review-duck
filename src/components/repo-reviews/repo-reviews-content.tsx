@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  AlertTriangle,
   ArchiveX,
   BookOpenCheck,
   CheckCircle2,
@@ -664,7 +665,7 @@ function RepositoryCockpit({
               <Badge>{providerLabel(monitor.provider)}</Badge>
               {monitor.activeSync && (
                 <Badge
-                  className="border-amber-400/25 bg-amber-400/8 text-amber-300"
+                  className="border-amber-400/25 bg-amber-400/8 text-amber-700 dark:text-amber-300"
                   role="status"
                   aria-live="polite"
                 >
@@ -732,8 +733,27 @@ function RepositoryCockpit({
           />
         )}
         {monitor.lastError && !monitor.activeSync && (
-          <div className="mt-4 rounded-xl border border-red-400/20 bg-red-400/8 px-4 py-3 text-xs text-red-200">
-            {monitor.lastError}
+          <div
+            role="alert"
+            className="border-coral/25 bg-coral/[.055] mt-4 flex flex-col gap-3 rounded-xl border px-4 py-3 sm:flex-row sm:items-center"
+          >
+            <p className="text-coral flex min-w-0 flex-1 items-start gap-2 text-xs leading-5 [overflow-wrap:anywhere]">
+              <AlertTriangle
+                className="mt-0.5 size-3.5 shrink-0"
+                aria-hidden="true"
+              />
+              {monitor.lastError}
+            </p>
+            <Button
+              size="sm"
+              variant="secondary"
+              className="shrink-0 self-start sm:self-auto"
+              loading={sync.isPending}
+              onClick={() => sync.mutate({ monitorId: monitor.id })}
+            >
+              <RefreshCw className="size-3.5" />
+              Check again
+            </Button>
           </div>
         )}
         <nav
@@ -1005,7 +1025,7 @@ function Overview({
         </div>
       </div>
       {coverage.nonReviewableFiles > 0 && (
-        <div className="rounded-2xl border border-amber-400/20 bg-amber-400/7 px-5 py-4 text-xs leading-5 text-amber-100">
+        <div className="rounded-2xl border border-amber-400/20 bg-amber-400/7 px-5 py-4 text-xs leading-5 text-amber-800 dark:text-amber-100">
           {coverage.nonReviewableFiles} of {coverage.files} tracked files are
           outside the reading path because they are binary, unsupported, or
           beyond the source budget. Repository audits record those files as
@@ -1360,7 +1380,7 @@ function Findings({
       )}
       {selectedRun && activeRunStatuses.has(selectedRun.status) && (
         <div className="rounded-2xl border border-amber-400/20 bg-amber-400/7 p-4">
-          <div className="flex items-center justify-between text-xs text-amber-200">
+          <div className="flex items-center justify-between text-xs text-amber-700 dark:text-amber-200">
             <span>Reviewing repository snapshot…</span>
             <span>{selectedRun.progress}%</span>
           </div>
@@ -1373,7 +1393,10 @@ function Findings({
         </div>
       )}
       {findings.error && (
-        <div className="rounded-2xl border border-red-400/20 bg-red-400/8 p-4 text-xs text-red-200">
+        <div
+          role="alert"
+          className="border-coral/25 bg-coral/[.055] text-coral rounded-2xl border p-4 text-xs"
+        >
           Findings could not be loaded. {findings.error.message}
         </div>
       )}
@@ -1471,9 +1494,9 @@ function Findings({
                     className={cn(
                       finding.severity === "critical" ||
                         finding.severity === "high"
-                        ? "border-red-400/25 text-red-300"
+                        ? "border-coral/25 text-coral"
                         : finding.severity === "medium"
-                          ? "border-amber-400/25 text-amber-300"
+                          ? "border-amber-400/25 text-amber-700 dark:text-amber-300"
                           : "",
                     )}
                   >
@@ -2107,7 +2130,7 @@ function AddRepositoryDialog({
               ))}
             </select>
             {branches.error && (
-              <span className="mt-2 block text-xs text-red-300">
+              <span role="alert" className="text-coral mt-2 block text-xs">
                 {branches.error.message}
               </span>
             )}

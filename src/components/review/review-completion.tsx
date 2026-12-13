@@ -213,14 +213,21 @@ export function ReviewCompletion({
                     {completedFiles}
                   </dd>
                 </div>
-                <div className="rounded-2xl border border-lime/20 bg-lime/[.06] px-3 py-4 text-center sm:px-5 sm:py-5">
+                <div
+                  className={cn(
+                    "rounded-2xl border px-3 py-4 text-center sm:px-5 sm:py-5",
+                    openDiscussions > 0
+                      ? "border-coral/20 bg-coral/[.06]"
+                      : "border-success/20 bg-success/[.06]",
+                  )}
+                >
                   <dt className="text-fog text-[9px] tracking-[.14em] uppercase">
                     Open discussions
                   </dt>
                   <dd
                     className={cn(
                       "mt-1 font-mono text-lg sm:text-xl",
-                      openDiscussions > 0 ? "text-coral" : "text-lime",
+                      openDiscussions > 0 ? "text-coral" : "text-success",
                     )}
                   >
                     {openDiscussions}
@@ -282,8 +289,8 @@ export function ReviewCompletion({
                     Checking your review queue…
                   </div>
                 ) : (
-                  <div className="flex min-h-[74px] items-center gap-3 rounded-2xl border border-lime/15 bg-lime/[.035] p-4">
-                    <span className="bg-lime/10 text-lime grid size-10 shrink-0 place-items-center rounded-xl">
+                  <div className="flex min-h-[74px] items-center gap-3 rounded-2xl border border-success/15 bg-success/[.035] p-4">
+                    <span className="bg-success/10 text-success grid size-10 shrink-0 place-items-center rounded-xl">
                       <Check className="size-4" />
                     </span>
                     <span>

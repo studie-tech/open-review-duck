@@ -24,6 +24,26 @@ export interface EvalOutput {
   outputTokens: number;
 }
 
+export type EvalOutcomeTone = "pass" | "fail" | "neutral";
+
+/** Names a case's result and whether it passed, failed, or cannot be judged yet. */
+export function evalOutcome(
+  label: EvalCase["label"],
+  prediction: EvalPrediction | undefined,
+): { text: string; tone: EvalOutcomeTone } {
+  if (!prediction) return { text: "Not executed", tone: "neutral" };
+  if (prediction === "ungraded") {
+    return { text: "Needs matching", tone: "neutral" };
+  }
+  if (prediction === "error") return { text: "Execution failed", tone: "fail" };
+  if (label === "unlabeled") return { text: "Unlabeled", tone: "neutral" };
+  const expected = label === "bug" ? "report" : "suppress";
+  if (prediction === expected) return { text: "Pass", tone: "pass" };
+  return label === "bug"
+    ? { text: "Missed bug", tone: "fail" }
+    : { text: "False alarm", tone: "fail" };
+}
+
 /** Computes case-level metrics only for completed, human-labeled decisions. */
 export function evalMetrics(
   rows: { label: EvalCase["label"]; prediction: EvalPrediction }[],

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { evalCaseSchema, evalMetrics } from "./evaluations";
+import { evalCaseSchema, evalMetrics, evalOutcome } from "./evaluations";
 
 describe("evaluation metrics", () => {
   it("uses negative cases as the false positive rate denominator", () => {
@@ -58,5 +58,46 @@ describe("evaluation metrics", () => {
     expect(
       evalCaseSchema.safeParse({ ...example, source: "x", title: " " }).success,
     ).toBe(false);
+  });
+});
+
+describe("evaluation outcomes", () => {
+  it("passes only the decision that matches the human label", () => {
+    expect(evalOutcome("bug", "report")).toEqual({
+      text: "Pass",
+      tone: "pass",
+    });
+    expect(evalOutcome("false_positive", "suppress")).toEqual({
+      text: "Pass",
+      tone: "pass",
+    });
+    expect(evalOutcome("bug", "suppress")).toEqual({
+      text: "Missed bug",
+      tone: "fail",
+    });
+    expect(evalOutcome("false_positive", "report")).toEqual({
+      text: "False alarm",
+      tone: "fail",
+    });
+  });
+  it("keeps unexecuted, unmatched and unlabeled cases neutral", () => {
+    expect(evalOutcome("bug", undefined)).toEqual({
+      text: "Not executed",
+      tone: "neutral",
+    });
+    expect(evalOutcome("bug", "ungraded")).toEqual({
+      text: "Needs matching",
+      tone: "neutral",
+    });
+    expect(evalOutcome("unlabeled", "report")).toEqual({
+      text: "Unlabeled",
+      tone: "neutral",
+    });
+  });
+  it("marks provider failures as failed", () => {
+    expect(evalOutcome("unlabeled", "error")).toEqual({
+      text: "Execution failed",
+      tone: "fail",
+    });
   });
 });

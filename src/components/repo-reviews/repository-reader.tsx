@@ -1029,7 +1029,7 @@ export function RepositoryReader({
                   </div>
                 </div>
                 {(activeFile?.updatedUnits ?? 0) > 0 && (
-                  <span className="border-amber-400/25 bg-amber-400/8 text-amber-300 rounded-lg border px-2 py-1 text-[10px] font-semibold">
+                  <span className="border-amber-400/25 bg-amber-400/8 text-amber-700 dark:text-amber-300 rounded-lg border px-2 py-1 text-[10px] font-semibold">
                     {activeFile?.updatedUnits} updated
                   </span>
                 )}

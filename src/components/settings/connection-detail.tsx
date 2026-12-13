@@ -120,7 +120,7 @@ export function ConnectionDetail({
       };
     }
     if (availableRepositories.data) {
-      return { label: "Ready", tone: "text-lime", dot: "bg-lime" };
+      return { label: "Ready", tone: "text-success", dot: "bg-success" };
     }
     return { label: "Saved", tone: "text-mist", dot: "bg-fog" };
   }
@@ -352,7 +352,7 @@ export function ConnectionDetail({
                     <button
                       type="button"
                       onClick={() => onSelectRepository(imported.id)}
-                      className="text-lime hover:text-cloud flex items-center gap-1.5 text-xs transition"
+                      className="text-success hover:text-cloud flex items-center gap-1.5 text-xs transition"
                     >
                       <Check className="size-3.5" /> Added
                     </button>
