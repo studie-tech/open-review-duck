@@ -117,7 +117,7 @@ export function ProviderRail({
                 <span
                   className={cn(
                     "size-2 shrink-0 rounded-full",
-                    broken ? "bg-coral" : "bg-lime",
+                    broken ? "bg-coral" : "bg-success",
                   )}
                   aria-hidden="true"
                 />

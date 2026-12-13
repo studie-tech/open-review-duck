@@ -164,7 +164,7 @@ export function ProviderReviewDecision({
                 <Badge
                   className={cn(
                     state.decision === "approved"
-                      ? "border-lime/25 bg-lime/10 text-lime"
+                      ? "border-success/25 bg-success/10 text-success"
                       : state.decision === "changes_requested"
                         ? "border-coral/25 bg-coral/10 text-coral"
                         : "border-line-strong bg-surface text-mist",
@@ -470,7 +470,7 @@ export function ProviderReviewDecision({
           }
           icon={
             confirmation === "approve" ? (
-              <CheckCircle2 className="text-lime size-5" />
+              <CheckCircle2 className="text-success size-5" />
             ) : confirmation === "clear" ? (
               <Undo2 className="text-cyan size-5" />
             ) : (
@@ -479,7 +479,7 @@ export function ProviderReviewDecision({
           }
           iconClassName={
             confirmation === "approve"
-              ? "bg-lime/10"
+              ? "bg-success/10"
               : confirmation === "clear"
                 ? "bg-cyan/10"
                 : undefined

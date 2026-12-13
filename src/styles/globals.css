@@ -24,6 +24,7 @@
   --color-coral: var(--app-coral);
   --color-violet: var(--app-ai);
   --color-addition: var(--app-addition);
+  --color-success: var(--app-success);
 }
 
 :root {
@@ -46,6 +47,7 @@
   --app-coral: #b42318;
   --app-ai: #53648f;
   --app-addition: #26733f;
+  --app-success: #26733f;
   --app-shadow: rgba(76, 54, 39, 0.16);
   --app-selection: rgba(223, 101, 69, 0.22);
   --brand-pane-back: #31bfea;
@@ -86,6 +88,7 @@
   --app-coral: #ff8a80;
   --app-ai: #8fa9d8;
   --app-addition: #56d17a;
+  --app-success: #56d17a;
   --app-shadow: rgba(0, 0, 0, 0.55);
   --app-selection: rgba(244, 119, 89, 0.24);
   --brand-pane-back: #2d7182;

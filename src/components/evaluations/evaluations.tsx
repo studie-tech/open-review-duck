@@ -3,19 +3,27 @@
 import {
   ArrowLeft,
   ArrowUpRight,
+  CheckCircle2,
+  CircleDashed,
   FlaskConical,
   Play,
   Plus,
   Search,
   Trash2,
   TriangleAlert,
+  XCircle,
 } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
 import { toast } from "sonner";
 import { PageContainer } from "~/components/page-container";
 import { Button } from "~/components/ui/button";
-import { type EvalCase, evalCaseSchema } from "~/lib/evaluations";
+import {
+  type EvalCase,
+  type EvalOutcomeTone,
+  evalCaseSchema,
+  evalOutcome,
+} from "~/lib/evaluations";
 import { userFacingErrorMessage } from "~/lib/user-facing-error";
 import { cn } from "~/lib/utils";
 import { describeValidationIssues } from "~/lib/validation-messages";
@@ -56,6 +64,37 @@ function Label({ value }: { value: EvalCase["label"] }) {
       )}
     >
       {labels[value]}
+    </span>
+  );
+}
+
+const outcomeStyles: Record<
+  EvalOutcomeTone,
+  { className: string; Icon: typeof CheckCircle2 }
+> = {
+  pass: {
+    className: "border-success/30 bg-success/10 text-success",
+    Icon: CheckCircle2,
+  },
+  fail: {
+    className: "border-coral/30 bg-coral/10 text-coral",
+    Icon: XCircle,
+  },
+  neutral: { className: "border-line text-mist", Icon: CircleDashed },
+};
+
+/** Shows a case result as a status chip whose icon and colour agree. */
+function OutcomeChip({ text, tone }: { text: string; tone: EvalOutcomeTone }) {
+  const { className, Icon } = outcomeStyles[tone];
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 align-middle text-xs",
+        className,
+      )}
+    >
+      <Icon className="size-3 shrink-0" aria-hidden="true" />
+      {text}
     </span>
   );
 }
@@ -1089,20 +1128,7 @@ function RunResults({
       <div className="space-y-3">
         {data.cases.map((row) => {
           const prediction = row.result?.prediction;
-          const correct =
-            (prediction === "report" && row.label === "bug") ||
-            (prediction === "suppress" && row.label === "false_positive");
-          const outcome = !prediction
-            ? "Not executed"
-            : prediction === "ungraded"
-              ? "Needs matching"
-              : prediction === "error"
-                ? "Execution failed"
-                : correct
-                  ? "Pass"
-                  : row.label === "bug"
-                    ? "Missed bug"
-                    : "False alarm";
+          const outcome = evalOutcome(row.label, prediction);
           const before = comparable
             ? baseline.data?.cases.find((other) => other.id === row.id)?.result
                 ?.prediction
@@ -1113,11 +1139,7 @@ function RunResults({
                 <span className="text-cloud mr-3 text-sm font-medium [overflow-wrap:anywhere]">
                   {row.title}
                 </span>
-                <span
-                  className={cn("text-xs", correct ? "text-lime" : "text-mist")}
-                >
-                  {outcome}
-                </span>
+                <OutcomeChip {...outcome} />
                 {before && before !== prediction && (
                   <span className="text-cyan ml-3 text-xs">
                     Changed from {before}

@@ -112,7 +112,7 @@ function DiscussionRow({
         >
           <span className="flex min-w-0 items-center gap-2">
             {resolved ? (
-              <Check className="text-lime size-3.5 shrink-0" />
+              <Check className="text-success size-3.5 shrink-0" />
             ) : (
               <CircleDot className="text-coral size-3.5 shrink-0" />
             )}
@@ -934,7 +934,7 @@ export function ReviewDiscussionSummary({
             "grid size-10 shrink-0 place-items-center rounded-xl",
             openThreads.length > 0
               ? "bg-coral/10 text-coral"
-              : "bg-lime/10 text-lime",
+              : "bg-success/10 text-success",
           )}
         >
           {openThreads.length > 0 ? (
@@ -960,7 +960,7 @@ export function ReviewDiscussionSummary({
               className={cn(
                 openThreads.length > 0
                   ? "border-coral/25 bg-coral/10 text-coral"
-                  : "border-lime/25 bg-lime/10 text-lime",
+                  : "border-success/25 bg-success/10 text-success",
               )}
             >
               {openThreads.length} open
