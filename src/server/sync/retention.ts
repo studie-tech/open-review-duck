@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
 import { pullRequests, repositories, reviewSnapshots } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 
@@ -36,27 +36,51 @@ export function expiredSnapshotIds(
   );
 }
 
-/** Prunes one pull request using its repository's age and count boundaries. */
-async function prunePullRequestSnapshots(
+/** Reports whether PostgreSQL cancelled a statement at its statement timeout. */
+function isStatementTimeout(cause: unknown) {
+  for (
+    let current: unknown = cause, depth = 0;
+    current && typeof current === "object" && depth < 4;
+    current = (current as { cause?: unknown }).cause, depth++
+  ) {
+    if ((current as { code?: unknown }).code === "57014") return true;
+  }
+  return false;
+}
+
+/**
+ * Deletes the oldest snapshot of one pull request that its repository's age
+ * and count boundaries no longer keep, and reports how many more remain.
+ *
+ * Each snapshot cascades through every unit it owns, so deleting one per
+ * transaction keeps the work bounded and lets a deadline stop between them.
+ */
+async function pruneOldestExpiredSnapshot(
   tx: Transaction,
-  input: {
+  scope: {
     pullRequestId: string;
     retentionDays: number;
     retentionSnapshots: number;
-    retainedSnapshotId: string;
   },
 ) {
   const snapshots = await tx.query.reviewSnapshots.findMany({
-    where: eq(reviewSnapshots.pullRequestId, input.pullRequestId),
+    columns: { id: true, createdAt: true, version: true },
+    where: eq(reviewSnapshots.pullRequestId, scope.pullRequestId),
     orderBy: [asc(reviewSnapshots.createdAt)],
   });
-  const expiredIds = expiredSnapshotIds(snapshots, input);
-  if (expiredIds.length > 0) {
-    await tx
-      .delete(reviewSnapshots)
-      .where(inArray(reviewSnapshots.id, expiredIds));
-  }
-  return expiredIds.length;
+  const retained = snapshots.reduce<(typeof snapshots)[number] | undefined>(
+    (latest, snapshot) =>
+      !latest || snapshot.version > latest.version ? snapshot : latest,
+    undefined,
+  );
+  if (!retained) return { deleted: 0, remaining: 0 };
+  const [oldest, ...remaining] = expiredSnapshotIds(snapshots, {
+    ...scope,
+    retainedSnapshotId: retained.id,
+  });
+  if (!oldest) return { deleted: 0, remaining: 0 };
+  await tx.delete(reviewSnapshots).where(eq(reviewSnapshots.id, oldest));
+  return { deleted: 1, remaining: remaining.length };
 }
 
 /** Sweeps expired source snapshots for every repository or one selected repository. */
@@ -87,7 +111,7 @@ export async function pruneExpiredReviewSnapshots(
     )
     .groupBy(reviewSnapshots.pullRequestId)
     .as("snapshot_boundaries");
-  // Every scope below costs a transaction that takes an advisory lock, so
+  // Every scope below costs transactions that take an advisory lock, so
   // Postgres narrows the walk to the pull requests that can lose a snapshot at
   // all: one outside the age boundary, or one beyond the count boundary.
   const scopes = await db
@@ -104,6 +128,9 @@ export async function pruneExpiredReviewSnapshots(
     .where(
       and(
         repositoryId ? eq(repositories.id, repositoryId) : undefined,
+        // The newest snapshot is always kept, so a pull request with only one
+        // can never lose it, however old it is.
+        gt(boundaries.snapshotCount, 1),
         or(
           gt(boundaries.snapshotCount, repositories.sourceRetentionSnapshots),
           lt(
@@ -115,32 +142,32 @@ export async function pruneExpiredReviewSnapshots(
     );
   let deleted = 0;
   for (const scope of scopes) {
-    const remainingMilliseconds = deadline
-      ? Math.max(0, deadline - Date.now())
-      : undefined;
-    if (remainingMilliseconds !== undefined && remainingMilliseconds === 0) {
-      break;
-    }
-    deleted += await db.transaction(async (tx) => {
-      if (remainingMilliseconds !== undefined) {
-        await tx.execute(
-          sql`select set_config('statement_timeout', ${`${remainingMilliseconds}ms`}, true)`,
-        );
+    for (let more = true; more; ) {
+      const remainingMilliseconds = deadline
+        ? Math.max(0, deadline - Date.now())
+        : undefined;
+      if (remainingMilliseconds === 0) return deleted;
+      try {
+        const outcome = await db.transaction(async (tx) => {
+          if (remainingMilliseconds !== undefined) {
+            await tx.execute(
+              sql`select set_config('statement_timeout', ${`${remainingMilliseconds}ms`}, true)`,
+            );
+          }
+          await tx.execute(
+            sql`select pg_advisory_xact_lock(hashtext(${`${scope.repositoryId}:${scope.pullRequestNumber}`}))`,
+          );
+          return pruneOldestExpiredSnapshot(tx, scope);
+        });
+        deleted += outcome.deleted;
+        more = outcome.remaining > 0;
+      } catch (cause) {
+        // The timeout is the deadline itself, so the sweep stops with what it
+        // has deleted and the next run continues from there.
+        if (deadline !== undefined && isStatementTimeout(cause)) return deleted;
+        throw cause;
       }
-      await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtext(${`${scope.repositoryId}:${scope.pullRequestNumber}`}))`,
-      );
-      const retainedSnapshot = await tx.query.reviewSnapshots.findFirst({
-        columns: { id: true },
-        where: eq(reviewSnapshots.pullRequestId, scope.pullRequestId),
-        orderBy: [desc(reviewSnapshots.version)],
-      });
-      if (!retainedSnapshot) return 0;
-      return prunePullRequestSnapshots(tx, {
-        ...scope,
-        retainedSnapshotId: retainedSnapshot.id,
-      });
-    });
+    }
   }
   return deleted;
 }

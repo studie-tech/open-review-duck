@@ -1,6 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { asc, eq, inArray } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { asc, eq, inArray, sql } from "drizzle-orm";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   providerConnections,
   pullRequests,
@@ -20,6 +29,7 @@ const fixture = {
   retainedPullRequestId: randomUUID(),
   agedPullRequestId: randomUUID(),
   countedPullRequestId: randomUUID(),
+  singlePullRequestId: randomUUID(),
 };
 
 /** Returns a timestamp the given number of days before the fixture run. */
@@ -83,6 +93,7 @@ beforeAll(async () => {
       pullRequest(fixture.retainedPullRequestId, 1),
       pullRequest(fixture.agedPullRequestId, 2),
       pullRequest(fixture.countedPullRequestId, 3),
+      pullRequest(fixture.singlePullRequestId, 4),
     ]);
 });
 
@@ -94,6 +105,7 @@ beforeEach(async () => {
         fixture.retainedPullRequestId,
         fixture.agedPullRequestId,
         fixture.countedPullRequestId,
+        fixture.singlePullRequestId,
       ]),
     );
   await db
@@ -107,7 +119,12 @@ beforeEach(async () => {
       snapshot(fixture.countedPullRequestId, 2, daysAgo(3)),
       snapshot(fixture.countedPullRequestId, 3, daysAgo(2)),
       snapshot(fixture.countedPullRequestId, 4, daysAgo(1)),
+      snapshot(fixture.singlePullRequestId, 1, daysAgo(60)),
     ]);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 afterAll(async () => {
@@ -125,7 +142,9 @@ async function survivingVersions(pullRequestId: string) {
 }
 
 describe("pruneExpiredReviewSnapshots", () => {
-  it("prunes past both boundaries and leaves compliant pull requests whole", async () => {
+  it("prunes past both boundaries one snapshot per transaction", async () => {
+    const transaction = vi.spyOn(db, "transaction");
+
     expect(await pruneExpiredReviewSnapshots(db, fixture.repositoryId)).toEqual(
       3,
     );
@@ -136,6 +155,49 @@ describe("pruneExpiredReviewSnapshots", () => {
     expect(await survivingVersions(fixture.agedPullRequestId)).toEqual([2]);
     expect(await survivingVersions(fixture.countedPullRequestId)).toEqual([
       3, 4,
+    ]);
+    expect(await survivingVersions(fixture.singlePullRequestId)).toEqual([1]);
+    expect(transaction).toHaveBeenCalledTimes(3);
+  });
+
+  it("opens no transaction for pull requests that cannot lose a snapshot", async () => {
+    await pruneExpiredReviewSnapshots(db, fixture.repositoryId);
+    const transaction = vi.spyOn(db, "transaction");
+
+    // The newest snapshot is always kept, so a pull request whose only
+    // snapshot is old has nothing to prune.
+    expect(await pruneExpiredReviewSnapshots(db, fixture.repositoryId)).toBe(0);
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it("stops cleanly with a partial count when the deadline cancels a statement", async () => {
+    let releaseLock!: () => void;
+    const lockReleased = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let lockHeld!: () => void;
+    const holding = new Promise<void>((resolve) => {
+      lockHeld = resolve;
+    });
+    const contender = db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${`${fixture.repositoryId}:1`})), pg_advisory_xact_lock(hashtext(${`${fixture.repositoryId}:2`})), pg_advisory_xact_lock(hashtext(${`${fixture.repositoryId}:3`}))`,
+      );
+      lockHeld();
+      await lockReleased;
+    });
+    await holding;
+    try {
+      await expect(
+        pruneExpiredReviewSnapshots(db, fixture.repositoryId, Date.now() + 500),
+      ).resolves.toBe(0);
+    } finally {
+      releaseLock();
+      await contender;
+    }
+    expect(await survivingVersions(fixture.agedPullRequestId)).toEqual([1, 2]);
+    expect(await survivingVersions(fixture.countedPullRequestId)).toEqual([
+      1, 2, 3, 4,
     ]);
   });
 });
