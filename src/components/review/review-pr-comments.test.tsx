@@ -17,6 +17,12 @@ import {
   ReviewDiscussionsPanel,
 } from "./review-discussions";
 
+// Keep the real Markdown renderer while avoiding Next's async chunk loader.
+vi.mock(
+  "./review-workspace-markdown",
+  async () => import("./provider-comment-body"),
+);
+
 afterEach(cleanup);
 
 const pr: AiFixPromptPullRequest = {

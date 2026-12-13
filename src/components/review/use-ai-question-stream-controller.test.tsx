@@ -17,7 +17,7 @@ vi.mock("~/trpc/react", () => ({
   },
 }));
 
-vi.mock("./review-workspace-diff", () => ({
+vi.mock("./ai-start-error", () => ({
   showAiStartError: vi.fn(),
 }));
 

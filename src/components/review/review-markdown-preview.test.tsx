@@ -8,7 +8,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   defaultMarkdownPreviewVersion,
   ReviewMarkdownPreview,
-  ReviewMarkdownViewSwitch,
 } from "./review-markdown-preview";
 import {
   InlineAiQuestion,
@@ -60,24 +59,6 @@ describe("defaultMarkdownPreviewVersion", () => {
         previousSource: "",
       }),
     ).toBe("current");
-  });
-});
-
-describe("ReviewMarkdownViewSwitch", () => {
-  it("names both presentations and reports the selected one", async () => {
-    const onChange = vi.fn();
-    render(<ReviewMarkdownViewSwitch view="preview" onChange={onChange} />);
-
-    expect(
-      screen.getByRole("button", { name: "Preview view" }),
-    ).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("button", { name: "Raw view" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
-
-    await userEvent.click(screen.getByRole("button", { name: "Raw view" }));
-    expect(onChange).toHaveBeenCalledWith("raw");
   });
 });
 
