@@ -1,15 +1,42 @@
 import { providerLabel } from "~/lib/provider-labels";
+import { isLocalDeployment } from "~/server/deployment";
+import { RemoteUrlError } from "~/server/security/remote-url";
 import { classifyProviderFailure } from "./status-class";
 import { ProviderError, type ProviderName } from "./types";
 
 const permissionHelp: Record<ProviderName, string> = {
   github:
-    "Confirm Contents: Read and write and Pull requests: Read and write, and approve the token for the organization if required.",
+    "Confirm Contents: Read and write, Pull requests: Read and write, and Commit statuses: Read-only, and approve the token for the organization if required.",
   gitlab:
     "Confirm the token has the api scope and Developer access or higher so its identity can approve merge requests.",
   azure_devops:
     "Confirm the token has Code: Read & write so it can manage code-review votes.",
 };
+
+/** Explains why the URL guard refused a provider URL before any request. */
+function remoteUrlErrorMessage(label: string, cause: RemoteUrlError) {
+  const host = cause.hostname ?? "The provider host";
+  switch (cause.problem) {
+    case "unresolved":
+      return `${host} could not be found. Check the host name in the ${label} URL.`;
+    case "private":
+      return isLocalDeployment()
+        ? `${host} is on a private network, and private provider hosts are disabled on this server. Set ALLOW_PRIVATE_PROVIDER_HOSTS=true to connect a self-hosted ${label}.`
+        : `${host} is on a private network. ReviewDuck can only reach ${label} hosts on the public internet.`;
+    case "metadata":
+      return "Cloud metadata and link-local addresses cannot be used as a provider URL.";
+    case "insecure":
+      return `The ${label} URL must use https://.`;
+    case "scheme":
+      return `The ${label} URL must start with https:// (or http:// on your network).`;
+    case "credentials":
+      return `Remove the user name and password from the ${label} URL. The token is the only credential ReviewDuck needs.`;
+    case "query":
+      return `Remove the query string or # fragment from the ${label} URL.`;
+    case "invalid":
+      return `Enter the full ${label} URL, including https://.`;
+  }
+}
 
 /** Normalizes provider connection failures into actionable copy. */
 export function providerConnectionErrorMessage(
@@ -17,6 +44,9 @@ export function providerConnectionErrorMessage(
   cause: unknown,
 ) {
   const label = providerLabel(provider);
+  if (cause instanceof RemoteUrlError) {
+    return remoteUrlErrorMessage(label, cause);
+  }
   const kind = classifyProviderFailure(cause);
 
   if (kind === "unauthorized") {

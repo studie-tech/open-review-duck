@@ -18,6 +18,7 @@ import {
 import { collectProviderSourceFiles, loadChangedSource } from "./source-budget";
 import type {
   ChangedFilesOptions,
+  ConnectionIdentityOptions,
   ProviderCheckState,
   ProviderFileCommit,
   ProviderPullRequestLifecycle,
@@ -189,11 +190,13 @@ export class GitLabProvider implements PullRequestProvider {
   }
 
   /** Fetches the account identity associated with a provider token. */
-  async getConnectionIdentity() {
+  async getConnectionIdentity(options: ConnectionIdentityOptions = {}) {
+    const { signal, ...policy } = options;
     const user = await providerFetch<GitLabUser>(
       this.name,
       `${this.apiUrl}/user`,
-      { headers: this.headers },
+      { headers: this.headers, signal },
+      policy,
     );
     return {
       externalAccountId: String(user.id),

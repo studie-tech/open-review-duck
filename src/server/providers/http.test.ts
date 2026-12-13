@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { safeRemoteFetch } from "~/server/security/remote-url";
 import {
+  interactiveVerificationPolicy,
   LINE_OUTSIDE_DIFF_FAILURE,
   providerBytes,
   providerFetch,
@@ -45,6 +46,29 @@ describe("provider HTTP safeguards", () => {
     await expect(
       providerFetch("gitlab", "https://example.com/projects", {}),
     ).rejects.toThrow("403");
+  });
+
+  it("tries an interactive credential check only once", async () => {
+    fetchMock.mockRejectedValue(new Error("connect ETIMEDOUT"));
+
+    await expect(
+      providerFetch(
+        "github",
+        "https://example.com/user",
+        {},
+        interactiveVerificationPolicy,
+      ),
+    ).rejects.toThrow("ETIMEDOUT");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a failed GET three times by default", async () => {
+    fetchMock.mockRejectedValue(new Error("connect ECONNRESET"));
+
+    await expect(
+      providerFetch("github", "https://example.com/user", {}),
+    ).rejects.toThrow("ECONNRESET");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("stops a GET retry loop when the caller aborts", async () => {

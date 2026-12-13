@@ -8,7 +8,8 @@ export const connectProviderSchema = z
     provider: providerNameSchema,
     displayName: z.string().trim().min(1).max(160).optional(),
     accessToken: z.string().trim().min(1),
-    baseUrl: z.string().url().optional(),
+    // Parsed by the procedure, which explains a malformed URL in plain words.
+    baseUrl: z.string().trim().max(2048).optional(),
   })
   .superRefine((value, context) => {
     if (value.provider === "azure_devops" && !value.baseUrl) {

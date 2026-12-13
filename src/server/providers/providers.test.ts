@@ -2321,6 +2321,53 @@ describe("provider normalization", () => {
     });
   });
 
+  it("flags GitHub CI status the token is not allowed to read", async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = requestUrl(input);
+      if (url.endsWith("/pulls/12")) {
+        return jsonResponse({
+          id: 12,
+          number: 12,
+          title: "Checks",
+          body: null,
+          state: "open",
+          html_url: "https://github.com/acme/review/pull/12",
+          user: { id: 9, login: "author", avatar_url: "" },
+          head: { ref: "feature", sha: "head-sha" },
+          base: { ref: "main", sha: "base-sha" },
+          mergeable: true,
+          mergeable_state: "clean",
+        });
+      }
+      if (url.includes("/check-runs")) {
+        return jsonResponse({ check_runs: [] });
+      }
+      if (url.endsWith("/status")) {
+        return new Response(
+          JSON.stringify({ message: "Resource not accessible" }),
+          { status: 403, statusText: "Forbidden" },
+        );
+      }
+      if (url.endsWith("/repositories/42")) {
+        return jsonResponse({
+          id: 42,
+          name: "review",
+          full_name: "acme/review",
+          private: false,
+          html_url: "https://github.com/acme/review",
+          default_branch: "main",
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const provider = new GitHubProvider("token");
+
+    await expect(
+      provider.getPullRequestLifecycle("42", 12),
+    ).resolves.toMatchObject({ checks: [], checksUnavailable: true });
+  });
+
   it("allows GitHub merge when required checks passed and optional checks are queued", async () => {
     const fetchMock = vi.fn(async (input: string | URL | Request) => {
       const url = requestUrl(input);

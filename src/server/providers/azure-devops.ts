@@ -23,6 +23,7 @@ import {
 import { collectProviderSourceFiles, loadChangedSource } from "./source-budget";
 import {
   type ChangedFilesOptions,
+  type ConnectionIdentityOptions,
   type ProviderCheckState,
   ProviderError,
   type ProviderFileCommit,
@@ -201,11 +202,13 @@ export class AzureDevOpsProvider implements PullRequestProvider {
   }
 
   /** Fetches the account identity associated with a provider token. */
-  async getConnectionIdentity() {
+  async getConnectionIdentity(options: ConnectionIdentityOptions = {}) {
+    const { signal, ...policy } = options;
     const data = await providerFetch<AzureConnectionData>(
       this.name,
       `${this.organizationUrl}/_apis/connectionData?api-version=7.1-preview.1`,
-      { headers: this.headers },
+      { headers: this.headers, signal },
+      policy,
     );
     return {
       externalAccountId: data.authenticatedUser.id,

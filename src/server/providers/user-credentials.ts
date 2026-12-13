@@ -23,6 +23,7 @@ import {
   refreshGitHubUserToken,
   revokeGitHubUserToken,
 } from "~/server/providers/github-app-authorization";
+import { interactiveVerificationPolicy } from "~/server/providers/http";
 import type {
   ProviderName,
   PullRequestProvider,
@@ -244,6 +245,7 @@ export async function savePersonalProviderPat(
     userId: string;
     connection: ProviderConnection;
     accessToken: string;
+    signal?: AbortSignal;
   },
 ) {
   const credentialKind = isLocalDeployment() ? "local_pat" : "pat";
@@ -253,7 +255,10 @@ export async function savePersonalProviderPat(
     input.connection.baseUrl ?? undefined,
     input.connection.provider === "azure_devops" ? credentialKind : "pat",
   );
-  const identity = await provider.getConnectionIdentity();
+  const identity = await provider.getConnectionIdentity({
+    ...interactiveVerificationPolicy,
+    signal: input.signal,
+  });
   return saveUserProviderCredential(db, {
     userId: input.userId,
     connection: input.connection,
