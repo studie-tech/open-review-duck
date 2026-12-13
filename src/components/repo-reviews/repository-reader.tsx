@@ -1046,7 +1046,9 @@ export function RepositoryReader({
                     onClick={toggleContext}
                   >
                     <FileCode2 className="size-3.5" />
-                    {contextVisible ? "Hide context" : "Show context"}
+                    <span className="max-sm:sr-only">
+                      {contextVisible ? "Hide context" : "Show context"}
+                    </span>
                     <ShortcutHint
                       shortcut={readerShortcuts.context}
                       className="max-sm:hidden"
@@ -1300,7 +1302,7 @@ export function RepositoryReader({
                   size="sm"
                   variant="ghost"
                   aria-label="Previous file"
-                  className="max-@xl/footer:px-2.5"
+                  className="@max-xl/footer:px-2.5"
                   disabled={activeFileIndex <= 0}
                   onClick={() => stepFile(-1)}
                 >
@@ -1318,7 +1320,7 @@ export function RepositoryReader({
                     size="sm"
                     variant="ghost"
                     aria-label="Next file"
-                    className="max-@xl/footer:px-2.5"
+                    className="@max-xl/footer:px-2.5"
                     disabled={activeFileIndex >= reviewFiles.length - 1}
                     onClick={() => stepFile(1)}
                   >

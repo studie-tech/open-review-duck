@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { CURRENT_ANALYSIS_VERSION } from "~/server/analysis/engine";
 import type { db as database } from "~/server/db";
 import type { PullRequestProvider } from "~/server/providers/types";
 import {
@@ -6,6 +7,7 @@ import {
   MAX_REPOSITORY_FILE_BYTES,
   REPOSITORY_SOURCE_BUDGET_BYTES,
   repositoryChangedFileCount,
+  snapshotReadsHead,
 } from "./sync";
 
 describe("repository branch source download", () => {
@@ -176,5 +178,38 @@ describe("repository branch source download", () => {
     expect(progress[0]).toBe(28);
     expect(progress.at(-1)).toBe(54);
     expect(progress).toEqual([...progress].sort((left, right) => left - right));
+  });
+});
+
+describe("repository snapshot reuse", () => {
+  it("keeps a snapshot of the same head read with the current analysis", () => {
+    expect(
+      snapshotReadsHead(
+        { headSha: "abc", analysisVersion: CURRENT_ANALYSIS_VERSION },
+        "abc",
+      ),
+    ).toBe(true);
+  });
+
+  it("reads the branch again after the head moves", () => {
+    expect(
+      snapshotReadsHead(
+        { headSha: "abc", analysisVersion: CURRENT_ANALYSIS_VERSION },
+        "def",
+      ),
+    ).toBe(false);
+  });
+
+  it("reads an unchanged head again when its snapshot used an older analysis", () => {
+    expect(
+      snapshotReadsHead(
+        { headSha: "abc", analysisVersion: CURRENT_ANALYSIS_VERSION - 1 },
+        "abc",
+      ),
+    ).toBe(false);
+  });
+
+  it("reads a branch that has no snapshot yet", () => {
+    expect(snapshotReadsHead(undefined, "abc")).toBe(false);
   });
 });

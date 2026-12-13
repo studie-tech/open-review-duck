@@ -424,9 +424,12 @@ export function RepoReviewsContent({
           monitors={monitors}
           onClose={() => setAddOpen(false)}
           onAdded={(monitorId) => {
-            selectMonitor(monitorId);
             setAddOpen(false);
-            void utils.repoReviews.list.invalidate();
+            // Selecting a monitor the list does not hold yet would fall back
+            // to the first one, so the new branch is selected once listed.
+            void utils.repoReviews.list
+              .invalidate()
+              .then(() => selectMonitor(monitorId));
           }}
         />
       )}
