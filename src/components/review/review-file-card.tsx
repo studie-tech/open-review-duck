@@ -424,7 +424,7 @@ export function ReviewFileCardHeader({
               <>
                 Last version before removal · {members.length}{" "}
                 {members.length === 1 ? "unit" : "units"} · {changedLines}{" "}
-                changed lines
+                changed {changedLines === 1 ? "line" : "lines"}
                 {itemLabel !== "File" && sourceBytes
                   ? ` · ${formatReviewSourceBytes(sourceBytes)}`
                   : null}
@@ -433,7 +433,7 @@ export function ReviewFileCardHeader({
               <>
                 Reviewing {members.length} individual{" "}
                 {members.length === 1 ? "unit" : "units"} in this {itemName} ·{" "}
-                {changedLines} changed lines
+                {changedLines} changed {changedLines === 1 ? "line" : "lines"}
                 {itemLabel !== "File" && sourceBytes
                   ? ` · ${formatReviewSourceBytes(sourceBytes)}`
                   : null}

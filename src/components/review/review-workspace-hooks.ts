@@ -30,6 +30,69 @@ export function reviewCardPinTarget<T>(input: {
   return input.unitStart ?? input.unitLine ?? input.card;
 }
 
+/** How long a revealed element is held in view while cards above it settle. */
+export const REVEAL_SETTLE_MS = 600;
+const REVEAL_GUTTER_PX = 12;
+
+/**
+ * Centers an element in the part of its scroll pane that sticky chrome
+ * leaves visible, or aligns its top there when it is too tall to center.
+ */
+function scrollTargetIntoPane(
+  target: HTMLElement,
+  pane: HTMLElement,
+  topInset: number,
+) {
+  const visible = pane.getBoundingClientRect();
+  const element = target.getBoundingClientRect();
+  const top = visible.top + topInset;
+  const room = visible.bottom - top;
+  const height = element.bottom - element.top;
+  const offset =
+    height + REVEAL_GUTTER_PX * 2 <= room
+      ? (room - height) / 2
+      : REVEAL_GUTTER_PX;
+  pane.scrollTo({
+    top: Math.max(0, pane.scrollTop + element.top - top - offset),
+    behavior: "auto",
+  });
+}
+
+/**
+ * Brings an element into the visible part of its scroll pane and holds it
+ * there while the layout above it settles.
+ *
+ * Cards above a conversation hydrate and grow after it mounts, which pushes
+ * it back out of view. For a short window, any resize of the pane's children
+ * scrolls the element back if its top has left the visible part of the pane.
+ * The returned function ends that window early.
+ */
+export function revealInScrollPane(
+  target: HTMLElement,
+  pane: HTMLElement | null,
+  topInset: () => number = () => 0,
+  settleMs = REVEAL_SETTLE_MS,
+) {
+  if (!pane) {
+    target.scrollIntoView({ behavior: "auto", block: "center" });
+    return () => {};
+  }
+  scrollTargetIntoPane(target, pane, topInset());
+  if (typeof ResizeObserver === "undefined") return () => {};
+  const observer = new ResizeObserver(() => {
+    const visible = pane.getBoundingClientRect();
+    const top = target.getBoundingClientRect().top;
+    if (top >= visible.top + topInset() && top < visible.bottom) return;
+    scrollTargetIntoPane(target, pane, topInset());
+  });
+  for (const child of Array.from(pane.children)) observer.observe(child);
+  const settle = window.setTimeout(() => observer.disconnect(), settleMs);
+  return () => {
+    observer.disconnect();
+    window.clearTimeout(settle);
+  };
+}
+
 /** Advances to a requested file after the sign-off state has committed. */
 export function useReviewFileAdvance<File extends { path: string }>(
   files: readonly File[],
@@ -121,6 +184,7 @@ export function pendingProviderThreadFromComment(
     side: "right",
     status: "open",
     unitId: comment.unitId,
+    publishedThroughReviewDuck: true,
   };
 }
 

@@ -140,10 +140,13 @@ import {
 } from "~/lib/review-source-display";
 import {
   currentChangedLineIndexes,
+  currentHunkLineIndexes,
   sideBySideDiff,
   sourceByteOffsetLine,
   sourceEndLine,
+  sourceLines,
   sourceStartLine,
+  UNIFIED_DIFF_CONTEXT_LINES,
 } from "~/lib/side-by-side-diff";
 import {
   createSignOffQueue,
@@ -278,6 +281,7 @@ import {
 import {
   aiJobActive,
   providerThreadsByPath,
+  revealInScrollPane,
   reviewCardPinTarget,
   useReviewExitPrefetch,
   useReviewFileAdvance,
@@ -741,6 +745,7 @@ export function ReviewWorkspace({
   const codeOverviewRef = useRef<HTMLDivElement>(null);
   const [selectedCardStuck, setSelectedCardStuck] = useState(false);
   const cardPinInterrupted = useRef(false);
+  const releaseProviderReveal = useRef(() => {});
   const transientSnapshotId = useRef(snapshotId);
   const importPreviewFocusRef = useRef<HTMLDivElement>(null);
   const importPreviewRequestRef = useRef(0);
@@ -1559,6 +1564,12 @@ export function ReviewWorkspace({
   const diffCurrentSource =
     activeModule?.source ??
     (activeUnit?.changeType === "deleted" ? "" : (activeUnit?.source ?? ""));
+  // An empty file has no lines to put in context, so its card offers none.
+  const activeFileEmpty =
+    activeSourceAvailable &&
+    activeUnit?.kind !== "binary" &&
+    !diffCurrentSource &&
+    !diffPreviousSource;
   const overviewLineCount = useMemo(
     () =>
       Math.max(
@@ -1621,7 +1632,7 @@ export function ReviewWorkspace({
     `${activeUnit?.id ?? ""}:${sideBySideVisible}:${overviewLineCount}:${fullFileVisible}`,
   );
   const fullFileLines = useMemo(
-    () => activeModule?.source.split("\n") ?? [],
+    () => sourceLines(activeModule?.source ?? ""),
     [activeModule?.source],
   );
   const contextAvailable = Boolean(
@@ -1684,6 +1695,27 @@ export function ReviewWorkspace({
     }
     return changedLines;
   }, [activeModule, activeUnit, currentCardRanges]);
+  // GitHub anchors an inline comment to a hunk of the pull request's diff and
+  // refuses any line outside one, so only those lines are offered for it.
+  const providerCommentableLines = useMemo(() => {
+    if (
+      initialData.pullRequest.provider !== "github" ||
+      !activeUnit ||
+      activeUnit.changeType === "added" ||
+      activeUnit.changeType === "deleted" ||
+      !activeModule?.previousSource
+    ) {
+      return undefined;
+    }
+    const lines = new Set<number>();
+    for (const index of currentHunkLineIndexes(
+      activeModule.previousSource,
+      activeModule.source,
+    )) {
+      lines.add(index + 1);
+    }
+    return lines;
+  }, [activeModule, activeUnit, initialData.pullRequest.provider]);
   const filteredReviewActive = pathSearch.trim().length > 0;
   const displayedSource = useMemo(() => {
     if (!activeUnit) return "";
@@ -3462,7 +3494,18 @@ export function ReviewWorkspace({
         providerConversationElementId(targetThread.externalId),
       );
       if (target) {
-        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        // The conversation now owns the scroll position, so the selected-card
+        // pin must not pull the pane back to the unit when the card settles.
+        cardPinInterrupted.current = true;
+        releaseProviderReveal.current();
+        releaseProviderReveal.current = revealInScrollPane(
+          target,
+          codeScrollRef.current,
+          () =>
+            reviewUnitStartRef.current
+              ?.querySelector(".sticky")
+              ?.getBoundingClientRect().height ?? 0,
+        );
         target.focus({ preventScroll: true });
         setPendingProviderThread(undefined);
         return;
@@ -3485,6 +3528,7 @@ export function ReviewWorkspace({
     frame = window.requestAnimationFrame(revealDiscussion);
     return () => window.cancelAnimationFrame(frame);
   }, [activeUnitId, pendingProviderThread]);
+  useEffect(() => () => releaseProviderReveal.current(), []);
   const hasLiveConversation = activeUnitHasConversation;
   /** Posts or rewrites one finding against a line the reviewer can comment on. */
   function findingCommentActions(finding: DeepReviewFinding, line: number) {
@@ -3788,9 +3832,10 @@ export function ReviewWorkspace({
           managing={managingThread(thread.externalId)}
           replying={replyingToThread(thread.externalId)}
           {...providerThreadActions(unitId, thread.externalId)}
-          publishedByReviewDuck={publishedProviderThreadIds.has(
-            thread.externalId,
-          )}
+          publishedByReviewDuck={
+            thread.publishedThroughReviewDuck ||
+            publishedProviderThreadIds.has(thread.externalId)
+          }
         />
       );
     });
@@ -4109,6 +4154,12 @@ export function ReviewWorkspace({
           <InlineLineActionSurface
             key={`${lineNumber}-${draftRevision}`}
             canAsk={canAskAi}
+            commentUnavailableReason={
+              providerCommentableLines &&
+              !providerCommentableLines.has(lineNumber)
+                ? `${providerLabel(initialData.pullRequest.provider)} only accepts comments on changed lines and the ${UNIFIED_DIFF_CONTEXT_LINES} lines around them.`
+                : undefined
+            }
             onUploadImage={(file) => uploadCommentImage(activeUnit.id, file)}
             initialDraft={commentDraft.current}
             initialMode={commentDraft.current ? "provider" : "choose"}
@@ -7297,6 +7348,7 @@ export function ReviewWorkspace({
                       actions={
                         selectedFileSourceExpanded &&
                         activeUnit.kind !== "binary" &&
+                        !activeFileEmpty &&
                         !documentPreviewVisible ? (
                           <ReviewUnitViewOptions
                             importsVisible={importsVisible}
@@ -8484,7 +8536,9 @@ export function ReviewWorkspace({
               <p className="text-mist mt-2 text-[11px] leading-5">
                 {activeUnitFoundation?.foundation
                   ? `This ${activeUnitFoundation.reason === "schema" ? "schema or model" : "data shape"} establishes vocabulary used by later behavior. Its required dependencies still appear first.`
-                  : `Dependency depth ${activeUnit.depth}. This path finishes the current dependency branch before moving to the next independent concept.`}
+                  : activeUnit.depth === 0
+                    ? "It relies on nothing else this pull request changes, so it comes before the code that builds on it."
+                    : `It builds on ${activeUnit.depth} ${activeUnit.depth === 1 ? "layer" : "layers"} of changes earlier on this path, so what it relies on is already reviewed.`}
               </p>
             </div>
           </div>

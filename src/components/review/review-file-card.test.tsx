@@ -247,9 +247,7 @@ describe("ReviewFileCardHeader", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("Deleted")).toBeInTheDocument();
     expect(
-      screen.getByText(
-        "Last version before removal · 1 unit · 1 changed lines",
-      ),
+      screen.getByText("Last version before removal · 1 unit · 1 changed line"),
     ).toBeInTheDocument();
     expect(screen.getByText("~247 B")).toBeInTheDocument();
     expect(screen.getByText("app/src/app/welcome/page.tsx")).toHaveClass(
@@ -343,7 +341,7 @@ describe("ReviewFileCardHeader", () => {
     expect(screen.queryByText(/in this card/)).not.toBeInTheDocument();
     expect(
       screen.getByText(
-        "Reviewing 1 individual unit in this file · 1 changed lines",
+        "Reviewing 1 individual unit in this file · 1 changed line",
       ),
     ).toBeInTheDocument();
     expect(screen.getByText("~2 KB")).toBeInTheDocument();
@@ -382,7 +380,7 @@ describe("ReviewFileCardHeader", () => {
 
     expect(
       screen.getByText(
-        "Reviewing 1 individual unit in this file · 1 changed lines",
+        "Reviewing 1 individual unit in this file · 1 changed line",
       ),
     ).toBeInTheDocument();
     expect(screen.getByTitle("File size: 1,200,000 bytes")).toHaveTextContent(
@@ -403,7 +401,7 @@ describe("ReviewFileCardHeader", () => {
 
     expect(
       screen.getByText(
-        "Reviewing 1 individual unit in this file · 1 changed lines",
+        "Reviewing 1 individual unit in this file · 1 changed line",
       ),
     ).toBeInTheDocument();
   });

@@ -44,6 +44,7 @@ function discussion(
     line: 17,
     side: "right",
     status: "open",
+    publishedThroughReviewDuck: false,
     comments: [
       {
         externalId: "comment-1",

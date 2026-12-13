@@ -26,8 +26,10 @@ import {
   pendingProviderThreadFromComment,
   providerThreadsByPath,
   providerThreadsForVisibleUnits,
+  REVEAL_SETTLE_MS,
   reshapeProviderThreads,
   restoreProviderThread,
+  revealInScrollPane,
   reviewCardPinTarget,
   useReviewExitPrefetch,
   useReviewFileAdvance,
@@ -184,6 +186,114 @@ describe("reviewCardPinTarget", () => {
   });
 });
 
+describe("revealInScrollPane", () => {
+  /** Captures the resize callback a reveal registers on the pane's children. */
+  function stubResizeObserver() {
+    const observers: Array<{
+      callback: () => void;
+      observed: Element[];
+      disconnected: boolean;
+    }> = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        entry: (typeof observers)[number];
+        /** Records the callback so a test can report a resize. */
+        constructor(callback: () => void) {
+          this.entry = { callback, observed: [], disconnected: false };
+          observers.push(this.entry);
+        }
+        /** Records which element the reveal watches. */
+        observe(element: Element) {
+          this.entry.observed.push(element);
+        }
+        /** Records that the reveal stopped watching. */
+        disconnect() {
+          this.entry.disconnected = true;
+        }
+      },
+    );
+    return observers;
+  }
+
+  /** Builds a pane whose visible area spans 100 to 900 pixels. */
+  function paneWithTarget(target: { top: number; height: number }) {
+    const pane = document.createElement("div");
+    const spacer = document.createElement("div");
+    const cards = document.createElement("div");
+    const element = document.createElement("article");
+    cards.append(element);
+    pane.append(spacer, cards);
+    pane.scrollTop = 1000;
+    pane.getBoundingClientRect = () => ({ top: 100, bottom: 900 }) as DOMRect;
+    element.getBoundingClientRect = () =>
+      ({ top: target.top, bottom: target.top + target.height }) as DOMRect;
+    pane.scrollTo = vi.fn() as never;
+    return { cards, element, pane, spacer };
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("centers the target below the sticky header and again when cards above push it away", () => {
+    vi.useFakeTimers();
+    const observers = stubResizeObserver();
+    const target = { top: 1400, height: 200 };
+    const { cards, element, pane, spacer } = paneWithTarget(target);
+
+    revealInScrollPane(element, pane, () => 60);
+
+    // The visible room spans 160 to 900, so a 200px target centers at 430.
+    expect(pane.scrollTo).toHaveBeenCalledExactlyOnceWith({
+      top: 1000 + 1400 - 430,
+      behavior: "auto",
+    });
+    expect(observers[0]?.observed).toEqual([spacer, cards]);
+
+    target.top = 430;
+    observers[0]?.callback();
+    expect(pane.scrollTo).toHaveBeenCalledTimes(1);
+
+    target.top = 1300;
+    observers[0]?.callback();
+    expect(pane.scrollTo).toHaveBeenCalledTimes(2);
+  });
+
+  it("aligns a target taller than the visible room to its top", () => {
+    const { element, pane } = paneWithTarget({ top: 1400, height: 760 });
+
+    revealInScrollPane(element, pane, () => 60);
+
+    expect(pane.scrollTo).toHaveBeenCalledExactlyOnceWith({
+      top: 1000 + 1400 - 160 - 12,
+      behavior: "auto",
+    });
+  });
+
+  it("lets the reviewer scroll freely once the layout has settled", () => {
+    vi.useFakeTimers();
+    const observers = stubResizeObserver();
+    const { element, pane } = paneWithTarget({ top: 400, height: 200 });
+
+    revealInScrollPane(element, pane);
+    vi.advanceTimersByTime(REVEAL_SETTLE_MS);
+
+    expect(observers[0]?.disconnected).toBe(true);
+  });
+
+  it("stops holding the target when released early", () => {
+    vi.useFakeTimers();
+    const observers = stubResizeObserver();
+    const { element, pane } = paneWithTarget({ top: 400, height: 200 });
+
+    revealInScrollPane(element, pane)();
+
+    expect(observers[0]?.disconnected).toBe(true);
+  });
+});
+
 describe("useReviewFileAdvance", () => {
   it("selects the requested file after the sign-off render commits", () => {
     const files = [{ path: "src/one.ts" }, { path: "src/two.ts" }];
@@ -316,6 +426,7 @@ describe("reshapeProviderThreads", () => {
       line: 17,
       side: "right",
       status: "open",
+      publishedThroughReviewDuck: false,
       unitId: "unit-1",
       comments: [
         {
@@ -340,6 +451,7 @@ describe("reshapeProviderThreads", () => {
       line: 42,
       side: "right",
       status: "resolved",
+      publishedThroughReviewDuck: false,
       unitId: "unit-2",
       comments: [
         {
