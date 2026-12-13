@@ -112,6 +112,30 @@ type Transaction = Parameters<
 >[0];
 
 /**
+ * Refuses a create that lost the race for a token to a concurrent request,
+ * naming the connection that now holds it.
+ */
+async function concurrentDuplicateConnectionError(
+  tx: Transaction,
+  key: {
+    workspaceId: string;
+    provider: (typeof providerConnections.$inferSelect)["provider"];
+    fingerprint: string;
+  },
+) {
+  const holder = await tx.query.providerConnections.findFirst({
+    columns: { displayName: true },
+    where: and(
+      eq(providerConnections.workspaceId, key.workspaceId),
+      eq(providerConnections.provider, key.provider),
+      eq(providerConnections.credentialFingerprint, key.fingerprint),
+    ),
+  });
+  if (!holder) return new Error("Could not persist provider connection");
+  return duplicateConnectionError(holder.displayName);
+}
+
+/**
  * Frees the local-credential fingerprint a recovery is about to store on its own
  * credential row. A credential no connection points at still holds its token's
  * fingerprint and would collide on the unique index, so it is deleted; a row
@@ -452,9 +476,11 @@ export const providerRouter = createTRPCRouter({
             if (existingConnection) {
               throw new Error("Could not persist PAT connection");
             }
-            throw duplicateConnectionError(
-              input.displayName ?? identity.displayName,
-            );
+            throw await concurrentDuplicateConnectionError(tx, {
+              workspaceId: workspace.id,
+              provider: input.provider,
+              fingerprint,
+            });
           }
           const encryptedToken = await sealProviderPat(
             {
@@ -610,9 +636,11 @@ export const providerRouter = createTRPCRouter({
           if (existingConnection) {
             throw new Error("Could not persist provider connection");
           }
-          throw duplicateConnectionError(
-            input.displayName ?? identity.displayName,
-          );
+          throw await concurrentDuplicateConnectionError(tx, {
+            workspaceId: workspace.id,
+            provider: input.provider,
+            fingerprint,
+          });
         }
         if (existingConnection) {
           await tx

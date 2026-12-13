@@ -13,16 +13,18 @@ const managedLabels: Record<ManagedCodeProvider, string> = {
 
 /** Lets a SaaS administrator choose managed authorization or an encrypted PAT. */
 export function ProviderConnectionMethodPicker({
+  disabled = false,
   method,
   onChange,
   provider,
 }: {
+  disabled?: boolean;
   method: ProviderConnectionMethod;
   onChange: (method: ProviderConnectionMethod) => void;
   provider: ManagedCodeProvider;
 }) {
   return (
-    <fieldset>
+    <fieldset disabled={disabled}>
       <legend className="text-cloud text-xs font-medium">
         Connection method
       </legend>
@@ -31,7 +33,7 @@ export function ProviderConnectionMethodPicker({
           type="button"
           aria-pressed={method === "managed"}
           onClick={() => onChange("managed")}
-          className={`rounded-2xl border p-4 text-left transition ${
+          className={`rounded-2xl border p-4 text-left transition disabled:cursor-not-allowed disabled:opacity-60 ${
             method === "managed"
               ? "border-cyan/35 bg-cyan/[.055]"
               : "border-line bg-surface/70 hover:bg-surface-hover"
@@ -54,7 +56,7 @@ export function ProviderConnectionMethodPicker({
           type="button"
           aria-pressed={method === "pat"}
           onClick={() => onChange("pat")}
-          className={`rounded-2xl border p-4 text-left transition ${
+          className={`rounded-2xl border p-4 text-left transition disabled:cursor-not-allowed disabled:opacity-60 ${
             method === "pat"
               ? "border-coral/35 bg-coral/[.055]"
               : "border-line bg-surface/70 hover:bg-surface-hover"

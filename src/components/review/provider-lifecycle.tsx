@@ -122,7 +122,11 @@ export function ProviderLifecycle({
   const summaryLabel = providerLifecycleSummaryLabel(
     summary,
     state?.checks.length ?? 0,
-    { canMerge: state?.canMerge, optionalPending },
+    {
+      canMerge: state?.canMerge,
+      optionalPending,
+      checksUnavailable: state?.checksUnavailable,
+    },
   );
   const mergeLabel = state?.mergeActionLabel ?? "Merge";
   const mergeBlockedFix =
@@ -303,9 +307,11 @@ export function ProviderLifecycle({
                 )}
                 {state.checksUnavailable && (
                   <p className="text-mist mt-2 text-[11px] leading-4">
-                    CI status is incomplete: the connected token cannot read
-                    every check for this revision. Grant it Commit statuses:
-                    Read-only in {providerName}, then refresh.
+                    CI status may be incomplete: {providerName} refused the
+                    connected token some check or status data for this revision.
+                    Granting the token Commit statuses: Read-only restores
+                    commit statuses; open the pull request on {providerName} to
+                    see every check run.
                   </p>
                 )}
 

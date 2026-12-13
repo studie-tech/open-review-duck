@@ -319,6 +319,7 @@ export function ConnectionFormDialog({
       )}
       {!editingConnection && !localMode && provider !== "azure_devops" && (
         <ProviderConnectionMethodPicker
+          disabled={pending}
           provider={provider}
           method={connectionMethod}
           onChange={(method) => {
