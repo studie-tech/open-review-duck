@@ -6378,12 +6378,21 @@ export function ReviewWorkspace({
                 <Keyboard className="size-4" />
               </button>
             </ReviewToolbarTooltip>
+          </div>
+          {/* Narrow headers keep the sync control while it reports work in
+              progress, an update or a failure, so that state stays visible
+              outside the overflow menu. */}
+          <div
+            className={cn("contents", syncStatus === "idle" && "max-lg:hidden")}
+          >
             <ReviewSyncStatusButton
               provider={initialData.pullRequest.provider}
               status={syncStatus}
               detail={syncDetail}
               onClick={() => void syncExternalData()}
             />
+          </div>
+          <div className="hidden lg:contents">
             <ReviewToolbarTooltip
               label={`Open pull request in ${providerLabel(initialData.pullRequest.provider)}`}
               shortcut={reviewShortcuts.openProvider}
@@ -6869,7 +6878,10 @@ export function ReviewWorkspace({
           </div>
         </aside>
 
-        <main className="relative flex min-h-0 min-w-0 flex-col overflow-hidden">
+        {/* Clipped rather than hidden, for the same reason as the shell: an
+            inline card scrolled into view must move the code pane, not this
+            column, or the toolbar slides under the header. */}
+        <main className="relative flex min-h-0 min-w-0 flex-col overflow-clip">
           {personalTokenConnectionId && (
             <PersonalTokenDialog
               connection={{
