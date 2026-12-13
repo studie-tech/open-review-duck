@@ -325,7 +325,7 @@ export default async function Home() {
         dangerouslySetInnerHTML={{ __html: structuredData }}
       />
       <div className="studio-glow pointer-events-none absolute inset-0" />
-      <div className="bg-lime pointer-events-none absolute -top-72 -right-72 size-[500px] rounded-full opacity-80 dark:opacity-90" />
+      <div className="bg-brand pointer-events-none absolute -top-56 -right-56 size-[360px] rounded-full opacity-80 sm:-top-72 sm:-right-72 sm:size-[500px] dark:opacity-90" />
 
       <nav className="relative z-10 mx-auto flex max-w-[1380px] items-center justify-between border-b border-line px-5 py-5 sm:px-8">
         <Link
