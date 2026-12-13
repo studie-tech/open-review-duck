@@ -369,14 +369,16 @@ export default async function Home() {
 
       <nav
         aria-label="Main"
-        className={`${pageContainer} relative z-10 flex items-center justify-between gap-3 border-b border-line py-5`}
+        className={`${pageContainer} group relative z-10 flex items-center justify-between gap-3 border-b border-line py-5`}
       >
         <Link
           href="/"
           className="flex min-w-0 items-center gap-3 font-semibold tracking-tight"
         >
           <BrandMark decorative className="size-10 shrink-0" />
-          <span className="max-[22rem]:sr-only">ReviewDuck.ai</span>
+          <span className="max-[24rem]:sr-only group-has-[[data-session=signed-in]]:max-[30rem]:sr-only">
+            ReviewDuck.ai
+          </span>
         </Link>
         <div className="flex shrink-0 items-center gap-2 sm:gap-3">
           <Link

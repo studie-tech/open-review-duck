@@ -46,7 +46,8 @@ export interface AccountDestination {
  *
  * The public page stays free of Clerk's scripts, so the signed-out destination
  * is rendered first and a returning member sees the workspace label as soon as
- * the page hydrates.
+ * the page hydrates. `data-session` exposes the choice so surrounding layout
+ * can make room for the longer signed-in label.
  */
 export function AccountLink({
   signedOut,
@@ -72,6 +73,7 @@ export function AccountLink({
       href={destination.href}
       prefetch={false}
       rel="nofollow"
+      data-session={hasSession ? "signed-in" : "signed-out"}
       className={className}
     >
       {leading}

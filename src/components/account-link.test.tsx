@@ -42,6 +42,7 @@ describe("AccountLink", () => {
     const link = screen.getByRole("link", { name: "Sign in" });
     expect(link).toHaveAttribute("href", "/sign-in");
     expect(link).toHaveAttribute("rel", "nofollow");
+    expect(link).toHaveAttribute("data-session", "signed-out");
   });
 
   it("offers the workspace to a browser with a signed-in session", () => {
@@ -50,8 +51,8 @@ describe("AccountLink", () => {
 
     render(<AccountLink {...destinations} />);
 
-    expect(
-      screen.getByRole("link", { name: "Open workspace" }),
-    ).toHaveAttribute("href", "/dashboard");
+    const link = screen.getByRole("link", { name: "Open workspace" });
+    expect(link).toHaveAttribute("href", "/dashboard");
+    expect(link).toHaveAttribute("data-session", "signed-in");
   });
 });
