@@ -1,12 +1,13 @@
 import "~/styles/globals.css";
 
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono, Newsreader } from "next/font/google";
 import { cookies, headers } from "next/headers";
 
 import { AppToaster } from "~/components/app-toaster";
 import { NavigationProgressProvider } from "~/components/navigation-progress";
 import { ThemePreferenceScript } from "~/components/theme-preference-script";
+import { APPLE_TOUCH_ICON, SOCIAL_IMAGE } from "~/lib/brand-image";
 import { SITE_URL } from "~/lib/site";
 import { THEME_COOKIE_NAME, themePreference } from "~/lib/theme-preference";
 import { assertDeploymentConfigured } from "~/server/deployment";
@@ -21,8 +22,7 @@ export const metadata: Metadata = {
   description: siteDescription,
   icons: {
     icon: [{ url: "/reviewduck.svg", type: "image/svg+xml" }],
-    shortcut: "/reviewduck.svg",
-    apple: "/reviewduck.svg",
+    apple: APPLE_TOUCH_ICON,
   },
   openGraph: {
     type: "website",
@@ -30,7 +30,21 @@ export const metadata: Metadata = {
     siteName: "ReviewDuck",
     title: "ReviewDuck.ai",
     description: siteDescription,
+    images: [SOCIAL_IMAGE],
   },
+  twitter: {
+    card: "summary_large_image",
+    title: "ReviewDuck.ai",
+    description: siteDescription,
+    images: [SOCIAL_IMAGE],
+  },
+};
+
+export const viewport: Viewport = {
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#f3e4ca" },
+    { media: "(prefers-color-scheme: dark)", color: "#0b0f0d" },
+  ],
 };
 
 const geist = Geist({

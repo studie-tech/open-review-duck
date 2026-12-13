@@ -6,6 +6,7 @@ import { cookies, headers } from "next/headers";
 import { AppToaster } from "~/components/app-toaster";
 import { NavigationProgressProvider } from "~/components/navigation-progress";
 import { ThemePreferenceScript } from "~/components/theme-preference-script";
+import { APPLE_TOUCH_ICON } from "~/lib/brand-image";
 import { THEME_COOKIE_NAME, themePreference } from "~/lib/theme-preference";
 import { assertDeploymentConfigured } from "~/server/deployment";
 
@@ -18,8 +19,7 @@ export const metadata: Metadata = {
   description: siteDescription,
   icons: {
     icon: [{ url: "/reviewduck.svg", type: "image/svg+xml" }],
-    shortcut: "/reviewduck.svg",
-    apple: "/reviewduck.svg",
+    apple: APPLE_TOUCH_ICON,
   },
 };
 
