@@ -1,6 +1,19 @@
 import "server-only";
 
-import { and, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import {
+  type AnyColumn,
+  and,
+  asc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import { getRun } from "workflow/api";
 import { WorkflowRunNotFoundError } from "workflow/internal/errors";
 import {
@@ -28,9 +41,9 @@ export const WORKFLOW_RECOVERY_GRACE_MS = 2 * 60_000;
  * How long a synchronization may go without starting a new attempt.
  *
  * One attempt runs inside one function invocation, which the platform stops
- * after at most thirty minutes, and every retry stamps a new start time. A run
- * that has neither finished nor restarted for this long is not coming back,
- * whatever the durable world still reports for it.
+ * after at most thirty minutes, and every attempt stamps a new start time on
+ * the workflow mirror. A run that has neither finished nor restarted for this
+ * long is not coming back, whatever the durable world still reports for it.
  */
 export const SYNC_RUN_MAX_SILENCE_MS = 2 * 60 * 60_000;
 
@@ -38,6 +51,56 @@ export const SYNC_RUN_MAX_SILENCE_MS = 2 * 60 * 60_000;
 export const AI_JOB_MAX_AGE_MS = 24 * 60 * 60_000;
 
 const RECOVERY_BATCH_SIZE = 50;
+
+/**
+ * How many candidates one pass examines at most.
+ *
+ * Candidates are read oldest first in pages, so live runs at the head of the
+ * queue cannot keep an abandoned run behind them from being examined.
+ */
+const RECOVERY_MAX_CANDIDATES = 200;
+
+/** Reads candidates oldest first, page by page, up to the pass limit. */
+async function* recoveryCandidates<Row>(
+  page: (after: { createdAt: Date; id: string } | undefined) => Promise<Row[]>,
+  key: (row: Row) => { createdAt: Date; id: string },
+) {
+  let after: { createdAt: Date; id: string } | undefined;
+  for (
+    let examined = 0;
+    examined < RECOVERY_MAX_CANDIDATES;
+    examined += RECOVERY_BATCH_SIZE
+  ) {
+    const rows = await page(after);
+    yield* rows;
+    const last = rows.at(-1);
+    if (!last || rows.length < RECOVERY_BATCH_SIZE) return;
+    after = key(last);
+  }
+}
+
+/** Selects rows strictly after a keyset position ordered by creation. */
+function afterKey(
+  columns: { createdAt: AnyColumn; id: AnyColumn },
+  after: { createdAt: Date; id: string } | undefined,
+): SQL | undefined {
+  if (!after) return undefined;
+  return or(
+    gt(columns.createdAt, after.createdAt),
+    and(eq(columns.createdAt, after.createdAt), gt(columns.id, after.id)),
+  );
+}
+
+/** Returns the most recent of the instants a run is known to have been active. */
+function latestActivity(...instants: (Date | null | undefined)[]) {
+  return new Date(
+    Math.max(
+      ...instants.map(
+        (instant) => instant?.getTime() ?? Number.NEGATIVE_INFINITY,
+      ),
+    ),
+  );
+}
 
 export const ABANDONED_REPOSITORY_SYNC_MESSAGE =
   "Repository synchronization stopped before it finished, usually because the repository took longer than one run allows. Check again to retry.";
@@ -126,13 +189,22 @@ async function failWorkflowMirror(
     );
 }
 
-/** Takes the lock that orders recovery against starting and linking one run. */
-function lockWorkflowTarget(
+/**
+ * Takes the locks that order recovery against starting and linking one run.
+ *
+ * `scopeKey` is the lock a starter takes before it locks the run row, so
+ * recovery and a start never hold one lock each while waiting on the other.
+ */
+async function lockWorkflowTarget(
   tx: Parameters<Parameters<Database["transaction"]>[0]>[0],
   kind: WorkflowKind,
   targetId: string,
+  scopeKey?: string,
 ) {
-  return tx.execute(
+  if (scopeKey) {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${scopeKey}))`);
+  }
+  await tx.execute(
     sql`select pg_advisory_xact_lock(hashtext(${workflowStartLockKey(kind, targetId)}))`,
   );
 }
@@ -180,36 +252,50 @@ export async function recoverAbandonedRepositorySyncs(
   } = {},
 ) {
   const now = options.now ?? new Date();
-  const candidates = await db
-    .select({
-      run: repositoryBranchSyncRuns,
-      providerRunId: workflowRuns.providerRunId,
-    })
-    .from(repositoryBranchSyncRuns)
-    .leftJoin(
-      workflowRuns,
-      eq(workflowRuns.id, repositoryBranchSyncRuns.workflowRunId),
-    )
-    .where(
-      and(
-        scope.workspaceId
-          ? eq(repositoryBranchSyncRuns.workspaceId, scope.workspaceId)
-          : undefined,
-        scope.monitorId
-          ? eq(repositoryBranchSyncRuns.monitorId, scope.monitorId)
-          : undefined,
-        inArray(repositoryBranchSyncRuns.status, ["queued", "running"]),
-        lt(
-          repositoryBranchSyncRuns.createdAt,
-          new Date(now.getTime() - WORKFLOW_RECOVERY_GRACE_MS),
-        ),
-      ),
-    )
-    .limit(RECOVERY_BATCH_SIZE);
+  const candidates = recoveryCandidates(
+    (after) =>
+      db
+        .select({
+          run: repositoryBranchSyncRuns,
+          providerRunId: workflowRuns.providerRunId,
+          attemptStartedAt: workflowRuns.startedAt,
+        })
+        .from(repositoryBranchSyncRuns)
+        .leftJoin(
+          workflowRuns,
+          eq(workflowRuns.id, repositoryBranchSyncRuns.workflowRunId),
+        )
+        .where(
+          and(
+            scope.workspaceId
+              ? eq(repositoryBranchSyncRuns.workspaceId, scope.workspaceId)
+              : undefined,
+            scope.monitorId
+              ? eq(repositoryBranchSyncRuns.monitorId, scope.monitorId)
+              : undefined,
+            inArray(repositoryBranchSyncRuns.status, ["queued", "running"]),
+            lt(
+              repositoryBranchSyncRuns.createdAt,
+              new Date(now.getTime() - WORKFLOW_RECOVERY_GRACE_MS),
+            ),
+            afterKey(repositoryBranchSyncRuns, after),
+          ),
+        )
+        .orderBy(
+          asc(repositoryBranchSyncRuns.createdAt),
+          asc(repositoryBranchSyncRuns.id),
+        )
+        .limit(RECOVERY_BATCH_SIZE),
+    ({ run }) => run,
+  );
 
   let recovered = 0;
-  for (const { run, providerRunId } of candidates) {
-    const lastActivityAt = run.startedAt ?? run.createdAt;
+  for await (const { run, providerRunId, attemptStartedAt } of candidates) {
+    const lastActivityAt = latestActivity(
+      run.createdAt,
+      run.startedAt,
+      attemptStartedAt,
+    );
     const abandoned = await runIsAbandoned(
       {
         providerRunId,
@@ -220,7 +306,12 @@ export async function recoverAbandonedRepositorySyncs(
     );
     if (!abandoned) continue;
     const failed = await db.transaction(async (tx) => {
-      await lockWorkflowTarget(tx, "sync_repository_branch", run.id);
+      await lockWorkflowTarget(
+        tx,
+        "sync_repository_branch",
+        run.id,
+        `repository-sync-workflow:${run.monitorId}`,
+      );
       const current = await tx.query.repositoryBranchSyncRuns.findFirst({
         where: eq(repositoryBranchSyncRuns.id, run.id),
       });
@@ -232,6 +323,8 @@ export async function recoverAbandonedRepositorySyncs(
           status: "failed",
           error: ABANDONED_REPOSITORY_SYNC_MESSAGE,
           completedAt,
+          // A delayed starter or retry presenting the old token is fenced.
+          workflowStartToken: null,
           workflowStartLeaseExpiresAt: null,
         })
         .where(eq(repositoryBranchSyncRuns.id, run.id));
@@ -267,43 +360,64 @@ export async function recoverAbandonedPullRequestSyncs(
   } = {},
 ) {
   const now = options.now ?? new Date();
-  const candidates = await db
-    .select({ run: syncRuns, providerRunId: workflowRuns.providerRunId })
-    .from(syncRuns)
-    .leftJoin(workflowRuns, eq(workflowRuns.id, syncRuns.workflowRunId))
-    .where(
-      and(
-        scope.workspaceId
-          ? eq(syncRuns.workspaceId, scope.workspaceId)
-          : undefined,
-        scope.repositoryId
-          ? eq(syncRuns.repositoryId, scope.repositoryId)
-          : undefined,
-        scope.pullRequestNumber === undefined
-          ? undefined
-          : eq(syncRuns.pullRequestNumber, scope.pullRequestNumber),
-        inArray(syncRuns.status, ["queued", "running"]),
-        lt(
-          syncRuns.createdAt,
-          new Date(now.getTime() - WORKFLOW_RECOVERY_GRACE_MS),
-        ),
-      ),
-    )
-    .limit(RECOVERY_BATCH_SIZE);
+  const candidates = recoveryCandidates(
+    (after) =>
+      db
+        .select({
+          run: syncRuns,
+          providerRunId: workflowRuns.providerRunId,
+          attemptStartedAt: workflowRuns.startedAt,
+        })
+        .from(syncRuns)
+        .leftJoin(workflowRuns, eq(workflowRuns.id, syncRuns.workflowRunId))
+        .where(
+          and(
+            scope.workspaceId
+              ? eq(syncRuns.workspaceId, scope.workspaceId)
+              : undefined,
+            scope.repositoryId
+              ? eq(syncRuns.repositoryId, scope.repositoryId)
+              : undefined,
+            scope.pullRequestNumber === undefined
+              ? undefined
+              : eq(syncRuns.pullRequestNumber, scope.pullRequestNumber),
+            inArray(syncRuns.status, ["queued", "running"]),
+            lt(
+              syncRuns.createdAt,
+              new Date(now.getTime() - WORKFLOW_RECOVERY_GRACE_MS),
+            ),
+            afterKey(syncRuns, after),
+          ),
+        )
+        .orderBy(asc(syncRuns.createdAt), asc(syncRuns.id))
+        .limit(RECOVERY_BATCH_SIZE),
+    ({ run }) => run,
+  );
 
   let recovered = 0;
-  for (const { run, providerRunId } of candidates) {
+  for await (const { run, providerRunId, attemptStartedAt } of candidates) {
     const abandoned = await runIsAbandoned(
       {
         providerRunId,
         workflowStartLeaseExpiresAt: run.workflowStartLeaseExpiresAt,
-        lastActivityAt: run.startedAt ?? run.createdAt,
+        // The run keeps its first start time across attempts; the workflow
+        // mirror records when the latest attempt began.
+        lastActivityAt: latestActivity(
+          run.createdAt,
+          run.startedAt,
+          attemptStartedAt,
+        ),
       },
       { now, maxSilenceMs: SYNC_RUN_MAX_SILENCE_MS, ...options },
     );
     if (!abandoned) continue;
     const failed = await db.transaction(async (tx) => {
-      await lockWorkflowTarget(tx, "sync_pull_request", run.id);
+      await lockWorkflowTarget(
+        tx,
+        "sync_pull_request",
+        run.id,
+        `sync-workflow:${run.repositoryId}:${run.pullRequestNumber}`,
+      );
       const current = await tx.query.syncRuns.findFirst({
         where: eq(syncRuns.id, run.id),
       });
@@ -314,6 +428,7 @@ export async function recoverAbandonedPullRequestSyncs(
           status: "failed",
           error: ABANDONED_PULL_REQUEST_SYNC_MESSAGE,
           completedAt: new Date(),
+          workflowStartToken: null,
           workflowStartLeaseExpiresAt: null,
         })
         .where(eq(syncRuns.id, run.id));
@@ -346,35 +461,44 @@ const LIVE_AI_JOB_STATUSES = [
  */
 export async function recoverAbandonedAiJobs(
   db: Database,
-  scope: { pullRequestId?: string } = {},
+  scope: { workspaceId?: string; pullRequestId?: string } = {},
   options: {
     now?: Date;
     liveness?: (providerRunId: string) => Promise<WorkflowLiveness>;
   } = {},
 ) {
   const now = options.now ?? new Date();
-  const candidates = await db
-    .select({ job: aiJobs, providerRunId: workflowRuns.providerRunId })
-    .from(aiJobs)
-    .innerJoin(workflowRuns, eq(workflowRuns.id, aiJobs.workflowRunId))
-    .where(
-      and(
-        scope.pullRequestId
-          ? eq(aiJobs.pullRequestId, scope.pullRequestId)
-          : undefined,
-        isNull(aiJobs.parentJobId),
-        isNotNull(aiJobs.workflowRunId),
-        inArray(aiJobs.status, [...LIVE_AI_JOB_STATUSES]),
-        lt(
-          aiJobs.createdAt,
-          new Date(now.getTime() - WORKFLOW_RECOVERY_GRACE_MS),
-        ),
-      ),
-    )
-    .limit(RECOVERY_BATCH_SIZE);
+  const candidates = recoveryCandidates(
+    (after) =>
+      db
+        .select({ job: aiJobs, providerRunId: workflowRuns.providerRunId })
+        .from(aiJobs)
+        .innerJoin(workflowRuns, eq(workflowRuns.id, aiJobs.workflowRunId))
+        .where(
+          and(
+            scope.workspaceId
+              ? eq(aiJobs.workspaceId, scope.workspaceId)
+              : undefined,
+            scope.pullRequestId
+              ? eq(aiJobs.pullRequestId, scope.pullRequestId)
+              : undefined,
+            isNull(aiJobs.parentJobId),
+            isNotNull(aiJobs.workflowRunId),
+            inArray(aiJobs.status, [...LIVE_AI_JOB_STATUSES]),
+            lt(
+              aiJobs.createdAt,
+              new Date(now.getTime() - WORKFLOW_RECOVERY_GRACE_MS),
+            ),
+            afterKey(aiJobs, after),
+          ),
+        )
+        .orderBy(asc(aiJobs.createdAt), asc(aiJobs.id))
+        .limit(RECOVERY_BATCH_SIZE),
+    ({ job }) => job,
+  );
 
   let recovered = 0;
-  for (const { job, providerRunId } of candidates) {
+  for await (const { job, providerRunId } of candidates) {
     const abandoned = await runIsAbandoned(
       {
         providerRunId,
@@ -390,10 +514,19 @@ export async function recoverAbandonedAiJobs(
         columns: { status: true, workflowRunId: true },
         where: eq(aiJobs.id, job.id),
       });
-      return (
-        current?.workflowRunId === job.workflowRunId &&
-        (LIVE_AI_JOB_STATUSES as readonly string[]).includes(current.status)
-      );
+      if (
+        current?.workflowRunId !== job.workflowRunId ||
+        !(LIVE_AI_JOB_STATUSES as readonly string[]).includes(current.status)
+      ) {
+        return false;
+      }
+      // Fences the old workflow: its next step sees a foreign start token and
+      // stops before it calls a model or writes the job again.
+      await tx
+        .update(aiJobs)
+        .set({ workflowStartToken: null, workflowStartLeaseExpiresAt: null })
+        .where(eq(aiJobs.id, job.id));
+      return true;
     });
     if (!owned) continue;
     await cancelQuietly(providerRunId);
