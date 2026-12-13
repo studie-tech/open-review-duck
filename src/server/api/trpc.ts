@@ -20,7 +20,7 @@ const t = initTRPC.context<typeof createTRPCContext>().create({
   errorFormatter({ shape, error }) {
     return {
       ...shape,
-      message: publicTrpcErrorMessage(error.code, shape.message),
+      message: publicTrpcErrorMessage(error),
       data: {
         ...shape.data,
         zodError:

@@ -36,6 +36,7 @@ import {
 } from "~/server/ai/plan";
 import { defaultAiPromptBody } from "~/server/ai/prompt-defaults";
 import { listAiPrompts, saveAiPrompt } from "~/server/ai/prompt-store";
+import { providerTestFailureMessage } from "~/server/ai/provider-test-errors";
 import { withAiQuestionConversationIds } from "~/server/ai/question-threads";
 import {
   CURRENT_AI_AGENT_VERSION,
@@ -283,8 +284,7 @@ export const aiRouter = createTRPCRouter({
       } catch (cause) {
         return {
           ok: false as const,
-          error:
-            cause instanceof Error ? cause.message : "Provider test failed",
+          error: providerTestFailureMessage(cause, input.baseUrl),
         };
       }
     }),

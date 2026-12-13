@@ -1,4 +1,8 @@
+import type { TRPCError } from "@trpc/server";
+import { ZodError } from "zod";
 import { deepestCause } from "~/lib/error-cause";
+import { trpcCodeMessage } from "~/lib/user-facing-error";
+import { describeValidationIssues } from "~/lib/validation-messages";
 
 const INTERNAL_ERROR_MESSAGE =
   "ReviewDuck could not complete this request. Please try again.";
@@ -11,9 +15,22 @@ interface InternalErrorDetails {
   column?: string;
 }
 
-/** Hides implementation details from unexpected tRPC responses. */
-export function publicTrpcErrorMessage(code: string, message: string) {
-  return code === "INTERNAL_SERVER_ERROR" ? INTERNAL_ERROR_MESSAGE : message;
+/**
+ * Builds the message a tRPC client receives: unexpected failures are hidden,
+ * input-validation failures read as sentences instead of serialized issues,
+ * and errors thrown without a message get copy for their code.
+ */
+export function publicTrpcErrorMessage(
+  error: Pick<TRPCError, "code" | "message" | "cause">,
+) {
+  if (error.code === "INTERNAL_SERVER_ERROR") return INTERNAL_ERROR_MESSAGE;
+  if (error.cause instanceof ZodError) {
+    return describeValidationIssues(error.cause.issues);
+  }
+  if (error.message === error.code) {
+    return trpcCodeMessage(error.code) ?? error.message;
+  }
+  return error.message;
 }
 
 /** Extracts non-secret structural diagnostics from the deepest server failure. */
