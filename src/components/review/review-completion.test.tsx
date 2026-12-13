@@ -246,6 +246,32 @@ describe("ReviewCompletion", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
+  it("leads with checks and merge and moves the discussion summary aside", () => {
+    render(
+      <ReviewCompletion
+        completedFiles={7}
+        completedUnits={24}
+        dashboardShortcut={[{ key: "g" }, { key: "r" }]}
+        dismissShortcut={[{ key: "Escape" }]}
+        nextReviewShortcut={[{ key: "n", shift: true }]}
+        discussionStatus={<div>Discussion summary</div>}
+        lifecycle={<div>Checks and merge</div>}
+        queueLoading={false}
+        onDashboard={vi.fn()}
+        onDismiss={vi.fn()}
+        onNextReview={vi.fn()}
+      />,
+    );
+
+    const checks = screen.getByText("Checks and merge");
+    const discussions = screen.getByText("Discussion summary");
+    expect(
+      checks.compareDocumentPosition(discussions) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(checks.parentElement).not.toBe(discussions.parentElement);
+  });
+
   it("keeps unresolved provider discussions explicit after code completion", () => {
     render(
       <ReviewCompletion

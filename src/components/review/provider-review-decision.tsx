@@ -379,12 +379,12 @@ export function ProviderReviewDecision({
           </div>
         ) : null}
 
-        <div className="mt-4 flex flex-wrap gap-x-4 gap-y-2 border-t border-line pt-3">
+        <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1 border-t border-line pt-2">
           <a
             href={repositoryUrl}
             target="_blank"
             rel="noreferrer"
-            className="text-mist hover:text-cyan inline-flex items-center gap-1.5 text-[10px] transition"
+            className="text-mist hover:text-cyan hover:bg-surface-subtle -mx-2 inline-flex min-h-8 items-center gap-1.5 rounded-md px-2 text-[11px] transition pointer-coarse:min-h-11"
           >
             <GitFork className="size-3.5" />
             Repository
@@ -394,7 +394,7 @@ export function ProviderReviewDecision({
             href={pullRequestUrl}
             target="_blank"
             rel="noreferrer"
-            className="text-mist hover:text-cyan inline-flex items-center gap-1.5 text-[10px] transition"
+            className="text-mist hover:text-cyan hover:bg-surface-subtle -mx-2 inline-flex min-h-8 items-center gap-1.5 rounded-md px-2 text-[11px] transition pointer-coarse:min-h-11"
           >
             <GitPullRequest className="size-3.5" />
             Open pull request

@@ -158,18 +158,62 @@ export function ProviderLifecycle({
     setBypassReason("");
   }, [bypassConsentScope]);
 
+  const mergeActions = state && (
+    <div className="mt-4 flex flex-wrap items-center gap-2">
+      {merged ? (
+        <p className="text-addition text-xs">
+          This pull request is merged on {providerName}.
+        </p>
+      ) : closed ? (
+        <p className="text-mist text-xs">
+          This pull request is closed on {providerName}.
+        </p>
+      ) : draft && onMarkReady ? (
+        <Button
+          type="button"
+          size="sm"
+          disabled={mutationPending || loading || !state.revisionCurrent}
+          onClick={onMarkReady}
+        >
+          <GitPullRequest className="size-3.5" />
+          Mark ready for review
+        </Button>
+      ) : (
+        <Button
+          type="button"
+          size="sm"
+          variant={bypassActive ? "danger" : "primary"}
+          disabled={mutationPending || !canSubmitMerge}
+          onClick={() => setConfirming(true)}
+        >
+          <GitMerge className="size-3.5" />
+          {bypassActive ? `${mergeLabel} with bypass` : mergeLabel}
+        </Button>
+      )}
+      {mutationPending && (
+        <span
+          role="status"
+          className="text-mist flex items-center gap-2 text-[10px]"
+        >
+          <LoaderCircle className="size-3 animate-spin" />
+          Updating {providerName}…
+        </span>
+      )}
+    </div>
+  );
+
   return (
     <>
       <section
         aria-labelledby="provider-lifecycle-title"
-        className="rounded-2xl border border-line bg-panel/70 p-4"
+        className="@container rounded-2xl border border-line bg-panel/70 p-4"
       >
         <div
           className={
-            approval ? "grid items-start gap-5 xl:grid-cols-2" : undefined
+            approval ? "grid items-start gap-5 @3xl:grid-cols-2" : undefined
           }
         >
-          <div className="min-w-0">
+          <div className="@container/checks min-w-0">
             <div className="flex flex-wrap items-start gap-3">
               <span className="bg-cyan/10 text-cyan grid size-10 shrink-0 place-items-center rounded-xl">
                 <GitMerge className="size-4" />
@@ -244,7 +288,7 @@ export function ProviderLifecycle({
             ) : state ? (
               <div className="mt-4">
                 {state.checks.length > 0 ? (
-                  <ul className="max-h-52 max-w-2xl space-y-1 overflow-y-auto pr-1">
+                  <ul className="grid max-h-52 gap-1 overflow-y-auto pr-1 @xl/checks:grid-cols-2 @xl/checks:gap-x-4">
                     {state.checks.map((check) => (
                       <li key={check.id}>
                         <CheckRow check={check} pullRequest={pullRequest} />
@@ -334,6 +378,9 @@ export function ProviderLifecycle({
                   )}
               </div>
             ) : null}
+            {/* Merge sits with the checks it depends on. A bypass needs its
+                consent above the button, so it then follows that block. */}
+            {!bypassAvailable && mergeActions}
           </div>
           {approval && <div className="min-w-0">{approval}</div>}
         </div>
@@ -375,49 +422,7 @@ export function ProviderLifecycle({
             )}
           </div>
         )}
-        {state && (
-          <div className="mt-4 flex flex-wrap items-center gap-2">
-            {merged ? (
-              <p className="text-addition text-xs">
-                This pull request is merged on {providerName}.
-              </p>
-            ) : closed ? (
-              <p className="text-mist text-xs">
-                This pull request is closed on {providerName}.
-              </p>
-            ) : draft && onMarkReady ? (
-              <Button
-                type="button"
-                size="sm"
-                disabled={mutationPending || loading || !state.revisionCurrent}
-                onClick={onMarkReady}
-              >
-                <GitPullRequest className="size-3.5" />
-                Mark ready for review
-              </Button>
-            ) : (
-              <Button
-                type="button"
-                size="sm"
-                variant={bypassActive ? "danger" : "primary"}
-                disabled={mutationPending || !canSubmitMerge}
-                onClick={() => setConfirming(true)}
-              >
-                <GitMerge className="size-3.5" />
-                {bypassActive ? `${mergeLabel} with bypass` : mergeLabel}
-              </Button>
-            )}
-            {mutationPending && (
-              <span
-                role="status"
-                className="text-mist flex items-center gap-2 text-[10px]"
-              >
-                <LoaderCircle className="size-3 animate-spin" />
-                Updating {providerName}…
-              </span>
-            )}
-          </div>
-        )}
+        {bypassAvailable && mergeActions}
       </section>
 
       {confirming && state && (

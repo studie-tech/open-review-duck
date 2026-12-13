@@ -1,12 +1,6 @@
 "use client";
 
-import {
-  ArrowRight,
-  Check,
-  CheckCheck,
-  GitPullRequest,
-  Sparkles,
-} from "lucide-react";
+import { ArrowRight, Check, CheckCheck, GitPullRequest } from "lucide-react";
 import { type ReactNode, useEffect, useRef } from "react";
 import { usePendingNavigation } from "~/components/navigation-progress";
 import { Spinner } from "~/components/ui/spinner";
@@ -167,15 +161,13 @@ export function ReviewCompletion({
       >
         <div className="from-lime/10 via-code to-code pointer-events-none absolute inset-x-0 top-0 h-56 bg-gradient-to-b" />
         <div className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain">
-          <div className="w-full px-4 py-5 sm:px-6 sm:py-8 lg:px-8">
-            <div className="flex flex-col gap-8 xl:flex-row xl:items-end xl:justify-between">
+          <div className="w-full px-4 py-5 sm:px-6 sm:py-6 lg:px-8">
+            <div className="flex flex-col gap-5 xl:flex-row xl:items-end xl:justify-between">
               <div className="min-w-0 max-w-2xl">
-                <span className="border-lime/25 bg-lime/10 text-lime grid size-12 place-items-center rounded-2xl border shadow-[0_10px_36px_var(--app-shadow)] sm:size-14">
-                  <CheckCheck className="size-6 sm:size-7" strokeWidth={1.8} />
-                </span>
-
-                <p className="text-lime mt-5 flex items-center gap-2 text-[10px] font-semibold tracking-[.18em] uppercase sm:mt-6">
-                  <Sparkles className="size-3.5" />
+                <p className="text-lime flex items-center gap-2.5 text-[10px] font-semibold tracking-[.18em] uppercase">
+                  <span className="border-lime/25 bg-lime/10 grid size-8 shrink-0 place-items-center rounded-xl border shadow-[0_10px_36px_var(--app-shadow)]">
+                    <CheckCheck className="size-4" strokeWidth={2} />
+                  </span>
                   Code review finished
                 </p>
                 <h2
@@ -236,12 +228,14 @@ export function ReviewCompletion({
               </dl>
             </div>
 
-            <div className="mt-8 grid gap-4 lg:grid-cols-[minmax(0,1.7fr)_minmax(20rem,24rem)] lg:items-start xl:mt-10 xl:gap-6">
-              <div className="space-y-4">
-                {discussionStatus}
-                {lifecycle}
+            {/* Checks and merge lead the page: merging is the one action
+                left, so it must not sit below the fold behind the
+                discussion summary, which moves to the side column. */}
+            <div className="mt-6 grid gap-4 lg:grid-cols-[minmax(0,1.7fr)_minmax(20rem,24rem)] lg:items-start xl:gap-6">
+              <div className="min-w-0 space-y-4">
+                {lifecycle ?? discussionStatus}
               </div>
-              <div className="space-y-4">
+              <div className="min-w-0 space-y-4">
                 {nextReview ? (
                   <div>
                     <p className="text-fog text-[9px] font-semibold tracking-[.15em] uppercase">
@@ -304,6 +298,7 @@ export function ReviewCompletion({
                     </span>
                   </div>
                 )}
+                {lifecycle && discussionStatus}
               </div>
             </div>
           </div>
