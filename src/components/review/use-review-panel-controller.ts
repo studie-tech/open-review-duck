@@ -14,6 +14,10 @@ export function useReviewPanelController() {
   const [pathPanelWidth, setPathPanelWidth] = useState<number>(
     REVIEW_PATH_PANEL_WIDTHS.default,
   );
+  // The width the path starts at, and returns to when its handle is reset.
+  const [pathPanelStartWidth, setPathPanelStartWidth] = useState<number>(
+    REVIEW_PATH_PANEL_WIDTHS.default,
+  );
   const [insightsPanelOpen, setInsightsPanelOpen] = useState(false);
   const [insightsPanelCollapsed, setInsightsPanelCollapsed] = useState(false);
   const [insightsPanelWidth, setInsightsPanelWidth] = useState<number>(
@@ -24,6 +28,7 @@ export function useReviewPanelController() {
   // after hydration, and only while the reviewer has not sized it themselves.
   useEffect(() => {
     if (!window.matchMedia?.(REVIEW_PATH_PANEL_WIDE_QUERY).matches) return;
+    setPathPanelStartWidth(REVIEW_PATH_PANEL_WIDTHS.wide);
     setPathPanelWidth((current) =>
       current === REVIEW_PATH_PANEL_WIDTHS.default
         ? REVIEW_PATH_PANEL_WIDTHS.wide
@@ -99,6 +104,7 @@ export function useReviewPanelController() {
     insightsPanelWidth,
     pathPanelCollapsed,
     pathPanelOpen,
+    pathPanelStartWidth,
     pathPanelWidth,
     setInsightsPanelCollapsed,
     setInsightsPanelOpen,
