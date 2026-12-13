@@ -173,6 +173,7 @@ import {
 import { useSettledValue } from "~/lib/use-settled-value";
 import { cn } from "~/lib/utils";
 import { api, type RouterInputs, type RouterOutputs } from "~/trpc/react";
+import { followAiReviewStatus } from "./ai-review-polling";
 import { commentImageBase64 } from "./comment-image-textarea";
 import {
   DeepReviewFindingChip,
@@ -3139,9 +3140,7 @@ export function ReviewWorkspace({
 
   const pullRequestReview = api.ai.reviewStatus.useQuery(
     { pullRequestId: initialData.pullRequest.id },
-    {
-      refetchInterval: 2_000,
-    },
+    { refetchInterval: followAiReviewStatus },
   );
   const explanationRunning =
     startExplanation.isPending ||
@@ -4213,8 +4212,9 @@ export function ReviewWorkspace({
     },
   );
   // Coverage and findings are their own query rather than fields on
-  // `ai.reviewStatus`: that one polls every two seconds, and carrying the whole
-  // finding tree on it would refetch every finding twice a second.
+  // `ai.reviewStatus`: that one polls every two seconds while a run is active,
+  // and carrying the whole finding tree on it would refetch every finding
+  // twice a second.
   const deepReview = api.review.deepReviewFindings.useQuery(
     { pullRequestId: initialData.pullRequest.id },
     { refetchInterval: reviewRunning ? 4_000 : false },

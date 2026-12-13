@@ -22,6 +22,7 @@ import { MergeConflictBadge } from "~/components/dashboard/merge-conflict-badge"
 import { PullRequestLabelPills } from "~/components/dashboard/pull-request-label-pills";
 import { usePendingNavigation } from "~/components/navigation-progress";
 import { usePageCommandCenter } from "~/components/page-command-center";
+import { followAiReviewRuns } from "~/components/review/ai-review-polling";
 import {
   AiReviewStatusDialog,
   aiReviewStatusLabel,
@@ -105,7 +106,7 @@ export function PullRequestList({
     { pullRequestIds: pullRequests.map(({ id }) => id) },
     {
       enabled: showAiReview && pullRequests.length > 0,
-      refetchInterval: 4_000,
+      refetchInterval: followAiReviewRuns,
     },
   );
   const commands = useMemo<CommandCenterItem[]>(

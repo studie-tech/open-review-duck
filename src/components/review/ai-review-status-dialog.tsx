@@ -8,6 +8,7 @@ import { modalSurfaceClassName } from "~/components/ui/modal-surface";
 import { cn } from "~/lib/utils";
 import { api } from "~/trpc/react";
 import { AiReviewConfirmationDialog } from "./ai-review-confirmation-dialog";
+import { followAiReviewRuns, followAiReviewStatus } from "./ai-review-polling";
 import { aiJobActive } from "./review-workspace-hooks";
 import { useStartPullRequestAiReview } from "./use-start-pull-request-ai-review";
 
@@ -42,11 +43,11 @@ export function AiReviewStatusDialog({
   const [confirmStart, setConfirmStart] = useState(false);
   const status = api.ai.reviewStatus.useQuery(
     { pullRequestId },
-    { refetchInterval: 2_000 },
+    { refetchInterval: followAiReviewStatus },
   );
   const history = api.ai.reviewHistory.useQuery(
     { pullRequestId },
-    { refetchInterval: 4_000 },
+    { refetchInterval: followAiReviewRuns },
   );
   const jobId = selectedId ?? status.data?.id;
   const run = api.ai.reviewRun.useQuery(
