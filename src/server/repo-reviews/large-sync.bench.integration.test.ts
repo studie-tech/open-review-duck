@@ -23,9 +23,12 @@ import { db } from "~/server/db";
  *   LARGE_SYNC_FILES=6000 LARGE_SYNC_REPORT=/tmp/large-sync.txt \
  *     pnpm test:integration src/server/repo-reviews/large-sync.bench.integration.test.ts
  *
- * 6,000 files of this shape hold 60,000 review units.
+ * 6,000 files of this shape hold 60,000 review units. Each module calls the
+ * one before it; `LARGE_SYNC_CYCLE=3000` instead makes the first 3,000 modules
+ * call the next one round a ring, the import cycle a large monorepo grows.
  */
 const FILES = Number(process.env.LARGE_SYNC_FILES ?? 0);
+const CYCLE = Number(process.env.LARGE_SYNC_CYCLE ?? 0);
 const BODY_LINES = Number(process.env.LARGE_SYNC_BODY_LINES ?? 20);
 
 /** Emits a function body long enough to resemble application code. */
@@ -65,7 +68,8 @@ const { syncRepositoryBranch } = await import("./sync");
 /** Builds one synthetic TypeScript module with roughly eight review units. */
 function moduleSource(index: number, revision: number) {
   const name = `Module${index}`;
-  const dependency = index > 0 ? index - 1 : 0;
+  const dependency =
+    index < CYCLE ? (index + 1) % CYCLE : index > 0 ? index - 1 : 0;
   const lines = [
     `import { helper${dependency}A } from "../m${dependency}/module${dependency}";`,
     "",
