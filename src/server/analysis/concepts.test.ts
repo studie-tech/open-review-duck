@@ -4,6 +4,7 @@ import {
   clusterReviewConcepts,
   MAX_CONCEPT_CHANGED_LINES,
   MAX_CONCEPT_FILES,
+  type ReviewConceptDefinition,
   validateConceptPartition,
 } from "./concepts";
 import { analyzeFiles, changedLineCount } from "./engine";
@@ -497,6 +498,78 @@ describe("clusterReviewConcepts", () => {
       units.map((_, index) => [key(count - 1 - index)]),
     );
   });
+
+  /**
+   * Builds units with no changed lines, one per file, so nothing but the file
+   * limit and the dependency rules stops them from merging.
+   */
+  function unchangedUnits(
+    count: number,
+    dependencies: (index: number) => number[],
+  ) {
+    /** Names the unit at one position. */
+    const key = (index: number) => `src/shape/m${index}.ts:unit${index}`;
+    return Array.from({ length: count }, (_, index) =>
+      unit(key(index), {
+        reviewOrder: index,
+        changedLineCount: 0,
+        dependencies: dependencies(index).map(key),
+      }),
+    );
+  }
+
+  /** Checks that every concept comes after the concepts it depends on. */
+  function expectDependenciesFirst(concepts: ReviewConceptDefinition[]) {
+    const position = new Map(
+      concepts.map(({ stableKey, reviewOrder }) => [stableKey, reviewOrder]),
+    );
+    for (const concept of concepts) {
+      for (const dependency of concept.dependencies) {
+        expect(position.get(dependency)).toBeLessThan(concept.reviewOrder);
+      }
+    }
+  }
+
+  it("merges a 50,000-unit chain of unchanged units in near-linear time", () => {
+    const count = 50_000;
+    const units = unchangedUnits(count, (index) =>
+      index + 1 < count ? [index + 1] : [],
+    );
+
+    const concepts = clusterReviewConcepts(units);
+
+    validateConceptPartition(units, concepts, []);
+    expect(concepts.length).toBeLessThan(count / 2);
+    expectDependenciesFirst(concepts);
+  }, 30_000);
+
+  it("keeps apart every unit of a 50,000-unit dependency ring", () => {
+    // Merging any two neighbours would leave the rest of the ring both before
+    // and after them, so none may merge, and each merge attempt must see that
+    // without walking round the ring.
+    const count = 50_000;
+    const units = unchangedUnits(count, (index) => [(index + 1) % count]);
+
+    const concepts = clusterReviewConcepts(units);
+
+    validateConceptPartition(units, concepts, []);
+    expect(concepts).toHaveLength(count);
+  }, 30_000);
+
+  it("clusters 50,000 chained units that all depend on one hub", () => {
+    // Every attempt to merge a unit into the hub is refused, because the next
+    // unit in the chain already leads there, and each refusal must cost far
+    // less than the hub's 50,000 dependents.
+    const count = 50_000;
+    const units = unchangedUnits(count, (index) =>
+      index === 0 ? [] : index + 1 < count ? [0, index + 1] : [0],
+    );
+
+    const concepts = clusterReviewConcepts(units);
+
+    validateConceptPartition(units, concepts, []);
+    expectDependenciesFirst(concepts);
+  }, 30_000);
 
   it("substantially reduces a 139-unit dependency-rich review fixture", () => {
     const units = Array.from({ length: 139 }, (_, index) => {
