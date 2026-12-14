@@ -474,21 +474,22 @@ export function ProviderSettings({
             ? "Access tokens are encrypted before they are stored in your local data volume."
             : "Use the provider's authorization flow, or connect with an encrypted access token when organization policy requires it."}
         </p>
-        {returnTo && (
-          <div className="border-cyan/25 bg-cyan/[.06] mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3">
-            <p className="text-mist min-w-0 flex-[1_1_16rem] text-sm">
-              Connect the pull request’s repository here, then continue where
-              you left off.
-            </p>
-            <Button asChild size="sm">
-              <Link href={returnTo}>
-                Continue to pull request
-                <ArrowRight className="size-4" aria-hidden="true" />
-              </Link>
-            </Button>
-          </div>
-        )}
       </div>
+      {/* Outside the header, which phones hide while a connection is open. */}
+      {returnTo && (
+        <div className="border-cyan/25 bg-cyan/[.06] -mt-2 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3">
+          <p className="text-mist min-w-0 flex-[1_1_16rem] text-sm">
+            Connect the pull request’s repository here, then continue where you
+            left off.
+          </p>
+          <Button asChild size="sm">
+            <Link href={returnTo}>
+              Continue to pull request
+              <ArrowRight className="size-4" aria-hidden="true" />
+            </Link>
+          </Button>
+        </div>
+      )}
 
       {connections.length === 0 ? (
         <section

@@ -18,6 +18,7 @@ import {
   Undo2,
 } from "lucide-react";
 import type { CommandCenterItem } from "~/components/command-center";
+import { aiAvailability } from "~/lib/ai-availability";
 import { providerLabel } from "~/lib/provider-labels";
 import type { ReviewMode } from "~/lib/review-files";
 import { reviewShortcuts } from "~/lib/review-shortcuts";
@@ -40,7 +41,7 @@ export interface ReviewCommandState {
   activeSignOffPending: boolean;
   activeUnit?: ReviewUnit;
   activeUnitAnswered: boolean;
-  aiConfiguration: { data?: { mode?: string } };
+  aiConfiguration: { data?: { mode: string; ready: boolean } };
   aiQuestionLine?: number;
   availableAfter: number;
   availableBefore: number;
@@ -309,6 +310,7 @@ export function buildReviewWorkspaceCommands(
     undoLastSignOff,
     unreviewActiveUnit,
   } = actions;
+  const aiState = aiAvailability(aiConfiguration.data);
   const reviewPullRequestCommand: CommandCenterItem = {
     id: "review-pull-request-with-ai",
     label: reviewRunning
@@ -445,17 +447,24 @@ export function buildReviewWorkspaceCommands(
       id: "ask-ai-inline",
       label: "Ask AI about this code",
       description:
-        aiConfiguration.data?.mode === "off"
+        aiState === "off"
           ? "Enable AI assistance in settings first"
-          : "Open a line-anchored question beside the nearest in-scope code",
+          : aiState === "unconfigured"
+            ? "Set up an AI provider first"
+            : "Open a line-anchored question beside the nearest in-scope code",
       group: "Review actions",
       icon: <MessageSquareText className="size-4" />,
       shortcut: reviewShortcuts.askAi,
+      // An unconfigured reviewer is sent to setup, as the Set up AI control
+      // does, rather than into a question that can only be refused.
       disabled:
-        aiConfiguration.data?.mode === "off" ||
-        !activeUnit ||
-        activeUnit.kind === "binary",
-      onSelect: openAiQuestion,
+        aiState === "off" ||
+        aiState === "loading" ||
+        (aiState === "ready" && (!activeUnit || activeUnit.kind === "binary")),
+      onSelect: () =>
+        aiState === "unconfigured"
+          ? navigate("/settings/ai")
+          : openAiQuestion(),
     },
     // Omitted rather than disabled when the plan cannot run a deep review:
     // `useCommandCenterBindings` reads this same array, so leaving the entry in

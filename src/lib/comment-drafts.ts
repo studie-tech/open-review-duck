@@ -23,15 +23,22 @@ export function commentDraftKey(location: CommentDraftLocation) {
     : `${COMMENT_DRAFT_STORAGE_PREFIX}:${location.pullRequest}:line:${location.line}:${location.path}`;
 }
 
-/** Reads a saved draft, or an empty string when there is none. */
+/** Reads a saved draft, or an empty string when there is none or it expired. */
 export function readCommentDraft(
   storage: Pick<Storage, "getItem"> | undefined,
   location: CommentDraftLocation,
+  now = Date.now(),
 ) {
   try {
     const stored = storage?.getItem(commentDraftKey(location));
     if (!stored) return "";
-    const draft = JSON.parse(stored) as { body?: unknown };
+    const draft = JSON.parse(stored) as { body?: unknown; savedAt?: unknown };
+    if (
+      typeof draft.savedAt !== "number" ||
+      now - draft.savedAt > COMMENT_DRAFT_MAX_AGE_MS
+    ) {
+      return "";
+    }
     return typeof draft.body === "string" ? draft.body : "";
   } catch {
     return "";

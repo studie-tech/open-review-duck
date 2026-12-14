@@ -57,8 +57,19 @@ describe("comment drafts", () => {
     writeCommentDraft(storage, line, "Old", 0);
     writeCommentDraft(storage, { ...line, line: 30 }, "Fresh", 31 * day);
 
-    expect(readCommentDraft(storage, line)).toBe("");
-    expect(readCommentDraft(storage, { ...line, line: 30 })).toBe("Fresh");
+    expect(readCommentDraft(storage, line, 31 * day)).toBe("");
+    expect(readCommentDraft(storage, { ...line, line: 30 }, 31 * day)).toBe(
+      "Fresh",
+    );
+  });
+
+  it("does not return a draft older than a month even before pruning runs", () => {
+    const storage = memoryStorage();
+    const day = 24 * 60 * 60 * 1000;
+    writeCommentDraft(storage, line, "Old", 0);
+
+    expect(readCommentDraft(storage, line, 30 * day)).toBe("Old");
+    expect(readCommentDraft(storage, line, 31 * day)).toBe("");
   });
 
   it("tolerates unavailable or damaged storage", () => {

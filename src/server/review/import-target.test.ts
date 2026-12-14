@@ -4,6 +4,7 @@ import { ProviderError } from "~/server/providers/types";
 import { importLinkDestination } from "./import-target";
 
 const mocks = vi.hoisted(() => ({
+  getBranch: vi.fn(),
   getPullRequest: vi.fn(),
   provider: vi.fn(),
 }));
@@ -25,13 +26,24 @@ function database(prepared: unknown[], repository: unknown[]) {
   return { select: vi.fn(() => query) } as unknown as typeof db;
 }
 
-const connected = [{ connection: { id: "connection" }, externalId: "ext-1" }];
+const connected = [
+  {
+    connection: { id: "connection" },
+    defaultBranch: "main",
+    externalId: "ext-1",
+  },
+];
 
 describe("importLinkDestination", () => {
   beforeEach(() => {
+    mocks.getBranch.mockReset();
     mocks.getPullRequest.mockReset();
     mocks.provider.mockReset();
-    mocks.provider.mockResolvedValue({ getPullRequest: mocks.getPullRequest });
+    mocks.getBranch.mockResolvedValue({ name: "main", sha: "abc" });
+    mocks.provider.mockResolvedValue({
+      getBranch: mocks.getBranch,
+      getPullRequest: mocks.getPullRequest,
+    });
   });
 
   it("opens an already prepared review without asking the provider", async () => {
@@ -56,6 +68,19 @@ describe("importLinkDestination", () => {
     await expect(
       importLinkDestination(database([], connected), target),
     ).resolves.toEqual({ kind: "missing" });
+    expect(mocks.getBranch).toHaveBeenCalledWith("ext-1", "main");
+  });
+
+  it("leaves a 404 to the sync when the repository itself is unreadable", async () => {
+    mocks.getPullRequest.mockRejectedValue(
+      new ProviderError("github", "Not Found", 404),
+    );
+    mocks.getBranch.mockRejectedValue(
+      new ProviderError("github", "Not Found", 404),
+    );
+    await expect(
+      importLinkDestination(database([], connected), target),
+    ).resolves.toEqual({ kind: "import" });
   });
 
   it("leaves other provider failures for the sync to explain", async () => {
