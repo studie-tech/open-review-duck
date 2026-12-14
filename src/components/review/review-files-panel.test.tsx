@@ -925,6 +925,60 @@ describe("ReviewFilesPanel", () => {
     );
   });
 
+  it("resumes a partially reviewed file with Space on its Resume button", async () => {
+    const user = userEvent.setup();
+    const onResumeWaiting = vi.fn();
+    const onToggle = vi.fn();
+    const partial = reviewFileEntries(
+      [
+        {
+          id: "partial-file",
+          path: "src/review/constants.ts",
+          previousPath: null,
+          changeType: "modified",
+          additions: 2,
+          deletions: 0,
+          isBinary: false,
+          skipReason: null,
+        },
+      ],
+      [
+        {
+          id: "held",
+          path: "src/review/constants.ts",
+          status: "waiting",
+          revisionState: "unchanged",
+        },
+        {
+          id: "open",
+          path: "src/review/constants.ts",
+          status: "pending",
+          revisionState: "unchanged",
+        },
+      ],
+    );
+    render(
+      <ReviewFilesPanel
+        files={partial}
+        search=""
+        onSelect={vi.fn()}
+        onToggle={onToggle}
+        onResumeWaiting={onResumeWaiting}
+      />,
+    );
+
+    const resume = screen.getByRole("button", {
+      name: "Resume 1 waiting unit in src/review/constants.ts",
+    });
+    expect(resume.tabIndex).toBe(0);
+    resume.focus();
+    await user.keyboard(" ");
+    expect(onResumeWaiting).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "partial-file" }),
+    );
+    expect(onToggle).not.toHaveBeenCalled();
+  });
+
   it("starts with unfinished and zero-unit folders expanded", () => {
     render(
       <ReviewFilesPanel
