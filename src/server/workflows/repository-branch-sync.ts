@@ -14,7 +14,7 @@ import {
   syncRepositoryBranch,
 } from "~/server/repo-reviews/sync";
 import { reviewSyncFailureDetails } from "~/server/sync/error";
-import { ensureWorkflowRunLink } from "./run-link";
+import { ensureWorkflowRunLink, openWorkflowMirror } from "./run-link";
 
 /** Extracts a safe bounded synchronization failure for durable storage. */
 function failureText(cause: unknown) {
@@ -33,6 +33,17 @@ async function invocationDeadline() {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Selects a sync run while it is still open, so an overlapping attempt cannot
+ * overwrite the outcome another attempt already recorded.
+ */
+function openSyncRun(syncId: string) {
+  return and(
+    eq(repositoryBranchSyncRuns.id, syncId),
+    inArray(repositoryBranchSyncRuns.status, ["queued", "running"]),
+  );
 }
 
 /**
@@ -156,24 +167,27 @@ async function executeRepositoryBranchSync(
         await db
           .update(repositoryBranchSyncRuns)
           .set({ progress })
-          .where(eq(repositoryBranchSyncRuns.id, run.id));
+          .where(openSyncRun(run.id));
       },
     });
     return { ...result, syncId };
   } catch (cause) {
     const error = failureText(cause);
-    await db
+    const failedRuns = await db
       .update(repositoryBranchSyncRuns)
       .set({ status: "failed", error, completedAt: new Date() })
-      .where(eq(repositoryBranchSyncRuns.id, run.id));
-    await db
-      .update(repositoryBranchMonitors)
-      .set({ lastCheckedAt: new Date(), lastError: error })
-      .where(eq(repositoryBranchMonitors.id, run.monitorId));
+      .where(openSyncRun(run.id))
+      .returning({ id: repositoryBranchSyncRuns.id });
+    if (failedRuns.length > 0) {
+      await db
+        .update(repositoryBranchMonitors)
+        .set({ lastCheckedAt: new Date(), lastError: error })
+        .where(eq(repositoryBranchMonitors.id, run.monitorId));
+    }
     await db
       .update(workflowRuns)
       .set({ status: "failed", error, completedAt: new Date() })
-      .where(eq(workflowRuns.id, workflow.id));
+      .where(openWorkflowMirror(workflow.id));
     // A stage too large for a whole run would run out of time again; one left
     // short by slow earlier stages may finish in a fresh invocation.
     if (cause instanceof RepositorySyncTimeBudgetError && cause.exceedsRun) {
@@ -216,17 +230,19 @@ async function finishRepositoryBranchSync(
       : invocationEnd - COMPLETION_MARGIN_MS,
   );
   await pruneRepositoryBranchSnapshots(db, run.monitorId, pruneDeadline);
-  await db
-    .update(repositoryBranchSyncRuns)
-    .set({
-      status: "completed",
-      progress: REPOSITORY_SYNC_PROGRESS.completed,
-      error: null,
-      completedAt: new Date(),
-    })
-    .where(eq(repositoryBranchSyncRuns.id, run.id));
-  await db
-    .update(workflowRuns)
-    .set({ status: "completed", error: null, completedAt: new Date() })
-    .where(eq(workflowRuns.id, workflow.id));
+  await db.transaction(async (tx) => {
+    await tx
+      .update(repositoryBranchSyncRuns)
+      .set({
+        status: "completed",
+        progress: REPOSITORY_SYNC_PROGRESS.completed,
+        error: null,
+        completedAt: new Date(),
+      })
+      .where(eq(repositoryBranchSyncRuns.id, run.id));
+    await tx
+      .update(workflowRuns)
+      .set({ status: "completed", error: null, completedAt: new Date() })
+      .where(eq(workflowRuns.id, workflow.id));
+  });
 }
