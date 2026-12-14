@@ -26,6 +26,8 @@ import { db } from "~/server/db";
  * 6,000 files of this shape hold 60,000 review units. Each module calls the
  * one before it; `LARGE_SYNC_CYCLE=3000` instead makes the first 3,000 modules
  * call the next one round a ring, the import cycle a large monorepo grows.
+ * Started with `NODE_OPTIONS=--expose-gc`, every stage boundary also reports
+ * the memory still reachable after a full collection.
  */
 const FILES = Number(process.env.LARGE_SYNC_FILES ?? 0);
 const CYCLE = Number(process.env.LARGE_SYNC_CYCLE ?? 0);
@@ -62,6 +64,26 @@ vi.mock("~/server/providers/credentials", () => ({
       state.files.get(path),
   }),
 }));
+
+const stageMarks = vi.hoisted(() => ({
+  onPrepare: undefined as (() => void) | undefined,
+}));
+
+vi.mock("~/server/sync/persist-snapshot-analysis", async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import("~/server/sync/persist-snapshot-analysis")
+    >();
+  return {
+    ...actual,
+    prepareSnapshotAnalysis: (
+      ...args: Parameters<typeof actual.prepareSnapshotAnalysis>
+    ) => {
+      stageMarks.onPrepare?.();
+      return actual.prepareSnapshotAnalysis(...args);
+    },
+  };
+});
 
 const { syncRepositoryBranch } = await import("./sync");
 
@@ -195,13 +217,34 @@ afterAll(async () => {
 /** Converts bytes to whole mebibytes. */
 const mb = (bytes: number) => Math.round(bytes / 1024 / 1024);
 
-/** Runs one synchronization while recording per-stage time, memory and event-loop blocking. */
+/** Formats one memory reading and the peaks of the stage it closes. */
+function memoryText(
+  memory: NodeJS.MemoryUsage,
+  peaks: { rss: number; heap: number; external: number },
+) {
+  return [
+    `rss=${mb(memory.rss)}MB`,
+    `peakRss=${mb(peaks.rss)}MB`,
+    `heap=${mb(memory.heapUsed)}MB`,
+    `peakHeap=${mb(peaks.heap)}MB`,
+    `ext=${mb(memory.external)}MB`,
+    `peakExt=${mb(peaks.external)}MB`,
+    `arrayBuffers=${mb(memory.arrayBuffers)}MB`,
+  ].join(" ");
+}
+
+/**
+ * Runs one synchronization while recording per-stage time, event-loop
+ * blocking, and resident, heap, external and array-buffer memory: the reading
+ * at the stage's end and the peak sampled during it. Storing ends once every
+ * file is stored; reading the preceding review state and preparing the layout
+ * are reported apart from it.
+ */
 async function measuredSync(label: string, force = false) {
   const started = performance.now();
   let stageStarted = started;
   let stage = "start";
-  let peakHeap = 0;
-  let peakRss = 0;
+  const peaks = { rss: 0, heap: 0, external: 0 };
   let lastTick = performance.now();
   let stageAtLastTick = stage;
   const blocks = new Map<string, number>();
@@ -209,6 +252,14 @@ async function measuredSync(label: string, force = false) {
   /** Keeps the longest block seen in one stage. */
   const noteBlock = (name: string, ms: number) => {
     blocks.set(name, Math.max(blocks.get(name) ?? 0, ms));
+  };
+  /** Folds one memory reading into the current stage's peaks. */
+  const sample = () => {
+    const memory = process.memoryUsage();
+    peaks.rss = Math.max(peaks.rss, memory.rss);
+    peaks.heap = Math.max(peaks.heap, memory.heapUsed);
+    peaks.external = Math.max(peaks.external, memory.external);
+    return memory;
   };
   const sampler = setInterval(() => {
     const now = performance.now();
@@ -226,24 +277,27 @@ async function measuredSync(label: string, force = false) {
     transitions.length = 0;
     lastTick = now;
     stageAtLastTick = stage;
-    const memory = process.memoryUsage();
-    peakHeap = Math.max(peakHeap, memory.heapUsed);
-    peakRss = Math.max(peakRss, memory.rss);
+    sample();
   }, 20);
   const stages: { name: string; ms: number; text: string }[] = [];
   /** Records the stage that just ended and starts the next one. */
   const close = (next: string) => {
+    if (next === stage) return;
     const now = performance.now();
-    const memory = process.memoryUsage();
-    peakHeap = Math.max(peakHeap, memory.heapUsed);
-    peakRss = Math.max(peakRss, memory.rss);
+    const memory = sample();
+    // Started with --expose-gc, each boundary also reports what is still
+    // reachable once garbage is collected.
+    const collect = (globalThis as { gc?: () => void }).gc;
+    collect?.();
+    const live = collect ? process.memoryUsage() : undefined;
     stages.push({
       name: stage,
       ms: Math.round(now - stageStarted),
-      text: `rss=${mb(memory.rss)}MB peakRss=${mb(peakRss)}MB heap=${mb(memory.heapUsed)}MB peakHeap=${mb(peakHeap)}MB ext=${mb(memory.external)}MB maxRSS=${Math.round(process.resourceUsage().maxRSS / 1024)}MB`,
+      text: `${memoryText(memory, peaks)} maxRSS=${Math.round(process.resourceUsage().maxRSS / 1024)}MB${live ? ` liveHeap=${mb(live.heapUsed)}MB liveRss=${mb(live.rss)}MB liveExt=${mb(live.external)}MB` : ""}`,
     });
-    peakHeap = 0;
-    peakRss = 0;
+    peaks.rss = 0;
+    peaks.heap = 0;
+    peaks.external = 0;
     stage = next;
     stageStarted = now;
     transitions.push({ at: now, stage: next });
@@ -254,8 +308,10 @@ async function measuredSync(label: string, force = false) {
     28: "downloading",
     55: "analyzing",
     72: "storing",
+    87: "priorState",
     88: "saving",
   };
+  stageMarks.onPrepare = () => close("preparing");
   let result: Awaited<ReturnType<typeof syncRepositoryBranch>>;
   try {
     result = await syncRepositoryBranch(db, fixture.monitorId, {
@@ -269,6 +325,7 @@ async function measuredSync(label: string, force = false) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   } finally {
     clearInterval(sampler);
+    stageMarks.onPrepare = undefined;
   }
   const rows = stages.map(
     ({ name, ms, text }) =>
@@ -286,6 +343,11 @@ async function measuredSync(label: string, force = false) {
 
 describe.skipIf(FILES === 0)("large repository synchronization", () => {
   it("synchronizes a large branch twice", async () => {
+    const baseline = process.memoryUsage();
+    appendFileSync(
+      process.env.LARGE_SYNC_REPORT ?? "/dev/stderr",
+      `baseline NODE_ENV=${process.env.NODE_ENV} ${memoryText(baseline, { rss: baseline.rss, heap: baseline.heapUsed, external: baseline.external })}\n`,
+    );
     writeTree(1, 0);
     const first = await measuredSync("initial");
     expect(first.snapshotCreated).toBe(true);
