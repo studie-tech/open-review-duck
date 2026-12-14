@@ -1,6 +1,11 @@
 "use client";
 
-import { ArrowUpRight } from "lucide-react";
+import {
+  ArrowUpRight,
+  Boxes,
+  MessageSquareText,
+  ScanSearch,
+} from "lucide-react";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
@@ -78,6 +83,24 @@ const planDetails = {
   scale: { name: "Scale", monthlyPrice: 100 },
   ultra: { name: "Ultra", monthlyPrice: 200 },
 } as const;
+
+const tokenUses = [
+  {
+    icon: MessageSquareText,
+    title: "Explanations",
+    body: "What a review unit does, and answers to questions about a line.",
+  },
+  {
+    icon: ScanSearch,
+    title: "Pull request reviews",
+    body: "Evidence-backed findings across the whole change.",
+  },
+  {
+    icon: Boxes,
+    title: "Grouping",
+    body: "Changed code arranged into concepts to review together.",
+  },
+];
 
 /** Renders SaaS AI preferences, monthly usage, and Clerk subscription controls. */
 export function SaasAiSettings({
@@ -246,20 +269,26 @@ export function SaasAiSettings({
               <h3 className="text-mist text-xs font-medium">
                 What uses tokens
               </h3>
-              <ul className="text-fog mt-2 grid gap-1.5 text-xs leading-5">
-                <li>
-                  <span className="text-cloud">Explanations</span> of a review
-                  unit and answers to questions about a line.
-                </li>
-                <li>
-                  <span className="text-cloud">Pull request reviews</span> that
-                  look for evidence-backed findings.
-                </li>
-                <li>
-                  <span className="text-cloud">Grouping</span> of changed code
-                  into concepts. Reading and sign-offs never use tokens.
-                </li>
+              <ul className="mt-3 grid gap-3">
+                {tokenUses.map(({ icon: Icon, title, body }) => (
+                  <li key={title} className="flex gap-3">
+                    <span className="bg-violet/10 text-violet grid size-8 shrink-0 place-items-center rounded-lg">
+                      <Icon className="size-4" aria-hidden="true" />
+                    </span>
+                    <span className="min-w-0">
+                      <span className="text-cloud block text-sm font-medium">
+                        {title}
+                      </span>
+                      <span className="text-fog block text-xs leading-5">
+                        {body}
+                      </span>
+                    </span>
+                  </li>
+                ))}
               </ul>
+              <p className="text-fog mt-3 text-xs leading-5">
+                Reading, sign-offs and repository syncs never use tokens.
+              </p>
             </div>
           </div>
         </section>
