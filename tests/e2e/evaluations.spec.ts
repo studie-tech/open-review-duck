@@ -89,6 +89,11 @@ test("curates cases, runs both stages, compares snapshots and handles failure", 
   const onboarding = page.getByRole("heading", {
     name: "Create your first dataset",
   });
+  // Onboarding renders only for an empty loaded list, the dataset picker only
+  // once a loaded list has a dataset, so one of them marks the settled query.
+  await expect(
+    onboarding.or(page.getByLabel("Dataset", { exact: true })),
+  ).toBeVisible();
   if (!(await onboarding.isVisible())) {
     await page
       .getByRole("button", { name: "New dataset", exact: true })
