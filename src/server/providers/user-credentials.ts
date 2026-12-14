@@ -266,6 +266,7 @@ export async function savePersonalProviderPat(
     accessToken: input.accessToken,
     displayLogin: identity.displayName,
     externalAccountId: identity.externalAccountId,
+    signal: input.signal,
   });
 }
 
@@ -281,6 +282,8 @@ export async function saveUserProviderCredential(
     expiresIn?: number;
     displayLogin: string;
     externalAccountId: string;
+    /** A request that ends before the save commits leaves nothing stored. */
+    signal?: AbortSignal;
   },
 ) {
   return db.transaction(async (tx) => {
@@ -376,6 +379,12 @@ export async function saveUserProviderCredential(
       provider: input.connection.provider,
       metadata: { credentialKind: input.credentialKind, subject: "reviewer" },
     });
+    if (input.signal?.aborted) {
+      throw new TRPCError({
+        code: "CLIENT_CLOSED_REQUEST",
+        message: "The connection check was cancelled.",
+      });
+    }
     return publicUserProviderCredential(saved);
   });
 }
