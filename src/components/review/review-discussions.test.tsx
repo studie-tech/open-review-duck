@@ -680,6 +680,12 @@ describe("discussionPreview", () => {
       discussionPreview("```ts\nconst total = 1;\n```\n```discount_cents```"),
     ).toBe("const total = 1; discount_cents");
   });
+
+  it("drops fences longer than three backticks", () => {
+    expect(
+      discussionPreview("````markdown\n```ts\nconst total = 1;\n```\n````"),
+    ).toBe("const total = 1;");
+  });
 });
 
 describe("discussionRefreshError", () => {

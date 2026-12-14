@@ -207,7 +207,7 @@ export function discussionPreview(body: string, query = "") {
     .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/giu, " ")
     .replace(/<[^>]+>/gu, " ")
     .replace(/!?\[([^\]]*)\]\([^)]*\)/gu, "$1")
-    .replace(/^[ \t]*(?:```[^`\n]*|~~~[^\n]*)$/gmu, " ")
+    .replace(/^[ \t]*(?:`{3,}[^`\n]*|~~~[^\n]*)$/gmu, " ")
     .replace(
       /^[ \t]{0,3}(?:#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+(?:\[[ xX]\][ \t]+)?)/gmu,
       "",
