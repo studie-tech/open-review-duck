@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
-import { and, asc, eq, inArray, ne, notExists } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, notExists, sql } from "drizzle-orm";
 import {
   credentialAuditEvents,
   localCredentials,
@@ -375,9 +375,13 @@ export const providerRouter = createTRPCRouter({
       );
       if (baseUrl) {
         try {
+          const lookupDeadline = AbortSignal.timeout(
+            interactiveVerificationPolicy.timeoutMilliseconds,
+          );
           await assertSafeRemoteUrl(
             baseUrl,
             localMode && env.ALLOW_PRIVATE_PROVIDER_HOSTS,
+            signal ? AbortSignal.any([signal, lookupDeadline]) : lookupDeadline,
           );
         } catch (cause) {
           throw new TRPCError({
@@ -430,13 +434,19 @@ export const providerRouter = createTRPCRouter({
           cause,
         });
       }
-      // A person who cancelled the check must not find a connection saved anyway.
-      if (signal?.aborted) {
-        throw new TRPCError({
-          code: "CLIENT_CLOSED_REQUEST",
-          message: "The connection check was cancelled.",
-        });
-      }
+      /**
+       * A person who cancelled the check must not find a connection saved
+       * anyway, so the saves below check again before their transaction commits.
+       */
+      const throwIfCancelled = () => {
+        if (signal?.aborted) {
+          throw new TRPCError({
+            code: "CLIENT_CLOSED_REQUEST",
+            message: "The connection check was cancelled.",
+          });
+        }
+      };
+      throwIfCancelled();
       if (!localMode) {
         const connectionId = existingConnection?.id ?? randomUUID();
         return ctx.db.transaction(async (tx) => {
@@ -516,6 +526,7 @@ export const providerRouter = createTRPCRouter({
                 eq(localCredentials.id, existingConnection.localCredentialId),
               );
           }
+          throwIfCancelled();
           return {
             id: connection.id,
             provider: connection.provider,
@@ -660,6 +671,7 @@ export const providerRouter = createTRPCRouter({
           provider: input.provider,
           metadata: { credentialKind: "local_pat" },
         });
+        throwIfCancelled();
         return connection;
       });
     }),
@@ -753,6 +765,13 @@ export const providerRouter = createTRPCRouter({
             remoteCleanupFailures,
           },
         });
+        // Serializes disconnects of connections sharing one local credential,
+        // so the last of them sees no remaining reference and deletes it.
+        if (connection.localCredentialId) {
+          await tx.execute(
+            sql`select pg_advisory_xact_lock(hashtextextended(${`local-credential:${connection.localCredentialId}`}, 0))`,
+          );
+        }
         const [deleted] = await tx
           .delete(providerConnections)
           .where(

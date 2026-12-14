@@ -116,6 +116,42 @@ describe("provider connections", () => {
     ).resolves.toMatchObject({ localCredentialId: stored.localCredentialId });
   });
 
+  it("deletes a shared credential when its connections disconnect together", async () => {
+    const { caller, workspaceId } = await localReviewer();
+    const first = await caller.provider.connect({
+      provider: "github",
+      accessToken: verifiedToken("concurrent"),
+      displayName: "First",
+    });
+    const stored = await db.query.providerConnections.findFirst({
+      where: eq(providerConnections.id, first.id),
+    });
+    if (!stored?.localCredentialId) throw new Error("No credential stored");
+    const [sibling] = await db
+      .insert(providerConnections)
+      .values({
+        workspaceId,
+        provider: "github",
+        externalAccountId: "concurrent-sibling",
+        credentialKind: "local_pat",
+        displayName: "Sibling",
+        localCredentialId: stored.localCredentialId,
+      })
+      .returning({ id: providerConnections.id });
+    if (!sibling) throw new Error("No sibling connection stored");
+
+    await Promise.all([
+      caller.provider.disconnect({ connectionId: first.id }),
+      caller.provider.disconnect({ connectionId: sibling.id }),
+    ]);
+
+    await expect(
+      db.query.localCredentials.findFirst({
+        where: eq(localCredentials.id, stored.localCredentialId),
+      }),
+    ).resolves.toBeUndefined();
+  });
+
   it("refuses a token that is already connected instead of renaming that connection", async () => {
     const { caller, workspaceId } = await localReviewer();
     const token = verifiedToken("duplicate");
