@@ -287,9 +287,13 @@ async function measuredSync(label: string, force = false) {
     const memory = sample();
     // Started with --expose-gc, each boundary also reports what is still
     // reachable once garbage is collected.
+    // The collection pause is charged to a stage of its own, so neither the
+    // stage that ended nor the next one counts it.
     const collect = (globalThis as { gc?: () => void }).gc;
+    if (collect) transitions.push({ at: now, stage: "collecting" });
     collect?.();
     const live = collect ? process.memoryUsage() : undefined;
+    const resumed = performance.now();
     stages.push({
       name: stage,
       ms: Math.round(now - stageStarted),
@@ -299,8 +303,8 @@ async function measuredSync(label: string, force = false) {
     peaks.heap = 0;
     peaks.external = 0;
     stage = next;
-    stageStarted = now;
-    transitions.push({ at: now, stage: next });
+    stageStarted = resumed;
+    transitions.push({ at: resumed, stage: next });
   };
   const names: Record<number, string> = {
     10: "fetching",
