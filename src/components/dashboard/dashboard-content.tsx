@@ -1,5 +1,6 @@
 "use client";
 
+import { keepPreviousData } from "@tanstack/react-query";
 import {
   CheckCheck,
   CircleAlert,
@@ -14,7 +15,10 @@ import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { InvolvementFilter } from "~/components/dashboard/involvement-filter";
-import { PullRequestList } from "~/components/dashboard/pull-request-list";
+import {
+  type InboxPullRequest,
+  PullRequestList,
+} from "~/components/dashboard/pull-request-list";
 import { RepositoryFilter } from "~/components/dashboard/repository-filter";
 import { ReviewPreparationList } from "~/components/dashboard/review-preparation-list";
 import { UnimportedPullRequestList } from "~/components/dashboard/unimported-pull-request-list";
@@ -29,8 +33,12 @@ import {
   dashboardFilters,
   rememberDashboardFilters,
 } from "~/lib/dashboard-filters";
-import { hydratedQueryOptions } from "~/lib/hydration-clock";
 import {
+  clampToClientClock,
+  hydratedQueryOptions,
+} from "~/lib/hydration-clock";
+import {
+  CLOSED_HISTORY_PAGE_SIZE,
   INBOX_VIEW_PARAM,
   type InboxView,
   parseInboxView,
@@ -71,6 +79,7 @@ import { cn } from "~/lib/utils";
 import { api, type RouterOutputs } from "~/trpc/react";
 
 type DashboardPullRequests = RouterOutputs["review"]["dashboard"];
+type ClosedHistory = RouterOutputs["review"]["closedHistory"];
 type UnimportedInboxSectionProps = {
   draftsHidden: boolean;
   errorMessage?: string;
@@ -144,6 +153,9 @@ const emptyViewCopy = {
   },
 } satisfies Record<WorkView, { title: string; detail: string }>;
 
+/** How long the search box rests before history is searched on the server. */
+const HISTORY_SEARCH_DELAY_MS = 300;
+
 /** Returns whether the selected My work tab shows history instead of the inbox. */
 function isHistoryView(
   view: WorkView,
@@ -154,10 +166,16 @@ function isHistoryView(
 /** Renders live dashboard data and follows durable synchronization progress. */
 export function PullRequestsContent({
   initialPullRequests,
+  initialClosedHistory,
   initialView = "all",
   fetchedAt,
 }: {
   initialPullRequests: DashboardPullRequests;
+  /**
+   * Unfiltered closed history counts, plus its first page when the page
+   * opened on the closed view.
+   */
+  initialClosedHistory: ClosedHistory;
   initialView?: WorkView;
   fetchedAt: number;
 }) {
@@ -196,6 +214,60 @@ export function PullRequestsContent({
     enabled: activeSyncs.isFetched,
     refetchInterval: 60_000,
   });
+  // Merged and closed history is never part of the queue read. Its counts
+  // follow the same filters on the server, and its rows load a page at a time
+  // only while the closed view is open.
+  const [historySearch, setHistorySearch] = useState(searchQuery);
+  useEffect(() => {
+    const timeout = window.setTimeout(
+      () => setHistorySearch(searchQuery),
+      HISTORY_SEARCH_DELAY_MS,
+    );
+    return () => window.clearTimeout(timeout);
+  }, [searchQuery]);
+  const historyFilters = {
+    involvement,
+    provider: providerFilter,
+    repositories: repositoryFilter,
+    search: historySearch.trim(),
+  };
+  const historyFiltersAreDefault =
+    involvement === "all" &&
+    providerFilter === "all" &&
+    repositoryFilter.length === 0 &&
+    historyFilters.search.length === 0;
+  const closedHistory = api.review.closedHistory.useQuery(
+    { ...historyFilters, limit: 0 },
+    {
+      ...(historyFiltersAreDefault
+        ? hydratedQueryOptions(
+            { ...initialClosedHistory, items: [], nextCursor: null },
+            fetchedAt,
+          )
+        : { refetchOnWindowFocus: true }),
+      enabled: filtersReady,
+      placeholderData: keepPreviousData,
+      refetchInterval: 60_000,
+    },
+  );
+  const closedPages = api.review.closedHistory.useInfiniteQuery(
+    { ...historyFilters, limit: CLOSED_HISTORY_PAGE_SIZE },
+    {
+      ...(historyFiltersAreDefault && initialView === "closed"
+        ? {
+            initialData: {
+              pages: [initialClosedHistory],
+              pageParams: [null],
+            },
+            initialDataUpdatedAt: clampToClientClock(fetchedAt),
+          }
+        : {}),
+      enabled: filtersReady && workView === "closed",
+      getNextPageParam: (page) => page.nextCursor,
+      placeholderData: keepPreviousData,
+      refetchOnWindowFocus: true,
+    },
+  );
   const unimportedPullRequests =
     api.provider.listUnimportedPullRequests.useQuery(undefined, {
       staleTime: 30_000,
@@ -246,11 +318,7 @@ export function PullRequestsContent({
     utils.review.dashboard.setData(undefined, (current) =>
       current?.map((pullRequest) =>
         pullRequest.id === pullRequestId
-          ? {
-              ...pullRequest,
-              queueState,
-              removedAt: queueState === "removed" ? new Date() : null,
-            }
+          ? { ...pullRequest, queueState }
           : pullRequest,
       ),
     );
@@ -335,21 +403,39 @@ export function PullRequestsContent({
     const hasActiveSync = synchronizing.length > 0;
     if (hadActiveSync.current && !hasActiveSync) {
       void pullRequests.refetch();
+      void closedHistory.refetch();
       void recentSyncFailures.refetch();
       void unimportedPullRequests.refetch();
     }
     hadActiveSync.current = hasActiveSync;
   }, [
+    closedHistory,
     pullRequests,
     recentSyncFailures,
     synchronizing.length,
     unimportedPullRequests,
   ]);
 
-  const { needsReview, reviewed, closed, removed } = useMemo(
+  const { needsReview, reviewed, removed } = useMemo(
     () => partitionReviewQueue(reviews),
     [reviews],
   );
+  const closedSummary = closedHistory.data ?? initialClosedHistory;
+  const closedTotal = closedSummary.total;
+  const closedMatching = closedSummary.matching;
+  const closed = useMemo(() => {
+    const seen = new Set<string>();
+    const items: InboxPullRequest[] = [];
+    for (const page of closedPages.data?.pages ?? []) {
+      for (const item of page.items) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        items.push(item);
+      }
+    }
+    return items;
+  }, [closedPages.data]);
+  const closedLoading = closedPages.data === undefined && closedMatching > 0;
   const prioritizedNeedsReview = useMemo(
     () => prioritizeInbox(needsReview),
     [needsReview],
@@ -465,7 +551,7 @@ export function PullRequestsContent({
   );
   const visiblePreparationCount =
     visibleSynchronizing.length + visibleFailedSyncs.length;
-  const sourceItems = isHistoryView(workView)
+  const sourceItems: readonly InboxPullRequest[] = isHistoryView(workView)
     ? workView === "reviewed"
       ? reviewed
       : workView === "closed"
@@ -501,6 +587,13 @@ export function PullRequestsContent({
           ),
     [scopedItems, workView],
   );
+  // Until history answers for the current filters, an empty list means only
+  // that the rows loaded so far do not match, so it waits instead.
+  const closedSettling =
+    workView === "closed" &&
+    (closedLoading ||
+      (visibleItems.length === 0 &&
+        (closedPages.isPlaceholderData || historySearch !== searchQuery)));
   const visibleUnimported = useMemo(
     () =>
       filterUnimportedPullRequests(availableUnimported, {
@@ -528,7 +621,8 @@ export function PullRequestsContent({
     unreviewable: applySharedFilters(prioritizedNeedsReview, "unreviewable")
       .length,
     reviewed: applySharedFilters(reviewed, "all").length,
-    closed: applySharedFilters(closed, "all").length,
+    // History is filtered where it is stored, so only its count is here.
+    closed: closedMatching,
     removed: applySharedFilters(removed, "all").length,
     unimported: visibleUnimported.length,
   };
@@ -536,19 +630,22 @@ export function PullRequestsContent({
     (unimportedPullRequests.data?.repositoryCount ?? 0) > 0;
   const repositorySource = useMemo(
     () =>
-      isHistoryView(workView)
-        ? sourceItems
-        : workView === "unimported"
-          ? availableUnimported
-          : [
-              ...prioritizedNeedsReview,
-              ...synchronizing,
-              ...actionableFailedSyncs,
-              ...availableUnimported,
-            ],
+      workView === "closed"
+        ? closedSummary.repositories
+        : isHistoryView(workView)
+          ? sourceItems
+          : workView === "unimported"
+            ? availableUnimported
+            : [
+                ...prioritizedNeedsReview,
+                ...synchronizing,
+                ...actionableFailedSyncs,
+                ...availableUnimported,
+              ],
     [
       availableUnimported,
       actionableFailedSyncs,
+      closedSummary.repositories,
       prioritizedNeedsReview,
       sourceItems,
       synchronizing,
@@ -590,6 +687,7 @@ export function PullRequestsContent({
     setProviderFilter(stored.provider);
     setRepositoryFilter(stored.repositories);
     setSearchQuery(stored.search);
+    setHistorySearch(stored.search);
     setShowDrafts(stored.showDrafts);
     setInvolvement(stored.involvement);
     setFiltersReady(true);
@@ -623,8 +721,9 @@ export function PullRequestsContent({
     repositoryFilter.length > 0 ||
     searchQuery.trim().length > 0 ||
     involvement !== "all";
+  const hasAnyPullRequest = reviews.length + closedTotal > 0;
   const hasImportedWork =
-    needsReview.length + reviewed.length + closed.length + removed.length > 0;
+    needsReview.length + reviewed.length + closedTotal + removed.length > 0;
   const hasUnimportedQueryError =
     unimportedPullRequests.isError ||
     (unimportedPullRequests.data?.errors.length ?? 0) > 0;
@@ -647,8 +746,9 @@ export function PullRequestsContent({
     !hasUnimportedQueryError;
   // Needs review also lists preparations and un-imported pull requests, so
   // it has something to filter even before any pull request is imported.
+  const viewTotal = workView === "closed" ? closedTotal : viewItems.length;
   const viewHasItems =
-    viewItems.length > 0 ||
+    viewTotal > 0 ||
     (workView === "all" &&
       (hasPreparationWork || availableUnimported.length > 0));
   const showListFilters =
@@ -657,9 +757,13 @@ export function PullRequestsContent({
   const listKind = isHistoryView(workView) ? workView : "active";
   const sectionTitle = workCopy[workView];
   const listedCount =
-    workView === "unimported" ? visibleUnimported.length : visibleItems.length;
+    workView === "unimported"
+      ? visibleUnimported.length
+      : workView === "closed"
+        ? closedMatching
+        : visibleItems.length;
   const listedTotal =
-    workView === "unimported" ? availableUnimported.length : viewItems.length;
+    workView === "unimported" ? availableUnimported.length : viewTotal;
   const filterScopeItems = useMemo(() => {
     if (workView === "unimported") {
       return filterUnimportedPullRequests(availableUnimported, {
@@ -734,10 +838,14 @@ export function PullRequestsContent({
             variant="secondary"
             aria-label="Refresh pull requests"
             loading={
-              unimportedPullRequests.isFetching || pullRequests.isFetching
+              unimportedPullRequests.isFetching ||
+              pullRequests.isFetching ||
+              closedHistory.isFetching
             }
             onClick={() => {
               void pullRequests.refetch();
+              void closedHistory.refetch();
+              if (workView === "closed") void closedPages.refetch();
               void unimportedPullRequests.refetch();
               void activeSyncs.refetch();
               void recentSyncFailures.refetch();
@@ -890,7 +998,7 @@ export function PullRequestsContent({
               <div className="bg-surface/55 grid min-h-80 place-items-center rounded-3xl border border-dashed border-line-strong p-8 text-center">
                 <div>
                   <span className="text-lime mx-auto grid size-12 place-items-center rounded-2xl bg-lime/10">
-                    {reviews.length > 0 ? (
+                    {hasAnyPullRequest ? (
                       <CheckCheck className="size-5" />
                     ) : (
                       <GitPullRequest className="size-5" />
@@ -899,18 +1007,18 @@ export function PullRequestsContent({
                   <h3 className="mt-5 text-lg font-medium">
                     {synchronizing.length > 0
                       ? "Your review is being prepared"
-                      : reviews.length > 0
+                      : hasAnyPullRequest
                         ? "You're caught up"
                         : "Connect your first repository"}
                   </h3>
                   <p className="text-mist mx-auto mt-2 max-w-sm text-sm leading-6">
                     {synchronizing.length > 0
                       ? "You can stay on this page. The pull request will appear as soon as its dependency path is ready."
-                      : reviews.length > 0
+                      : hasAnyPullRequest
                         ? "There is nothing waiting for review. Closed and finished work stays in My work."
                         : "Add GitHub, GitLab, or Azure DevOps and choose the pull requests you want to review with full context."}
                   </p>
-                  {synchronizing.length === 0 && reviews.length === 0 && (
+                  {synchronizing.length === 0 && !hasAnyPullRequest && (
                     <Button asChild className="mt-6">
                       <Link href="/settings/providers">
                         <LinkPendingSpinner />
@@ -1020,6 +1128,14 @@ export function PullRequestsContent({
 
                 {workView === "unimported" ? (
                   <UnimportedInboxSection {...unimportedSectionProps} />
+                ) : closedSettling ? (
+                  <div
+                    role="status"
+                    className="bg-surface/45 grid min-h-56 place-items-center rounded-2xl border border-dashed border-line-strong"
+                  >
+                    <Loader2 className="text-cyan size-4 animate-spin" />
+                    <span className="sr-only">Loading closed history</span>
+                  </div>
                 ) : visibleItems.length === 0 &&
                   !(workView === "all" && visiblePreparationCount > 0) &&
                   !(
@@ -1130,6 +1246,16 @@ export function PullRequestsContent({
                         }
                       />
                     )}
+                    {workView === "closed" &&
+                      closedPages.hasNextPage &&
+                      visibleItems.length > 0 && (
+                        <HistoryPageLoader
+                          loaded={closed.length}
+                          matching={closedMatching}
+                          loading={closedPages.isFetchingNextPage}
+                          onLoadMore={() => void closedPages.fetchNextPage()}
+                        />
+                      )}
                     {workView === "all" &&
                       (availableUnimported.length > 0 ||
                         unimportedPullRequests.isLoading ||
@@ -1149,6 +1275,62 @@ export function PullRequestsContent({
         </div>
       </section>
     </PageContainer>
+  );
+}
+
+/**
+ * Loads the next page of closed history once the end of the list scrolls into
+ * view, with a button for keyboards and browsers without that signal.
+ */
+function HistoryPageLoader({
+  loaded,
+  matching,
+  loading,
+  onLoadMore,
+}: {
+  loaded: number;
+  matching: number;
+  loading: boolean;
+  onLoadMore: () => void;
+}) {
+  const sentinel = useRef<HTMLDivElement>(null);
+  const loadMore = useRef(onLoadMore);
+  useEffect(() => {
+    loadMore.current = onLoadMore;
+  });
+  useEffect(() => {
+    const element = sentinel.current;
+    if (!element || loading || typeof IntersectionObserver === "undefined") {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          loadMore.current();
+        }
+      },
+      { rootMargin: "400px 0px" },
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [loading]);
+  return (
+    <div
+      ref={sentinel}
+      className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface/45 px-4 py-3"
+    >
+      <span className="text-fog text-xs tabular-nums">
+        Showing {loaded} of {countLabel(matching, "pull request")}
+      </span>
+      <Button
+        size="sm"
+        variant="secondary"
+        loading={loading}
+        onClick={onLoadMore}
+      >
+        Load more
+      </Button>
+    </div>
   );
 }
 

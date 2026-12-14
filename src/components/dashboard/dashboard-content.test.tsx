@@ -12,6 +12,11 @@ import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { dashboardFilters } from "~/lib/dashboard-filters";
+import {
+  type InboxFilters,
+  inboxFilterPredicate,
+  priorityInboxRepositoryKey,
+} from "~/lib/priority-inbox";
 import { api } from "~/trpc/react";
 import { PullRequestsContent } from "./dashboard-content";
 
@@ -51,6 +56,10 @@ const queryState = vi.hoisted(() => ({
     repositoryCount: 0,
     mergeConflictKeys: [] as string[],
   },
+  closed: [] as Array<Record<string, unknown>>,
+  closedPage: (_input: Record<string, unknown>): unknown => undefined,
+  closedRefetch: vi.fn(),
+  closedFetchNextPage: vi.fn(),
   unimportedError: undefined as { message: string } | undefined,
   unimportedRefetch: vi.fn(),
   unimportedInvalidate: vi.fn(),
@@ -99,6 +108,36 @@ vi.mock("~/trpc/react", () => ({
       },
     },
     review: {
+      closedHistory: {
+        useQuery: vi.fn((input: Record<string, unknown>) => ({
+          data: queryState.closedPage(input),
+          isFetching: false,
+          refetch: queryState.closedRefetch,
+        })),
+        useInfiniteQuery: vi.fn(
+          (input: Record<string, unknown>, options: { enabled: boolean }) => {
+            if (!options.enabled) {
+              return {
+                data: undefined,
+                hasNextPage: false,
+                isFetchingNextPage: false,
+                fetchNextPage: queryState.closedFetchNextPage,
+                refetch: queryState.closedRefetch,
+              };
+            }
+            const page = queryState.closedPage(input) as {
+              nextCursor: number | null;
+            };
+            return {
+              data: { pages: [page], pageParams: [null] },
+              hasNextPage: page.nextCursor !== null,
+              isFetchingNextPage: false,
+              fetchNextPage: queryState.closedFetchNextPage,
+              refetch: queryState.closedRefetch,
+            };
+          },
+        ),
+      },
       removeFromQueue: {
         useMutation: vi.fn(() => ({ mutate: queryState.removeMutate })),
       },
@@ -175,6 +214,49 @@ vi.mock("~/trpc/react", () => ({
   },
 }));
 
+/** Answers a closed history read the way the server filters and pages it. */
+queryState.closedPage = (input) => {
+  const filters: InboxFilters & { cursor?: number; limit: number } = {
+    involvement: "all",
+    provider: "all",
+    repositories: [],
+    search: "",
+    limit: 0,
+    ...input,
+  };
+  const rows = queryState.closed as unknown as ClosedRow[];
+  const matched = rows.filter(inboxFilterPredicate(filters));
+  const offset = filters.cursor ?? 0;
+  const nextOffset = offset + filters.limit;
+  return {
+    total: rows.length,
+    matching: matched.length,
+    repositories: [
+      ...new Map(
+        rows.map((row) => [priorityInboxRepositoryKey(row), row]),
+      ).values(),
+    ].map(({ provider, repositoryName, repositoryOwner }) => ({
+      provider,
+      repositoryName,
+      repositoryOwner,
+    })),
+    items: matched.slice(offset, nextOffset),
+    nextCursor:
+      filters.limit > 0 && nextOffset < matched.length ? nextOffset : null,
+  };
+};
+
+type ClosedRow = ComponentProps<
+  typeof PullRequestsContent
+>["initialClosedHistory"]["items"][number];
+
+/** The closed history counts the inbox page reads for its first render. */
+function closedHistory() {
+  return queryState.closedPage({ limit: 0 }) as ComponentProps<
+    typeof PullRequestsContent
+  >["initialClosedHistory"];
+}
+
 /** Opens a jsdom dialog the way a browser would, then restores the original. */
 function withBrowserShowModal() {
   const original = Object.getOwnPropertyDescriptor(
@@ -231,6 +313,9 @@ afterEach(() => {
     mergeConflictKeys: [] as string[],
   };
   queryState.unimportedError = undefined;
+  queryState.closed = [];
+  queryState.closedRefetch.mockReset();
+  queryState.closedFetchNextPage.mockReset();
   queryState.startAiMutate.mockReset();
   queryState.aiConfiguration = {
     deepReviewAvailable: true,
@@ -255,9 +340,7 @@ describe("PullRequestsContent", () => {
       number: 42,
       title: "Improve the dashboard",
       authorLogin: "reviewer",
-      authorAvatarUrl: null,
       state: "open",
-      webUrl: "https://example.com/pull/42",
       sourceBranch: "feature/dashboard",
       targetBranch: "main",
       lastSyncedAt: new Date("2026-08-15T12:00:00Z"),
@@ -270,15 +353,22 @@ describe("PullRequestsContent", () => {
       assignedToViewer: false,
       authoredByViewer: false,
       queueState: "active",
-      queueSource: "manual",
-      removedAt: null,
       totalUnits: 4,
       signedUnits: 0,
-      carriedSignOffs: 0,
       labels: [],
       ...rest,
     };
   };
+  /** Builds one merged history row, which also carries its provider link. */
+  const closedPullRequest = (
+    overrides: Parameters<typeof pullRequest>[0],
+  ): ClosedRow => ({
+    ...pullRequest({ state: "merged", ...overrides }),
+    webUrl: `https://example.com/pull/${overrides.number ?? 42}`,
+  });
+  /** The merged pull request the history tests open. */
+  const mergedSettlement = () =>
+    closedPullRequest({ id: "closed", number: 88, title: "Merged settlement" });
 
   it("shows sync freshness independently of local record updates", () => {
     const lastSyncedAt = new Date("2026-08-15T12:00:37.245Z");
@@ -292,6 +382,7 @@ describe("PullRequestsContent", () => {
           }),
         ]}
         fetchedAt={Date.parse("2026-08-16T12:00:00Z")}
+        initialClosedHistory={closedHistory()}
       />,
     );
 
@@ -309,7 +400,11 @@ describe("PullRequestsContent", () => {
 
   it("shows durable sync progress and refreshes reviews when it finishes", async () => {
     const view = render(
-      <PullRequestsContent initialPullRequests={[]} fetchedAt={Date.now()} />,
+      <PullRequestsContent
+        initialPullRequests={[]}
+        fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
+      />,
     );
 
     const preparationStatus = screen.getByRole("region", {
@@ -341,7 +436,11 @@ describe("PullRequestsContent", () => {
 
     queryState.activeSyncs = [];
     view.rerender(
-      <PullRequestsContent initialPullRequests={[]} fetchedAt={Date.now()} />,
+      <PullRequestsContent
+        initialPullRequests={[]}
+        fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
+      />,
     );
 
     await waitFor(() =>
@@ -370,7 +469,11 @@ describe("PullRequestsContent", () => {
     ];
 
     render(
-      <PullRequestsContent initialPullRequests={[]} fetchedAt={Date.now()} />,
+      <PullRequestsContent
+        initialPullRequests={[]}
+        fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
+      />,
     );
 
     const preparationStatus = screen.getByRole("region", {
@@ -416,7 +519,11 @@ describe("PullRequestsContent", () => {
     ];
 
     render(
-      <PullRequestsContent initialPullRequests={[]} fetchedAt={Date.now()} />,
+      <PullRequestsContent
+        initialPullRequests={[]}
+        fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
+      />,
     );
     await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(queryState.syncMutate).toHaveBeenCalledWith({
@@ -458,7 +565,11 @@ describe("PullRequestsContent", () => {
     ];
 
     render(
-      <PullRequestsContent initialPullRequests={[]} fetchedAt={Date.now()} />,
+      <PullRequestsContent
+        initialPullRequests={[]}
+        fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
+      />,
     );
 
     const retryButtons = screen.getAllByRole("button", { name: "Retry" });
@@ -502,7 +613,11 @@ describe("PullRequestsContent", () => {
     ];
 
     render(
-      <PullRequestsContent initialPullRequests={[]} fetchedAt={Date.now()} />,
+      <PullRequestsContent
+        initialPullRequests={[]}
+        fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
+      />,
     );
 
     expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
@@ -538,7 +653,11 @@ describe("PullRequestsContent", () => {
     }));
 
     render(
-      <PullRequestsContent initialPullRequests={[]} fetchedAt={Date.now()} />,
+      <PullRequestsContent
+        initialPullRequests={[]}
+        fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
+      />,
     );
 
     expect(screen.getAllByRole("button", { name: "Retry" })).toHaveLength(3);
@@ -566,7 +685,11 @@ describe("PullRequestsContent", () => {
     ];
 
     render(
-      <PullRequestsContent initialPullRequests={[]} fetchedAt={Date.now()} />,
+      <PullRequestsContent
+        initialPullRequests={[]}
+        fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
+      />,
     );
 
     expect(screen.getByText("Preparing for review")).toBeVisible();
@@ -613,6 +736,7 @@ describe("PullRequestsContent", () => {
       <PullRequestsContent
         initialPullRequests={items}
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
       />,
     );
 
@@ -668,6 +792,7 @@ describe("PullRequestsContent", () => {
     view.rerender(
       <PullRequestsContent
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
         initialPullRequests={items.filter(({ id }) => id !== "ready")}
       />,
     );
@@ -680,18 +805,14 @@ describe("PullRequestsContent", () => {
 
   it("toggles closed history from My work without a side rail", async () => {
     queryState.activeSyncs = [];
+    queryState.closed = [mergedSettlement()];
     const user = userEvent.setup();
     render(
       <PullRequestsContent
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
         initialPullRequests={[
           pullRequest({ id: "open", title: "Inventory improvements" }),
-          pullRequest({
-            id: "closed",
-            number: 88,
-            title: "Merged settlement",
-            state: "merged",
-          }),
         ]}
       />,
     );
@@ -738,6 +859,7 @@ describe("PullRequestsContent", () => {
       <PullRequestsContent
         initialPullRequests={items}
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
       />,
     );
 
@@ -766,6 +888,7 @@ describe("PullRequestsContent", () => {
       <PullRequestsContent
         initialPullRequests={items}
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
       />,
     );
     await waitFor(() => {
@@ -791,6 +914,7 @@ describe("PullRequestsContent", () => {
     render(
       <PullRequestsContent
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
         initialPullRequests={[
           pullRequest({
             id: "ready",
@@ -844,6 +968,7 @@ describe("PullRequestsContent", () => {
     render(
       <PullRequestsContent
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
         initialPullRequests={[
           pullRequest({
             id: "open",
@@ -885,6 +1010,7 @@ describe("PullRequestsContent", () => {
     render(
       <PullRequestsContent
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
         initialPullRequests={[
           pullRequest({
             id: "open",
@@ -955,6 +1081,7 @@ describe("PullRequestsContent", () => {
     render(
       <PullRequestsContent
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
         initialPullRequests={[
           pullRequest({ id: "ready", title: "Inventory improvements" }),
         ]}
@@ -1022,7 +1149,11 @@ describe("PullRequestsContent", () => {
       pullRequest({ id: "clean", number: 44, title: "Clean feature" }),
     ];
     const view = render(
-      <PullRequestsContent initialPullRequests={rows} fetchedAt={Date.now()} />,
+      <PullRequestsContent
+        initialPullRequests={rows}
+        fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
+      />,
     );
     const user = userEvent.setup();
     expect(
@@ -1039,7 +1170,11 @@ describe("PullRequestsContent", () => {
     ).toHaveTextContent("Conflicts");
     queryState.unimported.mergeConflictKeys = [];
     view.rerender(
-      <PullRequestsContent initialPullRequests={rows} fetchedAt={Date.now()} />,
+      <PullRequestsContent
+        initialPullRequests={rows}
+        fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
+      />,
     );
     expect(
       screen.queryByLabelText(
@@ -1050,7 +1185,11 @@ describe("PullRequestsContent", () => {
 
   it("refreshes the queue, discovery, and preparation status from the overview", async () => {
     render(
-      <PullRequestsContent initialPullRequests={[]} fetchedAt={Date.now()} />,
+      <PullRequestsContent
+        initialPullRequests={[]}
+        fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
+      />,
     );
     await userEvent
       .setup()
@@ -1083,6 +1222,7 @@ describe("PullRequestsContent", () => {
       <PullRequestsContent
         initialPullRequests={[queued]}
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
       />,
     );
     expect(screen.getByText("Prepared feature")).toBeVisible();
@@ -1124,7 +1264,11 @@ describe("PullRequestsContent", () => {
     };
     const user = userEvent.setup();
     render(
-      <PullRequestsContent initialPullRequests={[]} fetchedAt={Date.now()} />,
+      <PullRequestsContent
+        initialPullRequests={[]}
+        fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
+      />,
     );
 
     expect(screen.getByText("Draft usage metrics")).toBeVisible();
@@ -1143,7 +1287,11 @@ describe("PullRequestsContent", () => {
     };
     const user = userEvent.setup();
     render(
-      <PullRequestsContent initialPullRequests={[]} fetchedAt={Date.now()} />,
+      <PullRequestsContent
+        initialPullRequests={[]}
+        fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
+      />,
     );
 
     expect(
@@ -1167,7 +1315,11 @@ describe("PullRequestsContent", () => {
     const fetchedAt = Date.parse("2026-08-21T12:20:00Z");
 
     render(
-      <PullRequestsContent initialPullRequests={[]} fetchedAt={fetchedAt} />,
+      <PullRequestsContent
+        initialPullRequests={[]}
+        fetchedAt={fetchedAt}
+        initialClosedHistory={closedHistory()}
+      />,
     );
 
     expect(api.review.dashboard.useQuery).toHaveBeenCalledWith(
@@ -1186,6 +1338,7 @@ describe("PullRequestsContent", () => {
     render(
       <PullRequestsContent
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
         initialPullRequests={[
           pullRequest({ id: "ready", title: "Inventory improvements" }),
         ]}
@@ -1215,6 +1368,7 @@ describe("PullRequestsContent", () => {
     render(
       <PullRequestsContent
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
         initialPullRequests={[
           pullRequest({ id: "ready", title: "Inventory improvements" }),
         ]}
@@ -1241,6 +1395,7 @@ describe("PullRequestsContent", () => {
       render(
         <PullRequestsContent
           fetchedAt={Date.now()}
+          initialClosedHistory={closedHistory()}
           initialPullRequests={[
             pullRequest({ id: "ready", title: "Inventory improvements" }),
           ]}
@@ -1278,6 +1433,7 @@ describe("PullRequestsContent", () => {
     render(
       <PullRequestsContent
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
         initialPullRequests={[
           pullRequest({ id: "ready", title: "Inventory improvements" }),
         ]}
@@ -1301,6 +1457,7 @@ describe("PullRequestsContent", () => {
     render(
       <PullRequestsContent
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
         initialPullRequests={[
           pullRequest({ id: "ready", title: "Inventory improvements" }),
         ]}
@@ -1320,6 +1477,7 @@ describe("PullRequestsContent", () => {
     render(
       <PullRequestsContent
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
         initialPullRequests={[
           pullRequest({
             authoredByViewer: true,
@@ -1374,6 +1532,7 @@ describe("PullRequestsContent", () => {
     render(
       <PullRequestsContent
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
         initialPullRequests={[
           pullRequest({ id: "ready", title: "Inventory improvements" }),
         ]}
@@ -1400,21 +1559,101 @@ describe("PullRequestsContent", () => {
     expect(screen.getByText("Inventory improvements")).toBeVisible();
   });
 
+  it("counts closed history without loading it until the closed view opens", async () => {
+    queryState.activeSyncs = [];
+    queryState.closed = Array.from({ length: 60 }, (_, index) =>
+      closedPullRequest({
+        id: `closed-${index}`,
+        number: 1000 - index,
+        title: `Archived change ${index}`,
+      }),
+    );
+    const user = userEvent.setup();
+    render(
+      <PullRequestsContent
+        fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
+        initialPullRequests={[
+          pullRequest({ id: "open", title: "Inventory improvements" }),
+        ]}
+      />,
+    );
+
+    expect(
+      screen.getByRole("button", { name: "Closed history, 60" }),
+    ).toBeVisible();
+    expect(screen.queryByText("Archived change 0")).not.toBeInTheDocument();
+    expect(api.review.closedHistory.useInfiniteQuery).toHaveBeenLastCalledWith(
+      expect.objectContaining({ limit: 50 }),
+      expect.objectContaining({ enabled: false }),
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "Closed history, 60" }),
+    );
+
+    expect(screen.getByText("Archived change 0")).toBeVisible();
+    expect(screen.getByText("Archived change 49")).toBeVisible();
+    expect(screen.queryByText("Archived change 50")).not.toBeInTheDocument();
+    expect(screen.getByText("60 pull requests")).toBeVisible();
+    expect(screen.getByText("Showing 50 of 60 pull requests")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    expect(queryState.closedFetchNextPage).toHaveBeenCalled();
+  });
+
+  it("filters closed history counts on the server with the inbox filters", async () => {
+    queryState.activeSyncs = [];
+    queryState.closed = [
+      closedPullRequest({ id: "settlement", title: "Settlement export" }),
+      closedPullRequest({
+        id: "cleanup",
+        number: 7,
+        title: "Inventory cleanup",
+        authoredByViewer: true,
+      }),
+    ];
+    const user = userEvent.setup();
+    render(
+      <PullRequestsContent
+        fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
+        initialPullRequests={[
+          pullRequest({ id: "open", title: "Inventory improvements" }),
+        ]}
+      />,
+    );
+
+    expect(
+      screen.getByRole("button", { name: "Closed history, 2" }),
+    ).toBeVisible();
+    await user.click(screen.getByRole("radio", { name: "Created by me" }));
+    expect(
+      screen.getByRole("button", { name: "Closed history, 1" }),
+    ).toBeVisible();
+    await user.click(screen.getByRole("radio", { name: "Anyone" }));
+    await user.type(screen.getByRole("searchbox"), "settlement");
+    await waitFor(() =>
+      expect(api.review.closedHistory.useQuery).toHaveBeenLastCalledWith(
+        expect.objectContaining({ limit: 0, search: "settlement" }),
+        expect.anything(),
+      ),
+    );
+    expect(
+      screen.getByRole("button", { name: "Closed history, 1" }),
+    ).toBeVisible();
+  });
+
   it("keeps the selected view in the address bar and follows Back", async () => {
     queryState.activeSyncs = [];
+    queryState.closed = [mergedSettlement()];
     window.history.replaceState(null, "", "/pullrequests");
     const user = userEvent.setup();
     render(
       <PullRequestsContent
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
         initialPullRequests={[
           pullRequest({ id: "open", title: "Inventory improvements" }),
-          pullRequest({
-            id: "closed",
-            number: 88,
-            title: "Merged settlement",
-            state: "merged",
-          }),
         ]}
       />,
     );
@@ -1432,18 +1671,13 @@ describe("PullRequestsContent", () => {
 
   it("opens the view named in the address", () => {
     queryState.activeSyncs = [];
+    queryState.closed = [mergedSettlement()];
     render(
       <PullRequestsContent
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
         initialView="closed"
-        initialPullRequests={[
-          pullRequest({
-            id: "closed",
-            number: 88,
-            title: "Merged settlement",
-            state: "merged",
-          }),
-        ]}
+        initialPullRequests={[]}
       />,
     );
 
@@ -1458,6 +1692,7 @@ describe("PullRequestsContent", () => {
     render(
       <PullRequestsContent
         fetchedAt={Date.now()}
+        initialClosedHistory={closedHistory()}
         initialPullRequests={[
           pullRequest({
             authoredByViewer: true,

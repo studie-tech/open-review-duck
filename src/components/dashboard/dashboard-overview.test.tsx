@@ -28,6 +28,9 @@ vi.mock("~/trpc/react", () => ({
       dashboard: {
         useQuery: vi.fn((_input, options) => ({ data: options.initialData })),
       },
+      recentPullRequests: {
+        useQuery: vi.fn((_input, options) => ({ data: options.initialData })),
+      },
       activeSyncs: {
         useQuery: vi.fn(() => ({ data: [] })),
       },
@@ -65,9 +68,7 @@ describe("DashboardOverview", () => {
         number: 42,
         title: "Make review modes easier to find",
         authorLogin: "mira",
-        authorAvatarUrl: null,
         state: "open",
-        webUrl: "https://example.com/pull/42",
         sourceBranch: "feature/review-modes",
         targetBranch: "main",
         lastSyncedAt: new Date("2026-08-21T12:00:00Z"),
@@ -80,11 +81,8 @@ describe("DashboardOverview", () => {
         assignedToViewer: false,
         authoredByViewer: false,
         queueState: "active",
-        queueSource: "manual",
-        removedAt: null,
         totalUnits: 5,
         signedUnits: 2,
-        carriedSignOffs: 0,
         labels: [],
       },
     ];
@@ -122,6 +120,7 @@ describe("DashboardOverview", () => {
     render(
       <DashboardOverview
         initialPullRequests={pullRequests}
+        initialRecentPullRequests={pullRequests}
         initialMonitors={monitors}
         fetchedAt={Date.now()}
       />,
@@ -165,6 +164,7 @@ describe("DashboardOverview", () => {
     render(
       <DashboardOverview
         initialPullRequests={[]}
+        initialRecentPullRequests={[]}
         initialMonitors={[]}
         fetchedAt={fetchedAt}
       />,
@@ -172,6 +172,7 @@ describe("DashboardOverview", () => {
 
     for (const useQuery of [
       api.review.dashboard.useQuery,
+      api.review.recentPullRequests.useQuery,
       api.repoReviews.list.useQuery,
     ]) {
       expect(useQuery).toHaveBeenCalledWith(
@@ -203,6 +204,7 @@ describe("DashboardOverview", () => {
     render(
       <DashboardOverview
         initialPullRequests={[]}
+        initialRecentPullRequests={[]}
         initialMonitors={[]}
         fetchedAt={Date.now()}
       />,
@@ -229,6 +231,7 @@ describe("DashboardOverview", () => {
     render(
       <DashboardOverview
         initialPullRequests={[]}
+        initialRecentPullRequests={[]}
         initialMonitors={[]}
         fetchedAt={Date.now()}
       />,
@@ -248,11 +251,38 @@ describe("DashboardOverview", () => {
     render(
       <DashboardOverview
         initialPullRequests={[]}
+        initialRecentPullRequests={[]}
         initialMonitors={[]}
         fetchedAt={Date.now()}
       />,
     );
 
     expect(screen.getByText("Your workspace is caught up")).toBeVisible();
+  });
+
+  it("reads finished pull requests from recent activity, not the queue", () => {
+    render(
+      <DashboardOverview
+        initialPullRequests={[]}
+        initialRecentPullRequests={[
+          {
+            id: "merged-1",
+            number: 7,
+            title: "Ship the settlement export",
+            repositoryOwner: "acme",
+            repositoryName: "billing",
+            updatedAt: new Date("2026-08-21T12:00:00Z"),
+          },
+        ]}
+        initialMonitors={[]}
+        fetchedAt={Date.now()}
+      />,
+    );
+
+    expect(screen.getByText("Pull requests caught up")).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: /Ship the settlement export/ }),
+    ).toHaveAttribute("href", "/review/merged-1");
+    expect(screen.queryByText("No activity yet")).not.toBeInTheDocument();
   });
 });

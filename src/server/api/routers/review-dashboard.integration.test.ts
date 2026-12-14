@@ -192,14 +192,10 @@ describe("dashboard review progress", () => {
     const reviewed = rows.find(
       ({ id }) => id === fixture.reviewedPullRequestId,
     );
-    expect(reviewed).toMatchObject({
-      totalUnits: 3,
-      signedUnits: 2,
-      carriedSignOffs: 1,
-    });
+    expect(reviewed).toMatchObject({ totalUnits: 3, signedUnits: 2 });
     expect(
       rows.find(({ id }) => id === fixture.freshPullRequestId),
-    ).toMatchObject({ totalUnits: 0, signedUnits: 0, carriedSignOffs: 0 });
+    ).toMatchObject({ totalUnits: 0, signedUnits: 0 });
   });
 });
 

@@ -40,6 +40,7 @@ import { cn } from "~/lib/utils";
 import { api, type RouterOutputs } from "~/trpc/react";
 
 type PullRequests = RouterOutputs["review"]["dashboard"];
+type RecentPullRequests = RouterOutputs["review"]["recentPullRequests"];
 type Monitors = RouterOutputs["repoReviews"]["list"];
 type Monitor = Monitors[number];
 type ActivityKind = "pull-request" | "repository" | "code" | "compliance";
@@ -80,7 +81,7 @@ function monitorAttentionScore(monitor: Monitor) {
 
 /** Builds one combined, chronologically ordered activity stream. */
 function workspaceActivity(
-  pullRequests: PullRequests,
+  pullRequests: RecentPullRequests,
   monitors: Monitors,
 ): WorkspaceActivity[] {
   const activities: WorkspaceActivity[] = pullRequests.map((pullRequest) => ({
@@ -132,10 +133,12 @@ function workspaceActivity(
 /** Renders a calm workspace overview that routes users to the right review mode. */
 export function DashboardOverview({
   initialPullRequests,
+  initialRecentPullRequests,
   initialMonitors,
   fetchedAt,
 }: {
   initialPullRequests: PullRequests;
+  initialRecentPullRequests: RecentPullRequests;
   initialMonitors: Monitors;
   fetchedAt: number;
 }) {
@@ -149,6 +152,10 @@ export function DashboardOverview({
     undefined,
     hydratedQueryOptions(initialPullRequests, fetchedAt),
   );
+  const recentPullRequestsQuery = api.review.recentPullRequests.useQuery(
+    undefined,
+    hydratedQueryOptions(initialRecentPullRequests, fetchedAt),
+  );
   const monitorsQuery = api.repoReviews.list.useQuery(
     undefined,
     hydratedQueryOptions(initialMonitors, fetchedAt),
@@ -158,11 +165,23 @@ export function DashboardOverview({
     const hasActiveSync = (activeSyncs.data?.length ?? 0) > 0;
     if (hadActiveSync.current && !hasActiveSync) {
       void pullRequestsQuery.refetch();
+      void recentPullRequestsQuery.refetch();
       void monitorsQuery.refetch();
     }
     hadActiveSync.current = hasActiveSync;
-  }, [activeSyncs.data, monitorsQuery, pullRequestsQuery]);
+  }, [
+    activeSyncs.data,
+    monitorsQuery,
+    pullRequestsQuery,
+    recentPullRequestsQuery,
+  ]);
   const pullRequests = pullRequestsQuery.data ?? initialPullRequests;
+  const recentPullRequests =
+    recentPullRequestsQuery.data ?? initialRecentPullRequests;
+  // The queue read holds only open work; the activity feed also spans the
+  // merged and closed history, so either one says whether any exist.
+  const hasPullRequests =
+    pullRequests.length > 0 || recentPullRequests.length > 0;
   const monitors = monitorsQuery.data ?? initialMonitors;
   useLiveRepositoryProgress(monitors, monitorsQuery.dataUpdatedAt);
   const { needsReview, reviewed } = useMemo(
@@ -187,8 +206,8 @@ export function DashboardOverview({
     [monitors],
   );
   const activities = useMemo(
-    () => workspaceActivity(pullRequests, monitors),
-    [monitors, pullRequests],
+    () => workspaceActivity(recentPullRequests, monitors),
+    [monitors, recentPullRequests],
   );
   const nextPullRequest = prioritizedPullRequests[0];
   const nextMonitor = sortedMonitors[0];
@@ -333,12 +352,12 @@ export function DashboardOverview({
               <ModeEmptyState
                 icon={CheckCircle2}
                 title={
-                  pullRequests.length > 0
+                  hasPullRequests
                     ? "Pull requests caught up"
                     : "No pull requests yet"
                 }
                 detail={
-                  pullRequests.length > 0
+                  hasPullRequests
                     ? "Finished work remains available in the pull request history."
                     : needsProvider
                       ? "Connect GitHub, GitLab, or Azure DevOps to bring proposed changes into your inbox."

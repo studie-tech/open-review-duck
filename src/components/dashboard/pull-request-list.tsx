@@ -40,7 +40,14 @@ import { formatRelativeTime, useRelativeClock } from "~/lib/relative-time";
 import { cn } from "~/lib/utils";
 import { api, type RouterOutputs } from "~/trpc/react";
 
-type PullRequests = RouterOutputs["review"]["dashboard"];
+/**
+ * One row of the review inbox. Only history rows carry the provider link,
+ * since only the closed list offers it.
+ */
+export type InboxPullRequest = RouterOutputs["review"]["dashboard"][number] & {
+  webUrl?: string;
+};
+type PullRequests = readonly InboxPullRequest[];
 export type PullRequestListKind = "active" | "reviewed" | "closed" | "removed";
 
 /** Returns the numeric keyboard shortcut for a pull request position. */
@@ -410,16 +417,18 @@ export function PullRequestList({
                       )}
                     </button>
                   ) : kind === "closed" ? (
-                    <a
-                      href={pullRequest.webUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      aria-label={`Open ${pullRequest.title} on ${providerLabel(pullRequest.provider)}`}
-                      title={`Open on ${providerLabel(pullRequest.provider)}`}
-                      className="text-mist hover:text-cloud hover:bg-surface-subtle grid size-9 place-items-center rounded-lg transition"
-                    >
-                      <ExternalLink className="size-4" />
-                    </a>
+                    pullRequest.webUrl && (
+                      <a
+                        href={pullRequest.webUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        aria-label={`Open ${pullRequest.title} on ${providerLabel(pullRequest.provider)}`}
+                        title={`Open on ${providerLabel(pullRequest.provider)}`}
+                        className="text-mist hover:text-cloud hover:bg-surface-subtle grid size-9 place-items-center rounded-lg transition"
+                      >
+                        <ExternalLink className="size-4" />
+                      </a>
+                    )
                   ) : (
                     <button
                       type="button"

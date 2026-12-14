@@ -33,3 +33,6 @@ export function inboxViewHref(view: InboxView) {
     ? "/pullrequests"
     : `/pullrequests?${INBOX_VIEW_PARAM}=${view}`;
 }
+
+/** Closed history rows the inbox loads at a time. */
+export const CLOSED_HISTORY_PAGE_SIZE = 50;
