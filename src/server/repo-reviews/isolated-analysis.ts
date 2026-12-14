@@ -93,15 +93,17 @@ export function analyzeRepositoryInWorker(
  * Analyzes a repository tree, on its own thread in production.
  *
  * Development and tests analyze in place, where the source they run is the
- * source being edited; a production deployment carries the bundled thread
- * and fails rather than analyze a large tree inside the invocation.
+ * source being edited. A production deployment without the bundled thread
+ * also analyzes in place and reports the missing bundle, so small trees keep
+ * synchronizing while the deployment is repaired.
  */
 export function analyzeRepository(files: SourceFile[]) {
   if (process.env.NODE_ENV !== "production") return repositoryAnalysis(files);
   if (!existsSync(ANALYSIS_WORKER_PATH)) {
-    throw new RepositoryAnalysisWorkerError(
-      "This deployment is missing its repository analysis worker",
+    console.error(
+      `Repository analysis worker not found at ${ANALYSIS_WORKER_PATH}; analyzing in place`,
     );
+    return repositoryAnalysis(files);
   }
   return analyzeRepositoryInWorker(files);
 }
