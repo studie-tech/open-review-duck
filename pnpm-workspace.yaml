@@ -61,3 +61,6 @@ allowBuilds:
 
 minimumReleaseAgeExclude:
   - sharp@0.35.5
+
+patchedDependencies:
+  "@clerk/react@6.20.1": patches/@clerk__react@6.20.1.patch
