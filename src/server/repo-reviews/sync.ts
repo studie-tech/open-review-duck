@@ -959,12 +959,12 @@ export async function pruneRepositoryBranchSnapshots(
   monitorId: string,
   deadline?: number,
 ) {
-  const monitor = await db.query.repositoryBranchMonitors.findFirst({
-    columns: { repositoryId: true },
-    where: eq(repositoryBranchMonitors.id, monitorId),
-  });
-  if (!monitor) return 0;
   try {
+    const monitor = await db.query.repositoryBranchMonitors.findFirst({
+      columns: { repositoryId: true },
+      where: eq(repositoryBranchMonitors.id, monitorId),
+    });
+    if (!monitor) return 0;
     return await pruneExpiredReviewSnapshots(
       db,
       monitor.repositoryId,
