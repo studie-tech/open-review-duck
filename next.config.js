@@ -49,7 +49,10 @@ const config = {
     "/{robots.txt,sitemap.xml}": ["**/route_client-reference-manifest.js"],
   },
   outputFileTracingIncludes: {
-    "/.well-known/workflow/v1/flow": ["./public/tree-sitter/**/*.wasm"],
+    "/.well-known/workflow/v1/flow": [
+      "./public/tree-sitter/**/*.wasm",
+      "./dist/analysis-worker.mjs",
+    ],
   },
   pageExtensions: [
     "shared.tsx",

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { clusterReviewConcepts } from "~/server/analysis/concepts";
 import { calculateRevisionDepths } from "~/server/analysis/engine";
 import type { AnalyzedUnit, SourceFile } from "~/server/analysis/types";
-import { repositoryAnalysis } from "~/server/repo-reviews/sync";
+import { repositoryAnalysis } from "~/server/repo-reviews/repository-analysis";
 import { prepareSnapshotAnalysis } from "./persist-snapshot-analysis";
 
 /**

@@ -9,7 +9,7 @@
   },
   "type": "module",
   "scripts": {
-    "assets:prepare": "node scripts/prepare-tree-sitter.mjs && node scripts/generate-rulebooks.mjs && node scripts/check-generated-assets.mjs",
+    "assets:prepare": "node scripts/prepare-tree-sitter.mjs && node scripts/generate-rulebooks.mjs && node scripts/build-analysis-worker.mjs && node scripts/check-generated-assets.mjs",
     "audit:prod": "pnpm audit --prod --audit-level moderate --ignore-registry-errors",
     "biome:scope:check": "node scripts/check-biome-scope.mjs",
     "build": "pnpm assets:prepare && next build --webpack",
@@ -113,6 +113,7 @@
     "@types/react-dom": "^19.3.0",
     "@vitest/coverage-v8": "^5.1.2",
     "drizzle-kit": "^0.31.11",
+    "esbuild": "0.25.0",
     "jsdom": "^31.0.1",
     "postcss": "8.5.34",
     "tailwindcss": "^4.3.5",
