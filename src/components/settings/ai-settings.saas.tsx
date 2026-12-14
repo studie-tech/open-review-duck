@@ -190,7 +190,7 @@ export function SaasAiSettings({
               </Badge>
             </div>
           </div>
-          <div className="mt-5 flex flex-1 flex-col justify-center gap-5">
+          <div className="@container mt-5 flex flex-1 flex-col gap-5">
             <p className="text-2xl font-semibold tracking-tight sm:text-3xl">
               <span className="tabular-nums">
                 {usage.usedTokens.toLocaleString("en-US")}
@@ -199,34 +199,67 @@ export function SaasAiSettings({
                 / {planTokenLimit}
               </span>
             </p>
-            <div className="min-w-0">
+            <div
+              className="bg-surface-subtle h-2 overflow-hidden rounded-full"
+              role="progressbar"
+              aria-label="Monthly AI token usage"
+              aria-valuemin={0}
+              aria-valuemax={usage.limitTokens}
+              aria-valuenow={usage.usedTokens}
+            >
               <div
-                className="bg-surface-subtle h-2 overflow-hidden rounded-full"
-                role="progressbar"
-                aria-label="Monthly AI token usage"
-                aria-valuemin={0}
-                aria-valuemax={usage.limitTokens}
-                aria-valuenow={usage.usedTokens}
-              >
+                className={cn(
+                  "h-full rounded-full transition-[width]",
+                  usagePercent >= 90 ? "bg-lime" : "bg-violet",
+                )}
+                style={{ width: `${usagePercent}%` }}
+              />
+            </div>
+            <dl className="grid grid-cols-1 gap-2 @xs:grid-cols-3">
+              {[
+                { label: "Used", value: `${usagePercent}%` },
+                {
+                  label: "Left",
+                  value: formatTokenCount(usage.remainingTokens),
+                },
+                {
+                  label: "Resets",
+                  value: (
+                    <time dateTime={usage.resetsAt.toISOString()}>
+                      {resetLabel}
+                    </time>
+                  ),
+                },
+              ].map((stat) => (
                 <div
-                  className={cn(
-                    "h-full rounded-full transition-[width]",
-                    usagePercent >= 90 ? "bg-lime" : "bg-violet",
-                  )}
-                  style={{ width: `${usagePercent}%` }}
-                />
-              </div>
-              <div className="text-fog mt-3 flex flex-wrap justify-between gap-x-3 gap-y-1 text-xs">
-                <span>
-                  {formatTokenCount(usage.remainingTokens)} tokens left
-                </span>
-                <span>
-                  Resets{" "}
-                  <time dateTime={usage.resetsAt.toISOString()}>
-                    {resetLabel}
-                  </time>
-                </span>
-              </div>
+                  key={stat.label}
+                  className="bg-surface-subtle flex items-baseline justify-between gap-3 rounded-xl border border-line px-3 py-2.5 @xs:block"
+                >
+                  <dt className="text-fog text-xs">{stat.label}</dt>
+                  <dd className="text-cloud text-sm font-medium tabular-nums @xs:mt-1">
+                    {stat.value}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+            <div className="mt-auto border-t border-line pt-4">
+              <h3 className="text-mist text-xs font-medium">
+                What uses tokens
+              </h3>
+              <ul className="text-fog mt-2 grid gap-1.5 text-xs leading-5">
+                <li>
+                  <span className="text-cloud">Explanations</span> of a review
+                  unit and answers to questions about a line.
+                </li>
+                <li>
+                  <span className="text-cloud">Pull request reviews</span> that
+                  look for evidence-backed findings.
+                </li>
+                <li>
+                  <span className="text-cloud">Grouping</span> of changed code
+                  into concepts. Reading and sign-offs never use tokens.
+                </li>
+              </ul>
             </div>
           </div>
         </section>
