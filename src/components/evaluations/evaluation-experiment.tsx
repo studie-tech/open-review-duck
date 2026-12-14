@@ -98,6 +98,16 @@ export function Experiment({
               }}
             />
           </div>
+          {runId && runs.length === 0 && (
+            <Button
+              variant="secondary"
+              className="mb-4"
+              onClick={() => onRunChange("")}
+            >
+              <Plus className="size-4" aria-hidden="true" />
+              New experiment
+            </Button>
+          )}
           {runId && (
             <RunResults
               key={runId}

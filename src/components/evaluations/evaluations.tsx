@@ -92,7 +92,15 @@ export function Evaluations({
   const [captureSaved, setCaptureSaved] = useState(false);
   const [captureDismissed, setCaptureDismissed] = useState(false);
   const [editor, setEditor] = useState<EditorState | null>(null);
-  const [discard, setDiscard] = useState<{ action: () => void } | null>(null);
+  // Bumped whenever the open case changes, so a late case fetch cannot
+  // replace a newer draft.
+  const editorIntent = useRef(0);
+  const [datasetFormDirty, setDatasetFormDirty] = useState(false);
+  const [discard, setDiscard] = useState<{
+    action: () => void;
+    caseEdits: boolean;
+    datasetEdits: boolean;
+  } | null>(null);
   const [filters, setFilters] = useState<CaseFilters>({
     search: "",
     label: "all",
@@ -117,7 +125,8 @@ export function Evaluations({
   const editorDirty = Boolean(
     editor && JSON.stringify(editor.draft) !== JSON.stringify(editor.initial),
   );
-  useUnsavedChangesWarning(editorDirty);
+  const renameDirty = datasetForm === "rename" && datasetFormDirty;
+  useUnsavedChangesWarning(editorDirty || datasetFormDirty);
 
   useEffect(() => {
     if (initial.dataset) return;
@@ -142,10 +151,20 @@ export function Evaluations({
       );
   }, [selectedId, tab, runId, baselineId]);
 
-  /** Runs an action now, or after confirming that unsaved case edits go. */
-  function guard(action: () => void) {
-    if (editorDirty) setDiscard({ action });
+  /**
+   * Runs an action now, or after confirming that unsaved edits go: case edits
+   * always, and dataset rename edits when `withRename` says the action drops them.
+   */
+  function guard(action: () => void, withRename = false) {
+    const datasetEdits = withRename && renameDirty;
+    if (editorDirty || datasetEdits)
+      setDiscard({ action, caseEdits: editorDirty, datasetEdits });
     else action();
+  }
+  /** Replaces the open case, invalidating case fetches still in flight. */
+  function changeEditor(next: EditorState | null) {
+    editorIntent.current++;
+    setEditor(next);
   }
   /** Shows another dataset, leaving the current case editor and run. */
   function switchDataset(id: string, next?: EditableCase) {
@@ -153,16 +172,16 @@ export function Evaluations({
       setDatasetId(id);
       // The rename form holds the previous dataset's name and description.
       setDatasetForm((form) => (form === "rename" ? null : form));
-      setEditor(next ? { datasetId: id, initial: next, draft: next } : null);
+      changeEditor(next ? { datasetId: id, initial: next, draft: next } : null);
       setRunId("");
       setBaselineId("");
       setConfirmDelete(false);
-    });
+    }, true);
   }
   /** Opens a case in the editor of the selected dataset. */
   function openEditor(next: EditableCase) {
     setTab("cases");
-    setEditor({ datasetId: selectedId, initial: next, draft: next });
+    changeEditor({ datasetId: selectedId, initial: next, draft: next });
   }
   /** Selects a tab, mounting the experiment panel the first time it opens. */
   function selectTab(value: EvaluationTab) {
@@ -189,7 +208,7 @@ export function Evaluations({
   const deleteDataset = api.evaluations.deleteDataset.useMutation({
     onSuccess: async () => {
       setConfirmDelete(false);
-      setEditor(null);
+      changeEditor(null);
       setRunId("");
       setBaselineId("");
       setDatasetId("");
@@ -266,6 +285,7 @@ export function Evaluations({
                 className="mt-5"
                 submitLabel="Create dataset"
                 pending={create.isPending}
+                onDirtyChange={setDatasetFormDirty}
                 onSubmit={(value) => create.mutate(value)}
               />
             </div>
@@ -327,10 +347,12 @@ export function Evaluations({
             {selectedId && (
               <Button
                 size="sm"
-                onClick={() => {
-                  setCaptureDismissed(true);
-                  openEditor(emptyCase);
-                }}
+                onClick={() =>
+                  guard(() => {
+                    setCaptureDismissed(true);
+                    openEditor(emptyCase);
+                  })
+                }
               >
                 <Plus className="size-4" aria-hidden="true" />
                 Add a case manually
@@ -434,6 +456,7 @@ export function Evaluations({
                   initial={datasetForm === "rename" ? selected : undefined}
                   withDescription={datasetForm === "rename"}
                   pending={create.isPending || rename.isPending}
+                  onDirtyChange={setDatasetFormDirty}
                   onCancel={() => setDatasetForm(null)}
                   onSubmit={(value) =>
                     datasetForm === "create"
@@ -515,10 +538,10 @@ export function Evaluations({
                     draft={editor.draft}
                     dirty={editorDirty}
                     onChange={(draft) => setEditor({ ...editor, draft })}
-                    onClose={() => guard(() => setEditor(null))}
+                    onClose={() => guard(() => changeEditor(null))}
                     onSaved={() => {
                       if (editor.initial.sourceFindingId) setCaptureSaved(true);
-                      setEditor(null);
+                      changeEditor(null);
                       void detail.refetch();
                     }}
                   />
@@ -530,14 +553,16 @@ export function Evaluations({
                     onFiltersChange={setFilters}
                     onAdd={() => openEditor(emptyCase)}
                     onOpen={async (row) => {
+                      const intent = ++editorIntent.current;
                       try {
-                        openEditor(
-                          await utils.evaluations.case.fetch({
-                            datasetId: selectedId,
-                            id: row.id,
-                          }),
-                        );
+                        const example = await utils.evaluations.case.fetch({
+                          datasetId: selectedId,
+                          id: row.id,
+                        });
+                        if (intent === editorIntent.current)
+                          openEditor(example);
                       } catch (error) {
+                        if (intent !== editorIntent.current) return;
                         toast.error(
                           userFacingErrorMessage(error, "Could not load case"),
                         );
@@ -577,11 +602,17 @@ export function Evaluations({
         <ConfirmationDialog
           title="Discard unsaved changes?"
           description={
-            <>
-              Your edits to “
-              {editor?.draft.title || editor?.initial.title || "this case"}”
-              have not been saved.
-            </>
+            discard.caseEdits ? (
+              <>
+                Your edits to “
+                {editor?.draft.title || editor?.initial.title || "this case"}”
+                {discard.datasetEdits &&
+                  " and to the dataset name and description"}{" "}
+                have not been saved.
+              </>
+            ) : (
+              "Your edits to the dataset name and description have not been saved."
+            )
           }
           confirmLabel="Discard changes"
           confirmVariant="danger"
@@ -592,7 +623,7 @@ export function Evaluations({
           onConfirm={() => {
             const { action } = discard;
             setDiscard(null);
-            setEditor(null);
+            changeEditor(null);
             action();
           }}
         />
@@ -634,6 +665,7 @@ function DatasetForm({
   className,
   onSubmit,
   onCancel,
+  onDirtyChange,
 }: {
   initial?: { name: string; description: string };
   withDescription?: boolean;
@@ -642,9 +674,15 @@ function DatasetForm({
   className?: string;
   onSubmit: (value: { name: string; description: string }) => void;
   onCancel?: () => void;
+  onDirtyChange: (dirty: boolean) => void;
 }) {
   const [name, setName] = useState(initial?.name ?? "");
   const [description, setDescription] = useState(initial?.description ?? "");
+  const dirty =
+    name !== (initial?.name ?? "") ||
+    description !== (initial?.description ?? "");
+  useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
   return (
     <form
       className={cn("grid gap-3", className)}
