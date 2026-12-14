@@ -674,6 +674,12 @@ describe("discussionPreview", () => {
       ),
     ).toBe("Heading quoted bold and soft text see docs");
   });
+
+  it("drops fence lines but keeps a code span that fills its line", () => {
+    expect(
+      discussionPreview("```ts\nconst total = 1;\n```\n```discount_cents```"),
+    ).toBe("const total = 1; discount_cents");
+  });
 });
 
 describe("discussionRefreshError", () => {
@@ -698,7 +704,7 @@ describe("ReviewDiscussionSummary", () => {
     );
 
     expect(
-      screen.getByText("No discussions on this pull request"),
+      screen.getByText("No code discussions on this pull request"),
     ).toBeVisible();
     expect(screen.queryByText(/resolved/)).not.toBeInTheDocument();
     expect(container.querySelector("details")).toBeNull();

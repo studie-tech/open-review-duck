@@ -2128,6 +2128,36 @@ describe("InlineLineActionSurface", () => {
     ).toBeVisible();
     expect(parentRender).toHaveBeenCalledTimes(1);
   });
+
+  it("switches to the provider composer when AI turns out unavailable", () => {
+    /** Renders the surface for one AI readiness answer. */
+    const surface = (aiAvailable: boolean) => (
+      <InlineLineActionSurface
+        aiAvailable={aiAvailable}
+        canAsk
+        initialDraft=""
+        line={42}
+        path="src/server/queue.ts"
+        pending={false}
+        posting={false}
+        provider="github"
+        onAskAi={vi.fn()}
+        onCancel={vi.fn()}
+        onDraftChange={vi.fn()}
+        onPost={vi.fn()}
+      />
+    );
+    const { rerender } = render(surface(true));
+    expect(
+      screen.getByRole("button", { name: /Post review comment/ }),
+    ).toBeVisible();
+
+    rerender(surface(false));
+
+    expect(
+      screen.getByPlaceholderText("Write an inline GitHub comment\u2026"),
+    ).toBeVisible();
+  });
 });
 
 describe("InlineAiQuestion", () => {

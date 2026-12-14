@@ -24,9 +24,10 @@ export type ImportLinkDestination =
  * Decides whether a linked pull request needs an import at all.
  *
  * A prepared review opens directly, because its page already follows new
- * revisions. A pull request the provider reports as missing never starts a
- * sync, so a mistyped number leaves no failed preparation behind. Any other
- * provider failure falls through to the sync, which explains it in full.
+ * revisions. A pull request the provider reports as missing, in a repository
+ * it still lets the connection read, never starts a sync, so a mistyped
+ * number leaves no failed preparation behind. Any other provider failure falls
+ * through to the sync, which explains it in full.
  */
 export async function importLinkDestination(
   db: typeof database,
@@ -51,6 +52,7 @@ export async function importLinkDestination(
   const [target] = await db
     .select({
       connection: providerConnections,
+      defaultBranch: repositories.defaultBranch,
       externalId: repositories.externalId,
     })
     .from(repositories)
@@ -63,11 +65,19 @@ export async function importLinkDestination(
   if (!target) return { kind: "import" };
   try {
     const provider = await providerForConnection(db, target.connection);
-    await provider.getPullRequest(target.externalId, number);
+    try {
+      await provider.getPullRequest(target.externalId, number);
+      return { kind: "import" };
+    } catch (cause) {
+      if (classifyProviderFailure(cause) !== "not_found") {
+        return { kind: "import" };
+      }
+    }
+    // Providers answer 404 for a repository the token can no longer read, so
+    // the pull request only counts as missing once the repository still is.
+    await provider.getBranch(target.externalId, target.defaultBranch);
+    return { kind: "missing" };
+  } catch {
     return { kind: "import" };
-  } catch (cause) {
-    return classifyProviderFailure(cause) === "not_found"
-      ? { kind: "missing" }
-      : { kind: "import" };
   }
 }

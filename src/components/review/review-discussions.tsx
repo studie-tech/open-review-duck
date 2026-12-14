@@ -207,7 +207,7 @@ export function discussionPreview(body: string, query = "") {
     .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/giu, " ")
     .replace(/<[^>]+>/gu, " ")
     .replace(/!?\[([^\]]*)\]\([^)]*\)/gu, "$1")
-    .replace(/^[ \t]*(?:```|~~~)[^\n]*$/gmu, " ")
+    .replace(/^[ \t]*(?:```[^`\n]*|~~~[^\n]*)$/gmu, " ")
     .replace(
       /^[ \t]{0,3}(?:#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+(?:\[[ xX]\][ \t]+)?)/gmu,
       "",
@@ -981,7 +981,7 @@ export function ReviewDiscussionsPanel({
   );
 }
 
-/** Summarizes active and resolved provider discussions on completion. */
+/** Summarizes active and resolved code discussions on completion. */
 export function ReviewDiscussionSummary({
   onOpenThread,
   pullRequest,
@@ -1012,11 +1012,11 @@ export function ReviewDiscussionSummary({
             id="review-discussion-summary-title"
             className="text-cloud font-medium"
           >
-            No discussions on this pull request
+            No code discussions on this pull request
           </span>
           <span className="text-mist">
             {" "}
-            · nobody has commented on {providerName} yet.
+            · nobody has commented on the code on {providerName} yet.
           </span>
         </p>
       </section>

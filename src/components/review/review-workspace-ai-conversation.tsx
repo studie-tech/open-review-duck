@@ -662,7 +662,9 @@ export function InlineLineActionSurface({
   const [mode, setMode] = useState<"choose" | "provider">(
     initialDraft || !aiAvailable ? "provider" : "choose",
   );
-  if (mode === "choose" || commentUnavailableReason) {
+  // AI can turn out unavailable after the surface opened while its readiness
+  // was still loading; the chooser would then offer a choice that cannot run.
+  if ((mode === "choose" && aiAvailable) || commentUnavailableReason) {
     return (
       <InlineLineActionChooser
         canAsk={canAsk}
