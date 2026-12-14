@@ -201,13 +201,25 @@ async function measuredSync(label: string, force = false) {
   let lastTick = performance.now();
   let stageAtLastTick = stage;
   const blocks = new Map<string, number>();
+  const transitions: { at: number; stage: string }[] = [];
+  /** Keeps the longest block seen in one stage. */
+  const noteBlock = (name: string, ms: number) => {
+    blocks.set(name, Math.max(blocks.get(name) ?? 0, ms));
+  };
   const sampler = setInterval(() => {
     const now = performance.now();
-    const gap = now - lastTick - 20;
-    blocks.set(
-      stageAtLastTick,
-      Math.max(blocks.get(stageAtLastTick) ?? 0, gap),
-    );
+    // Time past the tick's due moment blocked the loop; each stage that ran
+    // during it is charged only for its own part.
+    const due = lastTick + 20;
+    let from = lastTick;
+    let current = stageAtLastTick;
+    for (const transition of transitions) {
+      noteBlock(current, transition.at - Math.max(from, due));
+      from = transition.at;
+      current = transition.stage;
+    }
+    noteBlock(current, now - Math.max(from, due));
+    transitions.length = 0;
     lastTick = now;
     stageAtLastTick = stage;
     const memory = process.memoryUsage();
@@ -230,6 +242,7 @@ async function measuredSync(label: string, force = false) {
     peakRss = 0;
     stage = next;
     stageStarted = now;
+    transitions.push({ at: now, stage: next });
   };
   const names: Record<number, string> = {
     10: "fetching",
@@ -239,16 +252,20 @@ async function measuredSync(label: string, force = false) {
     72: "storing",
     88: "saving",
   };
-  const result = await syncRepositoryBranch(db, fixture.monitorId, {
-    force,
-    onProgress: async (progress) => {
-      const name = names[progress];
-      if (name) close(name);
-    },
-  });
-  close("done");
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  clearInterval(sampler);
+  let result: Awaited<ReturnType<typeof syncRepositoryBranch>>;
+  try {
+    result = await syncRepositoryBranch(db, fixture.monitorId, {
+      force,
+      onProgress: async (progress) => {
+        const name = names[progress];
+        if (name) close(name);
+      },
+    });
+    close("done");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  } finally {
+    clearInterval(sampler);
+  }
   const rows = stages.map(
     ({ name, ms, text }) =>
       `${label} ${name.padEnd(12)} ${String(ms).padStart(7)}ms maxBlock=${String(Math.round(blocks.get(name) ?? 0)).padStart(6)}ms ${text}`,
