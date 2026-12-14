@@ -1,4 +1,3 @@
-import { eq } from "drizzle-orm";
 import { FatalError, getWorkflowMetadata } from "workflow";
 import { workflowRuns } from "@/drizzle/schema";
 import { env } from "~/env";
@@ -8,7 +7,7 @@ import {
   finishAiJobAtInvestigationLimit,
 } from "~/server/ai/agent-loop";
 import { db } from "~/server/db";
-import { ensureWorkflowRunLink } from "./run-link";
+import { ensureWorkflowRunLink, openWorkflowMirror } from "./run-link";
 
 /** Runs the bounded investigation as individually durable model turns. */
 export async function aiJobWorkflow(jobId: string, startToken?: string) {
@@ -51,7 +50,7 @@ async function executeDurableAiTurn(
       await db
         .update(workflowRuns)
         .set({ status: "completed", completedAt: new Date() })
-        .where(eq(workflowRuns.id, workflow.id));
+        .where(openWorkflowMirror(workflow.id));
     }
     return result;
   } catch (cause) {
@@ -70,7 +69,7 @@ async function executeDurableAiTurn(
         error: cause instanceof Error ? cause.message : "AI job failed",
         completedAt: new Date(),
       })
-      .where(eq(workflowRuns.id, workflow.id));
+      .where(openWorkflowMirror(workflow.id));
     throw new FatalError(
       cause instanceof Error ? cause.message : "AI job failed",
     );
@@ -96,5 +95,5 @@ async function finishDurableAiJobAtLimit(
   await db
     .update(workflowRuns)
     .set({ status: "completed", completedAt: new Date() })
-    .where(eq(workflowRuns.id, workflow.id));
+    .where(openWorkflowMirror(workflow.id));
 }

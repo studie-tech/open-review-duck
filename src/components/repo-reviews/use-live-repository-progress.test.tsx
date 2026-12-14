@@ -36,7 +36,7 @@ vi.mock("~/trpc/react", () => ({
 }));
 
 /** Builds one cached monitor row with only the fields progress reads. */
-function monitor(activeSync: { progress: number } | null) {
+function monitor(activeSync: { id?: string; progress: number } | null) {
   return {
     id: "monitor-1",
     snapshot: { id: "snapshot-1" },
@@ -67,7 +67,7 @@ function lastUpdate(cached: unknown) {
 }
 
 /** Builds one progress row for the cached monitor. */
-function progress(activeSync: { progress: number } | null) {
+function progress(activeSync: { id?: string; progress: number } | null) {
   return {
     monitorId: "monitor-1",
     snapshotId: "snapshot-1",
@@ -80,7 +80,7 @@ function progress(activeSync: { progress: number } | null) {
 describe("useLiveRepositoryProgress", () => {
   it("does not poll when no monitor is syncing or running a review", () => {
     renderHook(() =>
-      useLiveRepositoryProgress([monitor(null)] as unknown as Monitors),
+      useLiveRepositoryProgress([monitor(null)] as unknown as Monitors, 0),
     );
     expect(mocks.useQuery).toHaveBeenLastCalledWith(undefined, {
       enabled: false,
@@ -93,7 +93,9 @@ describe("useLiveRepositoryProgress", () => {
     mocks.cached = syncing;
     mocks.live = [progress(null)];
     mocks.dataUpdatedAt = 1;
-    renderHook(() => useLiveRepositoryProgress(syncing as unknown as Monitors));
+    renderHook(() =>
+      useLiveRepositoryProgress(syncing as unknown as Monitors, 0),
+    );
     expect(mocks.useQuery).toHaveBeenLastCalledWith(undefined, {
       enabled: true,
       refetchInterval: 1_500,
@@ -112,7 +114,7 @@ describe("useLiveRepositoryProgress", () => {
     mocks.live = [progress(null)];
     mocks.dataUpdatedAt = 1;
     const { rerender } = renderHook(() =>
-      useLiveRepositoryProgress(syncing as unknown as Monitors),
+      useLiveRepositoryProgress(syncing as unknown as Monitors, 0),
     );
     // The same payload read again keeps its identity but is a new read.
     mocks.dataUpdatedAt = 2;
@@ -130,8 +132,37 @@ describe("useLiveRepositoryProgress", () => {
     mocks.cached = syncing;
     mocks.live = [progress({ progress: 55 })];
     mocks.dataUpdatedAt = 1;
-    renderHook(() => useLiveRepositoryProgress(syncing as unknown as Monitors));
+    renderHook(() =>
+      useLiveRepositoryProgress(syncing as unknown as Monitors, 0),
+    );
     expect(lastUpdate(syncing)[0]?.activeSync).toEqual({ progress: 55 });
+    expect(mocks.invalidate).not.toHaveBeenCalled();
+  });
+
+  it("reloads the list when a newer sync replaces the cached one", () => {
+    const syncing = [monitor({ id: "sync-a", progress: 88 })];
+    mocks.cached = syncing;
+    mocks.live = [progress({ id: "sync-b", progress: 5 })];
+    mocks.dataUpdatedAt = 1;
+    renderHook(() =>
+      useLiveRepositoryProgress(syncing as unknown as Monitors, 0),
+    );
+    expect(lastUpdate(syncing)[0]?.activeSync).toEqual({
+      id: "sync-a",
+      progress: 88,
+    });
+    expect(mocks.invalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores a progress read older than the list", () => {
+    const finished = [monitor(null)];
+    mocks.cached = finished;
+    mocks.live = [progress({ id: "sync-a", progress: 88 })];
+    mocks.dataUpdatedAt = 1;
+    renderHook(() =>
+      useLiveRepositoryProgress(finished as unknown as Monitors, 2),
+    );
+    expect(mocks.setData).not.toHaveBeenCalled();
     expect(mocks.invalidate).not.toHaveBeenCalled();
   });
 });

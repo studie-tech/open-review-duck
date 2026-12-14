@@ -160,8 +160,9 @@ async function executeRepositoryBranchSync(
       .update(workflowRuns)
       .set({ status: "failed", error, completedAt: new Date() })
       .where(eq(workflowRuns.id, workflow.id));
-    // Another attempt would run out of time at the same stage again.
-    if (cause instanceof RepositorySyncTimeBudgetError) {
+    // A stage too large for a whole run would run out of time again; one left
+    // short by slow earlier stages may finish in a fresh invocation.
+    if (cause instanceof RepositorySyncTimeBudgetError && cause.exceedsRun) {
       throw new FatalError(error);
     }
     throw cause;

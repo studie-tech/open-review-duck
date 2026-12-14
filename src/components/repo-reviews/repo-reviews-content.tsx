@@ -130,7 +130,7 @@ export function RepoReviewsContent({
     hydratedQueryOptions(initialMonitors, fetchedAt),
   );
   const monitors = monitorsQuery.data ?? initialMonitors;
-  useLiveRepositoryProgress(monitors);
+  useLiveRepositoryProgress(monitors, monitorsQuery.dataUpdatedAt);
   const repositoriesQuery = api.provider.listImportedRepositories.useQuery(
     undefined,
     {

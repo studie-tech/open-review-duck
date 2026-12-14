@@ -60,7 +60,8 @@ vi.mock("~/server/review/deep/finalize", () => ({
 vi.mock("~/server/review/deep/auto-publish", () => ({
   autoPublishDeepReviewFindings: mocks.autoPublishDeepReviewFindings,
 }));
-vi.mock("./run-link", () => ({
+vi.mock("./run-link", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./run-link")>()),
   ensureWorkflowRunLink: mocks.ensureWorkflowRunLink,
 }));
 
