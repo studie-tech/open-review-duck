@@ -75,4 +75,16 @@ describe("ThemeToggle", () => {
       ).toHaveAttribute("aria-pressed", "true"),
     );
   });
+
+  it("keeps a theme saved only in the cookie when the system theme changes", async () => {
+    // biome-ignore lint/suspicious/noDocumentCookie: the test stores a server-rendered theme choice
+    document.cookie = `${THEME_COOKIE_NAME}=light; Path=/`;
+    render(<ThemeToggle />);
+
+    for (const listener of mediaListeners) {
+      listener({ matches: true } as MediaQueryListEvent);
+    }
+
+    expect(document.documentElement).not.toHaveClass("dark");
+  });
 });

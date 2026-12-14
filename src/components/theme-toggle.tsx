@@ -7,6 +7,7 @@ import {
   THEME_COOKIE_NAME,
   THEME_STORAGE_KEY,
   type ThemePreference,
+  themePreference,
 } from "~/lib/theme-preference";
 import { cn } from "~/lib/utils";
 
@@ -33,6 +34,18 @@ function darkThemeSnapshot() {
 /** Renders as light on the server; the browser value follows after hydration. */
 function serverThemeSnapshot() {
   return false;
+}
+
+/** Returns the explicit theme choice saved in storage or the theme cookie. */
+function savedThemePreference(): ThemePreference | undefined {
+  const cookie = document.cookie
+    .split("; ")
+    .find((entry) => entry.startsWith(`${THEME_COOKIE_NAME}=`))
+    ?.slice(THEME_COOKIE_NAME.length + 1);
+  return (
+    themePreference(localStorage.getItem(THEME_STORAGE_KEY)) ??
+    themePreference(cookie)
+  );
 }
 
 /** Updates the favicon assets to match the active color theme. */
@@ -82,7 +95,7 @@ export function ThemeToggle({
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     /** Applies a system theme change when no explicit preference is stored. */
     const syncSystemTheme = (event: MediaQueryListEvent) => {
-      if (localStorage.getItem(THEME_STORAGE_KEY)) {
+      if (savedThemePreference()) {
         return;
       }
 
