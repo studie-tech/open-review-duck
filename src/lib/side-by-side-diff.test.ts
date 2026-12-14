@@ -6,6 +6,7 @@ import {
   diffComparisonLines,
   focusedRowRegions,
   focusedRowSpan,
+  lineDiffOperations,
   sideBySideDiff,
   sourceByteOffsetLine,
   sourceEndLine,
@@ -135,6 +136,41 @@ describe("sideBySideDiff", () => {
     expect(sideBySideDiff("removed", "")).toEqual([
       { kind: "deleted", previousIndex: 0, currentIndex: undefined },
     ]);
+  });
+
+  it("aligns anchors nested as deep as the file is long", {
+    timeout: 30_000,
+  }, () => {
+    // Every line repeats once, one position later, on the current side. Each
+    // region then holds exactly one unique line, at its end, so every anchor
+    // opens a region one line shorter than the one before.
+    const count = 6_000;
+    const previous = Array.from({ length: count }, (_, index) => `l${index}`);
+    const current = ["l0"];
+    for (let index = 1; index < count; index += 1) {
+      current.push(`l${index}`, `l${index - 1}`);
+    }
+
+    const operations = lineDiffOperations(previous, current);
+
+    const previousIndexes = operations.flatMap(({ previousIndex }) =>
+      previousIndex === undefined ? [] : [previousIndex],
+    );
+    const currentIndexes = operations.flatMap(({ currentIndex }) =>
+      currentIndex === undefined ? [] : [currentIndex],
+    );
+    expect(previousIndexes).toEqual(previous.map((_, index) => index));
+    expect(currentIndexes).toEqual(current.map((_, index) => index));
+    expect(
+      operations.every(
+        ({ side, previousIndex, currentIndex }) =>
+          side !== "both" ||
+          previous[previousIndex ?? -1] === current[currentIndex ?? -1],
+      ),
+    ).toBe(true);
+    expect(operations.filter(({ side }) => side === "both")).toHaveLength(
+      count,
+    );
   });
 
   it("uses unique anchors around repeated documentation markers", () => {
