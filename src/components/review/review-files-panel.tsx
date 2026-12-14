@@ -846,9 +846,10 @@ export const ReviewFilesPanel = memo(function ReviewFilesPanel({
       return;
     }
     if (event.key === " ") {
-      // Checkboxes and the Resume button handle their own Space; only a row
-      // control signs off its row.
+      // Checkboxes, the Resume button and a moved-files fold handle their own
+      // Space; only a file or folder row control signs off its row.
       if (!target.id.startsWith("review-file-tree-")) return;
+      if (current.kind === "moves") return;
       event.preventDefault();
       toggleRow(current);
       return;

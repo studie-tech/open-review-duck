@@ -15,6 +15,16 @@ import type { KeyboardShortcut } from "~/lib/keyboard-shortcuts";
 import { cn } from "~/lib/utils";
 import { REVIEW_TOOLBAR_BUTTON_CLASS } from "./review-sync-status";
 
+/** Keys the open menu navigates or activates with. */
+const MENU_KEYS = new Set([
+  "ArrowDown",
+  "ArrowUp",
+  "Home",
+  "End",
+  "Enter",
+  " ",
+]);
+
 type ReviewHeaderMenuItemBase = {
   id: string;
   label: string;
@@ -99,6 +109,10 @@ export function ReviewHeaderMenu({
       setOpen(false);
       return;
     }
+    // The workspace moves its keyboard line picker on these keys from a
+    // document listener; the menu owns them while it holds focus. Native
+    // activation of the focused item still runs.
+    if (MENU_KEYS.has(event.key)) event.stopPropagation();
     const items = reachableItems();
     if (items.length === 0) return;
     const current = items.indexOf(document.activeElement as HTMLElement);

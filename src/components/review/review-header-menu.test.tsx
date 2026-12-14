@@ -104,6 +104,25 @@ describe("ReviewHeaderMenu", () => {
     }
   });
 
+  it("keeps its navigation and activation keys from the workspace", async () => {
+    const user = userEvent.setup();
+    const outer = vi.fn();
+    document.addEventListener("keydown", outer);
+    try {
+      const { onTheme } = renderMenu();
+      await user.click(
+        screen.getByRole("button", { name: "More review actions" }),
+      );
+
+      outer.mockClear();
+      await user.keyboard("{ArrowDown}{ArrowUp}{End}{Home}{End}{Enter}");
+      expect(onTheme).toHaveBeenCalledOnce();
+      expect(outer).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener("keydown", outer);
+    }
+  });
+
   it("returns focus to the trigger after opening a link", async () => {
     const user = userEvent.setup();
     renderMenu();

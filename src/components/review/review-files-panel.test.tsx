@@ -1283,6 +1283,11 @@ describe("ReviewFilesPanel", () => {
     expect(
       screen.queryByRole("list", { name: /moved unchanged into/ }),
     ).toBeNull();
+
+    await user.keyboard(" ");
+    expect(fold).toHaveAttribute("aria-expanded", "true");
+    await user.keyboard(" ");
+    expect(fold).toHaveAttribute("aria-expanded", "false");
     expect(onSelect).not.toHaveBeenCalled();
   });
 });
