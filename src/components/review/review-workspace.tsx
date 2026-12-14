@@ -6557,6 +6557,7 @@ export function ReviewWorkspace({
       {discussionsOpen && (
         <ReviewDiscussionsPanel
           error={providerConversations.error?.message}
+          loaded={providerConversations.data !== undefined}
           loading={providerConversations.isFetching}
           pullRequest={initialData.pullRequest}
           threads={providerDiscussionThreads}

@@ -268,6 +268,7 @@ function DiscussionSearchText({
 /** Browses complete PR-wide conversations in a responsive full-screen dialog. */
 export function ReviewDiscussionsPanel({
   error,
+  loaded = false,
   loading,
   onClose,
   onOpenThread,
@@ -277,6 +278,8 @@ export function ReviewDiscussionsPanel({
   threads,
 }: {
   error?: string;
+  /** Whether the conversation list loaded before, even if a refresh failed since. */
+  loaded?: boolean;
   loading: boolean;
   onClose: () => void;
   onOpenThread: (thread: ProviderDiscussionThread) => void;
@@ -387,7 +390,7 @@ export function ReviewDiscussionsPanel({
   // Nothing to search, filter or sort: one empty state replaces both panes.
   // Only a successful load can report an empty list; a background refresh of
   // an empty list keeps the empty state in place.
-  const succeeded = !loading && !error;
+  const succeeded = loaded || (!loading && !error);
   const [loadedOnce, setLoadedOnce] = useState(succeeded);
   if (succeeded && !loadedOnce) setLoadedOnce(true);
   const empty = totalCount === 0 && loadedOnce;

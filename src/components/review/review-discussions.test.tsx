@@ -827,6 +827,29 @@ describe("ReviewDiscussionsPanel without discussions", () => {
     ).toBeVisible();
     expect(screen.getByText("Couldn’t refresh discussions.")).toBeVisible();
   });
+
+  it("keeps a loaded empty list when it opens after a failed refresh", () => {
+    render(
+      <ReviewDiscussionsPanel
+        error="Failed to fetch"
+        loaded
+        loading={false}
+        pullRequest={pullRequest}
+        threads={[]}
+        onClose={vi.fn()}
+        onOpenThread={vi.fn()}
+        onRefresh={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByText("No discussions on this pull request yet"),
+    ).toBeVisible();
+    expect(screen.getByText("Couldn’t refresh discussions.")).toBeVisible();
+    expect(
+      screen.queryByText("Discussions didn’t load"),
+    ).not.toBeInTheDocument();
+  });
 });
 
 /** Mounts the browser with reusable provider callbacks for interaction tests. */
