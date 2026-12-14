@@ -15,6 +15,7 @@ import {
 } from "@/drizzle/schema";
 import { mapWithLimit } from "~/lib/concurrency";
 import { REPOSITORY_SYNC_PROGRESS } from "~/lib/repository-sync-progress";
+import { yieldToEventLoop } from "~/server/analysis/cooperative";
 import {
   analyzeFiles,
   CURRENT_ANALYSIS_VERSION,
@@ -439,11 +440,6 @@ export function snapshotReadsHead<
 const ANALYSIS_BATCH_SIZE = 50;
 const HASH_BATCH_SIZE = 2_000;
 
-/** Lets timers and I/O run between bounded stretches of synchronous work. */
-export function yieldToEventLoop() {
-  return new Promise<void>((resolve) => setImmediate(resolve));
-}
-
 /**
  * Analyzes a full tree with repository-stable semantic identity.
  *
@@ -767,7 +763,7 @@ export async function syncRepositoryBranch(
   );
   // Source ranges and the concept layout are pure computation over the
   // analysis, so they are settled before publication holds the branch lock.
-  const preparedAnalysis = prepareSnapshotAnalysis(
+  const preparedAnalysis = await prepareSnapshotAnalysis(
     analysis.units,
     files,
     storedFileByPath,

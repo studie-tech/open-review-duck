@@ -10,9 +10,10 @@ import {
   type snapshotFiles,
 } from "@/drizzle/schema";
 import {
-  clusterReviewConcepts,
-  validateConceptPartition,
+  clusterReviewConceptSteps,
+  validateConceptPartitionSteps,
 } from "~/server/analysis/concepts";
+import { runCooperatively } from "~/server/analysis/cooperative";
 import type { AnalyzedUnit, SourceFile } from "~/server/analysis/types";
 import type { db as database } from "~/server/db";
 import { canCarryReviewWait } from "~/server/review/waiting";
@@ -81,13 +82,36 @@ interface PersistSnapshotAnalysisInput {
     readonly (typeof reviewWaits.$inferSelect)[]
   >;
   partitionFiles: SourceFile[];
-  prepared?: ReturnType<typeof prepareSnapshotAnalysis>;
+  prepared?: PreparedSnapshotAnalysis;
   missingLayoutError: string;
   missingMemberError: (stableKey: string) => string;
 }
 
-/** Prepares source byte ranges and validates concepts before publication takes a database lock. */
+type PreparedSnapshotAnalysis = Awaited<
+  ReturnType<typeof prepareSnapshotAnalysis>
+>;
+
+/**
+ * Prepares source byte ranges and validates concepts before publication takes
+ * a database lock.
+ *
+ * A repository snapshot holds tens of thousands of units, so the work pauses
+ * between files, units and concepts and lets the event loop run whenever it
+ * has held it for a short slice: the invocation keeps renewing its queue claim
+ * while a large layout is computed.
+ */
 export function prepareSnapshotAnalysis(
+  units: AnalyzedUnit[],
+  partitionFiles: SourceFile[],
+  storedFileByPath: ReadonlyMap<string, SnapshotAnalysisStoredFile>,
+) {
+  return runCooperatively(
+    snapshotAnalysisSteps(units, partitionFiles, storedFileByPath),
+  );
+}
+
+/** The steps of `prepareSnapshotAnalysis`. */
+function* snapshotAnalysisSteps(
   units: AnalyzedUnit[],
   partitionFiles: SourceFile[],
   storedFileByPath: ReadonlyMap<string, SnapshotAnalysisStoredFile>,
@@ -106,6 +130,7 @@ export function prepareSnapshotAnalysis(
       ReturnType<typeof previousSourceRange>
   >();
   for (const [path, pathUnits] of unitsByPath) {
+    yield;
     const stored = storedFileByPath.get(path);
     if (!stored) throw new Error(`Source object is missing for ${path}`);
     const fileBoundaries = {
@@ -126,9 +151,14 @@ export function prepareSnapshotAnalysis(
       });
     }
   }
+  unitsByPath.clear();
   const reviewableUnits = units.filter(({ kind }) => kind !== "file");
-  const conceptDefinitions = clusterReviewConcepts(reviewableUnits);
-  validateConceptPartition(reviewableUnits, conceptDefinitions, partitionFiles);
+  const conceptDefinitions = yield* clusterReviewConceptSteps(reviewableUnits);
+  yield* validateConceptPartitionSteps(
+    reviewableUnits,
+    conceptDefinitions,
+    partitionFiles,
+  );
   return { sourceRanges, conceptDefinitions };
 }
 
@@ -139,11 +169,11 @@ export async function persistSnapshotAnalysis(
 ) {
   const prepared =
     input.prepared ??
-    prepareSnapshotAnalysis(
+    (await prepareSnapshotAnalysis(
       input.units,
       input.partitionFiles,
       input.storedFileByPath,
-    );
+    ));
   /** Builds one unit row; rows are built per batch so a tree's rows are never all held. */
   const unitValue = (unit: AnalyzedUnit) => {
     const prior = input.priorByKey.get(unit.stableKey);

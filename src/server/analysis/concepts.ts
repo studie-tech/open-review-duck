@@ -1,11 +1,12 @@
 import { basename, dirname, extname } from "node:path";
 import { appendToIndex } from "~/lib/keyed-index";
+import { ConceptGroupDependencies } from "./concept-group-dependencies";
+import { runToCompletion, type Steps } from "./cooperative";
 import {
   changedLineMasks,
   type UnitRangeSource,
   unitOwnershipRanges,
 } from "./engine";
-import { ConceptGroupDependencies } from "./concept-group-dependencies";
 import { minimumOf, visitDependenciesFirst } from "./graph-traversal";
 import { sha256 } from "./hash";
 import type { AnalyzedUnit, SourceFile } from "./types";
@@ -160,13 +161,14 @@ function addEvidence(
 }
 
 /** Connects each indexed group without constructing an unbounded clique. */
-function addIndexedEvidence(
+function* addIndexedEvidence(
   index: Map<string, string[]>,
   edges: Map<string, AffinityEdge>,
   score: number,
   reason: string,
-) {
+): Steps<void> {
   for (const keys of index.values()) {
+    yield;
     const members = [...new Set(keys)].sort();
     if (members.length < 2 || members.length > 48) continue;
     for (let index = 1; index < members.length; index += 1) {
@@ -182,7 +184,9 @@ function addIndexedEvidence(
 }
 
 /** Builds a bounded provider-independent affinity graph. */
-function buildConceptAffinityGraph(units: AnalyzedUnit[]) {
+function* conceptAffinityGraphSteps(
+  units: AnalyzedUnit[],
+): Steps<AffinityEdge[]> {
   const reviewable = units.filter(({ kind }) => kind !== "file");
   const byKey = new Map(reviewable.map((unit) => [unit.stableKey, unit]));
   const edges = new Map<string, AffinityEdge>();
@@ -193,6 +197,7 @@ function buildConceptAffinityGraph(units: AnalyzedUnit[]) {
   const tokensByKey = new Map<string, Set<string>>();
 
   for (const unit of reviewable) {
+    yield;
     for (const dependency of unit.dependencies) {
       if (byKey.has(dependency)) {
         addEvidence(
@@ -216,12 +221,13 @@ function buildConceptAffinityGraph(units: AnalyzedUnit[]) {
     appendToIndex(pathParents, parent, unit.stableKey);
   }
 
-  addIndexedEvidence(containers, edges, 80, "same lexical container");
+  yield* addIndexedEvidence(containers, edges, 80, "same lexical container");
   // Identifier indexes only make candidate lookup sparse. Similarity is scored
   // below and cannot merge units without stronger structural evidence.
-  addIndexedEvidence(symbols, edges, 0, "shared identifier candidate");
+  yield* addIndexedEvidence(symbols, edges, 0, "shared identifier candidate");
 
   for (const keys of stems.values()) {
+    yield;
     const related = [...new Set(keys)]
       .map((key) => byKey.get(key))
       .filter((unit): unit is AnalyzedUnit => Boolean(unit));
@@ -251,6 +257,7 @@ function buildConceptAffinityGraph(units: AnalyzedUnit[]) {
   const byPath = new Map<string, AnalyzedUnit[]>();
   for (const unit of reviewable) appendToIndex(byPath, unit.path, unit);
   for (const pathUnits of byPath.values()) {
+    yield;
     const ordered = pathUnits.sort(
       (left, right) =>
         left.startLine - right.startLine ||
@@ -274,9 +281,10 @@ function buildConceptAffinityGraph(units: AnalyzedUnit[]) {
       }
     }
   }
-  addIndexedEvidence(pathParents, edges, 20, "shared module path");
+  yield* addIndexedEvidence(pathParents, edges, 20, "shared module path");
 
   for (const edge of edges.values()) {
+    yield;
     const leftTokens = tokensByKey.get(edge.left);
     const rightTokens = tokensByKey.get(edge.right);
     if (!leftTokens || !rightTokens) continue;
@@ -289,13 +297,16 @@ function buildConceptAffinityGraph(units: AnalyzedUnit[]) {
     }
   }
 
+  tokensByKey.clear();
   const incident = new Map<string, AffinityEdge[]>();
   for (const edge of edges.values()) {
     appendToIndex(incident, edge.left, edge);
     appendToIndex(incident, edge.right, edge);
   }
+  edges.clear();
   const retained = new Set<AffinityEdge>();
   for (const nodeEdges of incident.values()) {
+    yield;
     const explicit = nodeEdges.filter(({ explicit }) => explicit);
     const other = nodeEdges
       .filter(({ explicit }) => !explicit)
@@ -308,6 +319,7 @@ function buildConceptAffinityGraph(units: AnalyzedUnit[]) {
       .slice(0, MAX_LOW_CONFIDENCE_NEIGHBORS);
     for (const edge of [...explicit, ...other]) retained.add(edge);
   }
+  incident.clear();
   return [...retained].sort(
     (left, right) =>
       right.score - left.score ||
@@ -506,14 +518,19 @@ function withinTwoStrongHops(
   return members.every((key) => reached.has(key));
 }
 
-/** Creates deterministic, constrained concepts from atomic review units. */
-export function clusterReviewConcepts(
-  allUnits: AnalyzedUnit[],
-): ReviewConceptDefinition[] {
-  const units = allUnits.filter(({ kind }) => kind !== "file");
-  const byKey = new Map(units.map((unit) => [unit.stableKey, unit]));
-  const edges = buildConceptAffinityGraph(units);
-  const incident = incidentEdgeIndex(edges);
+/**
+ * Merges units into groups along the strongest affinity edges, refusing any
+ * merge that would overgrow a concept, scatter it beyond two strong hops of its
+ * anchor, or wrap a third group between its halves. Returns each group's
+ * members, sorted, in the order the groups' first members hold among the
+ * units.
+ */
+function* mergeConceptGroupSteps(
+  units: AnalyzedUnit[],
+  edges: AffinityEdge[],
+  incident: IncidentEdges,
+  byKey: Map<string, AnalyzedUnit>,
+): Steps<string[][]> {
   const parent = new Map(units.map((unit) => [unit.stableKey, unit.stableKey]));
   const members = new Map(
     units.map((unit) => [unit.stableKey, [unit.stableKey]]),
@@ -530,11 +547,12 @@ export function clusterReviewConcepts(
     }
     return root;
   };
-
   const groupDependencies = new ConceptGroupDependencies(units);
+  yield;
 
   for (const edge of edges) {
     if (edge.score < MERGE_THRESHOLD) break;
+    yield;
     const leftRoot = find(edge.left);
     const rightRoot = find(edge.right);
     if (leftRoot === rightRoot) continue;
@@ -567,76 +585,119 @@ export function clusterReviewConcepts(
     groupDependencies.merge(root, child);
   }
 
-  const groups = [...new Set(units.map((unit) => find(unit.stableKey)))].map(
+  return [...new Set(units.map((unit) => find(unit.stableKey)))].map(
     (root) => members.get(root) ?? [root],
   );
-  const drafts = groups.map((memberKeys) => {
-    const orderedMembers = memberKeys
-      .map((key) => byKey.get(key))
-      .filter((unit): unit is AnalyzedUnit => Boolean(unit))
-      .sort(
-        (left, right) =>
-          left.reviewOrder - right.reviewOrder ||
-          left.stableKey.localeCompare(right.stableKey),
-      );
-    const stableMembers = orderedMembers.map(({ stableKey }) => stableKey);
-    const internal = internalEdges(stableMembers, edges, incident);
-    const anchor = conceptTitleAnchor(stableMembers, internal, byKey);
-    if (!anchor) throw new Error("A review concept cannot be empty");
-    const paths = new Set(orderedMembers.map(({ path }) => path));
-    const changedLineCount = orderedMembers.reduce(
-      (total, unit) => total + unit.changedLineCount,
-      0,
+}
+
+/** Describes one group of units as a concept, before it has a review position. */
+function conceptDraft(
+  memberKeys: string[],
+  edges: AffinityEdge[],
+  incident: IncidentEdges,
+  byKey: Map<string, AnalyzedUnit>,
+) {
+  const orderedMembers = memberKeys
+    .map((key) => byKey.get(key))
+    .filter((unit): unit is AnalyzedUnit => Boolean(unit))
+    .sort(
+      (left, right) =>
+        left.reviewOrder - right.reviewOrder ||
+        left.stableKey.localeCompare(right.stableKey),
     );
-    const reasons = [...new Set(internal.flatMap(({ reasons }) => reasons))];
-    const hasTest = orderedMembers.some(isTestUnit);
-    const hasProduction = orderedMembers.some((unit) => !isTestUnit(unit));
-    // A group whose best anchor is still generated prose has no name to offer,
-    // so the title falls back to the one thing such a range does carry: where a
-    // reviewer opens it.
-    // A unit that stands for its whole file is already named after it, so the
-    // qualifier would only repeat what the title says: "package.json in
-    // package.json".
-    const anchorFile = basename(anchor.path);
-    const anchorName = conceptSubjectName(anchor);
-    const subject =
-      namesOwnSource(anchor) || anchor.name.includes(anchorFile)
-        ? anchorName
-        : `${anchorName} in ${anchorFile}`;
-    const title =
-      hasTest && hasProduction
-        ? `${subject} and tests`
-        : paths.size > 1
-          ? `${subject} across ${paths.size} files`
-          : stableMembers.length > 1
-            ? `${subject} and related changes`
-            : subject;
-    return {
-      anchorLocation: `${anchor.path}:${anchor.startLine}`,
-      stableKey: `concept:${sha256(stableMembers.slice().sort().join("\0"))}`,
-      title,
-      rationale:
-        reasons.length > 0
-          ? `Grouped by ${reasons.slice(0, 3).join(", ")}.`
-          : "This change remains a standalone review concept.",
-      reviewOrder: minimumOf(
-        orderedMembers.map(({ reviewOrder }) => reviewOrder),
-      ),
-      changedLineCount,
-      fileCount: paths.size,
-      oversized:
-        stableMembers.length === 1 &&
-        (paths.size > MAX_CONCEPT_FILES ||
-          changedLineCount > MAX_CONCEPT_CHANGED_LINES),
-      dependencies: [] as string[],
-      memberStableKeys: stableMembers,
-    };
-  });
-  const conceptByUnit = new Map(
-    drafts.flatMap((concept) =>
-      concept.memberStableKeys.map((key) => [key, concept.stableKey] as const),
-    ),
+  const stableMembers = orderedMembers.map(({ stableKey }) => stableKey);
+  const internal = internalEdges(stableMembers, edges, incident);
+  const anchor = conceptTitleAnchor(stableMembers, internal, byKey);
+  if (!anchor) throw new Error("A review concept cannot be empty");
+  const paths = new Set(orderedMembers.map(({ path }) => path));
+  const changedLineCount = orderedMembers.reduce(
+    (total, unit) => total + unit.changedLineCount,
+    0,
   );
+  const reasons = [...new Set(internal.flatMap(({ reasons }) => reasons))];
+  const hasTest = orderedMembers.some(isTestUnit);
+  const hasProduction = orderedMembers.some((unit) => !isTestUnit(unit));
+  // A group whose best anchor is still generated prose has no name to offer,
+  // so the title falls back to the one thing such a range does carry: where a
+  // reviewer opens it.
+  // A unit that stands for its whole file is already named after it, so the
+  // qualifier would only repeat what the title says: "package.json in
+  // package.json".
+  const anchorFile = basename(anchor.path);
+  const anchorName = conceptSubjectName(anchor);
+  const subject =
+    namesOwnSource(anchor) || anchor.name.includes(anchorFile)
+      ? anchorName
+      : `${anchorName} in ${anchorFile}`;
+  const title =
+    hasTest && hasProduction
+      ? `${subject} and tests`
+      : paths.size > 1
+        ? `${subject} across ${paths.size} files`
+        : stableMembers.length > 1
+          ? `${subject} and related changes`
+          : subject;
+  return {
+    anchorLocation: `${anchor.path}:${anchor.startLine}`,
+    stableKey: `concept:${sha256(stableMembers.slice().sort().join("\0"))}`,
+    title,
+    rationale:
+      reasons.length > 0
+        ? `Grouped by ${reasons.slice(0, 3).join(", ")}.`
+        : "This change remains a standalone review concept.",
+    reviewOrder: minimumOf(
+      orderedMembers.map(({ reviewOrder }) => reviewOrder),
+    ),
+    changedLineCount,
+    fileCount: paths.size,
+    oversized:
+      stableMembers.length === 1 &&
+      (paths.size > MAX_CONCEPT_FILES ||
+        changedLineCount > MAX_CONCEPT_CHANGED_LINES),
+    dependencies: [] as string[],
+    memberStableKeys: stableMembers,
+  };
+}
+
+/** Creates deterministic, constrained concepts from atomic review units. */
+export function clusterReviewConcepts(
+  allUnits: AnalyzedUnit[],
+): ReviewConceptDefinition[] {
+  return runToCompletion(clusterReviewConceptSteps(allUnits));
+}
+
+/**
+ * The steps of `clusterReviewConcepts`, pausing between units, edges and
+ * concepts so a repository's layout can be computed without holding the event
+ * loop for its whole duration.
+ */
+export function* clusterReviewConceptSteps(
+  allUnits: AnalyzedUnit[],
+): Steps<ReviewConceptDefinition[]> {
+  const units = allUnits.filter(({ kind }) => kind !== "file");
+  const byKey = new Map(units.map((unit) => [unit.stableKey, unit]));
+  const edges = yield* conceptAffinityGraphSteps(units);
+  yield;
+  const incident = incidentEdgeIndex(edges);
+  yield;
+  const groups = yield* mergeConceptGroupSteps(units, edges, incident, byKey);
+  const drafts: ReturnType<typeof conceptDraft>[] = [];
+  for (const memberKeys of groups) {
+    drafts.push(conceptDraft(memberKeys, edges, incident, byKey));
+    yield;
+  }
+  // The affinity graph is the largest structure clustering builds, and nothing
+  // after the drafts reads it.
+  incident.positions.clear();
+  incident.hubs.clear();
+  edges.length = 0;
+  groups.length = 0;
+  const conceptByUnit = new Map<string, string>();
+  for (const concept of drafts) {
+    for (const key of concept.memberStableKeys) {
+      conceptByUnit.set(key, concept.stableKey);
+    }
+  }
   for (const concept of drafts) {
     concept.dependencies = [
       ...new Set(
@@ -648,7 +709,9 @@ export function clusterReviewConcepts(
         ),
       ),
     ].sort();
+    yield;
   }
+  conceptByUnit.clear();
 
   const byConcept = new Map(
     drafts.map((concept) => [concept.stableKey, concept]),
@@ -679,6 +742,7 @@ export function clusterReviewConcepts(
       },
     },
   );
+  yield;
   // Two cards sharing a title are indistinguishable to whoever signs them off,
   // so a repeated title is qualified by where its anchor opens.
   const titleCounts = new Map<string, number>();
@@ -757,6 +821,15 @@ export function validateConceptPartition(
   concepts: Array<Pick<ReviewConceptDefinition, "memberStableKeys">>,
   files: SourceFile[],
 ) {
+  runToCompletion(validateConceptPartitionSteps(units, concepts, files));
+}
+
+/** The steps of `validateConceptPartition`, pausing between concepts and files. */
+export function* validateConceptPartitionSteps(
+  units: PartitionUnit[],
+  concepts: Array<Pick<ReviewConceptDefinition, "memberStableKeys">>,
+  files: SourceFile[],
+): Steps<void> {
   const byKey = new Map<string, PartitionUnit>();
   const byPath = new Map<string, PartitionUnit[]>();
   for (const unit of units) {
@@ -766,6 +839,7 @@ export function validateConceptPartition(
   const expected = new Set(byKey.keys());
   const seen = new Set<string>();
   for (const concept of concepts) {
+    yield;
     if (concept.memberStableKeys.length === 0) {
       throw new Error("A review concept cannot be empty");
     }
@@ -790,9 +864,16 @@ export function validateConceptPartition(
     const missing = [...expected].filter((key) => !seen.has(key));
     throw new Error(`Review concept layout is missing ${missing.join(", ")}`);
   }
-  const unrendered = files.flatMap((file) =>
-    unrenderedChangedLines(file, byPath.get(file.path) ?? []),
-  );
+  const unrendered: string[] = [];
+  for (const file of files) {
+    yield;
+    for (const line of unrenderedChangedLines(
+      file,
+      byPath.get(file.path) ?? [],
+    )) {
+      unrendered.push(line);
+    }
+  }
   // A line no unit renders is review work a reviewer cannot reach, but it
   // degrades one pull request rather than invalidating it. Refusing the whole
   // revision would leave nothing reviewable at all, so report and continue.
