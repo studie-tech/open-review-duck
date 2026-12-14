@@ -84,6 +84,24 @@ function snapshots() {
   });
 }
 
+/**
+ * Points the provider at a head and publishes it, unless the latest snapshot
+ * already holds that head, so each scenario has its own predecessor.
+ */
+async function publishedHead(
+  sha: string,
+  count: number,
+  revisions?: Map<number, number>,
+) {
+  commit(sha, count, revisions);
+  const [latest] = await snapshots();
+  if (latest?.headSha === branch.sha) return latest;
+  await syncRepositoryBranch(db, fixture.monitorId);
+  const [published] = await snapshots();
+  if (!published) throw new Error("expected a published snapshot");
+  return published;
+}
+
 beforeAll(async () => {
   branch.getBranch.mockImplementation(async () => ({
     sha: branch.sha,
@@ -177,8 +195,7 @@ describe("repository branch synchronization", () => {
   });
 
   it("carries sign-offs of unchanged units into the next snapshot", async () => {
-    const [published] = await snapshots();
-    if (!published) throw new Error("expected a published snapshot");
+    const published = await publishedHead("a1", 160);
     const signed = await db.query.reviewUnits.findMany({
       where: and(
         eq(reviewUnits.snapshotId, published.id),
@@ -225,9 +242,8 @@ describe("repository branch synchronization", () => {
   });
 
   it("resumes from the snapshot an earlier attempt of the same run published", async () => {
+    const latest = await publishedHead("a2", 160, new Map([[7, 1]]));
     const before = await snapshots();
-    const latest = before[0];
-    if (!latest) throw new Error("expected a published snapshot");
     branch.listRepositoryFiles.mockClear();
 
     // The run began before its earlier attempt published, and it was forced,
@@ -250,9 +266,8 @@ describe("repository branch synchronization", () => {
   });
 
   it("captures a head pushed after the snapshot published since the run began", async () => {
+    const latest = await publishedHead("a2", 160, new Map([[7, 1]]));
     const before = await snapshots();
-    const latest = before[0];
-    if (!latest) throw new Error("expected a published snapshot");
     commit("a3", 160, new Map([[9, 1]]));
 
     const captured = await syncRepositoryBranch(db, fixture.monitorId, {
@@ -266,9 +281,8 @@ describe("repository branch synchronization", () => {
   });
 
   it("reads the branch again for a forced run that has not published yet", async () => {
+    const latest = await publishedHead("a3", 160, new Map([[9, 1]]));
     const before = await snapshots();
-    const latest = before[0];
-    if (!latest) throw new Error("expected a published snapshot");
 
     const forced = await syncRepositoryBranch(db, fixture.monitorId, {
       force: true,
