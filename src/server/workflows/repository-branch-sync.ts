@@ -108,8 +108,8 @@ async function recordTerminalFailure(
 /**
  * Captures and publishes the branch snapshot behind a repository sync run.
  *
- * An attempt that starts after an earlier one already published resumes from
- * that snapshot instead of reading the branch again.
+ * An attempt that starts after an earlier one already published the current
+ * head resumes from that snapshot instead of capturing the branch again.
  */
 async function executeRepositoryBranchSync(
   syncId: string,
