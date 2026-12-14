@@ -78,6 +78,7 @@ import { aiAvailability } from "~/lib/ai-availability";
 import { aiErrorPresentation } from "~/lib/ai-errors";
 import {
   browserDraftStorage,
+  publishedFromComposer,
   readCommentDraft,
   writeCommentDraft,
 } from "~/lib/comment-drafts";
@@ -3262,14 +3263,14 @@ export function ReviewWorkspace({
     replyingToThread,
     visibleThreads: visibleProviderThreads,
   } = useProviderConversationController({
-    clearDraft: ({ unitId, line }) => {
+    clearDraft: (posted) => {
       commentDraft.current = "";
       setSelectedLine(undefined);
-      const path = unitPathById.get(unitId);
-      if (path) {
+      const path = unitPathById.get(posted.unitId);
+      if (path && publishedFromComposer(posted)) {
         writeCommentDraft(
           browserDraftStorage(),
-          { pullRequest: initialData.pullRequest.id, path, line },
+          { pullRequest: initialData.pullRequest.id, path, line: posted.line },
           "",
         );
       }

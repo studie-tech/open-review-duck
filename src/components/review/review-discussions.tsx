@@ -385,11 +385,13 @@ export function ReviewDiscussionsPanel({
   const selectedThreadId = selected?.externalId;
   const hasFilters = Boolean(query || path || author || imagesOnly);
   // Nothing to search, filter or sort: one empty state replaces both panes.
-  // Only the first load shows the loading panes; a background refresh of an
-  // empty list keeps the empty state in place.
-  const [loadedOnce, setLoadedOnce] = useState(!loading);
-  if (!loading && !loadedOnce) setLoadedOnce(true);
+  // Only a successful load can report an empty list; a background refresh of
+  // an empty list keeps the empty state in place.
+  const succeeded = !loading && !error;
+  const [loadedOnce, setLoadedOnce] = useState(succeeded);
+  if (succeeded && !loadedOnce) setLoadedOnce(true);
   const empty = totalCount === 0 && loadedOnce;
+  const loadFailed = totalCount === 0 && !loadedOnce && !loading && !!error;
   const providerName = providerLabel(pullRequest.provider);
   const filterClass =
     "border-line bg-surface text-mist focus:border-cyan h-8 min-w-0 rounded-lg border px-2 text-[11px]! outline-none focus-visible:ring-2 focus-visible:ring-cyan/30";
@@ -713,7 +715,9 @@ export function ReviewDiscussionsPanel({
           className="border-coral/20 bg-coral/5 text-mist flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b px-6 py-2.5 text-xs"
         >
           <span className="text-coral font-medium">
-            Couldn’t refresh discussions.
+            {loadFailed
+              ? "Couldn’t load discussions."
+              : "Couldn’t refresh discussions."}
           </span>
           <span>
             {totalCount ? "Showing the last loaded conversations. " : ""}
@@ -903,18 +907,22 @@ export function ReviewDiscussionsPanel({
                 <p className="text-cloud mt-4 text-sm font-medium">
                   {hasFilters
                     ? "No matching discussions"
-                    : totalCount === 0
-                      ? "No discussions yet"
-                      : tab === "comments"
-                        ? "No PR comments"
-                        : `No ${tab} discussions`}
+                    : loadFailed
+                      ? "Discussions didn’t load"
+                      : totalCount === 0
+                        ? "No discussions yet"
+                        : tab === "comments"
+                          ? "No PR comments"
+                          : `No ${tab} discussions`}
                 </p>
                 <p className="mt-2 text-xs leading-5">
                   {hasFilters
                     ? "Try another search or broaden your filters."
-                    : totalCount === 0
-                      ? "PR comments and code discussions will appear here when someone joins the conversation."
-                      : "You can still browse the complete conversation history."}
+                    : loadFailed
+                      ? `Try again to load the conversations from ${providerName}.`
+                      : totalCount === 0
+                        ? "PR comments and code discussions will appear here when someone joins the conversation."
+                        : "You can still browse the complete conversation history."}
                 </p>
                 {(hasFilters || tab !== "all") && (
                   <button

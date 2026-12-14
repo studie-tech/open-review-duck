@@ -24,14 +24,17 @@ type FailedSyncs = RouterOutputs["review"]["recentSyncFailures"];
 /** Failed preparations listed before the rest fold behind "Show more". */
 export const VISIBLE_FAILED_PREPARATIONS = 3;
 
-/** Whether retrying the same preparation could succeed without other changes. */
-export function preparationRetryable(failureKind: string) {
-  return failureKind !== "not_found";
-}
-
-/** Whether the provider connection, not the pull request, needs attention. */
+/**
+ * Whether the provider connection may need attention.
+ *
+ * A provider answers 404 both for a missing pull request and for a repository
+ * the token can no longer read, so a `not_found` failure keeps the way to the
+ * connection open.
+ */
 export function preparationNeedsConnection(failureKind: string) {
-  return ["unauthorized", "forbidden", "sso"].includes(failureKind);
+  return ["unauthorized", "forbidden", "sso", "not_found"].includes(
+    failureKind,
+  );
 }
 
 /** Renders preparation progress and failures as first-class inbox entries. */
@@ -74,7 +77,6 @@ export function ReviewPreparationList({
         const key = `${sync.repositoryId}:${sync.pullRequestNumber}`;
         const retrying = retryingKeys?.has(key) ?? false;
         const dismissing = dismissingIds?.has(sync.id) ?? false;
-        const retryable = preparationRetryable(sync.failureKind);
         return (
           <article
             key={sync.id}
@@ -86,7 +88,7 @@ export function ReviewPreparationList({
               </span>
               <div className="min-w-0 flex-1">
                 <PreparationIdentity
-                  className={cn("@xl/prep:pr-0", retryable ? "pr-20" : "pr-11")}
+                  className="pr-20 @xl/prep:pr-0"
                   sync={sync}
                 />
                 <p className="mt-1.5 text-sm leading-5 font-medium">
@@ -109,20 +111,18 @@ export function ReviewPreparationList({
               </div>
             </div>
             <div className="absolute top-3 right-3 flex items-center gap-1 @xl/prep:static @xl/prep:shrink-0 @xl/prep:gap-1.5 @xl/prep:border-l @xl/prep:border-line @xl/prep:px-3">
-              {retryable && (
-                <Button
-                  aria-label="Retry"
-                  size="sm"
-                  variant="secondary"
-                  disabled={retrying || dismissing}
-                  onClick={() => onRetry(sync)}
-                >
-                  <RefreshCw
-                    className={retrying ? "size-3.5 animate-spin" : "size-3.5"}
-                  />
-                  <span className="hidden @xl/prep:inline">Retry</span>
-                </Button>
-              )}
+              <Button
+                aria-label="Retry"
+                size="sm"
+                variant="secondary"
+                disabled={retrying || dismissing}
+                onClick={() => onRetry(sync)}
+              >
+                <RefreshCw
+                  className={retrying ? "size-3.5 animate-spin" : "size-3.5"}
+                />
+                <span className="hidden @xl/prep:inline">Retry</span>
+              </Button>
               <Button
                 aria-label={`Dismiss ${sync.repositoryOwner}/${sync.repositoryName} #${sync.pullRequestNumber}`}
                 size="sm"

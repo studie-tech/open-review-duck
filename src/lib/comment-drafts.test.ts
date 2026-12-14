@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   commentDraftKey,
+  publishedFromComposer,
   readCommentDraft,
   writeCommentDraft,
 } from "./comment-drafts";
@@ -63,6 +64,28 @@ describe("comment drafts", () => {
     );
   });
 
+  it("frees space held by expired drafts before saving a new one", () => {
+    const storage = memoryStorage();
+    const day = 24 * 60 * 60 * 1000;
+    writeCommentDraft(storage, line, "Old", 0);
+    const full = {
+      ...storage,
+      get length() {
+        return storage.length;
+      },
+      setItem: (key: string, value: string) => {
+        if (storage.values.size > 0) throw new Error("QuotaExceededError");
+        storage.setItem(key, value);
+      },
+    };
+    writeCommentDraft(full, { ...line, line: 30 }, "Fresh", 31 * day);
+
+    expect(readCommentDraft(storage, { ...line, line: 30 }, 31 * day)).toBe(
+      "Fresh",
+    );
+    expect(storage.values.size).toBe(1);
+  });
+
   it("does not return a draft older than a month even before pruning runs", () => {
     const storage = memoryStorage();
     const day = 24 * 60 * 60 * 1000;
@@ -84,5 +107,10 @@ describe("comment drafts", () => {
       },
     };
     expect(() => writeCommentDraft(throwing, line, "Text")).not.toThrow();
+  });
+
+  it("treats only comments without an AI source as composer posts", () => {
+    expect(publishedFromComposer({})).toBe(true);
+    expect(publishedFromComposer({ aiJobId: "job-1" })).toBe(false);
   });
 });
