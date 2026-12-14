@@ -153,3 +153,81 @@ export function maximumOf(values: Iterable<number>, initial = -Infinity) {
   for (const value of values) maximum = Math.max(maximum, value);
   return maximum;
 }
+
+interface ComponentFrame {
+  node: number;
+  next: number;
+}
+
+/**
+ * Splits a graph into strongly connected components with Tarjan's algorithm,
+ * holding the depth-first path in an array rather than on the call stack.
+ *
+ * Nodes are the integers `0..count - 1`. Components are returned in reverse
+ * topological order: every component a node depends on comes before the
+ * component holding that node, so depths and similar folds over the condensed
+ * graph can be filled in a single pass. The order of the nodes within one
+ * component follows the walk and carries no meaning.
+ */
+export function stronglyConnectedComponents(
+  count: number,
+  successors: (node: number) => readonly number[],
+) {
+  const unvisited = -1;
+  const order = new Int32Array(count).fill(unvisited);
+  const low = new Int32Array(count);
+  const onStack = new Uint8Array(count);
+  const stack: number[] = [];
+  const components: number[][] = [];
+  const frames: ComponentFrame[] = [];
+  let counter = 0;
+  for (let root = 0; root < count; root += 1) {
+    if (order[root] !== unvisited) continue;
+    order[root] = counter;
+    low[root] = counter;
+    counter += 1;
+    stack.push(root);
+    onStack[root] = 1;
+    frames.push({ node: root, next: 0 });
+    while (frames.length > 0) {
+      const frame = frames[frames.length - 1] as ComponentFrame;
+      const children = successors(frame.node);
+      if (frame.next < children.length) {
+        const child = children[frame.next] as number;
+        frame.next += 1;
+        if (order[child] === unvisited) {
+          order[child] = counter;
+          low[child] = counter;
+          counter += 1;
+          stack.push(child);
+          onStack[child] = 1;
+          frames.push({ node: child, next: 0 });
+        } else if (onStack[child]) {
+          low[frame.node] = Math.min(
+            low[frame.node] as number,
+            order[child] as number,
+          );
+        }
+        continue;
+      }
+      frames.pop();
+      const parent = frames[frames.length - 1];
+      if (parent) {
+        low[parent.node] = Math.min(
+          low[parent.node] as number,
+          low[frame.node] as number,
+        );
+      }
+      if (low[frame.node] !== order[frame.node]) continue;
+      const component: number[] = [];
+      while (true) {
+        const member = stack.pop() as number;
+        onStack[member] = 0;
+        component.push(member);
+        if (member === frame.node) break;
+      }
+      components.push(component);
+    }
+  }
+  return components;
+}
