@@ -6,7 +6,11 @@ import {
   type EvalFailure,
   type EvalOutput,
 } from "~/lib/evaluations";
-import { type ResolvedAiModel, resolveAiModel } from "~/server/ai/models";
+import {
+  AiModelConfigurationError,
+  type ResolvedAiModel,
+  resolveAiModel,
+} from "~/server/ai/models";
 import { db } from "~/server/db";
 import { classifyEvaluationFailure } from "./failure";
 import { evaluateCase } from "./runner";
@@ -43,6 +47,8 @@ export async function executeEvaluationCase(runId: string, caseId: string) {
       model: snapshot.model,
     });
   } catch (error) {
+    // Anything else, such as a database outage, is retried by the workflow step.
+    if (!(error instanceof AiModelConfigurationError)) throw error;
     await persistResult(
       dataset.workspaceId,
       runId,

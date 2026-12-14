@@ -28,6 +28,11 @@ export interface ResolvedAiModel {
   };
 }
 
+/** A model selection that cannot work until someone changes the configuration. */
+export class AiModelConfigurationError extends Error {
+  override name = "AiModelConfigurationError";
+}
+
 /** Resolves one job-scoped model without exposing credentials to Workflow state. */
 export async function resolveAiModel(
   db: Database,
@@ -57,7 +62,7 @@ export async function resolveAiModel(
     };
   }
   if (!isLocalDeployment()) {
-    throw new Error("SaaS model provider is not allowed");
+    throw new AiModelConfigurationError("SaaS model provider is not allowed");
   }
   return resolveLocalModel(db, input);
 }
@@ -71,10 +76,11 @@ async function resolveLocalModel(
     where: eq(localAiConfigurations.workspaceId, input.workspaceId),
   });
   if (!row || row.provider !== input.provider || row.model !== input.model) {
-    throw new Error("Local AI provider is not configured");
+    throw new AiModelConfigurationError("Local AI provider is not configured");
   }
   const configuration = await readLocalAiSecret(input.workspaceId, row);
-  if (!configuration) throw new Error("Local AI configuration is unreadable");
+  if (!configuration)
+    throw new AiModelConfigurationError("Local AI configuration is unreadable");
   const provider = createOpenAICompatible({
     name: row.provider,
     apiKey: configuration.apiKey ?? "local",
