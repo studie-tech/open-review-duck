@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
@@ -57,6 +61,7 @@ function renderDialog(connections: Connection[] = []) {
 
 afterEach(() => {
   cleanup();
+  onlineManager.setOnline(true);
   connectMutate.mockReset();
   vi.mocked(toast.error).mockReset();
 });
@@ -163,6 +168,26 @@ describe("ConnectionFormDialog", () => {
 
     expect(signal?.aborted).toBe(true);
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it("does not send a submission queued offline once it is cancelled", async () => {
+    connectMutate.mockReturnValue(new Promise(() => undefined));
+    onlineManager.setOnline(false);
+    const { onClose } = renderDialog();
+    await userEvent.type(
+      screen.getByLabelText(/Fine-grained personal access token/),
+      "token",
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "Verify & connect" }),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onClose).toHaveBeenCalled();
+
+    onlineManager.setOnline(true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(connectMutate).not.toHaveBeenCalled();
   });
 
   it("reports a failed verification once, inside the dialog", async () => {

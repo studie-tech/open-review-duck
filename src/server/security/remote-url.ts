@@ -105,11 +105,39 @@ interface SafeRemoteTarget {
   family: 4 | 6;
 }
 
-/** Resolves a hostname, reporting a lookup failure as an unresolved host. */
-async function resolveHostname(hostname: string) {
+/**
+ * Settles with a promise, or with the signal's reason as soon as it aborts.
+ * The resolver itself cannot be cancelled, so the wait is what gets bounded.
+ */
+function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal | null) {
+  if (!signal) return promise;
+  return new Promise<T>((resolve, reject) => {
+    /** Rejects with the abort reason, such as a timeout or a cancellation. */
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) {
+      abort();
+      return;
+    }
+    signal.addEventListener("abort", abort, { once: true });
+    void promise
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+/**
+ * Resolves a hostname, reporting a lookup failure as an unresolved host. An
+ * aborted signal ends the wait with its own reason instead.
+ */
+async function resolveHostname(hostname: string, signal?: AbortSignal | null) {
+  signal?.throwIfAborted();
   try {
-    return await lookup(hostname, { all: true, verbatim: true });
+    return await untilAborted(
+      lookup(hostname, { all: true, verbatim: true }),
+      signal,
+    );
   } catch (cause) {
+    if (signal?.aborted) throw cause;
     throw new RemoteUrlError(
       "unresolved",
       `Remote host ${hostname} did not resolve`,
@@ -123,6 +151,7 @@ async function resolveSafeRemoteUrl(
   value: string,
   allowPrivateHosts: boolean,
   allowQuery = true,
+  signal?: AbortSignal | null,
 ): Promise<SafeRemoteTarget> {
   let url: URL;
   try {
@@ -165,7 +194,7 @@ async function resolveSafeRemoteUrl(
 
   const resolved = isIP(hostname)
     ? [{ address: hostname, family: isIP(hostname) as 4 | 6 }]
-    : await resolveHostname(hostname);
+    : await resolveHostname(hostname, signal);
   if (resolved.length === 0) {
     throw new RemoteUrlError("unresolved", "Remote host did not resolve", {
       hostname,
@@ -200,12 +229,13 @@ async function resolveSafeRemoteUrl(
   };
 }
 
-/** Validates a configurable provider base URL. */
+/** Validates a configurable provider base URL, stopping when `signal` aborts. */
 export async function assertSafeRemoteUrl(
   value: string,
   allowPrivateHosts: boolean,
+  signal?: AbortSignal | null,
 ) {
-  await resolveSafeRemoteUrl(value, allowPrivateHosts, false);
+  await resolveSafeRemoteUrl(value, allowPrivateHosts, false, signal);
 }
 
 /**
@@ -217,7 +247,12 @@ export async function safeRemoteFetch(
   init: RequestInit,
   allowPrivateHosts: boolean,
 ): Promise<Response> {
-  const target = await resolveSafeRemoteUrl(value, allowPrivateHosts);
+  const target = await resolveSafeRemoteUrl(
+    value,
+    allowPrivateHosts,
+    true,
+    init.signal,
+  );
   const headers = Object.fromEntries(new Headers(init.headers).entries());
   const body =
     typeof init.body === "string" || init.body instanceof Uint8Array

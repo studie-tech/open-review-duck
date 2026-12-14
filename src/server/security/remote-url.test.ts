@@ -1,10 +1,21 @@
 import { createServer } from "node:http";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   assertSafeRemoteUrl,
   createSafeRemoteFetch,
   isPrivateAddress,
 } from "./remote-url";
+
+const lookup = vi.hoisted(() => ({ hang: false }));
+
+vi.mock("node:dns/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:dns/promises")>();
+  return {
+    ...actual,
+    lookup: (...args: Parameters<typeof actual.lookup>) =>
+      lookup.hang ? new Promise(() => undefined) : actual.lookup(...args),
+  };
+});
 
 let localBaseUrl = "";
 const server = createServer((request, response) => {
@@ -95,6 +106,29 @@ describe("provider URL security", () => {
     await expect(
       assertSafeRemoteUrl("https://1.1.1.1/api", false),
     ).resolves.toBeUndefined();
+  });
+
+  it("stops waiting for a host lookup when its signal aborts", async () => {
+    lookup.hang = true;
+    try {
+      const controller = new AbortController();
+      const check = assertSafeRemoteUrl(
+        "https://git.example.com/api",
+        false,
+        controller.signal,
+      );
+      controller.abort(new DOMException("Cancelled", "AbortError"));
+      await expect(check).rejects.toMatchObject({ name: "AbortError" });
+      await expect(
+        assertSafeRemoteUrl(
+          "https://git.example.com/api",
+          false,
+          AbortSignal.timeout(10),
+        ),
+      ).rejects.toMatchObject({ name: "TimeoutError" });
+    } finally {
+      lookup.hang = false;
+    }
   });
 
   it("provides an explicit SDK transport without following redirects", async () => {

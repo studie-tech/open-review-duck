@@ -115,12 +115,17 @@ export function ConnectionFormDialog({
   // is set synchronously so the second submission is dropped.
   const submitting = useRef(false);
   const connect = useMutation({
-    mutationFn: (input: ConnectInput) => {
-      const controller = new AbortController();
-      verification.current = controller;
-      return utils.client.provider.connect.mutate(input, {
-        signal: controller.signal,
-      });
+    // The controller exists from submission, so Cancel also stops a request
+    // that is still queued while the browser is offline.
+    mutationFn: ({
+      input,
+      signal,
+    }: {
+      input: ConnectInput;
+      signal: AbortSignal;
+    }) => {
+      signal.throwIfAborted();
+      return utils.client.provider.connect.mutate(input, { signal });
     },
     onSuccess: (connection) => {
       if (connection) onConnected(connection, Boolean(editingConnection));
@@ -223,12 +228,17 @@ export function ConnectionFormDialog({
     }
     if (submitting.current || pending || blockingReason) return;
     submitting.current = true;
+    const controller = new AbortController();
+    verification.current = controller;
     connect.mutate({
-      connectionId: editingConnection?.id,
-      provider,
-      displayName: account.trim() || undefined,
-      accessToken: token.trim(),
-      baseUrl: parsedBaseUrl.ok ? parsedBaseUrl.url : undefined,
+      input: {
+        connectionId: editingConnection?.id,
+        provider,
+        displayName: account.trim() || undefined,
+        accessToken: token.trim(),
+        baseUrl: parsedBaseUrl.ok ? parsedBaseUrl.url : undefined,
+      },
+      signal: controller.signal,
     });
   }
 
