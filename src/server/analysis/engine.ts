@@ -18,6 +18,12 @@ import {
   sourceLineCount,
 } from "~/lib/side-by-side-diff";
 import { languageAdapterForFile } from "./adapters";
+import {
+  foldReachable,
+  maximumOf,
+  minimumOf,
+  visitDependenciesFirst,
+} from "./graph-traversal";
 import { semanticSource, sha256, stableReviewKey } from "./hash";
 import {
   isImportOnlySource,
@@ -598,8 +604,8 @@ function moduleReviewUnits(
       rangeStart = undefined;
     }
   }
-  const firstDeclarationLine = Math.min(
-    ...declarations.map(({ startLine }) => startLine),
+  const firstDeclarationLine = minimumOf(
+    declarations.map(({ startLine }) => startLine),
   );
   return ranges.flatMap((range, rangeIndex) => {
     while (
@@ -904,17 +910,17 @@ function uncoveredChangeFragments(
     );
     if (previousIndexes.length === 0 || currentIndexes.length === 0) continue;
 
-    const previousStart = Math.min(
-      ...previousIndexes.map((index) => previousRanges[index]?.start ?? 0),
+    const previousStart = minimumOf(
+      previousIndexes.map((index) => previousRanges[index]?.start ?? 0),
     );
-    const previousEnd = Math.max(
-      ...previousIndexes.map((index) => previousRanges[index]?.end ?? 0),
+    const previousEnd = maximumOf(
+      previousIndexes.map((index) => previousRanges[index]?.end ?? 0),
     );
-    const currentStart = Math.min(
-      ...currentIndexes.map((index) => currentRanges[index]?.start ?? 0),
+    const currentStart = minimumOf(
+      currentIndexes.map((index) => currentRanges[index]?.start ?? 0),
     );
-    const currentEnd = Math.max(
-      ...currentIndexes.map((index) => currentRanges[index]?.end ?? 0),
+    const currentEnd = maximumOf(
+      currentIndexes.map((index) => currentRanges[index]?.end ?? 0),
     );
     for (const index of previousIndexes) previousUsed[index] = true;
     for (const index of currentIndexes) currentUsed[index] = true;
@@ -1853,12 +1859,16 @@ function clusterRelatedChangeUnits(
     };
   });
   const parents = profiles.map((_, index) => index);
-  /** Resolves one profile's path-compressed concept root. */
-  const find = (index: number): number => {
-    const parent = parents[index] ?? index;
-    if (parent === index) return index;
-    const root = find(parent);
-    parents[index] = root;
+  /** Resolves one profile's concept root, compressing the path it walked. */
+  const find = (index: number) => {
+    let root = index;
+    while ((parents[root] ?? root) !== root) root = parents[root] ?? root;
+    let node = index;
+    while (node !== root) {
+      const next = parents[node] ?? node;
+      parents[node] = root;
+      node = next;
+    }
     return root;
   };
   /** Joins two profiles into the same deterministic concept set. */
@@ -1950,26 +1960,19 @@ function clusterRelatedChangeUnits(
   }));
 }
 
-/** Calculates dependency depth for every analyzed code unit. */
-function calculateDepth(
-  key: string,
-  dependencies: Map<string, string[]>,
-  visiting = new Set<string>(),
-  memo = new Map<string, number>(),
-): number {
-  const cached = memo.get(key);
-  if (cached !== undefined) return cached;
-  if (visiting.has(key)) return 0;
-  visiting.add(key);
-  const depth = Math.max(
-    0,
-    ...(dependencies.get(key) ?? []).map(
-      (dependency) =>
-        1 + calculateDepth(dependency, dependencies, new Set(visiting), memo),
-    ),
-  );
-  memo.set(key, depth);
-  return depth;
+/**
+ * Calculates one unit's dependency depth: the longest dependency path below it,
+ * where a dependency that closes a cycle back onto the path counts as depth 0.
+ */
+function calculateDepth(key: string, dependencies: Map<string, string[]>) {
+  return foldReachable(key, {
+    key: (node) => node,
+    children: (node) => dependencies.get(node) ?? [],
+    initial: () => 0,
+    combine: (depth, dependencyDepth) => Math.max(depth, 1 + dependencyDepth),
+    revisited: () => 0,
+    memo: new Map(),
+  });
 }
 
 /** Computes acyclic dependency depths once, preserving per-root cycle handling. */
@@ -2034,13 +2037,16 @@ function clusterConceptUnits(units: AnalyzedUnit[]) {
       id,
       members,
       dependencies: new Set<string>(),
-      ownPriority: Math.min(
-        ...members.map((unit) => reviewFoundationPriority(unit).rank),
+      ownPriority: minimumOf(
+        members.map((unit) => reviewFoundationPriority(unit).rank),
       ),
-      depth: Math.max(0, ...members.map(({ depth }) => depth)),
-      complexity: Math.min(...members.map(({ complexity }) => complexity)),
+      depth: maximumOf(
+        members.map(({ depth }) => depth),
+        0,
+      ),
+      complexity: minimumOf(members.map(({ complexity }) => complexity)),
       path: members[0]?.path ?? "",
-      startLine: Math.min(...members.map(({ startLine }) => startLine)),
+      startLine: minimumOf(members.map(({ startLine }) => startLine)),
       testFile: members.length > 1 && testPaths.has(members[0]?.path ?? ""),
     };
   });
@@ -2069,28 +2075,24 @@ function clusterConceptUnits(units: AnalyzedUnit[]) {
     }
   }
   const priorityMemo = new Map<string, number>();
+  /** Lists the clusters one cluster depends on, in insertion order. */
+  const dependencyClusters = (cluster: (typeof clusters)[number]) =>
+    [...cluster.dependencies]
+      .map((dependency) => clusterById.get(dependency))
+      .filter((dependency): dependency is (typeof clusters)[number] =>
+        Boolean(dependency),
+      );
 
   /** Returns the strongest foundation priority reachable within a concept branch. */
-  function branchPriority(
-    cluster: (typeof clusters)[number],
-    visiting = new Set<string>(),
-  ): number {
-    const cached = priorityMemo.get(cluster.id);
-    if (cached !== undefined) return cached;
-    if (visiting.has(cluster.id)) return cluster.ownPriority;
-    visiting.add(cluster.id);
-    const priority = Math.min(
-      cluster.ownPriority,
-      ...[...cluster.dependencies]
-        .map((dependency) => clusterById.get(dependency))
-        .filter((dependency): dependency is (typeof clusters)[number] =>
-          Boolean(dependency),
-        )
-        .map((dependency) => branchPriority(dependency, new Set(visiting))),
-    );
-    priorityMemo.set(cluster.id, priority);
-    return priority;
-  }
+  const branchPriority = (cluster: (typeof clusters)[number]) =>
+    foldReachable(cluster, {
+      key: ({ id }) => id,
+      children: dependencyClusters,
+      initial: ({ ownPriority }) => ownPriority,
+      combine: Math.min,
+      revisited: ({ ownPriority }) => ownPriority,
+      memo: priorityMemo,
+    });
   /** Orders clusters by their earliest transitive review foundation. */
   const compareFoundationPriority = (
     left: (typeof clusters)[number],
@@ -2109,35 +2111,29 @@ function clusterConceptUnits(units: AnalyzedUnit[]) {
     left.startLine - right.startLine ||
     left.id.localeCompare(right.id);
   const orderedClusters: typeof clusters = [];
-  const emitted = new Set<string>();
-  const visiting = new Set<string>();
-
-  /** Emits one concept branch after recursively emitting its prerequisites. */
-  function visit(cluster: (typeof clusters)[number]) {
-    if (emitted.has(cluster.id) || visiting.has(cluster.id)) return;
-    visiting.add(cluster.id);
-    [...cluster.dependencies]
-      .map((dependency) => clusterById.get(dependency))
-      .filter((dependency): dependency is (typeof clusters)[number] =>
-        Boolean(dependency),
-      )
-      .sort(
+  // Each concept branch is emitted after its prerequisites.
+  const prerequisitesFirst = {
+    key: ({ id }: (typeof clusters)[number]) => id,
+    dependencies: (cluster: (typeof clusters)[number]) =>
+      dependencyClusters(cluster).sort(
         (left, right) =>
           compareFoundationPriority(left, right) ||
           left.depth - right.depth ||
           compareClusters(left, right),
-      )
-      .forEach(visit);
-    visiting.delete(cluster.id);
-    emitted.add(cluster.id);
-    orderedClusters.push(cluster);
-  }
+      ),
+    emitted: new Set<string>(),
+    emit: (cluster: (typeof clusters)[number]) => {
+      orderedClusters.push(cluster);
+    },
+  };
 
-  clusters
-    .filter((cluster) => (dependents.get(cluster.id)?.size ?? 0) === 0)
-    .sort(compareClusters)
-    .forEach(visit);
-  clusters.sort(compareClusters).forEach(visit);
+  visitDependenciesFirst(
+    clusters
+      .filter((cluster) => (dependents.get(cluster.id)?.size ?? 0) === 0)
+      .sort(compareClusters),
+    prerequisitesFirst,
+  );
+  visitDependenciesFirst(clusters.sort(compareClusters), prerequisitesFirst);
 
   const orderedReviewable = orderedClusters.flatMap((cluster) => {
     if (!cluster.testFile) return cluster.members;

@@ -475,6 +475,29 @@ describe("clusterReviewConcepts", () => {
     validateConceptPartition(units, concepts, []);
   });
 
+  it("orders a repository-sized dependency chain without exhausting the stack", () => {
+    // Each unit depends on the next, the way a depth-first walk over a large
+    // repository's cross-references runs, and carries enough changed lines
+    // that no two can merge, so the chain is ordered concept by concept.
+    const count = 50_000;
+    /** Names the unit at one position in the chain. */
+    const key = (index: number) => `src/chain/m${index}.ts:link${index}`;
+    const units = Array.from({ length: count }, (_, index) =>
+      unit(key(index), {
+        reviewOrder: index,
+        changedLineCount: MAX_CONCEPT_CHANGED_LINES / 2 + 1,
+        dependencies: index + 1 < count ? [key(index + 1)] : [],
+      }),
+    );
+
+    const concepts = clusterReviewConcepts(units);
+
+    validateConceptPartition(units, concepts, []);
+    expect(concepts.map(({ memberStableKeys }) => memberStableKeys)).toEqual(
+      units.map((_, index) => [key(count - 1 - index)]),
+    );
+  });
+
   it("substantially reduces a 139-unit dependency-rich review fixture", () => {
     const units = Array.from({ length: 139 }, (_, index) => {
       const concern = Math.floor(index / 8);

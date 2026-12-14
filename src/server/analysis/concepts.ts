@@ -5,6 +5,7 @@ import {
   type UnitRangeSource,
   unitOwnershipRanges,
 } from "./engine";
+import { minimumOf, visitDependenciesFirst } from "./graph-traversal";
 import { sha256 } from "./hash";
 import type { AnalyzedUnit, SourceFile } from "./types";
 
@@ -483,12 +484,16 @@ export function clusterReviewConcepts(
   const members = new Map(
     units.map((unit) => [unit.stableKey, [unit.stableKey]]),
   );
-  /** Finds one path-compressed group root. */
-  const find = (key: string): string => {
-    const next = parent.get(key) ?? key;
-    if (next === key) return key;
-    const root = find(next);
-    parent.set(key, root);
+  /** Finds one group root, compressing the path it walked. */
+  const find = (key: string) => {
+    let root = key;
+    while ((parent.get(root) ?? root) !== root) root = parent.get(root) ?? root;
+    let node = key;
+    while (node !== root) {
+      const next = parent.get(node) ?? node;
+      parent.set(node, root);
+      node = next;
+    }
     return root;
   };
 
@@ -634,8 +639,8 @@ export function clusterReviewConcepts(
         reasons.length > 0
           ? `Grouped by ${reasons.slice(0, 3).join(", ")}.`
           : "This change remains a standalone review concept.",
-      reviewOrder: Math.min(
-        ...orderedMembers.map(({ reviewOrder }) => reviewOrder),
+      reviewOrder: minimumOf(
+        orderedMembers.map(({ reviewOrder }) => reviewOrder),
       ),
       changedLineCount,
       fileCount: paths.size,
@@ -668,34 +673,32 @@ export function clusterReviewConcepts(
   const byConcept = new Map(
     drafts.map((concept) => [concept.stableKey, concept]),
   );
-  const emitted = new Set<string>();
-  const visiting = new Set<string>();
   const ordered: typeof drafts = [];
-  /** Emits dependencies before the dependent concept, condensing cycles safely. */
-  const visit = (concept: (typeof drafts)[number]) => {
-    if (emitted.has(concept.stableKey) || visiting.has(concept.stableKey))
-      return;
-    visiting.add(concept.stableKey);
-    concept.dependencies
-      .map((key) => byConcept.get(key))
-      .filter((value): value is (typeof drafts)[number] => Boolean(value))
-      .sort(
-        (left, right) =>
-          left.reviewOrder - right.reviewOrder ||
-          left.stableKey.localeCompare(right.stableKey),
-      )
-      .forEach(visit);
-    visiting.delete(concept.stableKey);
-    emitted.add(concept.stableKey);
-    ordered.push(concept);
-  };
-  drafts
-    .sort(
+  // Dependencies are emitted before the dependent concept, and a cycle is
+  // condensed where the walk first closes it.
+  visitDependenciesFirst(
+    drafts.sort(
       (left, right) =>
         left.reviewOrder - right.reviewOrder ||
         left.stableKey.localeCompare(right.stableKey),
-    )
-    .forEach(visit);
+    ),
+    {
+      key: ({ stableKey }) => stableKey,
+      dependencies: (concept) =>
+        concept.dependencies
+          .map((key) => byConcept.get(key))
+          .filter((value): value is (typeof drafts)[number] => Boolean(value))
+          .sort(
+            (left, right) =>
+              left.reviewOrder - right.reviewOrder ||
+              left.stableKey.localeCompare(right.stableKey),
+          ),
+      emitted: new Set(),
+      emit: (concept) => {
+        ordered.push(concept);
+      },
+    },
+  );
   // Two cards sharing a title are indistinguishable to whoever signs them off,
   // so a repeated title is qualified by where its anchor opens.
   const titleCounts = new Map<string, number>();
