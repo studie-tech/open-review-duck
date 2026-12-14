@@ -22,6 +22,7 @@ import {
   foldReachable,
   maximumOf,
   minimumOf,
+  stronglyConnectedComponents,
   visitDependenciesFirst,
 } from "./graph-traversal";
 import { semanticSource, sha256, stableReviewKey } from "./hash";
@@ -1962,22 +1963,35 @@ function clusterRelatedChangeUnits(
 }
 
 /**
- * Calculates one unit's dependency depth: the longest dependency path below it,
- * where a dependency that closes a cycle back onto the path counts as depth 0.
+ * How many units the exact cyclic depth walks may enter in one revision.
+ *
+ * The exact definition walks everything reachable from each unit on or behind
+ * a cycle, once per unit, so its cost grows with the square of a tangle's size.
+ * The allowance takes well under a second to spend and covers a ring of about
+ * 3,000 units, so ordinary repositories stay far inside it; a revision past it
+ * takes the component depths instead, which cost one pass over the graph.
  */
-function calculateDepth(key: string, dependencies: Map<string, string[]>) {
-  return foldReachable(key, {
-    key: (node) => node,
-    children: (node) => dependencies.get(node) ?? [],
-    initial: () => 0,
-    combine: (depth, dependencyDepth) => Math.max(depth, 1 + dependencyDepth),
-    revisited: () => 0,
-    memo: new Map(),
-  });
-}
+const EXACT_CYCLE_DEPTH_STEPS = 10_000_000;
 
-/** Computes acyclic dependency depths once, preserving per-root cycle handling. */
-export function calculateRevisionDepths(dependencies: Map<string, string[]>) {
+/** Signals that the exact cyclic depth walks would exceed their allowance. */
+class CycleDepthBudgetExceeded extends Error {}
+
+/**
+ * Calculates dependency depths: the longest dependency path below each unit.
+ *
+ * Units clear of every cycle take the longest path in one topological pass.
+ * A unit on or behind a cycle takes the walk from that unit alone, where a
+ * dependency that closes a cycle back onto the walked path counts as depth 0,
+ * so each unit of a ring counts every hop back to itself. That walk depends on
+ * where it starts, so it is repeated for every such unit; when the repetitions
+ * would exceed `EXACT_CYCLE_DEPTH_STEPS`, every unit of a cycle instead takes
+ * its component's size plus the deepest path leaving the component, and every
+ * unit behind one the longest path over those component depths.
+ */
+export function calculateRevisionDepths(
+  dependencies: Map<string, string[]>,
+  exactSteps = EXACT_CYCLE_DEPTH_STEPS,
+) {
   const remaining = new Map(
     [...dependencies].map(([key, values]) => [key, values.length]),
   );
@@ -2002,13 +2016,134 @@ export function calculateRevisionDepths(dependencies: Map<string, string[]>) {
       if (count === 0) queue.push(parent);
     }
   }
-  for (const key of dependencies.keys()) {
-    // Nodes in or depending on cycles retain the analyzer's original traversal
-    // semantics. Only completed acyclic nodes use the shared result.
-    if (remaining.get(key) !== 0)
-      depths.set(key, calculateDepth(key, dependencies));
-  }
+  parents.clear();
+  const pending = [...dependencies.keys()].filter(
+    (key) => remaining.get(key) !== 0,
+  );
+  if (pending.length === 0) return depths;
+  // Everything a pending unit reaches outside the pending set is acyclic, so
+  // its depth is settled and folds straight into the unit's starting value.
+  // Only the pending units themselves are walked.
+  const position = new Map(pending.map((key, index) => [key, index]));
+  const base = new Int32Array(pending.length);
+  const children: number[][] = pending.map((key, index) => {
+    const pendingChildren: number[] = [];
+    let settled = 0;
+    for (const dependency of dependencies.get(key) ?? []) {
+      const child = position.get(dependency);
+      if (child !== undefined) pendingChildren.push(child);
+      else settled = Math.max(settled, 1 + (depths.get(dependency) ?? 0));
+    }
+    base[index] = settled;
+    return pendingChildren;
+  });
+  remaining.clear();
+  position.clear();
+  const resolved =
+    exactCycleDepths(children, base, exactSteps) ??
+    componentCycleDepths(children, base);
+  pending.forEach((key, index) => {
+    depths.set(key, resolved[index] as number);
+  });
   return depths;
+}
+
+interface DepthFrame {
+  node: number;
+  next: number;
+  value: number;
+}
+
+/**
+ * Walks every pending unit on its own, as the depth definition reads, or
+ * returns undefined once the walks would enter more than `steps` units.
+ */
+function exactCycleDepths(
+  children: readonly (readonly number[])[],
+  base: Int32Array,
+  steps: number,
+) {
+  const count = children.length;
+  const result = new Int32Array(count);
+  // A unit's memoized value belongs to the walk whose number it carries, so a
+  // new walk starts from an empty memo without clearing one.
+  const memoWalk = new Int32Array(count).fill(-1);
+  const memoValue = new Int32Array(count);
+  const onPath = new Uint8Array(count);
+  const stack: DepthFrame[] = [];
+  let entered = 0;
+  /** Returns a known depth, or pushes the unit as a frame still to be walked. */
+  const enter = (node: number, walk: number) => {
+    if (memoWalk[node] === walk) return memoValue[node] as number;
+    if (onPath[node]) return 0;
+    entered += 1;
+    if (entered > steps) throw new CycleDepthBudgetExceeded();
+    onPath[node] = 1;
+    stack.push({ node, next: 0, value: base[node] as number });
+    return undefined;
+  };
+  try {
+    for (let root = 0; root < count; root += 1) {
+      enter(root, root);
+      while (stack.length > 0) {
+        const frame = stack[stack.length - 1] as DepthFrame;
+        const nodeChildren = children[frame.node] as readonly number[];
+        if (frame.next < nodeChildren.length) {
+          const child = nodeChildren[frame.next] as number;
+          frame.next += 1;
+          const value = enter(child, root);
+          if (value !== undefined)
+            frame.value = Math.max(frame.value, 1 + value);
+          continue;
+        }
+        stack.pop();
+        onPath[frame.node] = 0;
+        memoWalk[frame.node] = root;
+        memoValue[frame.node] = frame.value;
+        const parent = stack[stack.length - 1];
+        if (parent) parent.value = Math.max(parent.value, 1 + frame.value);
+        else result[root] = frame.value;
+      }
+    }
+  } catch (error) {
+    if (error instanceof CycleDepthBudgetExceeded) return undefined;
+    throw error;
+  }
+  return result;
+}
+
+/**
+ * Gives every unit of a cycle its component's size plus the deepest path
+ * leaving the component, and every other pending unit the longest path over
+ * those depths, in one pass over the condensed graph.
+ */
+function componentCycleDepths(
+  children: readonly (readonly number[])[],
+  base: Int32Array,
+) {
+  const result = new Int32Array(children.length);
+  const component = new Int32Array(children.length).fill(-1);
+  stronglyConnectedComponents(
+    children.length,
+    (node) => children[node] as readonly number[],
+  ).forEach((members, index) => {
+    for (const member of members) component[member] = index;
+    let below = 0;
+    let cyclic = members.length > 1;
+    for (const member of members) {
+      below = Math.max(below, base[member] as number);
+      for (const child of children[member] as readonly number[]) {
+        if (component[child] !== index) {
+          below = Math.max(below, 1 + (result[child] as number));
+        } else if (child === member) {
+          cyclic = true;
+        }
+      }
+    }
+    const depth = cyclic ? members.length - 1 + Math.max(1, below) : below;
+    for (const member of members) result[member] = depth;
+  });
+  return result;
 }
 
 /** Orders coherent dependency concepts depth-first while keeping test files contiguous. */
