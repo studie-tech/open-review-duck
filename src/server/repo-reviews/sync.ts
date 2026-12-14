@@ -219,18 +219,16 @@ export async function downloadRepositoryFiles(
       currentBytes >= REPOSITORY_SOURCE_BUDGET_BYTES ||
       usedBytes >= comparisonBudget
     ) {
-      current.push(
-        ...orderedPaths.slice(offset).map(
-          (path): SourceFile => ({
-            path,
-            content: "",
-            skipReason: "too_large",
-            binaryHash: `${input.ref}:${path}`,
-            changeType: previous.has(path) ? "modified" : "added",
-            reviewWholeFile: true,
-          }),
-        ),
-      );
+      for (const path of orderedPaths.slice(offset)) {
+        current.push({
+          path,
+          content: "",
+          skipReason: "too_large",
+          binaryHash: `${input.ref}:${path}`,
+          changeType: previous.has(path) ? "modified" : "added",
+          reviewWholeFile: true,
+        });
+      }
       break;
     }
     const batchPaths = orderedPaths.slice(offset, offset + fetchBatchSize);
