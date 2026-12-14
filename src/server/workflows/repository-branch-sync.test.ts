@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { repositoryBranchSyncRuns, workflowRuns } from "@/drizzle/schema";
+import {
+  repositoryBranchMonitors,
+  repositoryBranchSyncRuns,
+  workflowRuns,
+} from "@/drizzle/schema";
 import { REPOSITORY_SYNC_PROGRESS } from "~/lib/repository-sync-progress";
 
 const mocks = vi.hoisted(() => ({
@@ -11,8 +15,10 @@ const mocks = vi.hoisted(() => ({
     monitorId: "monitor",
     force: true,
     status: "running",
+    progress: 0,
     createdAt: new Date("2026-12-14T05:41:26Z"),
   },
+  mirror: { status: "running" },
 }));
 
 vi.mock("workflow", () => ({
@@ -23,25 +29,62 @@ vi.mock("workflow", () => ({
 vi.mock("workflow/runtime", () => ({
   getWorld: async () => ({ getRuntimeDeadline: async () => undefined }),
 }));
-vi.mock("~/server/db", () => ({
-  db: {
+vi.mock("~/server/db", async () => {
+  const { PgDialect } = await import("drizzle-orm/pg-core");
+  const schema = await import("@/drizzle/schema");
+  const dialect = new PgDialect();
+  const records = new Map<unknown, { status: string }>([
+    [schema.repositoryBranchSyncRuns, mocks.run],
+    [schema.workflowRuns, mocks.mirror],
+  ]);
+  /** Lists the statuses a status-guarded write accepts; undefined when unguarded. */
+  function acceptedStatuses(condition: unknown) {
+    const query = dialect.sqlToQuery(
+      condition as Parameters<typeof dialect.sqlToQuery>[0],
+    );
+    return query.sql.includes('"status" in') ? query.params : undefined;
+  }
+  const database = {
     query: {
       repositoryBranchSyncRuns: { findFirst: async () => ({ ...mocks.run }) },
     },
-    /** Captures durable status writes in execution order. */
+    /** Applies status writes that their guard admits, recording them in order. */
     update: (table: unknown) => ({
-      set: (values: unknown) => ({
-        where: () => {
-          mocks.update(table, values);
+      set: (values: Record<string, unknown>) => ({
+        where: (condition: unknown) => {
+          const record = records.get(table);
+          const accepted = acceptedStatuses(condition);
+          const applies =
+            !record || !accepted || accepted.includes(record.status);
+          if (applies) {
+            mocks.update(table, values);
+            if (record) Object.assign(record, values);
+          }
           return Object.assign(Promise.resolve(), {
-            returning: async () => [{ monitorId: mocks.run.monitorId }],
+            returning: async () =>
+              applies
+                ? [{ id: mocks.run.id, monitorId: mocks.run.monitorId }]
+                : [],
           });
         },
       }),
     }),
-  },
-}));
-vi.mock("./run-link", () => ({
+    /** Restores the recorded state when the transaction body fails. */
+    transaction: async (write: (tx: unknown) => Promise<unknown>) => {
+      const before = { run: { ...mocks.run }, mirror: { ...mocks.mirror } };
+      try {
+        return await write(database);
+      } catch (cause) {
+        Object.assign(mocks.run, before.run);
+        Object.assign(mocks.mirror, before.mirror);
+        throw cause;
+      }
+    },
+  };
+  return { db: database };
+});
+vi.mock("./run-link", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./run-link")>()),
   ensureWorkflowRunLink: async () => ({ id: "workflow" }),
 }));
 vi.mock("~/server/repo-reviews/sync", async () => {
@@ -71,8 +114,9 @@ function writes(table: unknown) {
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  mocks.run.status = "running";
+  vi.resetAllMocks();
+  Object.assign(mocks.run, { status: "running", progress: 0 });
+  mocks.mirror.status = "running";
   mocks.sync.mockResolvedValue({
     pullRequestId: "pull-request",
     snapshotId: "snapshot",
@@ -124,17 +168,62 @@ describe("repository branch sync workflow", () => {
     });
   });
 
-  it("leaves a run another attempt already completed as it is", async () => {
-    mocks.run.status = "completed";
+  it("leaves a run another attempt completed during capture as it is", async () => {
+    mocks.sync.mockImplementation(async () => {
+      mocks.run.status = "completed";
+      mocks.mirror.status = "completed";
+      return { pullRequestId: "pull-request", snapshotId: "snapshot" };
+    });
 
     await repositoryBranchSyncWorkflow("sync", "token");
 
+    expect(writes(repositoryBranchSyncRuns)[0]).toMatchObject({
+      status: "running",
+    });
     expect(mocks.prune).not.toHaveBeenCalled();
     expect(
       writes(repositoryBranchSyncRuns).filter(
         (values) => values.status === "completed",
       ),
     ).toHaveLength(0);
+  });
+
+  it("keeps the outcome another attempt recorded when this capture fails late", async () => {
+    mocks.sync.mockImplementation(async (_db, _monitorId, { onProgress }) => {
+      Object.assign(mocks.run, {
+        status: "completed",
+        progress: REPOSITORY_SYNC_PROGRESS.completed,
+      });
+      mocks.mirror.status = "completed";
+      await onProgress(REPOSITORY_SYNC_PROGRESS.fetching);
+      throw new Error("lost the race");
+    });
+
+    await expect(repositoryBranchSyncWorkflow("sync", "token")).rejects.toThrow(
+      "lost the race",
+    );
+
+    expect(mocks.run).toMatchObject({
+      status: "completed",
+      progress: REPOSITORY_SYNC_PROGRESS.completed,
+    });
+    expect(mocks.mirror.status).toBe("completed");
+    expect(writes(repositoryBranchMonitors)).toHaveLength(0);
+  });
+
+  it("completes neither record when the workflow mirror cannot be completed", async () => {
+    mocks.update.mockImplementation((table, values) => {
+      if (table === workflowRuns && values.status === "completed") {
+        throw new Error("connection lost");
+      }
+    });
+
+    await expect(repositoryBranchSyncWorkflow("sync", "token")).rejects.toThrow(
+      "connection lost",
+    );
+
+    expect(mocks.run.status).toBe("failed");
+    expect(mocks.mirror.status).toBe("failed");
   });
 
   it("records the failure of a capture that cannot fit in any run", async () => {
