@@ -2081,6 +2081,11 @@ export const evalRuns = createTable(
       .references(() => evalDatasets.id, { onDelete: "cascade" }),
     name: varchar({ length: 120 }).notNull(),
     encryptedSnapshot: text().notNull(),
+    // Plain copies of non-sensitive snapshot fields, so run lists can show and
+    // filter them without decrypting every snapshot.
+    mode: varchar({ length: 24 }),
+    split: varchar({ length: 24 }),
+    caseCount: integer(),
     status: varchar({ length: 24 }).notNull().default("running"),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
     completedAt: timestamp({ withTimezone: true }),

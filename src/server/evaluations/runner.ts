@@ -52,13 +52,14 @@ export async function evaluateCase(
       snapshotPaths: [example.path],
     }).get(example.id);
     // An invalid response is an execution failure, never a successful rejection.
+    const unusable = verdict?.verdict === "unverified";
     return {
-      prediction:
-        verdict?.verdict === "unverified"
-          ? "error"
-          : verdict?.verdict === "refuted"
-            ? "suppress"
-            : "report",
+      prediction: unusable
+        ? "error"
+        : verdict?.verdict === "refuted"
+          ? "suppress"
+          : "report",
+      ...(unusable && { failure: { category: "invalid_response" as const } }),
       output: response.text,
       inputTokens: response.totalUsage.inputTokens ?? 0,
       outputTokens: response.totalUsage.outputTokens ?? 0,
@@ -136,6 +137,7 @@ export async function evaluateCase(
   });
   return {
     prediction: !finished ? "error" : findings.length ? "ungraded" : "suppress",
+    ...(!finished && { failure: { category: "incomplete" as const } }),
     output: JSON.stringify(
       { completed: finished, findings, summary: response.text },
       null,

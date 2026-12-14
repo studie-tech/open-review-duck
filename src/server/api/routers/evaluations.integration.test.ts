@@ -25,6 +25,7 @@ import {
   aiReviewItems,
   evalCases,
   evalResults,
+  evalRuns,
   localAiConfigurations,
   providerConnections,
   pullRequests,
@@ -193,9 +194,14 @@ describe("evaluation authorization and lifecycle", () => {
     await expect(
       caller(otherUserId).runCase({ datasetId, runId: run.id, id: saved.id }),
     ).rejects.toMatchObject({ code: "NOT_FOUND" });
-    expect(
-      captured.snapshot.prompts["deep_review.scout.system_repository"],
-    ).toBe("Frozen prompt");
+    expect(captured.snapshot.prompt).toBe("Frozen prompt");
+    expect(captured.snapshot).not.toHaveProperty("prompts");
+    expect((await caller().detail({ datasetId })).runs[0]).toMatchObject({
+      id: run.id,
+      mode: "discovery",
+      split: "development",
+      caseCount: 1,
+    });
     expect(captured.metrics.graded).toBe(0);
     await caller().grade({
       datasetId,
@@ -351,6 +357,125 @@ describe("evaluation authorization and lifecycle", () => {
     expect((await caller().case({ datasetId, id: saved.id })).source).toBe(
       example.source,
     );
+  });
+  it("runs a chosen subset of a split and reports the configured model", async () => {
+    const subset = await caller().create({ name: "Subset" });
+    const ids = [];
+    for (let index = 0; index < 3; index++)
+      ids.push(
+        (
+          await caller().saveCase({
+            datasetId: subset.id,
+            example: { ...example, title: `Case ${index}` },
+          })
+        ).id,
+      );
+    const unlabeled = await caller().saveCase({
+      datasetId: subset.id,
+      example: { ...example, label: "unlabeled" },
+    });
+    expect(await caller().prompts()).toMatchObject({
+      model: { provider: "openai_compatible", model: "fixture" },
+    });
+    await expect(
+      caller().startRun({
+        datasetId: subset.id,
+        name: "Unlabeled",
+        mode: "verification",
+        split: "development",
+        prompt: "x",
+        caseIds: [ids[0] ?? "", unlabeled.id],
+      }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    const run = await caller().startRun({
+      datasetId: subset.id,
+      name: "Two of three",
+      mode: "verification",
+      split: "development",
+      prompt: "x",
+      caseIds: ids.slice(0, 2),
+    });
+    const captured = await caller().run({
+      datasetId: subset.id,
+      runId: run.id,
+    });
+    expect(captured.cases.map((row) => row.id).sort()).toEqual(
+      ids.slice(0, 2).sort(),
+    );
+    await expect(
+      caller().deleteDataset({ datasetId: subset.id }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    await caller().cancel({ datasetId: subset.id, runId: run.id });
+    await caller().deleteDataset({ datasetId: subset.id });
+    await expect(
+      caller().detail({ datasetId: subset.id }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    expect(
+      await db.query.evalCases.findFirst({
+        where: eq(evalCases.id, ids[0] ?? ""),
+      }),
+    ).toBeUndefined();
+    expect(
+      await db.query.evalRuns.findFirst({ where: eq(evalRuns.id, run.id) }),
+    ).toBeUndefined();
+  });
+  it("refuses runs larger than the per-run limit and runs without a model", async () => {
+    const large = await caller().create({ name: "Large" });
+    await db.insert(evalCases).values(
+      await Promise.all(
+        Array.from({ length: 51 }, async () => {
+          const id = randomUUID();
+          return {
+            id,
+            datasetId: large.id,
+            encryptedContent: await sealEval(workspaceId, id, example),
+          };
+        }),
+      ),
+    );
+    await expect(
+      caller().startRun({
+        datasetId: large.id,
+        name: "Too many",
+        mode: "verification",
+        split: "development",
+        prompt: "x",
+      }),
+    ).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      message: expect.stringContaining("at most 50"),
+    });
+    await db
+      .delete(localAiConfigurations)
+      .where(eq(localAiConfigurations.workspaceId, workspaceId));
+    try {
+      expect((await caller().prompts()).model).toBeNull();
+      const [first] = await db.query.evalCases.findMany({
+        where: eq(evalCases.datasetId, large.id),
+        limit: 1,
+      });
+      await expect(
+        caller().startRun({
+          datasetId: large.id,
+          name: "No model",
+          mode: "verification",
+          split: "development",
+          prompt: "x",
+          caseIds: [first?.id ?? ""],
+        }),
+      ).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+        message: expect.stringContaining("Configure an AI provider"),
+      });
+    } finally {
+      await db.insert(localAiConfigurations).values({
+        workspaceId,
+        provider: "openai_compatible",
+        model: "fixture",
+        encryptedConfiguration: "unused fixture",
+      });
+    }
+    await caller().deleteDataset({ datasetId: large.id });
   });
   it("rejects empty splits and missing case IDs", async () => {
     const empty = await caller().create({ name: "Empty" });

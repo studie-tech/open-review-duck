@@ -27,6 +27,17 @@ async function captureScreenshot(page: Page, filename: string) {
   });
 }
 
+/** Opens a past run from whichever history control the layout shows. */
+async function openRun(page: Page, runId: string, name: string) {
+  const picker = page.getByLabel("Experiment history", { exact: true });
+  if (await picker.isVisible()) await picker.selectOption(runId);
+  else
+    await page
+      .getByRole("navigation", { name: "Past experiments" })
+      .getByRole("button", { name: new RegExp(`^${name}`) })
+      .click();
+}
+
 test("curates cases, runs both stages, compares snapshots and handles failure", async ({
   page,
   context,
@@ -175,8 +186,8 @@ test("curates cases, runs both stages, compares snapshots and handles failure", 
     page.getByRole("button", { name: /^Null user crashes/ }),
   ).toHaveCount(0);
   await page.getByLabel("Search cases").fill("");
-  await page.getByRole("button", { name: /^Experiments/ }).click();
-  await page.getByRole("button", { name: /^Finding verification/ }).click();
+  await page.getByRole("tab", { name: /^Experiments/ }).click();
+  await page.getByRole("radio", { name: /^Finding verification/ }).check();
   await page.getByLabel("Experiment name").fill("Baseline · current verifier");
   await page.getByRole("button", { name: "Run 4 cases", exact: true }).click();
   await expect(
@@ -211,11 +222,14 @@ test("curates cases, runs both stages, compares snapshots and handles failure", 
   ).toBeVisible({ timeout: 120_000 });
   await page.getByLabel("Compare baseline").selectOption(baselineId);
   await expect(
-    page.getByText("Baseline: Baseline · current verifier", { exact: true }),
+    page.getByText(/changed against “Baseline · current verifier”/),
   ).toBeVisible();
-  await expect(page.getByText("0%", { exact: true })).toBeVisible();
+  await expect(page.getByText(/^0%/).first()).toBeVisible();
   await captureScreenshot(page, "04-comparison.png");
-  await page.getByText(examples[2].title, { exact: true }).click();
+  await page
+    .getByText(examples[2].title, { exact: true })
+    .filter({ visible: true })
+    .click();
   await expect(
     page.getByText(examples[2].rationale, { exact: true }),
   ).toBeVisible();
@@ -256,7 +270,7 @@ test("curates cases, runs both stages, compares snapshots and handles failure", 
   await page
     .getByRole("button", { name: "New experiment", exact: true })
     .click();
-  await page.getByRole("button", { name: /^Frozen-file discovery/ }).click();
+  await page.getByRole("radio", { name: /^Frozen-file discovery/ }).check();
   await page.getByLabel("Experiment name").fill("Discovery · blind replay");
   await page.getByRole("button", { name: "Run 4 cases", exact: true }).click();
   await expect(
@@ -264,7 +278,10 @@ test("curates cases, runs both stages, compares snapshots and handles failure", 
       exact: true,
     }),
   ).toBeVisible({ timeout: 120_000 });
-  await page.getByText(examples[0].title, { exact: true }).click();
+  await page
+    .getByText(examples[0].title, { exact: true })
+    .filter({ visible: true })
+    .click();
   await page
     .getByRole("button", { name: "Reported target issue", exact: true })
     .click();
@@ -354,9 +371,18 @@ test("curates cases, runs both stages, compares snapshots and handles failure", 
     started: beforeSlow.started + 1,
     finished: beforeSlow.finished + 1,
   });
-  // Browser reload and mobile navigation preserve access and layout.
+  // Browser reload keeps the open view, and mobile navigation keeps layout.
+  const openRunURL = page.url();
   await page.reload();
-  await page.getByLabel("Dataset", { exact: true }).selectOption(selected);
+  expect(page.url()).toBe(openRunURL);
+  await expect(page.getByLabel("Dataset", { exact: true })).toHaveValue(
+    selected,
+  );
+  await expect(page.getByRole("tab", { name: /^Experiments/ })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await page.getByRole("tab", { name: /^Cases/ }).click();
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(
     page.getByRole("heading", { name: "Your ground truth" }),
@@ -379,14 +405,12 @@ test("curates cases, runs both stages, compares snapshots and handles failure", 
       .boundingBox();
     // Shared page spacing still keeps the dataset in the initial viewport.
     expect(heading?.y).toBeLessThan(900 * 0.65);
-    const pageWidth = await page.getByRole("main").evaluate((main) => {
-      if (!main.parentElement) throw new Error("Page container is detached");
-      return {
-        actual: main.getBoundingClientRect().width,
-        available: main.parentElement.clientWidth,
-      };
-    });
-    expect(pageWidth.actual).toBeCloseTo(pageWidth.available, 0);
+    // The page fills the space beside the navigation up to the window edge.
+    const pageEdge = await page.getByRole("main").evaluate((main) => ({
+      actual: main.getBoundingClientRect().right,
+      available: document.documentElement.clientWidth,
+    }));
+    expect(pageEdge.actual).toBeCloseTo(pageEdge.available, 0);
     expect(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= window.innerWidth,
@@ -401,10 +425,8 @@ test("curates cases, runs both stages, compares snapshots and handles failure", 
     ).toBe(true);
     await captureScreenshot(page, `responsive-editor-${width}.png`);
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
-    await page.getByRole("button", { name: /^Experiments/ }).click();
-    await page
-      .getByLabel("Experiment history", { exact: true })
-      .selectOption(baselineId);
+    await page.getByRole("tab", { name: /^Experiments/ }).click();
+    await openRun(page, baselineId, "Baseline · current verifier");
     await expect(
       page.getByRole("heading", { name: "Baseline · current verifier" }),
     ).toBeVisible();
@@ -423,7 +445,7 @@ test("curates cases, runs both stages, compares snapshots and handles failure", 
       ),
     ).toBe(true);
     await captureScreenshot(page, `responsive-prompt-${width}.png`);
-    await page.getByRole("button", { name: /^Cases/ }).click();
+    await page.getByRole("tab", { name: /^Cases/ }).click();
   }
   await page.setViewportSize({ width: 390, height: 844 });
   await page.evaluate(() => window.scrollTo(0, 0));
@@ -434,10 +456,8 @@ test("curates cases, runs both stages, compares snapshots and handles failure", 
   });
   await page.getByRole("button", { name: "Dark theme" }).click();
   await captureScreenshot(page, "responsive-cases-dark-390.png");
-  await page.getByRole("button", { name: /^Experiments/ }).click();
-  await page
-    .getByLabel("Experiment history", { exact: true })
-    .selectOption(baselineId);
+  await page.getByRole("tab", { name: /^Experiments/ }).click();
+  await openRun(page, baselineId, "Baseline · current verifier");
   await expect(
     page.getByRole("heading", { name: "Baseline · current verifier" }),
   ).toBeVisible();
