@@ -1,7 +1,7 @@
 import { basename, dirname, extname } from "node:path";
 import { appendToIndex } from "~/lib/keyed-index";
 import { ConceptGroupDependencies } from "./concept-group-dependencies";
-import { runToCompletion, type Steps } from "./cooperative";
+import { runToCompletion, type Steps, sortSteps } from "./cooperative";
 import {
   changedLineMasks,
   type UnitRangeSource,
@@ -134,9 +134,22 @@ function productionTestStem(path: string) {
   return file.length >= 3 ? file.toLowerCase() : undefined;
 }
 
+/**
+ * Affinity edges by the pair of units they join.
+ *
+ * A pair is keyed by the two units' positions rather than their stable keys:
+ * a large file whose declarations all reach one another holds over a million
+ * pairs, and keys spelled out from two paths and names would be the bulk of
+ * the graph's memory.
+ */
+interface AffinityEdges {
+  position: Map<string, number>;
+  byPair: Map<number, AffinityEdge>;
+}
+
 /** Adds capped evidence to one undirected pair. */
 function addEvidence(
-  edges: Map<string, AffinityEdge>,
+  edges: AffinityEdges,
   left: string,
   right: string,
   score: number,
@@ -146,8 +159,10 @@ function addEvidence(
   if (left === right) return;
   const [first, second] =
     left.localeCompare(right) < 0 ? [left, right] : [right, left];
-  const key = `${first}\0${second}`;
-  const edge = edges.get(key) ?? {
+  const key =
+    (edges.position.get(first) ?? 0) * edges.position.size +
+    (edges.position.get(second) ?? 0);
+  const edge = edges.byPair.get(key) ?? {
     left: first,
     right: second,
     score: 0,
@@ -157,13 +172,13 @@ function addEvidence(
   edge.score = Math.min(160, edge.score + score);
   edge.explicit ||= explicit;
   if (!edge.reasons.includes(reason)) edge.reasons.push(reason);
-  edges.set(key, edge);
+  edges.byPair.set(key, edge);
 }
 
 /** Connects each indexed group without constructing an unbounded clique. */
 function* addIndexedEvidence(
   index: Map<string, string[]>,
-  edges: Map<string, AffinityEdge>,
+  edges: AffinityEdges,
   score: number,
   reason: string,
 ): Steps<void> {
@@ -189,7 +204,10 @@ function* conceptAffinityGraphSteps(
 ): Steps<AffinityEdge[]> {
   const reviewable = units.filter(({ kind }) => kind !== "file");
   const byKey = new Map(reviewable.map((unit) => [unit.stableKey, unit]));
-  const edges = new Map<string, AffinityEdge>();
+  const edges: AffinityEdges = {
+    position: new Map([...byKey.keys()].map((key, index) => [key, index])),
+    byPair: new Map(),
+  };
   const containers = new Map<string, string[]>();
   const symbols = new Map<string, string[]>();
   const stems = new Map<string, string[]>();
@@ -283,7 +301,7 @@ function* conceptAffinityGraphSteps(
   }
   yield* addIndexedEvidence(pathParents, edges, 20, "shared module path");
 
-  for (const edge of edges.values()) {
+  for (const edge of edges.byPair.values()) {
     yield;
     const leftTokens = tokensByKey.get(edge.left);
     const rightTokens = tokensByKey.get(edge.right);
@@ -299,11 +317,12 @@ function* conceptAffinityGraphSteps(
 
   tokensByKey.clear();
   const incident = new Map<string, AffinityEdge[]>();
-  for (const edge of edges.values()) {
+  for (const edge of edges.byPair.values()) {
+    yield;
     appendToIndex(incident, edge.left, edge);
     appendToIndex(incident, edge.right, edge);
   }
-  edges.clear();
+  edges.byPair.clear();
   const retained = new Set<AffinityEdge>();
   for (const nodeEdges of incident.values()) {
     yield;
@@ -320,7 +339,8 @@ function* conceptAffinityGraphSteps(
     for (const edge of [...explicit, ...other]) retained.add(edge);
   }
   incident.clear();
-  return [...retained].sort(
+  return yield* sortSteps(
+    [...retained],
     (left, right) =>
       right.score - left.score ||
       left.left.localeCompare(right.left) ||
@@ -342,12 +362,14 @@ interface IncidentEdges {
 }
 
 /** Indexes each affinity edge under both of its endpoints by graph position. */
-function incidentEdgeIndex(edges: AffinityEdge[]): IncidentEdges {
+function* incidentEdgeIndexSteps(edges: AffinityEdge[]): Steps<IncidentEdges> {
   const positions = new Map<string, number[]>();
-  edges.forEach((edge, position) => {
+  for (let position = 0; position < edges.length; position += 1) {
+    yield;
+    const edge = edges[position] as AffinityEdge;
     appendToIndex(positions, edge.left, position);
     appendToIndex(positions, edge.right, position);
-  });
+  }
   return { positions, hubs: new Map() };
 }
 
@@ -428,13 +450,18 @@ function conceptAnchor(
   byKey: Map<string, AnalyzedUnit>,
 ) {
   const weights = internalAffinityWeights(members, internal);
-  return [...members].sort(
-    (left, right) =>
-      (weights.get(right) ?? 0) - (weights.get(left) ?? 0) ||
-      (byKey.get(left)?.reviewOrder ?? 0) -
-        (byKey.get(right)?.reviewOrder ?? 0) ||
-      left.localeCompare(right),
-  )[0] as string;
+  /** Orders the more central member first. */
+  const compare = (left: string, right: string) =>
+    (weights.get(right) ?? 0) - (weights.get(left) ?? 0) ||
+    (byKey.get(left)?.reviewOrder ?? 0) -
+      (byKey.get(right)?.reviewOrder ?? 0) ||
+    left.localeCompare(right);
+  // The first member a stable sort would put in front, found in one pass.
+  let anchor = members[0] as string;
+  for (const member of members) {
+    if (compare(member, anchor) < 0) anchor = member;
+  }
+  return anchor;
 }
 
 /**
@@ -547,6 +574,58 @@ function* mergeConceptGroupSteps(
     }
     return root;
   };
+  // Each group's files and changed lines, so a proposal is measured against
+  // the concept limits without listing its members.
+  const paths = new Map<string, Set<string | undefined>>();
+  const changedLines = new Map<string, number>();
+  for (const key of members.keys()) {
+    const unit = byKey.get(key);
+    paths.set(key, new Set([unit?.path]));
+    changedLines.set(key, unit?.changedLineCount ?? 0);
+  }
+  // Each group's own edges by graph position, and how many edges its members
+  // have in all. A proposal then reads only the edges between its two halves,
+  // from whichever half has fewer, instead of every edge of every member: in
+  // a large file whose declarations all call one another, a group of a few
+  // hundred units is otherwise read in full for each of its many neighbours.
+  const internalPositions = new Map<string, number[]>(
+    units.map((unit) => [unit.stableKey, []]),
+  );
+  const edgeCounts = new Map(
+    units.map((unit) => [
+      unit.stableKey,
+      incident.positions.get(unit.stableKey)?.length ?? 0,
+    ]),
+  );
+  /** Lists the positions of the edges joining two groups. */
+  const edgesBetween = (leftRoot: string, rightRoot: string) => {
+    const [scanned, other] =
+      (edgeCounts.get(leftRoot) ?? 0) <= (edgeCounts.get(rightRoot) ?? 0)
+        ? [leftRoot, rightRoot]
+        : [rightRoot, leftRoot];
+    const otherMembers = members.get(other) ?? [];
+    const found: number[] = [];
+    for (const member of members.get(scanned) ?? []) {
+      const positions = incident.positions.get(member);
+      if (!positions) continue;
+      if (positions.length > Math.max(otherMembers.length, HUB_EDGE_COUNT)) {
+        const byNeighbour = hubEdges(incident, edges, member, positions);
+        for (const neighbour of otherMembers) {
+          const position = byNeighbour.get(neighbour);
+          if (position !== undefined) found.push(position);
+        }
+        continue;
+      }
+      for (const position of positions) {
+        const edge = edges[position];
+        if (!edge) continue;
+        if (find(edge.left === member ? edge.right : edge.left) === other) {
+          found.push(position);
+        }
+      }
+    }
+    return found;
+  };
   const groupDependencies = new ConceptGroupDependencies(units);
   yield;
 
@@ -556,24 +635,40 @@ function* mergeConceptGroupSteps(
     const leftRoot = find(edge.left);
     const rightRoot = find(edge.right);
     if (leftRoot === rightRoot) continue;
+    const leftPaths = paths.get(leftRoot) ?? new Set();
+    const rightPaths = paths.get(rightRoot) ?? new Set();
+    const [fewerPaths, morePaths] =
+      leftPaths.size <= rightPaths.size
+        ? [leftPaths, rightPaths]
+        : [rightPaths, leftPaths];
+    let fileCount = morePaths.size;
+    for (const path of fewerPaths) if (!morePaths.has(path)) fileCount += 1;
+    const lines =
+      (changedLines.get(leftRoot) ?? 0) + (changedLines.get(rightRoot) ?? 0);
+    // The dependency check is cheaper than the compactness check and refuses
+    // most merges inside a file whose declarations all reach one another.
+    if (
+      fileCount > MAX_CONCEPT_FILES ||
+      lines > MAX_CONCEPT_CHANGED_LINES ||
+      groupDependencies.connectedThroughAnother(leftRoot, rightRoot)
+    ) {
+      continue;
+    }
     const proposed = [
       ...(members.get(leftRoot) ?? []),
       ...(members.get(rightRoot) ?? []),
     ];
-    const files = new Set(proposed.map((key) => byKey.get(key)?.path));
-    const lines = proposed.reduce(
-      (total, key) => total + (byKey.get(key)?.changedLineCount ?? 0),
-      0,
-    );
+    const proposedPositions = [
+      ...(internalPositions.get(leftRoot) ?? []),
+      ...(internalPositions.get(rightRoot) ?? []),
+      ...edgesBetween(leftRoot, rightRoot),
+    ];
     if (
-      files.size > MAX_CONCEPT_FILES ||
-      lines > MAX_CONCEPT_CHANGED_LINES ||
       !withinTwoStrongHops(
         proposed,
-        internalEdges(proposed, edges, incident),
+        proposedPositions.flatMap((position) => edges[position] ?? []),
         byKey,
-      ) ||
-      groupDependencies.connectedThroughAnother(leftRoot, rightRoot)
+      )
     ) {
       continue;
     }
@@ -582,6 +677,18 @@ function* mergeConceptGroupSteps(
     parent.set(child, root);
     members.set(root, proposed.sort());
     members.delete(child);
+    for (const path of fewerPaths) morePaths.add(path);
+    paths.set(root, morePaths);
+    paths.delete(child);
+    changedLines.set(root, lines);
+    changedLines.delete(child);
+    internalPositions.set(root, proposedPositions);
+    internalPositions.delete(child);
+    edgeCounts.set(
+      root,
+      (edgeCounts.get(leftRoot) ?? 0) + (edgeCounts.get(rightRoot) ?? 0),
+    );
+    edgeCounts.delete(child);
     groupDependencies.merge(root, child);
   }
 
@@ -678,8 +785,7 @@ export function* clusterReviewConceptSteps(
   const byKey = new Map(units.map((unit) => [unit.stableKey, unit]));
   const edges = yield* conceptAffinityGraphSteps(units);
   yield;
-  const incident = incidentEdgeIndex(edges);
-  yield;
+  const incident = yield* incidentEdgeIndexSteps(edges);
   const groups = yield* mergeConceptGroupSteps(units, edges, incident, byKey);
   const drafts: ReturnType<typeof conceptDraft>[] = [];
   for (const memberKeys of groups) {
