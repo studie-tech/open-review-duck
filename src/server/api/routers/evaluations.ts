@@ -397,10 +397,14 @@ export const evaluationsRouter = createTRPCRouter({
           })),
         )
       ).filter((row) => row.label !== "unlabeled" && row.split === input.split);
-      const cases = input.caseIds
-        ? eligible.filter((row) => input.caseIds?.includes(row.id))
+      // Stored ids are lowercase; the validator also accepts uppercase hex.
+      const selected =
+        input.caseIds &&
+        new Set(input.caseIds.map((caseId) => caseId.toLowerCase()));
+      const cases = selected
+        ? eligible.filter((row) => selected.has(row.id))
         : eligible;
-      if (input.caseIds && cases.length !== new Set(input.caseIds).size)
+      if (selected && cases.length !== selected.size)
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: `Some selected cases are no longer labeled ${input.split} cases. Review the selection and try again.`,
@@ -463,6 +467,16 @@ export const evaluationsRouter = createTRPCRouter({
             code: "CONFLICT",
             message:
               "An evaluation is already running. Wait or cancel it before starting another.",
+          });
+        // deleteDataset takes the same lock, so this sees any deletion that won.
+        const current = await tx.query.evalDatasets.findFirst({
+          where: eq(evalDatasets.id, ctx.dataset.id),
+          columns: { id: true },
+        });
+        if (!current)
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "This dataset no longer exists",
           });
         await tx.insert(evalRuns).values({
           id,
@@ -627,7 +641,12 @@ async function evaluationModel(
   }
 }
 
-/** Copies stage, split and size onto runs captured before those columns existed. */
+/**
+ * Copies stage, split and size onto runs captured before those columns existed.
+ *
+ * A snapshot that cannot be opened leaves its run's summary empty rather than
+ * keeping the dataset's cases and other runs from loading.
+ */
 async function backfillRunSummaries(
   db: Database,
   dataset: { id: string; workspaceId: string },
@@ -639,19 +658,25 @@ async function backfillRunSummaries(
   if (!legacy.length) return;
   await Promise.all(
     legacy.map(async (run) => {
-      const snapshot = await openEval<EvalSnapshot>(
-        dataset.workspaceId,
-        run.id,
-        run.encryptedSnapshot,
-      );
-      await db
-        .update(evalRuns)
-        .set({
-          mode: snapshot.mode,
-          split: snapshot.split,
-          caseCount: snapshot.cases.length,
-        })
-        .where(and(eq(evalRuns.id, run.id), isNull(evalRuns.mode)));
+      try {
+        const snapshot = await openEval<EvalSnapshot>(
+          dataset.workspaceId,
+          run.id,
+          run.encryptedSnapshot,
+        );
+        await db
+          .update(evalRuns)
+          .set({
+            mode: snapshot.mode,
+            split: snapshot.split,
+            caseCount: snapshot.cases.length,
+          })
+          .where(and(eq(evalRuns.id, run.id), isNull(evalRuns.mode)));
+      } catch {
+        console.warn("Evaluation run summary backfill failed", {
+          runId: run.id,
+        });
+      }
     }),
   );
 }

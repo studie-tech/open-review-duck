@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   afterAll,
   afterEach,
@@ -24,6 +24,7 @@ import {
   aiReviewFindings,
   aiReviewItems,
   evalCases,
+  evalDatasets,
   evalResults,
   evalRuns,
   localAiConfigurations,
@@ -393,7 +394,7 @@ describe("evaluation authorization and lifecycle", () => {
       mode: "verification",
       split: "development",
       prompt: "x",
-      caseIds: ids.slice(0, 2),
+      caseIds: ids.slice(0, 2).map((id) => id.toUpperCase()),
     });
     const captured = await caller().run({
       datasetId: subset.id,
@@ -476,6 +477,81 @@ describe("evaluation authorization and lifecycle", () => {
       });
     }
     await caller().deleteDataset({ datasetId: large.id });
+  });
+  it("opens a dataset whose legacy run snapshot cannot be read", async () => {
+    const legacy = await caller().create({ name: "Legacy" });
+    await caller().saveCase({ datasetId: legacy.id, example });
+    const healthyId = randomUUID();
+    const unreadableId = randomUUID();
+    await db.insert(evalRuns).values([
+      {
+        id: healthyId,
+        datasetId: legacy.id,
+        name: "Healthy",
+        status: "completed",
+        encryptedSnapshot: await sealEval(workspaceId, healthyId, {
+          mode: "discovery",
+          split: "holdout",
+          cases: [{ id: "a" }, { id: "b" }],
+        }),
+      },
+      {
+        id: unreadableId,
+        datasetId: legacy.id,
+        name: "Unreadable",
+        status: "completed",
+        encryptedSnapshot: "not a sealed snapshot",
+      },
+    ]);
+    const detail = await caller().detail({ datasetId: legacy.id });
+    expect(detail.cases).toHaveLength(1);
+    expect(
+      detail.runs.map(({ name, mode, split, caseCount }) => ({
+        name,
+        mode,
+        split,
+        caseCount,
+      })),
+    ).toEqual(
+      expect.arrayContaining([
+        {
+          name: "Healthy",
+          mode: "discovery",
+          split: "holdout",
+          caseCount: 2,
+        },
+        { name: "Unreadable", mode: null, split: null, caseCount: null },
+      ]),
+    );
+    await caller().deleteDataset({ datasetId: legacy.id });
+  });
+  it("reports a dataset deleted while a run waited for the lock as missing", async () => {
+    const doomed = await caller().create({ name: "Doomed" });
+    await caller().saveCase({ datasetId: doomed.id, example });
+    let started: Promise<unknown> | undefined;
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${`eval-run:${workspaceId}`}))`,
+      );
+      started = caller()
+        .startRun({
+          datasetId: doomed.id,
+          name: "Too late",
+          mode: "verification",
+          split: "development",
+          prompt: "x",
+        })
+        .catch((error: unknown) => error);
+      for (let attempt = 0; attempt < 200; attempt++) {
+        const { rows } = await db.execute<{ waiting: number }>(
+          sql`select count(*)::int as waiting from pg_locks where locktype = 'advisory' and not granted`,
+        );
+        if ((rows[0]?.waiting ?? 0) > 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      await tx.delete(evalDatasets).where(eq(evalDatasets.id, doomed.id));
+    });
+    expect(await started).toMatchObject({ code: "NOT_FOUND" });
   });
   it("rejects empty splits and missing case IDs", async () => {
     const empty = await caller().create({ name: "Empty" });
