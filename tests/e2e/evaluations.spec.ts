@@ -86,7 +86,14 @@ test("curates cases, runs both stages, compares snapshots and handles failure", 
   await expect(
     page.getByRole("heading", { name: "Reviewer lab" }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "New dataset", exact: true }).click();
+  const onboarding = page.getByRole("heading", {
+    name: "Create your first dataset",
+  });
+  if (!(await onboarding.isVisible())) {
+    await page
+      .getByRole("button", { name: "New dataset", exact: true })
+      .click();
+  }
   const datasetName = "Correctness regression suite";
   await page.getByLabel("Dataset name").fill(datasetName);
   await page
