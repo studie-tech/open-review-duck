@@ -403,10 +403,14 @@ function renamedUnitPairs(
  * declares that the content is data rather than behaviour, or it contains no
  * semantic declarations at all. All three are confirmed by reading the file,
  * so the file itself is the review unit.
+ *
+ * A lexical identity hashes the text as it stands instead of its syntax,
+ * for a minified bundle whose syntax tree costs more than it tells.
  */
 function wholeFileDeclaration(
   file: SourceFile,
   language: SupportedLanguage = "text",
+  lexical = false,
 ) {
   const changeType = file.changeType ?? "modified";
   const binary = Boolean(file.isBinary);
@@ -420,7 +424,7 @@ function wholeFileDeclaration(
   const semanticContent =
     binary || oversized
       ? (file.binaryHash ?? `${file.path}:${changeType}`)
-      : semanticSource(source, language);
+      : semanticSource(source, lexical ? "text" : language);
   return {
     stableKey: stableReviewKey(file.path, kind, "<whole-file>"),
     path: file.path,
@@ -685,7 +689,11 @@ function disambiguateStableKeys(units: RawUnit[]) {
 }
 
 /** Parses one file without deciding which declarations belong to the PR diff. */
-function rawFileReviewUnits(file: SourceFile, reviewWhole?: boolean) {
+function rawFileReviewUnits(
+  file: SourceFile,
+  reviewWhole?: boolean,
+  lexical = false,
+) {
   const adapter =
     file.isBinary || file.skipReason ? undefined : languageAdapterForFile(file);
   if (reviewWhole ?? adapter?.reviewsWholeFile) {
@@ -693,7 +701,7 @@ function rawFileReviewUnits(file: SourceFile, reviewWhole?: boolean) {
     // for module units to pick up and no preamble to set aside as context.
     return {
       adapter,
-      reviewUnits: [wholeFileDeclaration(file, adapter?.language)],
+      reviewUnits: [wholeFileDeclaration(file, adapter?.language, lexical)],
     };
   }
   const analyzed = adapter
@@ -2340,45 +2348,86 @@ function isCallStackExhaustion(error: unknown) {
   );
 }
 
-/** Explains why a file is reviewed whole instead of declaration by declaration. */
-function warnReviewedWhole(file: SourceFile) {
-  console.warn(
-    `${file.path} nests too deeply to split into declarations; it is reviewed as a whole file`,
+/**
+ * The size from which a file made mostly of very long lines is taken to be a
+ * minified bundle, and the line length that counts as very long.
+ *
+ * Minifiers write a whole module, or a whole library, on a line or a few;
+ * handwritten and formatted generated code stays below a few hundred
+ * characters a line apart from the odd embedded literal. A bundle split into
+ * declarations yields cards titled with one-letter names, while parsing it
+ * costs seconds and gigabytes per few megabytes, every time the tree is read.
+ */
+export const MINIFIED_FILE_MIN_LENGTH = 256 * 1024;
+export const MINIFIED_LINE_LENGTH = 1_000;
+
+/** Reports whether at least half of a large source sits on very long lines. */
+function isMinifiedSource(source: string) {
+  if (source.length < MINIFIED_FILE_MIN_LENGTH) return false;
+  let longLineCharacters = 0;
+  for (let start = 0; start <= source.length; ) {
+    const newline = source.indexOf("\n", start);
+    const end = newline === -1 ? source.length : newline;
+    if (end - start > MINIFIED_LINE_LENGTH) longLineCharacters += end - start;
+    start = end + 1;
+  }
+  return longLineCharacters * 2 >= source.length;
+}
+
+/** Reports whether either side of a file is a minified bundle. */
+function isMinified(file: SourceFile) {
+  return [file.content, file.previousContent].some(
+    (source) => source !== undefined && isMinifiedSource(source),
   );
+}
+
+/** Explains why a file is reviewed whole instead of declaration by declaration. */
+function warnReviewedWhole(file: SourceFile, reason: string) {
+  console.warn(`${file.path} ${reason}; it is reviewed as a whole file`);
 }
 
 /**
  * Extracts file-local facts before cross-file dependency resolution.
  *
- * A file whose syntax nests too deeply to follow — generated code thousands of
- * levels deep — is reviewed as one whole-file unit, the way a data document
- * is, rather than stalling or failing the revision it belongs to.
+ * A minified bundle, and a file whose syntax nests too deeply to follow —
+ * generated code thousands of levels deep — is reviewed as one whole-file
+ * unit, the way a data document is, rather than stalling or failing the
+ * revision it belongs to.
  */
 export function extractFileAnalysis(file: SourceFile): CountedUnit[] {
   const adapter =
     file.isBinary || file.skipReason ? undefined : languageAdapterForFile(file);
   if (adapter?.reviewsWholeFile) return extractFileUnits(file, true);
+  if (adapter && adapter.language !== "text" && isMinified(file)) {
+    warnReviewedWhole(file, "is minified");
+    return extractFileUnits(file, true, true);
+  }
   if (adapter && nestsTooDeeply(file, adapter.language)) {
-    warnReviewedWhole(file);
+    warnReviewedWhole(file, "nests too deeply to split into declarations");
     return extractFileUnits(file, true);
   }
   try {
     return extractFileUnits(file, false);
   } catch (error) {
     if (!isCallStackExhaustion(error)) throw error;
-    warnReviewedWhole(file);
+    warnReviewedWhole(file, "nests too deeply to split into declarations");
     return extractFileUnits(file, true);
   }
 }
 
-/** Extracts one file's review units, either declaration by declaration or whole. */
+/**
+ * Extracts one file's review units, either declaration by declaration or
+ * whole, and with either a syntactic or a lexical identity.
+ */
 function extractFileUnits(
   file: SourceFile,
   reviewWhole: boolean,
+  lexical = false,
 ): CountedUnit[] {
   const { adapter, reviewUnits: unscopedReviewUnits } = rawFileReviewUnits(
     file,
     reviewWhole,
+    lexical,
   );
   const changeType = file.changeType ?? "modified";
   // Scoping exists to decide which of a file's declarations a revision
@@ -2433,7 +2482,10 @@ function extractFileUnits(
       `${changeType}:${
         file.isBinary
           ? (file.binaryHash ?? file.path)
-          : semanticSource(file.content, adapter?.language ?? "text")
+          : semanticSource(
+              file.content,
+              lexical ? "text" : (adapter?.language ?? "text"),
+            )
       }`,
     ),
     changeType,
@@ -2445,10 +2497,19 @@ function extractFileUnits(
   return [...reviewUnitsForPr, fileContext];
 }
 
-/** Extracts unresolved import references alongside cached file-local declarations. */
+/**
+ * Extracts unresolved import references alongside cached file-local
+ * declarations.
+ *
+ * A file's imports only resolve the dependencies of its own declarations, so
+ * a minified bundle, reviewed whole without any, has none worth parsing for.
+ */
 export function extractFileImports(file: SourceFile) {
   const language = languageAdapterForFile(file)?.language ?? "text";
-  return file.isBinary || file.skipReason || language === "text"
+  return file.isBinary ||
+    file.skipReason ||
+    language === "text" ||
+    isMinified(file)
     ? []
     : parseImportReferences(file.content, language);
 }
@@ -2539,7 +2600,7 @@ function buildImportAliases(
       continue;
     }
     for (const item of cachedImports?.get(file.path) ??
-      parseImportReferences(file.content, language)) {
+      extractFileImports(file)) {
       const targetPath = resolveImportPath(
         file.path,
         item.specifier,
