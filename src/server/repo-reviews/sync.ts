@@ -458,7 +458,7 @@ export function yieldToEventLoop() {
  * hash is written onto the analyzed units rather than onto copies, so a large
  * tree is not held twice while it is stored and published.
  */
-async function repositoryAnalysis(files: SourceFile[]) {
+export async function repositoryAnalysis(files: SourceFile[]) {
   return withPreparedTreeSitterLanguages(
     files
       .map((file) => languageAdapterForFile(file)?.language)
