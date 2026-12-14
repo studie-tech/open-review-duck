@@ -166,6 +166,116 @@ export function diffComparisonLines(
   return { previous, current };
 }
 
+/**
+ * How often each line occurs on one side of a region, and the sum of the
+ * positions it occurs at — which, for a line that occurs once, is its
+ * position.
+ */
+type SideOccurrences = Map<string, { count: number; positionSum: number }>;
+
+/**
+ * The lines of one region of a patience diff, counted on both sides, and the
+ * lines that occur exactly once on each: the region's anchor candidates.
+ *
+ * Counts are kept up to date as lines leave the region, so a region nested in
+ * another can take over its counts instead of counting its lines again. Text
+ * whose unique lines only emerge one at a time from either end nests a region
+ * per line, and counting each from scratch costs the square of the file.
+ */
+class RegionLines {
+  readonly previous: SideOccurrences = new Map();
+  readonly current: SideOccurrences = new Map();
+  private readonly unique = new Set<string>();
+  private readonly previousLines: readonly string[];
+  private readonly currentLines: readonly string[];
+
+  /** Counts the lines of one region. */
+  constructor(
+    previousLines: readonly string[],
+    currentLines: readonly string[],
+    region: UnmatchedRegion,
+  ) {
+    this.previousLines = previousLines;
+    this.currentLines = currentLines;
+    for (
+      let position = region.previousStart;
+      position < region.previousEnd;
+      position += 1
+    ) {
+      RegionLines.add(this.previous, previousLines[position] ?? "", position);
+    }
+    for (
+      let position = region.currentStart;
+      position < region.currentEnd;
+      position += 1
+    ) {
+      RegionLines.add(this.current, currentLines[position] ?? "", position);
+    }
+    for (const [line, { count }] of this.previous) {
+      if (count === 1 && this.current.get(line)?.count === 1) {
+        this.unique.add(line);
+      }
+    }
+  }
+
+  /** Counts one more occurrence of a line. */
+  private static add(side: SideOccurrences, line: string, position: number) {
+    const occurrence = side.get(line);
+    if (occurrence) {
+      occurrence.count += 1;
+      occurrence.positionSum += position;
+    } else {
+      side.set(line, { count: 1, positionSum: position });
+    }
+  }
+
+  /** Reports how often a line occurs on one side. */
+  static count(side: SideOccurrences, line: string | undefined) {
+    return side.get(line ?? "")?.count ?? 0;
+  }
+
+  /** Takes the previous lines at `[start, end)` out of the region. */
+  removePrevious(start: number, end: number) {
+    for (let position = start; position < end; position += 1) {
+      this.remove(this.previous, this.previousLines[position] ?? "", position);
+    }
+  }
+
+  /** Takes the current lines at `[start, end)` out of the region. */
+  removeCurrent(start: number, end: number) {
+    for (let position = start; position < end; position += 1) {
+      this.remove(this.current, this.currentLines[position] ?? "", position);
+    }
+  }
+
+  /** Takes one occurrence of a line out of one side. */
+  private remove(side: SideOccurrences, line: string, position: number) {
+    const occurrence = side.get(line);
+    if (!occurrence) return;
+    occurrence.count -= 1;
+    occurrence.positionSum -= position;
+    if (occurrence.count === 0) side.delete(line);
+    if (
+      this.previous.get(line)?.count === 1 &&
+      this.current.get(line)?.count === 1
+    ) {
+      this.unique.add(line);
+    } else {
+      this.unique.delete(line);
+    }
+  }
+
+  /** Lists the lines that occur once on each side, by previous position. */
+  candidates() {
+    return [...this.unique]
+      .map((line) => ({
+        previous: this.previous.get(line)?.positionSum ?? 0,
+        current: this.current.get(line)?.positionSum ?? 0,
+      }))
+      .sort((left, right) => left.previous - right.previous);
+  }
+}
+
 /** A pair of line ranges still to be aligned, with how its edges are pinned. */
 interface UnmatchedRegion {
   previousStart: number;
@@ -174,6 +284,51 @@ interface UnmatchedRegion {
   currentEnd: number;
   leftAnchored: boolean;
   rightAnchored: boolean;
+  /** The region's lines, counted by the region it is nested in. */
+  lines?: RegionLines;
+}
+
+/**
+ * Passes a region's counted lines on to the largest region nested in it, once
+ * the lines outside that region are taken out.
+ *
+ * Only the lines outside the largest nested region are read, and every other
+ * nested region is at most half the size of the one it is nested in, so each
+ * line is counted a logarithmic number of times however deep regions nest.
+ */
+function handLinesToLargestRegion(
+  lines: RegionLines,
+  nested: Array<UnmatchedRegion | LineDiffOperation>,
+  bounds: Pick<
+    UnmatchedRegion,
+    "previousStart" | "previousEnd" | "currentStart" | "currentEnd"
+  >,
+) {
+  let largest: UnmatchedRegion | undefined;
+  let largestSize = 0;
+  for (const item of nested) {
+    if ("side" in item) continue;
+    const size =
+      item.previousEnd -
+      item.previousStart +
+      (item.currentEnd - item.currentStart);
+    if (size > largestSize) {
+      largest = item;
+      largestSize = size;
+    }
+  }
+  if (
+    !largest ||
+    largest.previousStart === largest.previousEnd ||
+    largest.currentStart === largest.currentEnd
+  ) {
+    return;
+  }
+  lines.removePrevious(bounds.previousStart, largest.previousStart);
+  lines.removePrevious(largest.previousEnd, bounds.previousEnd);
+  lines.removeCurrent(bounds.currentStart, largest.currentStart);
+  lines.removeCurrent(largest.currentEnd, bounds.currentEnd);
+  largest.lines = lines;
 }
 
 /**
@@ -186,20 +341,6 @@ export function lineDiffOperations(
   currentLines: readonly string[],
 ) {
   const operations: LineDiffOperation[] = [];
-
-  /** Counts lines in one region so repeated syntax cannot become a greedy anchor. */
-  function regionLineCounts(
-    lines: readonly string[],
-    start: number,
-    end: number,
-  ) {
-    const counts = new Map<string, number>();
-    for (let index = start; index < end; index += 1) {
-      const line = lines[index] ?? "";
-      counts.set(line, (counts.get(line) ?? 0) + 1);
-    }
-    return counts;
-  }
 
   // Regions still to align and operations still to emit, last one first.
   // Aligning a region can open a nested region between every pair of its
@@ -220,16 +361,9 @@ export function lineDiffOperations(
   function appendRegion(region: UnmatchedRegion) {
     let { previousStart, previousEnd, currentStart, currentEnd } = region;
     const { leftAnchored, rightAnchored } = region;
-    const previousRegionCounts = regionLineCounts(
-      previousLines,
-      previousStart,
-      previousEnd,
-    );
-    const currentRegionCounts = regionLineCounts(
-      currentLines,
-      currentStart,
-      currentEnd,
-    );
+    // Line counts keep repeated syntax from becoming a greedy anchor.
+    const lines =
+      region.lines ?? new RegionLines(previousLines, currentLines, region);
     while (
       previousStart < previousEnd &&
       currentStart < currentEnd &&
@@ -240,8 +374,9 @@ export function lineDiffOperations(
             currentStart + 1 < currentEnd &&
             previousLines[previousStart + 1] ===
               currentLines[currentStart + 1]))) ||
-        (previousRegionCounts.get(previousLines[previousStart] ?? "") === 1 &&
-          currentRegionCounts.get(currentLines[currentStart] ?? "") === 1))
+        (RegionLines.count(lines.previous, previousLines[previousStart]) ===
+          1 &&
+          RegionLines.count(lines.current, currentLines[currentStart]) === 1))
     ) {
       operations.push({
         side: "both",
@@ -257,8 +392,9 @@ export function lineDiffOperations(
       currentStart < currentEnd &&
       previousLines[previousEnd - 1] === currentLines[currentEnd - 1] &&
       (rightAnchored ||
-        (previousRegionCounts.get(previousLines[previousEnd - 1] ?? "") === 1 &&
-          currentRegionCounts.get(currentLines[currentEnd - 1] ?? "") === 1))
+        (RegionLines.count(lines.previous, previousLines[previousEnd - 1]) ===
+          1 &&
+          RegionLines.count(lines.current, currentLines[currentEnd - 1]) === 1))
     ) {
       previousEnd -= 1;
       currentEnd -= 1;
@@ -286,38 +422,13 @@ export function lineDiffOperations(
         operations.push({ side: "previous", previousIndex: previous });
       }
     } else {
-      const previousOccurrences = new Map<
-        string,
-        { count: number; index: number }
-      >();
-      const currentOccurrences = new Map<
-        string,
-        { count: number; index: number }
-      >();
-      for (let index = previousStart; index < previousEnd; index += 1) {
-        const line = previousLines[index] ?? "";
-        const occurrence = previousOccurrences.get(line);
-        previousOccurrences.set(line, {
-          count: (occurrence?.count ?? 0) + 1,
-          index,
-        });
-      }
-      for (let index = currentStart; index < currentEnd; index += 1) {
-        const line = currentLines[index] ?? "";
-        const occurrence = currentOccurrences.get(line);
-        currentOccurrences.set(line, {
-          count: (occurrence?.count ?? 0) + 1,
-          index,
-        });
-      }
-      const candidates = [...previousOccurrences.entries()]
-        .flatMap(([line, previous]) => {
-          const current = currentOccurrences.get(line);
-          return previous.count === 1 && current?.count === 1
-            ? [{ previous: previous.index, current: current.index }]
-            : [];
-        })
-        .sort((left, right) => left.previous - right.previous);
+      // The anchors are searched for among the lines left once the region's
+      // matching ends are set aside.
+      lines.removePrevious(region.previousStart, previousStart);
+      lines.removePrevious(previousEnd, region.previousEnd);
+      lines.removeCurrent(region.currentStart, currentStart);
+      lines.removeCurrent(currentEnd, region.currentEnd);
+      const candidates = lines.candidates();
       const anchors = increasingAnchorIndexes(candidates).flatMap((index) => {
         const anchor = candidates[index];
         return anchor ? [anchor] : [];
@@ -353,6 +464,12 @@ export function lineDiffOperations(
           currentEnd,
           leftAnchored: regionLeftAnchored,
           rightAnchored,
+        });
+        handLinesToLargestRegion(lines, nested, {
+          previousStart,
+          previousEnd,
+          currentStart,
+          currentEnd,
         });
       } else {
         const cells =

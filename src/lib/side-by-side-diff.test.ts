@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { describe, expect, it, vi } from "vitest";
 import {
   compactSideBySideDiff,
@@ -171,6 +172,28 @@ describe("sideBySideDiff", () => {
     expect(operations.filter(({ side }) => side === "both")).toHaveLength(
       count,
     );
+  });
+
+  it("aligns 30,000 lines nested a level per line in near-linear time", {
+    timeout: 10_000,
+  }, () => {
+    // The shape above at a size where counting every nested region afresh
+    // takes minutes: each region is one line shorter than the one before.
+    const count = 30_000;
+    const previous = Array.from({ length: count }, (_, index) => `l${index}`);
+    const current = ["l0"];
+    for (let index = 1; index < count; index += 1) {
+      current.push(`l${index}`, `l${index - 1}`);
+    }
+
+    const startedAt = performance.now();
+    const operations = lineDiffOperations(previous, current);
+
+    expect(performance.now() - startedAt).toBeLessThan(2_000);
+    expect(operations.filter(({ side }) => side === "both")).toHaveLength(
+      count,
+    );
+    expect(operations).toHaveLength(current.length);
   });
 
   it("uses unique anchors around repeated documentation markers", () => {
