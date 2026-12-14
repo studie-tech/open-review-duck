@@ -259,7 +259,7 @@ export async function syncPullRequest(
   const storedFileByPath = new Map(
     storedFiles.map((file) => [file.file.path, file]),
   );
-  const preparedAnalysis = prepareSnapshotAnalysis(
+  const preparedAnalysis = await prepareSnapshotAnalysis(
     analysis.units,
     budgetedFiles,
     storedFileByPath,
