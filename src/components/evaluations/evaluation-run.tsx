@@ -11,7 +11,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "~/components/ui/button";
-import { parseEvalOutput } from "~/lib/evaluation-output";
+import { parseEvalOutput, type VerifiedCase } from "~/lib/evaluation-output";
 import {
   describeEvalFailure,
   type EvalMode,
@@ -261,7 +261,10 @@ export function RunResults({
   );
   const failed = failures.length;
   const allFailed =
-    executed > 0 && failed === executed && data.status !== "running";
+    executed > 0 &&
+    pending === 0 &&
+    failed === executed &&
+    data.status !== "running";
   const inFlightId =
     data.status === "running"
       ? data.cases.find((row) => !row.result)?.id
@@ -561,7 +564,11 @@ export function RunResults({
                 caseId={row.id}
               />
               {row.result ? (
-                <ModelOutput mode={data.snapshot.mode} result={row.result} />
+                <ModelOutput
+                  mode={data.snapshot.mode}
+                  result={row.result}
+                  example={row}
+                />
               ) : (
                 <p className="text-fog text-sm">
                   No model output was recorded.
@@ -621,7 +628,15 @@ export function RunResults({
 }
 
 /** Renders a recorded model answer as readable fields, with the raw text kept. */
-function ModelOutput({ mode, result }: { mode: EvalMode; result: EvalOutput }) {
+function ModelOutput({
+  mode,
+  result,
+  example,
+}: {
+  mode: EvalMode;
+  result: EvalOutput;
+  example: VerifiedCase;
+}) {
   if (result.prediction === "error") {
     const failure = describeEvalFailure(result.failure);
     return (
@@ -637,7 +652,7 @@ function ModelOutput({ mode, result }: { mode: EvalMode; result: EvalOutput }) {
       </div>
     );
   }
-  const parsed = parseEvalOutput(mode, result.output);
+  const parsed = parseEvalOutput(mode, result.output, example);
   if (!parsed) return <RawOutput output={result.output} open />;
   return (
     <div className="space-y-3">
@@ -685,6 +700,11 @@ function ModelOutput({ mode, result }: { mode: EvalMode; result: EvalOutput }) {
             </p>
           )}
         </>
+      ) : parsed.votes.length === 0 ? (
+        <p className="text-mist text-sm">
+          No vote for this case counts under the production policy, so the
+          verifier would keep the finding unverified.
+        </p>
       ) : (
         parsed.votes.map((vote, index) => (
           <div
@@ -694,7 +714,9 @@ function ModelOutput({ mode, result }: { mode: EvalMode; result: EvalOutput }) {
             <p className="text-cloud font-medium">
               {vote.verdict === "refuted"
                 ? "Refuted — the verifier would suppress this finding"
-                : "Not refuted — the verifier would keep this finding"}
+                : vote.verdict === "unverified"
+                  ? "Unsupported refutation — the verifier would keep this finding unverified"
+                  : "Not refuted — the verifier would keep this finding"}
             </p>
             {vote.refutation && (
               <p className="text-mist [overflow-wrap:anywhere]">

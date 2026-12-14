@@ -9,7 +9,7 @@ export interface DiscoveryFinding {
 }
 
 export interface VerificationVote {
-  verdict: "refuted" | "not_refuted";
+  verdict: "refuted" | "not_refuted" | "unverified";
   refutation: string;
   evidencePath: string;
   evidenceLine: number | null;
@@ -53,15 +53,63 @@ function parseJson(output: string): unknown {
   }
 }
 
+/** The case a verification output was recorded for, as the runner asked it. */
+export interface VerifiedCase {
+  id: string;
+  path: string;
+}
+
+/**
+ * Reads the vote production counted for one verification case.
+ *
+ * Applies the production refutation policy: votes without a string id or for
+ * another finding are ignored, a repeated id voids the whole batch, and a
+ * refutation without reasoning or with evidence outside the case's file is
+ * unverified rather than a discard.
+ */
+function countedVotes(
+  votes: unknown[],
+  example: VerifiedCase,
+): VerificationVote[] {
+  const identified = votes.flatMap((entry) => {
+    const vote = asRecord(entry);
+    return vote && typeof vote.id === "string" ? [{ id: vote.id, vote }] : [];
+  });
+  const ids = new Set(identified.map((entry) => entry.id));
+  if (ids.size !== identified.length) return [];
+  return identified
+    .filter((entry) => entry.id === example.id)
+    .map(({ vote }) => {
+      const refutation = text(vote, "refutation");
+      const evidencePath = text(vote, "evidencePath");
+      // Only the literal "refuted" discards, and only with supporting evidence.
+      const verdict =
+        vote.verdict !== "refuted"
+          ? "not_refuted"
+          : refutation && evidencePath && vote.evidencePath === example.path
+            ? "refuted"
+            : "unverified";
+      return {
+        verdict,
+        refutation,
+        evidencePath,
+        evidenceLine:
+          typeof vote.evidenceLine === "number" ? vote.evidenceLine : null,
+      };
+    });
+}
+
 /**
  * Turns a recorded model output into fields a person can grade at a glance.
  *
  * Returns null when the output does not have the shape the runner records, so
- * the caller can fall back to showing the raw text.
+ * the caller can fall back to showing the raw text. Verification output keeps
+ * only the vote production counted for `example`.
  */
 export function parseEvalOutput(
   mode: EvalMode,
   output: string,
+  example: VerifiedCase,
 ): ParsedEvalOutput | null {
   const parsed = asRecord(parseJson(output));
   if (!parsed) return null;
@@ -87,21 +135,5 @@ export function parseEvalOutput(
     };
   }
   if (!Array.isArray(parsed.votes)) return null;
-  return {
-    kind: "verification",
-    votes: parsed.votes.flatMap((entry) => {
-      const vote = asRecord(entry);
-      if (!vote) return [];
-      return [
-        {
-          // Mirrors the production parser: only the literal "refuted" discards.
-          verdict: vote.verdict === "refuted" ? "refuted" : "not_refuted",
-          refutation: text(vote, "refutation"),
-          evidencePath: text(vote, "evidencePath"),
-          evidenceLine:
-            typeof vote.evidenceLine === "number" ? vote.evidenceLine : null,
-        },
-      ];
-    }),
-  };
+  return { kind: "verification", votes: countedVotes(parsed.votes, example) };
 }
