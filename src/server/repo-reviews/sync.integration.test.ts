@@ -19,12 +19,13 @@ const branch = vi.hoisted(() => ({
   sha: "",
   files: new Map<string, string>(),
   getBranch: vi.fn(),
+  listRepositoryFiles: vi.fn(),
 }));
 
 vi.mock("~/server/providers/credentials", () => ({
   providerForConnection: async () => ({
     getBranch: branch.getBranch,
-    listRepositoryFiles: async () => [...branch.files.keys()],
+    listRepositoryFiles: branch.listRepositoryFiles,
     getFileContent: async (_repository: string, path: string) =>
       branch.files.get(path),
   }),
@@ -88,6 +89,9 @@ beforeAll(async () => {
     sha: branch.sha,
     webUrl: "https://github.com/reviewduck/repository-sync/tree/main",
   }));
+  branch.listRepositoryFiles.mockImplementation(async () => [
+    ...branch.files.keys(),
+  ]);
   await db.insert(users).values({ id: fixture.userId });
   await db.insert(workspaces).values({
     id: fixture.workspaceId,
@@ -224,10 +228,10 @@ describe("repository branch synchronization", () => {
     const before = await snapshots();
     const latest = before[0];
     if (!latest) throw new Error("expected a published snapshot");
-    branch.getBranch.mockClear();
+    branch.listRepositoryFiles.mockClear();
 
     // The run began before its earlier attempt published, and it was forced,
-    // so only the publication record keeps it from reading the branch again.
+    // so only the publication record keeps it from reading the tree again.
     const resumed = await syncRepositoryBranch(db, fixture.monitorId, {
       force: true,
       publishedSince: new Date(latest.createdAt.getTime() - 60_000),
@@ -241,8 +245,24 @@ describe("repository branch synchronization", () => {
       headSha: latest.headSha,
     });
     expect(resumed.unitCount).toBeGreaterThan(300);
-    expect(branch.getBranch).not.toHaveBeenCalled();
+    expect(branch.listRepositoryFiles).not.toHaveBeenCalled();
     expect(await snapshots()).toHaveLength(before.length);
+  });
+
+  it("captures a head pushed after the snapshot published since the run began", async () => {
+    const before = await snapshots();
+    const latest = before[0];
+    if (!latest) throw new Error("expected a published snapshot");
+    commit("a3", 160, new Map([[9, 1]]));
+
+    const captured = await syncRepositoryBranch(db, fixture.monitorId, {
+      publishedSince: new Date(latest.createdAt.getTime() - 60_000),
+    });
+
+    expect(captured.snapshotCreated).toBe(true);
+    expect(captured.snapshotId).not.toBe(latest.id);
+    expect(captured.headSha).toBe(branch.sha);
+    expect(await snapshots()).toHaveLength(before.length + 1);
   });
 
   it("reads the branch again for a forced run that has not published yet", async () => {

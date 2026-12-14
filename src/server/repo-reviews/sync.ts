@@ -578,8 +578,9 @@ export async function syncRepositoryBranch(
     deadline?: number;
     /**
      * When the synchronization run began. A snapshot published since then
-     * with the current analysis is this run's own work, left by an attempt
-     * that stopped after publication, and is returned instead of read again.
+     * that reads the current head with the current analysis is this run's
+     * own work, left by an attempt that stopped after publication, and is
+     * returned instead of read again.
      */
     publishedSince?: Date;
   },
@@ -607,10 +608,18 @@ export async function syncRepositoryBranch(
     where: eq(reviewSnapshots.pullRequestId, scope.monitor.pullRequestId),
     orderBy: [desc(reviewSnapshots.version)],
   });
+  const provider = await providerForConnection(db, scope.connection);
+  await options?.onProgress?.(REPOSITORY_SYNC_PROGRESS.fetching);
+  const branch = await provider.getBranch(
+    scope.repository.externalId,
+    scope.monitor.branch,
+  );
+  // The snapshot must also read the head as it is now: one published since
+  // the run began may have been read before a later push, by a capture that
+  // started earlier, and returning it would complete the run on a stale head.
   if (
     options?.publishedSince &&
-    previousSnapshot &&
-    previousSnapshot.analysisVersion === CURRENT_ANALYSIS_VERSION &&
+    snapshotReadsHead(previousSnapshot, branch.sha) &&
     previousSnapshot.createdAt >= options.publishedSince
   ) {
     return {
@@ -621,12 +630,6 @@ export async function syncRepositoryBranch(
       headSha: previousSnapshot.headSha,
     };
   }
-  const provider = await providerForConnection(db, scope.connection);
-  await options?.onProgress?.(REPOSITORY_SYNC_PROGRESS.fetching);
-  const branch = await provider.getBranch(
-    scope.repository.externalId,
-    scope.monitor.branch,
-  );
   if (!options?.force && snapshotReadsHead(previousSnapshot, branch.sha)) {
     await db
       .update(repositoryBranchMonitors)
