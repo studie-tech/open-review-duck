@@ -89,6 +89,11 @@ import {
   visibleProviderCommentBody,
 } from "~/server/review/comments";
 import { reviewCompletionCounts } from "~/server/review/completion";
+import {
+  closedPullRequestHistory,
+  openQueuedPullRequests,
+  recentQueuedPullRequests,
+} from "~/server/review/dashboard";
 import { deepReviewRunPayload } from "~/server/review/deep/payload";
 import {
   markReviewStatsStale,
@@ -155,7 +160,6 @@ import {
   uploadCommentImage,
   uploadCommentImageSchema,
 } from "~/server/review/upload-comment-image";
-import { withViewerInvolvement } from "~/server/review/viewer-involvement";
 import {
   assignProviderThreadsToUnits,
   hasNewProviderActivity,
@@ -173,6 +177,7 @@ import {
   startPullRequestSync,
 } from "~/server/workflows/service";
 import {
+  closedHistorySchema,
   editReviewThreadCommentSchema,
   fileLineHistorySchema,
   importTargetSchema,
@@ -201,88 +206,33 @@ import {
 } from "~/validators/review";
 import { createTRPCRouter, protectedProcedure } from "../trpc";
 
+/** Pull requests the dashboard's activity feed can show at most. */
+const RECENT_PULL_REQUEST_LIMIT = 6;
+
 /** Failed preparations listed at once; the inbox folds those past its first few. */
 const RECENT_SYNC_FAILURE_LIMIT = 20;
 
 export const reviewRouter = createTRPCRouter({
-  dashboard: protectedProcedure.query(async ({ ctx }) => {
-    const rows = await ctx.db
-      .select({
-        id: pullRequests.id,
-        number: pullRequests.number,
-        title: pullRequests.title,
-        authorLogin: pullRequests.authorLogin,
-        authorAvatarUrl: pullRequests.authorAvatarUrl,
-        authorExternalId: pullRequests.authorExternalId,
-        reviewerExternalIds: pullRequests.reviewerExternalIds,
-        assigneeExternalIds: pullRequests.assigneeExternalIds,
-        connectionId: providerConnections.id,
-        connectionAccountId: providerConnections.externalAccountId,
-        connectionDisplayName: providerConnections.displayName,
-        state: pullRequests.state,
-        webUrl: pullRequests.webUrl,
-        sourceBranch: pullRequests.sourceBranch,
-        targetBranch: pullRequests.targetBranch,
-        lastSyncedAt: pullRequests.lastSyncedAt,
-        updatedAt: pullRequests.updatedAt,
-        additions: pullRequests.additions,
-        deletions: pullRequests.deletions,
-        labels: pullRequests.labels,
-        repositoryOwner: repositories.owner,
-        repositoryName: repositories.name,
-        provider: providerConnections.provider,
-        queueState: reviewQueueItems.state,
-        queueSource: reviewQueueItems.source,
-        removedAt: reviewQueueItems.removedAt,
-      })
-      .from(pullRequests)
-      .innerJoin(
-        reviewQueueItems,
-        and(
-          eq(reviewQueueItems.pullRequestId, pullRequests.id),
-          eq(reviewQueueItems.userId, ctx.auth.userId),
-        ),
-      )
-      .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))
-      .innerJoin(
-        providerConnections,
-        eq(repositories.connectionId, providerConnections.id),
-      )
-      .innerJoin(
-        workspaceMembers,
-        eq(repositories.workspaceId, workspaceMembers.workspaceId),
-      )
-      .where(eq(workspaceMembers.userId, ctx.auth.userId))
-      .orderBy(desc(pullRequests.updatedAt));
-    if (rows.length === 0) return [];
-    const snapshots = await latestReviewSnapshots(
-      ctx.db,
-      rows.map(({ id }) => id),
-    );
-    const progressBySnapshot = await snapshotReviewProgress(
-      ctx.db,
-      ctx.auth.userId,
-      snapshots.map(({ id }) => id),
-    );
-    const snapshotByPullRequest = new Map(
-      snapshots.map((snapshot) => [snapshot.pullRequestId, snapshot.id]),
-    );
-    return withViewerInvolvement(
-      ctx.db,
-      ctx.auth.userId,
-      rows.map((row) => {
-        const counts = progressBySnapshot.get(
-          snapshotByPullRequest.get(row.id) ?? "",
-        );
-        return {
-          ...row,
-          totalUnits: counts?.total ?? 0,
-          signedUnits: counts?.signed ?? 0,
-          carriedSignOffs: counts?.carried ?? 0,
-        };
+  dashboard: protectedProcedure.query(({ ctx }) =>
+    openQueuedPullRequests(ctx.db, ctx.auth.userId),
+  ),
+
+  closedHistory: protectedProcedure
+    .input(closedHistorySchema)
+    .query(({ ctx, input }) =>
+      closedPullRequestHistory(ctx.db, ctx.auth.userId, {
+        ...input,
+        cursor: input.cursor ?? 0,
       }),
-    );
-  }),
+    ),
+
+  recentPullRequests: protectedProcedure.query(({ ctx }) =>
+    recentQueuedPullRequests(
+      ctx.db,
+      ctx.auth.userId,
+      RECENT_PULL_REQUEST_LIMIT,
+    ),
+  ),
 
   nextReview: protectedProcedure
     .input(reviewWorkspaceSchema)
