@@ -164,7 +164,7 @@ export function DashboardOverview({
   }, [activeSyncs.data, monitorsQuery, pullRequestsQuery]);
   const pullRequests = pullRequestsQuery.data ?? initialPullRequests;
   const monitors = monitorsQuery.data ?? initialMonitors;
-  useLiveRepositoryProgress(monitors);
+  useLiveRepositoryProgress(monitors, monitorsQuery.dataUpdatedAt);
   const { needsReview, reviewed } = useMemo(
     () => partitionReviewQueue(pullRequests),
     [pullRequests],

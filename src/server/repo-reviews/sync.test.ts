@@ -223,11 +223,33 @@ describe("repository sync time budget", () => {
       ensureTimeRemaining(undefined, "saving", 100_000),
     ).not.toThrow();
     expect(() => ensureTimeRemaining(deadline, "analyzing", 100)).not.toThrow();
-    expect(() => ensureTimeRemaining(deadline, "saving", 12_000)).toThrow(
-      new RepositorySyncTimeBudgetError("saving", 12_000),
-    );
-    expect(new RepositorySyncTimeBudgetError("saving", 12_000).message).toBe(
-      "This repository is too large to synchronize in one run: its 12,000 review units could not be saved before the run's time limit.",
-    );
+    let thrown: unknown;
+    try {
+      ensureTimeRemaining(deadline, "saving", 12_000);
+    } catch (cause) {
+      thrown = cause;
+    }
+    expect(thrown).toBeInstanceOf(RepositorySyncTimeBudgetError);
+    expect(thrown).toMatchObject({
+      exceedsRun: true,
+      message:
+        "This repository is too large to synchronize in one run: its 12,000 review units could not be saved within the run's time limit.",
+    });
+  });
+
+  it("reports a stage left short by earlier stages as a time shortfall", () => {
+    const now = Date.now();
+    let thrown: unknown;
+    try {
+      ensureTimeRemaining(now + 25_000, "analyzing", 100, now - 270_000);
+    } catch (cause) {
+      thrown = cause;
+    }
+    expect(thrown).toBeInstanceOf(RepositorySyncTimeBudgetError);
+    expect(thrown).toMatchObject({
+      exceedsRun: false,
+      message:
+        "Synchronization ran out of time: its 100 files could not be analyzed before this run's time limit.",
+    });
   });
 });

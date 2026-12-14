@@ -15,7 +15,7 @@ import { finalizeDeepReview } from "~/server/review/deep/finalize";
 import { sealReviewPlan } from "~/server/review/deep/plan";
 import { sanitizeReason } from "~/server/review/deep/redaction";
 import { ensureDeepReviewSurveyItem } from "~/server/review/deep/survey";
-import { ensureWorkflowRunLink } from "./run-link";
+import { ensureWorkflowRunLink, openWorkflowMirror } from "./run-link";
 
 /**
  * How many files may be under review at the same instant.
@@ -324,7 +324,7 @@ async function finalizeDeepReviewRun(
     await db
       .update(workflowRuns)
       .set({ status: "completed", completedAt: new Date() })
-      .where(eq(workflowRuns.id, workflow.id));
+      .where(openWorkflowMirror(workflow.id));
     return {
       terminalState: result.terminalState,
       coverage: result.coverage,
@@ -354,6 +354,6 @@ async function failDeepReviewRun(
   await db
     .update(workflowRuns)
     .set({ status: "failed", error, completedAt: new Date() })
-    .where(eq(workflowRuns.id, workflowId));
+    .where(openWorkflowMirror(workflowId));
   return error;
 }

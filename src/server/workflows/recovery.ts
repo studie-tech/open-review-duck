@@ -10,6 +10,7 @@ import {
   isNotNull,
   isNull,
   lt,
+  notInArray,
   or,
   type SQL,
   sql,
@@ -60,12 +61,29 @@ const RECOVERY_BATCH_SIZE = 50;
  */
 const RECOVERY_MAX_CANDIDATES = 200;
 
+/**
+ * A keyset position in creation order.
+ *
+ * `createdAt` is the database's own text form of the timestamp: a JavaScript
+ * date keeps only milliseconds, so a page ending inside a millisecond would
+ * otherwise start the next page before its own last row.
+ */
+interface RecoveryCursor {
+  createdAt: string;
+  id: string;
+}
+
+/** Reads a creation time at full database precision for a keyset cursor. */
+function cursorCreatedAt(createdAt: AnyColumn) {
+  return sql<string>`${createdAt}::text`;
+}
+
 /** Reads candidates oldest first, page by page, up to the pass limit. */
 async function* recoveryCandidates<Row>(
-  page: (after: { createdAt: Date; id: string } | undefined) => Promise<Row[]>,
-  key: (row: Row) => { createdAt: Date; id: string },
+  page: (after: RecoveryCursor | undefined) => Promise<Row[]>,
+  key: (row: Row) => RecoveryCursor,
 ) {
-  let after: { createdAt: Date; id: string } | undefined;
+  let after: RecoveryCursor | undefined;
   for (
     let examined = 0;
     examined < RECOVERY_MAX_CANDIDATES;
@@ -82,12 +100,13 @@ async function* recoveryCandidates<Row>(
 /** Selects rows strictly after a keyset position ordered by creation. */
 function afterKey(
   columns: { createdAt: AnyColumn; id: AnyColumn },
-  after: { createdAt: Date; id: string } | undefined,
+  after: RecoveryCursor | undefined,
 ): SQL | undefined {
   if (!after) return undefined;
+  const createdAt = sql`${after.createdAt}::timestamptz`;
   return or(
-    gt(columns.createdAt, after.createdAt),
-    and(eq(columns.createdAt, after.createdAt), gt(columns.id, after.id)),
+    sql`${columns.createdAt} > ${createdAt}`,
+    and(sql`${columns.createdAt} = ${createdAt}`, gt(columns.id, after.id)),
   );
 }
 
@@ -259,6 +278,7 @@ export async function recoverAbandonedRepositorySyncs(
           run: repositoryBranchSyncRuns,
           providerRunId: workflowRuns.providerRunId,
           attemptStartedAt: workflowRuns.startedAt,
+          cursor: cursorCreatedAt(repositoryBranchSyncRuns.createdAt),
         })
         .from(repositoryBranchSyncRuns)
         .leftJoin(
@@ -286,7 +306,7 @@ export async function recoverAbandonedRepositorySyncs(
           asc(repositoryBranchSyncRuns.id),
         )
         .limit(RECOVERY_BATCH_SIZE),
-    ({ run }) => run,
+    ({ run, cursor }) => ({ createdAt: cursor, id: run.id }),
   );
 
   let recovered = 0;
@@ -367,6 +387,7 @@ export async function recoverAbandonedPullRequestSyncs(
           run: syncRuns,
           providerRunId: workflowRuns.providerRunId,
           attemptStartedAt: workflowRuns.startedAt,
+          cursor: cursorCreatedAt(syncRuns.createdAt),
         })
         .from(syncRuns)
         .leftJoin(workflowRuns, eq(workflowRuns.id, syncRuns.workflowRunId))
@@ -391,7 +412,7 @@ export async function recoverAbandonedPullRequestSyncs(
         )
         .orderBy(asc(syncRuns.createdAt), asc(syncRuns.id))
         .limit(RECOVERY_BATCH_SIZE),
-    ({ run }) => run,
+    ({ run, cursor }) => ({ createdAt: cursor, id: run.id }),
   );
 
   let recovered = 0;
@@ -421,8 +442,12 @@ export async function recoverAbandonedPullRequestSyncs(
       const current = await tx.query.syncRuns.findFirst({
         where: eq(syncRuns.id, run.id),
       });
-      if (changedSince(run, current)) return false;
-      await tx
+      // A retry keeps the run's first start time but counts a new attempt,
+      // and the attempt it starts is not abandoned.
+      if (changedSince(run, current) || current?.attempt !== run.attempt) {
+        return false;
+      }
+      const closed = await tx
         .update(syncRuns)
         .set({
           status: "failed",
@@ -431,7 +456,9 @@ export async function recoverAbandonedPullRequestSyncs(
           workflowStartToken: null,
           workflowStartLeaseExpiresAt: null,
         })
-        .where(eq(syncRuns.id, run.id));
+        .where(and(eq(syncRuns.id, run.id), eq(syncRuns.attempt, run.attempt)))
+        .returning({ id: syncRuns.id });
+      if (closed.length === 0) return false;
       await failWorkflowMirror(
         tx,
         run.workflowRunId,
@@ -456,8 +483,10 @@ const LIVE_AI_JOB_STATUSES = [
 /**
  * Fails workflow-driven AI runs whose durable workflow can no longer finish.
  *
- * Only runs linked to a durable workflow are examined: streamed answers are
- * owned by the request that serves them, not by a workflow.
+ * Examined are runs linked to a durable workflow and runs a starter claimed
+ * but never linked; streamed answers are owned by the request that serves
+ * them, carry neither, and are left alone. A run recovery already closed but
+ * whose quota settlement or workflow mirror did not follow is finished too.
  */
 export async function recoverAbandonedAiJobs(
   db: Database,
@@ -471,9 +500,13 @@ export async function recoverAbandonedAiJobs(
   const candidates = recoveryCandidates(
     (after) =>
       db
-        .select({ job: aiJobs, providerRunId: workflowRuns.providerRunId })
+        .select({
+          job: aiJobs,
+          providerRunId: workflowRuns.providerRunId,
+          cursor: cursorCreatedAt(aiJobs.createdAt),
+        })
         .from(aiJobs)
-        .innerJoin(workflowRuns, eq(workflowRuns.id, aiJobs.workflowRunId))
+        .leftJoin(workflowRuns, eq(workflowRuns.id, aiJobs.workflowRunId))
         .where(
           and(
             scope.workspaceId
@@ -483,8 +516,20 @@ export async function recoverAbandonedAiJobs(
               ? eq(aiJobs.pullRequestId, scope.pullRequestId)
               : undefined,
             isNull(aiJobs.parentJobId),
-            isNotNull(aiJobs.workflowRunId),
-            inArray(aiJobs.status, [...LIVE_AI_JOB_STATUSES]),
+            or(
+              and(
+                inArray(aiJobs.status, [...LIVE_AI_JOB_STATUSES]),
+                or(
+                  isNotNull(aiJobs.workflowRunId),
+                  isNotNull(aiJobs.workflowStartLeaseExpiresAt),
+                ),
+              ),
+              and(
+                notInArray(aiJobs.status, [...LIVE_AI_JOB_STATUSES]),
+                isNull(aiJobs.workflowStartToken),
+                inArray(workflowRuns.status, ["queued", "running"]),
+              ),
+            ),
             lt(
               aiJobs.createdAt,
               new Date(now.getTime() - WORKFLOW_RECOVERY_GRACE_MS),
@@ -494,11 +539,17 @@ export async function recoverAbandonedAiJobs(
         )
         .orderBy(asc(aiJobs.createdAt), asc(aiJobs.id))
         .limit(RECOVERY_BATCH_SIZE),
-    ({ job }) => job,
+    ({ job, cursor }) => ({ createdAt: cursor, id: job.id }),
   );
 
   let recovered = 0;
   for await (const { job, providerRunId } of candidates) {
+    if (!isLiveAiJob(job.status)) {
+      // Closed by an earlier pass that stopped before settling it.
+      await settleAbandonedAiJob(db, job);
+      recovered += 1;
+      continue;
+    }
     const abandoned = await runIsAbandoned(
       {
         providerRunId,
@@ -511,12 +562,19 @@ export async function recoverAbandonedAiJobs(
     const owned = await db.transaction(async (tx) => {
       await lockWorkflowTarget(tx, "ai_job", job.id);
       const current = await tx.query.aiJobs.findFirst({
-        columns: { status: true, workflowRunId: true },
+        columns: {
+          status: true,
+          workflowRunId: true,
+          workflowStartLeaseExpiresAt: true,
+        },
         where: eq(aiJobs.id, job.id),
       });
       if (
-        current?.workflowRunId !== job.workflowRunId ||
-        !(LIVE_AI_JOB_STATUSES as readonly string[]).includes(current.status)
+        !current ||
+        current.workflowRunId !== job.workflowRunId ||
+        current.workflowStartLeaseExpiresAt?.getTime() !==
+          job.workflowStartLeaseExpiresAt?.getTime() ||
+        !isLiveAiJob(current.status)
       ) {
         return false;
       }
@@ -526,14 +584,58 @@ export async function recoverAbandonedAiJobs(
         .update(aiJobs)
         .set({ workflowStartToken: null, workflowStartLeaseExpiresAt: null })
         .where(eq(aiJobs.id, job.id));
+      if (!job.workflowRunId) {
+        // A start that never linked has no workflow or tree to close, and a
+        // new start waits on the lock held here, so it closes in one unit.
+        await failAbandonedAiJob(tx, job.id);
+        const { settleAiJobQuota } = await import("~/server/ai/service");
+        await settleAiJobQuota(tx, job.id);
+      }
       return true;
     });
     if (!owned) continue;
+    recovered += 1;
+    if (!job.workflowRunId) continue;
     await cancelQuietly(providerRunId);
     await closeAbandonedAiJob(db, job);
-    recovered += 1;
   }
   return recovered;
+}
+
+/** Reports whether an AI run status is one a workflow may still advance. */
+function isLiveAiJob(status: string) {
+  return (LIVE_AI_JOB_STATUSES as readonly string[]).includes(status);
+}
+
+/** Fails a live AI run and its live children with the abandonment reason. */
+async function failAbandonedAiJob(
+  db: Database | Parameters<Parameters<Database["transaction"]>[0]>[0],
+  jobId: string,
+) {
+  const failed = {
+    status: "failed" as const,
+    completionReason: "provider_failure" as const,
+    error: ABANDONED_AI_JOB_MESSAGE,
+    completedAt: new Date(),
+  };
+  await db
+    .update(aiJobs)
+    .set(failed)
+    .where(
+      and(
+        eq(aiJobs.parentJobId, jobId),
+        inArray(aiJobs.status, [...LIVE_AI_JOB_STATUSES]),
+      ),
+    );
+  await db
+    .update(aiJobs)
+    .set(failed)
+    .where(
+      and(
+        eq(aiJobs.id, jobId),
+        inArray(aiJobs.status, [...LIVE_AI_JOB_STATUSES]),
+      ),
+    );
 }
 
 /**
@@ -542,8 +644,7 @@ export async function recoverAbandonedAiJobs(
  * A deep review whose plan was sealed closes the way the workflow itself
  * would after losing files: its unreviewed files are recorded as failed
  * coverage and the run finalizes with that partial result. A run that never
- * sealed a plan has nothing to report and fails outright. The quota settles
- * last so it counts the children's tokens that finalize rolls up.
+ * sealed a plan has nothing to report and fails outright.
  */
 async function closeAbandonedAiJob(
   db: Database,
@@ -560,31 +661,23 @@ async function closeAbandonedAiJob(
     const { failDeepReviewTree } = await import("~/server/review/deep/cancel");
     await failDeepReviewTree(db, job.id, ABANDONED_AI_JOB_MESSAGE);
   } else {
-    const failed = {
-      status: "failed" as const,
-      completionReason: "provider_failure" as const,
-      error: ABANDONED_AI_JOB_MESSAGE,
-      completedAt: new Date(),
-    };
-    await db
-      .update(aiJobs)
-      .set(failed)
-      .where(
-        and(
-          eq(aiJobs.parentJobId, job.id),
-          inArray(aiJobs.status, [...LIVE_AI_JOB_STATUSES]),
-        ),
-      );
-    await db
-      .update(aiJobs)
-      .set(failed)
-      .where(
-        and(
-          eq(aiJobs.id, job.id),
-          inArray(aiJobs.status, [...LIVE_AI_JOB_STATUSES]),
-        ),
-      );
+    await failAbandonedAiJob(db, job.id);
   }
+  await settleAbandonedAiJob(db, job);
+}
+
+/**
+ * Settles a closed abandoned run's quota and then fails its workflow mirror.
+ *
+ * The quota settles after the run closed so it counts the children's tokens
+ * that finalize rolls up. The open mirror is what marks the closure as
+ * unfinished, so it is failed last and a pass that stops before it is
+ * resumed by the next one.
+ */
+async function settleAbandonedAiJob(
+  db: Database,
+  job: typeof aiJobs.$inferSelect,
+) {
   const { settleAiJobQuota } = await import("~/server/ai/service");
   await settleAiJobQuota(db, job.id);
   await db.transaction((tx) =>

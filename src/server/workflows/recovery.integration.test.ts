@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   afterAll,
   beforeAll,
@@ -554,5 +554,140 @@ describe("abandoned AI runs", () => {
     await expect(
       db.query.aiJobs.findFirst({ where: eq(aiJobs.id, jobId) }),
     ).resolves.toMatchObject({ status: "waiting_for_provider" });
+  });
+
+  it("fails a run whose starter never linked a workflow before its lease expired", async () => {
+    const jobId = randomUUID();
+    await db.insert(aiJobs).values({
+      id: jobId,
+      workspaceId: fixture.workspaceId,
+      pullRequestId: fixture.pullRequestId,
+      snapshotId: fixture.snapshotId,
+      userId: fixture.userId,
+      kind: "review",
+      status: "queued",
+      workflowStartToken: randomUUID(),
+      workflowStartLeaseExpiresAt: hoursAgo(0.5),
+      createdAt: hoursAgo(1),
+    });
+
+    await expect(
+      recoverAbandonedAiJobs(db, { pullRequestId: fixture.pullRequestId }),
+    ).resolves.toBe(1);
+
+    const job = await db.query.aiJobs.findFirst({
+      where: eq(aiJobs.id, jobId),
+    });
+    expect(job).toMatchObject({
+      status: "failed",
+      error: ABANDONED_AI_JOB_MESSAGE,
+      workflowStartToken: null,
+    });
+    expect(job?.quotaSettledAt).toEqual(expect.any(Date));
+  });
+
+  it("leaves an unlinked run alone while its starter holds the lease", async () => {
+    const jobId = randomUUID();
+    await db.insert(aiJobs).values({
+      id: jobId,
+      workspaceId: fixture.workspaceId,
+      pullRequestId: fixture.pullRequestId,
+      snapshotId: fixture.snapshotId,
+      userId: fixture.userId,
+      kind: "review",
+      status: "queued",
+      workflowStartToken: randomUUID(),
+      workflowStartLeaseExpiresAt: new Date(Date.now() + 30_000),
+      createdAt: hoursAgo(1),
+    });
+
+    await expect(
+      recoverAbandonedAiJobs(db, { pullRequestId: fixture.pullRequestId }),
+    ).resolves.toBe(0);
+    await expect(
+      db.query.aiJobs.findFirst({ where: eq(aiJobs.id, jobId) }),
+    ).resolves.toMatchObject({ status: "queued" });
+  });
+
+  it("finishes a closure that stopped before settling the run", async () => {
+    const jobId = randomUUID();
+    const workflow = await linkedWorkflow("ai_job", jobId, "cancelled");
+    await db.insert(aiJobs).values({
+      id: jobId,
+      workspaceId: fixture.workspaceId,
+      pullRequestId: fixture.pullRequestId,
+      snapshotId: fixture.snapshotId,
+      userId: fixture.userId,
+      kind: "review",
+      status: "failed",
+      error: ABANDONED_AI_JOB_MESSAGE,
+      workflowRunId: workflow.id,
+      workflowStartToken: null,
+      createdAt: hoursAgo(1),
+    });
+
+    await expect(
+      recoverAbandonedAiJobs(db, { pullRequestId: fixture.pullRequestId }),
+    ).resolves.toBe(1);
+
+    await expect(
+      db.query.aiJobs.findFirst({ where: eq(aiJobs.id, jobId) }),
+    ).resolves.toMatchObject({ quotaSettledAt: expect.any(Date) });
+    await expect(
+      db.query.workflowRuns.findFirst({
+        where: eq(workflowRuns.id, workflow.id),
+      }),
+    ).resolves.toMatchObject({ status: "failed" });
+    await expect(
+      recoverAbandonedAiJobs(db, { pullRequestId: fixture.pullRequestId }),
+    ).resolves.toBe(0);
+  });
+});
+
+describe("recovery paging", () => {
+  it("reaches an abandoned run behind live runs created within one millisecond", async () => {
+    const createdAt = "2026-01-01 00:00:00.123456+00";
+    const live = Array.from({ length: 60 }, () => randomUUID());
+    for (const id of live) {
+      const workflow = await linkedWorkflow("sync_pull_request", id, "running");
+      await db
+        .update(workflowRuns)
+        .set({ startedAt: new Date() })
+        .where(eq(workflowRuns.id, workflow.id));
+      await db.insert(syncRuns).values({
+        id,
+        workspaceId: fixture.workspaceId,
+        repositoryId: fixture.repositoryId,
+        pullRequestNumber: 9,
+        workflowRunId: workflow.id,
+        status: "running",
+        createdAt: sql`${createdAt}::timestamptz` as unknown as Date,
+      });
+    }
+    const abandonedId = randomUUID();
+    const abandoned = await linkedWorkflow(
+      "sync_pull_request",
+      abandonedId,
+      "failed",
+    );
+    await db.insert(syncRuns).values({
+      id: abandonedId,
+      workspaceId: fixture.workspaceId,
+      repositoryId: fixture.repositoryId,
+      pullRequestNumber: 9,
+      workflowRunId: abandoned.id,
+      status: "running",
+      createdAt: new Date("2026-01-01T00:00:01Z"),
+    });
+
+    await expect(
+      recoverAbandonedPullRequestSyncs(db, {
+        repositoryId: fixture.repositoryId,
+        pullRequestNumber: 9,
+      }),
+    ).resolves.toBe(1);
+    await expect(
+      db.query.syncRuns.findFirst({ where: eq(syncRuns.id, abandonedId) }),
+    ).resolves.toMatchObject({ status: "failed" });
   });
 });

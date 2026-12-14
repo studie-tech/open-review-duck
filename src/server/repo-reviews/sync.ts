@@ -460,11 +460,23 @@ const STAGE_WORK = {
 
 /** A synchronization that cannot finish before its invocation is stopped. */
 export class RepositorySyncTimeBudgetError extends Error {
-  /** Names the stage that would not finish and how much work it held. */
-  constructor(stage: keyof typeof STAGE_WORK, items: number) {
+  /**
+   * Names the stage that would not finish and how much work it held.
+   *
+   * `exceedsRun` is set when the stage would not fit even in the time the
+   * whole synchronization had, so another attempt cannot finish it either.
+   */
+  constructor(
+    stage: keyof typeof STAGE_WORK,
+    items: number,
+    readonly exceedsRun: boolean,
+  ) {
     const { noun, verb } = STAGE_WORK[stage];
+    const work = `${items.toLocaleString("en-US")} ${noun} could not be ${verb}`;
     super(
-      `This repository is too large to synchronize in one run: its ${items.toLocaleString("en-US")} ${noun} could not be ${verb} before the run's time limit.`,
+      exceedsRun
+        ? `This repository is too large to synchronize in one run: its ${work} within the run's time limit.`
+        : `Synchronization ran out of time: its ${work} before this run's time limit.`,
     );
     this.name = "RepositorySyncTimeBudgetError";
   }
@@ -475,16 +487,23 @@ export class RepositorySyncTimeBudgetError extends Error {
  *
  * A platform-killed invocation records nothing, so a sync that runs out of
  * time would otherwise vanish mid-stage. Failing here instead records why.
+ * `startedAt` is when the synchronization began, which tells a stage too
+ * large for any run apart from one left short by the stages before it.
  */
 export function ensureTimeRemaining(
   deadline: number | undefined,
   stage: keyof typeof STAGE_WORK,
   items: number,
+  startedAt = Date.now(),
 ) {
   if (deadline === undefined) return;
   const needed = STAGE_TIME_BASE_MS + items * STAGE_TIME_PER_ITEM_MS;
   if (deadline - Date.now() < needed) {
-    throw new RepositorySyncTimeBudgetError(stage, items);
+    throw new RepositorySyncTimeBudgetError(
+      stage,
+      items,
+      deadline - startedAt < needed,
+    );
   }
 }
 
@@ -499,6 +518,7 @@ export async function syncRepositoryBranch(
     deadline?: number;
   },
 ) {
+  const startedAt = Date.now();
   const [scope] = await db
     .select({
       monitor: repositoryBranchMonitors,
@@ -572,7 +592,7 @@ export async function syncRepositoryBranch(
     );
   }
 
-  ensureTimeRemaining(options?.deadline, "analyzing", files.length);
+  ensureTimeRemaining(options?.deadline, "analyzing", files.length, startedAt);
   await options?.onProgress?.(REPOSITORY_SYNC_PROGRESS.analyzing);
   const analysis = await withPreparedTreeSitterLanguages(
     files
@@ -582,7 +602,7 @@ export async function syncRepositoryBranch(
       ),
     () => repositoryAnalysis(files),
   );
-  ensureTimeRemaining(options?.deadline, "storing", files.length);
+  ensureTimeRemaining(options?.deadline, "storing", files.length, startedAt);
   await options?.onProgress?.(REPOSITORY_SYNC_PROGRESS.storing);
   let storedFileCount = 0;
   let lastStorageProgress: number = REPOSITORY_SYNC_PROGRESS.storing;
@@ -677,7 +697,12 @@ export async function syncRepositoryBranch(
     files,
     storedFileByPath,
   );
-  ensureTimeRemaining(options?.deadline, "saving", analysis.units.length);
+  ensureTimeRemaining(
+    options?.deadline,
+    "saving",
+    analysis.units.length,
+    startedAt,
+  );
   await options?.onProgress?.(REPOSITORY_SYNC_PROGRESS.saving);
   const result = await db.transaction(async (tx) => {
     await tx.execute(

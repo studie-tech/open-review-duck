@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   aiJobs,
   repositoryBranchSyncRuns,
@@ -18,6 +18,19 @@ export type WorkflowKind =
 /** Uses one advisory-lock namespace for reservation takeover and durable linking. */
 export function workflowStartLockKey(kind: WorkflowKind, targetId: string) {
   return `workflow-start:${kind}:${targetId}`;
+}
+
+/**
+ * Selects a workflow mirror while it is still open.
+ *
+ * Recovery may already have failed the mirror of a run it judged abandoned; a
+ * late step of that run must not overwrite the recorded outcome.
+ */
+export function openWorkflowMirror(workflowRunId: string) {
+  return and(
+    eq(workflowRuns.id, workflowRunId),
+    inArray(workflowRuns.status, ["queued", "running"]),
+  );
 }
 
 type WorkflowRun = typeof workflowRuns.$inferSelect;

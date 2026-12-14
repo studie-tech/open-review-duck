@@ -3,7 +3,7 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import { type ModelMessage, tool } from "@ai-sdk/provider-utils";
 import { generateText, stepCountIs } from "ai";
-import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   aiJobChunks,
@@ -110,7 +110,9 @@ export async function executeAiTurn(
     await finishAtLimit(db, job, "Investigation stopped at its tool limit.");
     return { done: true, status: "completed" as const };
   }
-  await db
+  // Recovery can close the job between the read above and this write; the
+  // turn then stops before it calls a model.
+  const [claimed] = await db
     .update(aiJobs)
     .set({
       status: "running",
@@ -126,7 +128,19 @@ export async function executeAiTurn(
               ),
             ),
     })
-    .where(eq(aiJobs.id, job.id));
+    .where(
+      and(
+        eq(aiJobs.id, job.id),
+        inArray(aiJobs.status, [
+          "queued",
+          "running",
+          "waiting_for_provider",
+          "streaming",
+        ]),
+      ),
+    )
+    .returning({ id: aiJobs.id });
+  if (!claimed) return { done: true, status: "failed" as const };
 
   let messages = await loadAiMessages(db, job);
   const storedUnits = await hydrateReviewUnits(
