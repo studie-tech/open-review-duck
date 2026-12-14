@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SourceFile } from "~/server/analysis/types";
-import { repositoryAnalysis } from "./sync";
+import { repositoryAnalysis } from "./repository-analysis";
 
 /** A whole-repository file as the branch sync downloads it. */
 function repositoryFile(path: string, content: string): SourceFile {

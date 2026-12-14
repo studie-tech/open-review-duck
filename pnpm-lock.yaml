@@ -252,6 +252,9 @@ importers:
       drizzle-kit:
         specifier: ^0.31.11
         version: 0.31.11
+      esbuild:
+        specifier: 0.25.0
+        version: 0.25.0
       jsdom:
         specifier: ^31.0.1
         version: 31.2.0

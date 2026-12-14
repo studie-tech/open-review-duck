@@ -24,11 +24,12 @@ async function requireNonEmpty(path) {
   }
 }
 
-await Promise.all(
-  treeSitterFiles.map((fileName) =>
+await Promise.all([
+  ...treeSitterFiles.map((fileName) =>
     requireNonEmpty(join(treeSitterDirectory, fileName)),
   ),
-);
+  requireNonEmpty(join(repositoryRoot, "dist", "analysis-worker.mjs")),
+]);
 
 const corpusPath = join(
   repositoryRoot,
@@ -53,5 +54,5 @@ for (const exportName of [
 }
 
 process.stdout.write(
-  `Verified ${treeSitterFiles.length} Tree-sitter assets and the generated rulebook corpus.\n`,
+  `Verified ${treeSitterFiles.length} Tree-sitter assets, the repository analysis worker and the generated rulebook corpus.\n`,
 );
