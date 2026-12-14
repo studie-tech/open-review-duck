@@ -67,7 +67,10 @@ interface PersistSnapshotAnalysisInput {
   units: AnalyzedUnit[];
   snapshotFileByPath: ReadonlyMap<string, typeof snapshotFiles.$inferSelect>;
   storedFileByPath: ReadonlyMap<string, SnapshotAnalysisStoredFile>;
-  priorByKey: ReadonlyMap<string, typeof reviewUnits.$inferSelect>;
+  priorByKey: ReadonlyMap<
+    string,
+    Pick<typeof reviewUnits.$inferSelect, "id" | "semanticHash" | "contentHash">
+  >;
   reviewImpact: ReadonlyMap<string, boolean>;
   signOffsByUnit: ReadonlyMap<
     string,
@@ -89,39 +92,40 @@ export function prepareSnapshotAnalysis(
   partitionFiles: SourceFile[],
   storedFileByPath: ReadonlyMap<string, SnapshotAnalysisStoredFile>,
 ) {
-  const boundaries = new Map(
-    [...storedFileByPath].map(([path, { file }]) => [
-      path,
-      {
-        current: indexSourceLines(file.content),
-        previous:
-          file.previousContent === undefined
-            ? undefined
-            : indexSourceLines(file.previousContent),
-      },
-    ]),
-  );
-  const sourceRanges = new Map(
-    units.map((unit) => {
-      const stored = storedFileByPath.get(unit.path);
-      if (!stored) throw new Error(`Source object is missing for ${unit.path}`);
-      return [
-        unit.stableKey,
-        {
-          ...persistedUnitSourceRange(
-            stored.file,
-            unit,
-            boundaries.get(unit.path),
-          ),
-          ...previousSourceRange(
-            stored.file.previousContent ?? "",
-            unit,
-            boundaries.get(unit.path)?.previous,
-          ),
-        },
-      ];
-    }),
-  );
+  // Line indexes are built one file at a time and dropped once that file's
+  // units have their ranges, so a whole tree's indexes are never held at once.
+  const unitsByPath = new Map<string, AnalyzedUnit[]>();
+  for (const unit of units) {
+    const pathUnits = unitsByPath.get(unit.path);
+    if (pathUnits) pathUnits.push(unit);
+    else unitsByPath.set(unit.path, [unit]);
+  }
+  const sourceRanges = new Map<
+    string,
+    ReturnType<typeof persistedUnitSourceRange> &
+      ReturnType<typeof previousSourceRange>
+  >();
+  for (const [path, pathUnits] of unitsByPath) {
+    const stored = storedFileByPath.get(path);
+    if (!stored) throw new Error(`Source object is missing for ${path}`);
+    const fileBoundaries = {
+      current: indexSourceLines(stored.file.content),
+      previous:
+        stored.file.previousContent === undefined
+          ? undefined
+          : indexSourceLines(stored.file.previousContent),
+    };
+    for (const unit of pathUnits) {
+      sourceRanges.set(unit.stableKey, {
+        ...persistedUnitSourceRange(stored.file, unit, fileBoundaries),
+        ...previousSourceRange(
+          stored.file.previousContent ?? "",
+          unit,
+          fileBoundaries.previous,
+        ),
+      });
+    }
+  }
   const reviewableUnits = units.filter(({ kind }) => kind !== "file");
   const conceptDefinitions = clusterReviewConcepts(reviewableUnits);
   validateConceptPartition(reviewableUnits, conceptDefinitions, partitionFiles);
@@ -140,7 +144,8 @@ export async function persistSnapshotAnalysis(
       input.partitionFiles,
       input.storedFileByPath,
     );
-  const unitValues = input.units.map((unit) => {
+  /** Builds one unit row; rows are built per batch so a tree's rows are never all held. */
+  const unitValue = (unit: AnalyzedUnit) => {
     const prior = input.priorByKey.get(unit.stableKey);
     const unchanged =
       prior?.semanticHash === unit.semanticHash &&
@@ -183,17 +188,21 @@ export async function persistSnapshotAnalysis(
       changedLineCount: unit.changedLineCount,
       requiresReReview: Boolean(prior && !unchanged),
     };
-  });
+  };
   const insertedUnits: InsertedReviewUnit[] = [];
   for (
     let offset = 0;
-    offset < unitValues.length;
+    offset < input.units.length;
     offset += UNIT_INSERT_BATCH_SIZE
   ) {
     insertedUnits.push(
       ...(await tx
         .insert(reviewUnits)
-        .values(unitValues.slice(offset, offset + UNIT_INSERT_BATCH_SIZE))
+        .values(
+          input.units
+            .slice(offset, offset + UNIT_INSERT_BATCH_SIZE)
+            .map(unitValue),
+        )
         .returning(insertedReviewUnitColumns)),
     );
   }

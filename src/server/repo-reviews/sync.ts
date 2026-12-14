@@ -7,7 +7,6 @@ import {
   repositories,
   repositoryBranchMonitors,
   reviewSnapshots,
-  reviewUnitDependencies,
   reviewUnits,
   reviewWaits,
   signOffs,
@@ -20,7 +19,8 @@ import {
   analyzeFiles,
   CURRENT_ANALYSIS_VERSION,
   changedFileLineCounts,
-  reconcileSignOffs,
+  extractFileAnalysis,
+  extractFileImports,
 } from "~/server/analysis/engine";
 import { sha256 } from "~/server/analysis/hash";
 import { languageAdapterForFile } from "~/server/analysis/parsers";
@@ -28,11 +28,7 @@ import {
   type TreeSitterLanguage,
   withPreparedTreeSitterLanguages,
 } from "~/server/analysis/tree-sitter";
-import {
-  type AnalyzedUnit,
-  isLikelyBinaryFile,
-  type SourceFile,
-} from "~/server/analysis/types";
+import { isLikelyBinaryFile, type SourceFile } from "~/server/analysis/types";
 import type { db as database } from "~/server/db";
 import { selectByIdsInChunks } from "~/server/db/select-in-chunks";
 import { providerForConnection } from "~/server/providers/credentials";
@@ -40,6 +36,7 @@ import {
   persistSourceBlob,
   prepareSourceBlobs,
   readSourceText,
+  sourceDigest,
 } from "~/server/storage/source-blobs";
 import {
   persistSnapshotAnalysis,
@@ -88,8 +85,12 @@ export function repositoryChangedFileCount(files: readonly SourceFile[]) {
 
 interface PreviousRepositoryFile {
   path: string;
-  content?: string;
   isBinary: boolean;
+  /** The ready object holding the preceding text, when one was stored. */
+  blob?: Pick<
+    typeof sourceBlobs.$inferSelect,
+    "state" | "objectKey" | "digest" | "encoding"
+  >;
 }
 
 /** Counts displayed source lines without the trailing-newline phantom row. */
@@ -99,13 +100,27 @@ function countLines(content: string) {
   return lines.at(-1) === "" ? lines.length - 1 : lines.length;
 }
 
-/** Loads the current files from the preceding full-tree snapshot. */
+/**
+ * Lists the current files of the preceding full-tree snapshot.
+ *
+ * Only where each preceding text is stored is loaded here. Nearly every file
+ * of a branch is unchanged between two captures, so its preceding text is the
+ * text just downloaded, and reading it back from storage would cost a request
+ * and a second copy in memory for every file of the tree.
+ */
 async function previousRepositoryFiles(
   db: Database,
   snapshotId: string | undefined,
 ) {
   if (!snapshotId) return new Map<string, PreviousRepositoryFile>();
   const files = await db.query.snapshotFiles.findMany({
+    columns: {
+      path: true,
+      changeType: true,
+      currentBlobId: true,
+      isBinary: true,
+      skipReason: true,
+    },
     where: eq(snapshotFiles.snapshotId, snapshotId),
   });
   const currentFiles = files.filter(
@@ -116,35 +131,53 @@ async function previousRepositoryFiles(
   );
   const blobs = await selectByIdsInChunks(blobIds, (chunk) =>
     db.query.sourceBlobs.findMany({
+      columns: {
+        id: true,
+        state: true,
+        objectKey: true,
+        digest: true,
+        encoding: true,
+      },
       where: inArray(sourceBlobs.id, chunk),
     }),
   );
   const blobById = new Map(blobs.map((blob) => [blob.id, blob]));
-  const loaded = await mapWithLimit(currentFiles, 4, async (file) => {
-    const blob = file.currentBlobId
-      ? blobById.get(file.currentBlobId)
-      : undefined;
-    const unavailable = {
-      path: file.path,
-      content: undefined,
-      isBinary: file.isBinary,
-    };
-    if (file.isBinary || file.skipReason || blob?.state !== "ready") {
-      return unavailable;
-    }
-    try {
-      return {
-        path: file.path,
-        content: await readSourceText(blob),
-        isBinary: false,
-      };
-    } catch {
-      return unavailable;
-    }
-  });
   return new Map(
-    loaded.flatMap((file) => (file ? [[file.path, file] as const] : [])),
+    currentFiles.map((file) => {
+      const blob = file.currentBlobId
+        ? blobById.get(file.currentBlobId)
+        : undefined;
+      const readable =
+        !file.isBinary && !file.skipReason && blob?.state === "ready";
+      return [
+        file.path,
+        {
+          path: file.path,
+          isBinary: file.isBinary,
+          blob: readable ? blob : undefined,
+        },
+      ] as const;
+    }),
   );
+}
+
+/**
+ * Resolves the text a file had in the preceding snapshot.
+ *
+ * Unchanged text is the downloaded text itself, recognized by its digest, so
+ * it is neither read from storage nor held twice.
+ */
+async function previousText(
+  prior: PreviousRepositoryFile,
+  current?: { content: string; digest: string },
+) {
+  if (!prior.blob) return undefined;
+  if (current && current.digest === prior.blob.digest) return current.content;
+  try {
+    return await readSourceText(prior.blob);
+  } catch {
+    return undefined;
+  }
 }
 
 /** Downloads a complete branch tree and attaches its preceding revision. */
@@ -269,12 +302,18 @@ export async function downloadRepositoryFiles(
             reviewWholeFile: true,
           };
         }
+        const previousContent = prior
+          ? await previousText(prior, {
+              content,
+              digest: sourceDigest(Buffer.from(content)),
+            })
+          : undefined;
         return {
           path,
           content,
-          previousContent: prior?.content,
+          previousContent,
           previousSourceUnavailable: Boolean(
-            prior && prior.content === undefined,
+            prior && previousContent === undefined,
           ),
           changeType: prior ? "modified" : "added",
           reviewWholeFile: true,
@@ -328,87 +367,54 @@ export async function downloadRepositoryFiles(
       await input.onProgress?.(nextDownloadProgress);
     }
   }
-  const deleted = [...previous.values()].flatMap((file): SourceFile[] => {
-    if (currentPathSet.has(file.path)) return [];
-    const bytes =
-      file.content === undefined ? 0 : Buffer.byteLength(file.content);
+  const removed = [...previous.values()].filter(
+    (file) => !currentPathSet.has(file.path),
+  );
+  const removedTexts = exhausted
+    ? []
+    : await mapWithLimit(
+        removed,
+        REPOSITORY_FILE_READ_BATCH_SIZE,
+        async (file) => (file.isBinary ? undefined : previousText(file)),
+      );
+  const deleted = removed.map((file, index): SourceFile => {
+    const content = removedTexts[index];
+    const bytes = content === undefined ? 0 : Buffer.byteLength(content);
     if (
-      file.content !== undefined &&
+      content !== undefined &&
       !exhausted &&
       !file.isBinary &&
       usedBytes + bytes <= comparisonBudget
     ) {
       usedBytes += bytes;
-      return [
-        {
-          path: file.path,
-          content: file.content,
-          changeType: "deleted",
-          reviewWholeFile: true,
-        },
-      ];
-    }
-    return [
-      {
+      return {
         path: file.path,
-        content: "",
-        isBinary: file.isBinary,
-        skipReason: file.isBinary ? undefined : "too_large",
-        binaryHash: `deleted:${input.monitorId}:${file.path}`,
+        content,
         changeType: "deleted",
         reviewWholeFile: true,
-      },
-    ];
+      };
+    }
+    return {
+      path: file.path,
+      content: "",
+      isBinary: file.isBinary,
+      skipReason: file.isBinary ? undefined : "too_large",
+      binaryHash: `deleted:${input.monitorId}:${file.path}`,
+      changeType: "deleted",
+      reviewWholeFile: true,
+    };
   });
   return [...current, ...deleted];
 }
 
-/** Converts persisted units back to the analysis shape used by sign-off carry. */
-async function previousAnalysisUnits(
-  db: Database,
-  units: Array<typeof reviewUnits.$inferSelect>,
-) {
-  if (units.length === 0) return [];
-  const dependencies = await selectByIdsInChunks(
-    units.map((unit) => unit.id),
-    (chunk) =>
-      db
-        .select()
-        .from(reviewUnitDependencies)
-        .where(inArray(reviewUnitDependencies.unitId, chunk)),
-  );
-  const stableKeyById = new Map(units.map((unit) => [unit.id, unit.stableKey]));
-  const dependenciesByUnit = new Map<string, string[]>();
-  for (const dependency of dependencies) {
-    const stableKey = stableKeyById.get(dependency.dependencyId);
-    if (!stableKey) continue;
-    dependenciesByUnit.set(dependency.unitId, [
-      ...(dependenciesByUnit.get(dependency.unitId) ?? []),
-      stableKey,
-    ]);
-  }
-  return units.map(
-    (unit): AnalyzedUnit => ({
-      stableKey: unit.stableKey,
-      path: unit.path,
-      language: unit.language as AnalyzedUnit["language"],
-      kind: unit.kind,
-      name: unit.name,
-      signature: unit.signature ?? undefined,
-      startLine: unit.startLine,
-      endLine: unit.endLine,
-      source: "",
-      previousSource: undefined,
-      relatedRanges: unit.relatedRanges ?? undefined,
-      contentHash: unit.contentHash,
-      semanticHash: unit.semanticHash,
-      changeType: unit.changeType,
-      complexity: unit.complexity,
-      changedLineCount: unit.changedLineCount,
-      dependencies: dependenciesByUnit.get(unit.id) ?? [],
-      depth: unit.depth,
-      reviewOrder: unit.reviewOrder,
-    }),
+/** Counts a snapshot's review units, leaving out whole-file context units. */
+function reviewableUnitCount(db: Database, snapshotId: string) {
+  return db.$count(
+    reviewUnits,
+    and(
+      eq(reviewUnits.snapshotId, snapshotId),
+      sql`${reviewUnits.kind} <> 'file'`,
+    ),
   );
 }
 
@@ -427,7 +433,24 @@ export function snapshotReadsHead<
 }
 
 /**
+ * How many files are parsed, or units hashed, between two yields to the event
+ * loop. A whole branch analyzed in one synchronous call keeps the invocation
+ * from renewing its queue message for minutes; the platform then redelivers
+ * the step to a second attempt while the first is still running.
+ */
+const ANALYSIS_BATCH_SIZE = 50;
+const HASH_BATCH_SIZE = 2_000;
+
+/** Lets timers and I/O run between bounded stretches of synchronous work. */
+export function yieldToEventLoop() {
+  return new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+/**
  * Analyzes a full tree with repository-stable semantic identity.
+ *
+ * File-local extraction runs in bounded batches, and only the revision-wide
+ * linking that needs every file at once runs in one piece.
  *
  * PR analysis includes change type in semantic identity. A living repository
  * snapshot instead keeps identity stable across its initial "added" capture
@@ -435,14 +458,51 @@ export function snapshotReadsHead<
  * hash is written onto the analyzed units rather than onto copies, so a large
  * tree is not held twice while it is stored and published.
  */
-function repositoryAnalysis(files: SourceFile[]) {
-  const analysis = analyzeFiles(files);
-  for (const unit of analysis.units) {
-    unit.semanticHash = sha256(
-      `${unit.language}\0${unit.kind}\0${unit.signature ?? ""}\0${unit.source}`,
-    );
-  }
-  return analysis;
+async function repositoryAnalysis(files: SourceFile[]) {
+  return withPreparedTreeSitterLanguages(
+    files
+      .map((file) => languageAdapterForFile(file)?.language)
+      .filter((language): language is TreeSitterLanguage =>
+        Boolean(language && language !== "text"),
+      ),
+    async () => {
+      const extracted = new Map<
+        string,
+        ReturnType<typeof extractFileAnalysis>
+      >();
+      const imports = new Map<string, ReturnType<typeof extractFileImports>>();
+      for (
+        let offset = 0;
+        offset < files.length;
+        offset += ANALYSIS_BATCH_SIZE
+      ) {
+        for (const file of files.slice(offset, offset + ANALYSIS_BATCH_SIZE)) {
+          extracted.set(file.path, extractFileAnalysis(file));
+          imports.set(file.path, extractFileImports(file));
+        }
+        await yieldToEventLoop();
+      }
+      const analysis = analyzeFiles(files, undefined, extracted, imports);
+      extracted.clear();
+      imports.clear();
+      for (
+        let offset = 0;
+        offset < analysis.units.length;
+        offset += HASH_BATCH_SIZE
+      ) {
+        await yieldToEventLoop();
+        for (const unit of analysis.units.slice(
+          offset,
+          offset + HASH_BATCH_SIZE,
+        )) {
+          unit.semanticHash = sha256(
+            `${unit.language}\0${unit.kind}\0${unit.signature ?? ""}\0${unit.source}`,
+          );
+        }
+      }
+      return analysis;
+    },
+  );
 }
 
 /**
@@ -516,6 +576,12 @@ export async function syncRepositoryBranch(
     onProgress?: (progress: number) => Promise<void>;
     /** Epoch milliseconds at which the hosting invocation is stopped. */
     deadline?: number;
+    /**
+     * When the synchronization run began. A snapshot published since then
+     * with the current analysis is this run's own work, left by an attempt
+     * that stopped after publication, and is returned instead of read again.
+     */
+    publishedSince?: Date;
   },
 ) {
   const startedAt = Date.now();
@@ -537,11 +603,25 @@ export async function syncRepositoryBranch(
     .where(eq(repositoryBranchMonitors.id, monitorId))
     .limit(1);
   if (!scope) throw new Error("Repository branch monitor not found");
-  const provider = await providerForConnection(db, scope.connection);
   const previousSnapshot = await db.query.reviewSnapshots.findFirst({
     where: eq(reviewSnapshots.pullRequestId, scope.monitor.pullRequestId),
     orderBy: [desc(reviewSnapshots.version)],
   });
+  if (
+    options?.publishedSince &&
+    previousSnapshot &&
+    previousSnapshot.analysisVersion === CURRENT_ANALYSIS_VERSION &&
+    previousSnapshot.createdAt >= options.publishedSince
+  ) {
+    return {
+      pullRequestId: scope.monitor.pullRequestId,
+      snapshotId: previousSnapshot.id,
+      snapshotCreated: true,
+      unitCount: await reviewableUnitCount(db, previousSnapshot.id),
+      headSha: previousSnapshot.headSha,
+    };
+  }
+  const provider = await providerForConnection(db, scope.connection);
   await options?.onProgress?.(REPOSITORY_SYNC_PROGRESS.fetching);
   const branch = await provider.getBranch(
     scope.repository.externalId,
@@ -552,19 +632,11 @@ export async function syncRepositoryBranch(
       .update(repositoryBranchMonitors)
       .set({ lastCheckedAt: new Date(), lastError: null })
       .where(eq(repositoryBranchMonitors.id, monitorId));
-    const units = await db.$count(
-      reviewUnits,
-      and(
-        eq(reviewUnits.snapshotId, previousSnapshot.id),
-        sql`${reviewUnits.kind} <> 'file'`,
-      ),
-    );
     return {
       pullRequestId: scope.monitor.pullRequestId,
       snapshotId: previousSnapshot.id,
       snapshotCreated: false,
-      unitCount: units,
-      changedUnitCount: 0,
+      unitCount: await reviewableUnitCount(db, previousSnapshot.id),
       headSha: branch.sha,
     };
   }
@@ -594,14 +666,7 @@ export async function syncRepositoryBranch(
 
   ensureTimeRemaining(options?.deadline, "analyzing", files.length, startedAt);
   await options?.onProgress?.(REPOSITORY_SYNC_PROGRESS.analyzing);
-  const analysis = await withPreparedTreeSitterLanguages(
-    files
-      .map((file) => languageAdapterForFile(file)?.language)
-      .filter((language): language is TreeSitterLanguage =>
-        Boolean(language && language !== "text"),
-      ),
-    () => repositoryAnalysis(files),
-  );
+  const analysis = await repositoryAnalysis(files);
   ensureTimeRemaining(options?.deadline, "storing", files.length, startedAt);
   await options?.onProgress?.(REPOSITORY_SYNC_PROGRESS.storing);
   let storedFileCount = 0;
@@ -646,19 +711,28 @@ export async function syncRepositoryBranch(
     }
     return { file, currentBlob, previousBlob };
   });
+  // Carrying review state forward compares only identities and hashes, so
+  // the preceding snapshot's units are read without their source facts.
   const previousUnits = previousSnapshot
-    ? await db.query.reviewUnits.findMany({
-        where: eq(reviewUnits.snapshotId, previousSnapshot.id),
-      })
+    ? await db
+        .select({
+          id: reviewUnits.id,
+          stableKey: reviewUnits.stableKey,
+          semanticHash: reviewUnits.semanticHash,
+          contentHash: reviewUnits.contentHash,
+        })
+        .from(reviewUnits)
+        .where(eq(reviewUnits.snapshotId, previousSnapshot.id))
     : [];
-  const priorAnalysis = await previousAnalysisUnits(db, previousUnits);
-  const reviewImpact = new Map(
-    reconcileSignOffs(priorAnalysis, analysis.units).map(
-      ({ unit, requiresReview }) => [unit.stableKey, requiresReview],
-    ),
-  );
   const priorByKey = new Map(
     previousUnits.map((unit) => [unit.stableKey, unit]),
+  );
+  // A sign-off belongs to its semantic unit; see reconcileSignOffs.
+  const reviewImpact = new Map(
+    analysis.units.map((unit) => [
+      unit.stableKey,
+      priorByKey.get(unit.stableKey)?.semanticHash !== unit.semanticHash,
+    ]),
   );
   const previousUnitIds = previousUnits.map((unit) => unit.id);
   const priorSignOffs = await selectByIdsInChunks(previousUnitIds, (chunk) =>
@@ -704,7 +778,7 @@ export async function syncRepositoryBranch(
     startedAt,
   );
   await options?.onProgress?.(REPOSITORY_SYNC_PROGRESS.saving);
-  const result = await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     await tx.execute(
       sql`select pg_advisory_xact_lock(hashtext(${`repository-branch:${monitorId}`}))`,
     );
@@ -731,7 +805,6 @@ export async function syncRepositoryBranch(
         snapshotId: currentSnapshot.id,
         snapshotCreated: false,
         unitCount: analysis.units.filter(({ kind }) => kind !== "file").length,
-        changedUnitCount: 0,
         headSha: confirmed.sha,
       };
     }
@@ -861,23 +934,41 @@ export async function syncRepositoryBranch(
         lastError: null,
       })
       .where(eq(repositoryBranchMonitors.id, monitorId));
-    const reviewableUnits = insertedUnits.filter(({ kind }) => kind !== "file");
     return {
       pullRequestId: pullRequest.id,
       snapshotId: snapshot.id,
       snapshotCreated: true,
-      unitCount: reviewableUnits.length,
-      changedUnitCount: reviewableUnits.filter(
-        (unit) => unit.requiresReReview || !priorByKey.has(unit.stableKey),
-      ).length,
+      unitCount: insertedUnits.filter(({ kind }) => kind !== "file").length,
       headSha: confirmed.sha,
     };
   });
+}
 
+/**
+ * Removes the branch's snapshots its repository no longer retains.
+ *
+ * Each removed snapshot cascades through tens of thousands of rows on a large
+ * branch, so this runs apart from publication and stops at the deadline; the
+ * next synchronization continues where it left off.
+ */
+export async function pruneRepositoryBranchSnapshots(
+  db: Database,
+  monitorId: string,
+  deadline?: number,
+) {
+  const monitor = await db.query.repositoryBranchMonitors.findFirst({
+    columns: { repositoryId: true },
+    where: eq(repositoryBranchMonitors.id, monitorId),
+  });
+  if (!monitor) return 0;
   try {
-    await pruneExpiredReviewSnapshots(db, scope.repository.id);
+    return await pruneExpiredReviewSnapshots(
+      db,
+      monitor.repositoryId,
+      deadline,
+    );
   } catch {
     // Retention is maintenance rather than part of a successful branch sync.
+    return 0;
   }
-  return result;
 }
