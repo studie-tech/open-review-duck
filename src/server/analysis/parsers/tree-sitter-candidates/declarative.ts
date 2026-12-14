@@ -95,34 +95,44 @@ export function createDeclarativeCandidateStrategies(
     return start;
   }
 
-  /** Returns the member path invoked by an ECMAScript call expression. */
+  /**
+   * Returns the member path invoked by an ECMAScript call expression.
+   *
+   * The path is read from the outermost call inwards, so a fluent chain of any
+   * length — a generated query builder can run to thousands of calls — is
+   * walked without one stack frame per link.
+   */
   function ecmascriptCallPath(source: string, node: SyntaxNode): string[] {
-    const target =
-      node.type === "call_expression"
-        ? node.childForFieldName("function")
-        : node;
-    if (!target) return [];
-    if (
-      [
-        "identifier",
-        "property_identifier",
-        "private_property_identifier",
-      ].includes(target.type)
-    ) {
-      return [nodeText(source, target)];
-    }
-    if (target.type === "call_expression") {
-      return ecmascriptCallPath(source, target);
-    }
-    if (target.type === "member_expression") {
-      const object = target.childForFieldName("object");
+    const properties: string[] = [];
+    let head: string | undefined;
+    let current: SyntaxNode | null = node;
+    while (current) {
+      const target: SyntaxNode | null =
+        current.type === "call_expression"
+          ? current.childForFieldName("function")
+          : current;
+      if (!target) break;
+      if (
+        [
+          "identifier",
+          "property_identifier",
+          "private_property_identifier",
+        ].includes(target.type)
+      ) {
+        head = nodeText(source, target);
+        break;
+      }
+      if (target.type === "call_expression") {
+        current = target;
+        continue;
+      }
+      if (target.type !== "member_expression") break;
       const property = target.childForFieldName("property");
-      return [
-        ...(object ? ecmascriptCallPath(source, object) : []),
-        ...(property ? [nodeText(source, property)] : []),
-      ];
+      if (property) properties.push(nodeText(source, property));
+      current = target.childForFieldName("object");
     }
-    return [];
+    properties.reverse();
+    return head === undefined ? properties : [head, ...properties];
   }
 
   /** Returns the direct string label passed to an ECMAScript DSL call. */
