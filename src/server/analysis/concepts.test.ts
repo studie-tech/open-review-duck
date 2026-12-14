@@ -571,6 +571,41 @@ describe("clusterReviewConcepts", () => {
     expectDependenciesFirst(concepts);
   }, 30_000);
 
+  it("clusters a 4,000-declaration file whose declarations all call one another", () => {
+    // A large bundled file: every declaration calls sixty of the two hundred
+    // before it. Groups grow to the changed-line limit and each has hundreds
+    // of neighbours, every one of which proposes a merge.
+    const count = 4_000;
+    /** Names the declaration at one position. */
+    const key = (index: number) => `public/vendor/bundle.js:fn${index}`;
+    const next = (() => {
+      let state = 17;
+      return () => {
+        state = (state * 1_664_525 + 1_013_904_223) >>> 0;
+        return state;
+      };
+    })();
+    const units = Array.from({ length: count }, (_, index) =>
+      unit(key(index), {
+        kind: "function",
+        changeType: "added",
+        reviewOrder: index,
+        startLine: index * 3 + 1,
+        endLine: index * 3 + 2,
+        changedLineCount: 2,
+        dependencies: Array.from({ length: index === 0 ? 0 : 60 }, () =>
+          key(index - 1 - (next() % Math.min(200, index))),
+        ),
+      }),
+    );
+
+    const concepts = clusterReviewConcepts(units);
+
+    validateConceptPartition(units, concepts, []);
+    expect(concepts.length).toBeLessThan(count / 10);
+    expectDependenciesFirst(concepts);
+  }, 30_000);
+
   it("substantially reduces a 139-unit dependency-rich review fixture", () => {
     const units = Array.from({ length: 139 }, (_, index) => {
       const concern = Math.floor(index / 8);
