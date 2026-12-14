@@ -166,6 +166,16 @@ export function diffComparisonLines(
   return { previous, current };
 }
 
+/** A pair of line ranges still to be aligned, with how its edges are pinned. */
+interface UnmatchedRegion {
+  previousStart: number;
+  previousEnd: number;
+  currentStart: number;
+  currentEnd: number;
+  leftAnchored: boolean;
+  rightAnchored: boolean;
+}
+
 /**
  * Produces a language-neutral patience diff, using exact LCS only inside
  * ambiguous regions. Unique anchors prevent repeated braces and doc-comment
@@ -191,19 +201,25 @@ export function lineDiffOperations(
     return counts;
   }
 
-  /** Recursively aligns one unmatched region. */
-  function appendRegion(
-    initialPreviousStart: number,
-    initialPreviousEnd: number,
-    initialCurrentStart: number,
-    initialCurrentEnd: number,
-    leftAnchored = false,
-    rightAnchored = false,
-  ) {
-    let previousStart = initialPreviousStart;
-    let previousEnd = initialPreviousEnd;
-    let currentStart = initialCurrentStart;
-    let currentEnd = initialCurrentEnd;
+  // Regions still to align and operations still to emit, last one first.
+  // Aligning a region can open a nested region between every pair of its
+  // anchors, and text that keeps shifting by a line nests them as deep as the
+  // file is long, so pending work is held here rather than on the call stack.
+  const pending: Array<UnmatchedRegion | LineDiffOperation> = [
+    {
+      previousStart: 0,
+      previousEnd: previousLines.length,
+      currentStart: 0,
+      currentEnd: currentLines.length,
+      leftAnchored: false,
+      rightAnchored: false,
+    },
+  ];
+
+  /** Aligns one unmatched region, queueing the regions between its anchors. */
+  function appendRegion(region: UnmatchedRegion) {
+    let { previousStart, previousEnd, currentStart, currentEnd } = region;
+    const { leftAnchored, rightAnchored } = region;
     const previousRegionCounts = regionLineCounts(
       previousLines,
       previousStart,
@@ -235,7 +251,7 @@ export function lineDiffOperations(
       previousStart += 1;
       currentStart += 1;
     }
-    let suffix = 0;
+    const regionPreviousEnd = previousEnd;
     while (
       previousStart < previousEnd &&
       currentStart < currentEnd &&
@@ -246,8 +262,17 @@ export function lineDiffOperations(
     ) {
       previousEnd -= 1;
       currentEnd -= 1;
-      suffix += 1;
     }
+    // The unchanged suffix follows everything aligned inside the region.
+    const suffix: LineDiffOperation[] = [];
+    for (let index = 0; previousEnd + index < regionPreviousEnd; index += 1) {
+      suffix.push({
+        side: "both",
+        previousIndex: previousEnd + index,
+        currentIndex: currentEnd + index,
+      });
+    }
+    const nested: Array<UnmatchedRegion | LineDiffOperation> = [];
     if (previousStart === previousEnd) {
       for (let current = currentStart; current < currentEnd; current += 1) {
         operations.push({ side: "current", currentIndex: current });
@@ -302,31 +327,33 @@ export function lineDiffOperations(
         let currentCursor = currentStart;
         let regionLeftAnchored = leftAnchored;
         for (const anchor of anchors) {
-          appendRegion(
-            previousCursor,
-            anchor.previous,
-            currentCursor,
-            anchor.current,
-            regionLeftAnchored,
-            true,
+          nested.push(
+            {
+              previousStart: previousCursor,
+              previousEnd: anchor.previous,
+              currentStart: currentCursor,
+              currentEnd: anchor.current,
+              leftAnchored: regionLeftAnchored,
+              rightAnchored: true,
+            },
+            {
+              side: "both",
+              previousIndex: anchor.previous,
+              currentIndex: anchor.current,
+            },
           );
-          operations.push({
-            side: "both",
-            previousIndex: anchor.previous,
-            currentIndex: anchor.current,
-          });
           previousCursor = anchor.previous + 1;
           currentCursor = anchor.current + 1;
           regionLeftAnchored = true;
         }
-        appendRegion(
-          previousCursor,
+        nested.push({
+          previousStart: previousCursor,
           previousEnd,
-          currentCursor,
+          currentStart: currentCursor,
           currentEnd,
-          regionLeftAnchored,
+          leftAnchored: regionLeftAnchored,
           rightAnchored,
-        );
+        });
       } else {
         const cells =
           (previousEnd - previousStart) * (currentEnd - currentStart);
@@ -354,16 +381,19 @@ export function lineDiffOperations(
         }
       }
     }
-    for (let index = 0; index < suffix; index += 1) {
-      operations.push({
-        side: "both",
-        previousIndex: previousEnd + index,
-        currentIndex: currentEnd + index,
-      });
+    for (let index = suffix.length - 1; index >= 0; index -= 1) {
+      pending.push(suffix[index] as LineDiffOperation);
+    }
+    for (let index = nested.length - 1; index >= 0; index -= 1) {
+      pending.push(nested[index] as UnmatchedRegion | LineDiffOperation);
     }
   }
 
-  appendRegion(0, previousLines.length, 0, currentLines.length);
+  while (pending.length > 0) {
+    const next = pending.pop() as UnmatchedRegion | LineDiffOperation;
+    if ("side" in next) operations.push(next);
+    else appendRegion(next);
+  }
   return operations;
 }
 
