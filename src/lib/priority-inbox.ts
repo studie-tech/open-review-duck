@@ -95,32 +95,50 @@ export function prioritizeInbox<T extends PriorityInboxItem>(
   });
 }
 
-/** Applies the inbox's composable view, provider, repository, and text filters. */
-export function filterPriorityInbox<T extends PriorityInboxItem>(
-  pullRequests: readonly T[],
-  filters: {
-    includeDrafts?: boolean;
-    involvement?: InboxInvolvement;
-    provider: "all" | PriorityInboxItem["provider"];
-    repositories: readonly string[];
-    search: string;
-    view: PriorityInboxView;
-  },
-) {
-  const searchTerms = filters.search
+/** The fields the shared inbox filters read from one pull request. */
+export type InboxFilterItem = Pick<
+  PriorityInboxItem,
+  | "assignedToViewer"
+  | "authorLogin"
+  | "authoredByViewer"
+  | "labels"
+  | "number"
+  | "provider"
+  | "repositoryName"
+  | "repositoryOwner"
+  | "state"
+  | "title"
+>;
+
+/** The provider, repository, involvement, draft, and text filters every inbox list shares. */
+export interface InboxFilters {
+  includeDrafts?: boolean;
+  involvement?: InboxInvolvement;
+  provider: "all" | PriorityInboxItem["provider"];
+  repositories: readonly string[];
+  search: string;
+}
+
+/** Splits a search box value into the lowercase terms every row must contain. */
+function inboxSearchTerms(search: string) {
+  return search
     .trim()
     .toLowerCase()
     .split(/\s+/u)
     .map((term) => term.replace(/^[#!]/u, ""))
     .filter(Boolean);
-  return pullRequests.filter((pullRequest) => {
+}
+
+/**
+ * Builds a predicate for the shared inbox filters.
+ *
+ * The browser filters loaded rows with it and the server filters pull request
+ * history with it, so a count from either side describes the same rows.
+ */
+export function inboxFilterPredicate(filters: InboxFilters) {
+  const searchTerms = inboxSearchTerms(filters.search);
+  return (pullRequest: InboxFilterItem) => {
     if (filters.includeDrafts === false && pullRequest.state === "draft") {
-      return false;
-    }
-    if (
-      filters.view !== "all" &&
-      priorityInboxGroup(pullRequest).id !== filters.view
-    ) {
       return false;
     }
     if (
@@ -153,5 +171,19 @@ export function filterPriorityInbox<T extends PriorityInboxItem>(
       .join(" ")
       .toLowerCase();
     return searchTerms.every((term) => haystack.includes(term));
-  });
+  };
+}
+
+/** Applies the inbox's composable view, provider, repository, and text filters. */
+export function filterPriorityInbox<T extends PriorityInboxItem>(
+  pullRequests: readonly T[],
+  filters: InboxFilters & { view: PriorityInboxView },
+) {
+  const matches = inboxFilterPredicate(filters);
+  return pullRequests.filter(
+    (pullRequest) =>
+      (filters.view === "all" ||
+        priorityInboxGroup(pullRequest).id === filters.view) &&
+      matches(pullRequest),
+  );
 }
