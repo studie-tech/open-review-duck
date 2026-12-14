@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import {
   providerConnections,
   pullRequests,
@@ -19,7 +19,11 @@ import {
   CURRENT_ANALYSIS_VERSION,
   changedFileLineCounts,
 } from "~/server/analysis/engine";
-import { isLikelyBinaryFile, type SourceFile } from "~/server/analysis/types";
+import {
+  type AnalyzedUnit,
+  isLikelyBinaryFile,
+  type SourceFile,
+} from "~/server/analysis/types";
 import type { db as database } from "~/server/db";
 import { selectByIdsInChunks } from "~/server/db/select-in-chunks";
 import { providerForConnection } from "~/server/providers/credentials";
@@ -90,6 +94,56 @@ function countLines(content: string) {
   if (!content) return 0;
   const lines = content.split("\n");
   return lines.at(-1) === "" ? lines.length - 1 : lines.length;
+}
+
+/** Totals the lines a branch capture adds and removes, and its changed files. */
+function branchLineCounts(files: readonly SourceFile[]) {
+  return {
+    additions: files
+      .filter(({ changeType }) => changeType !== "deleted")
+      .reduce(
+        (total, file) =>
+          total +
+          Math.max(
+            0,
+            countLines(file.content) - countLines(file.previousContent ?? ""),
+          ),
+        0,
+      ),
+    deletions: files.reduce(
+      (total, file) =>
+        total +
+        (file.changeType === "deleted"
+          ? countLines(file.content)
+          : Math.max(
+              0,
+              countLines(file.previousContent ?? "") - countLines(file.content),
+            )),
+      0,
+    ),
+    changedFiles: repositoryChangedFileCount(files),
+  };
+}
+
+/**
+ * Lets go of a capture's text once publication no longer reads it.
+ *
+ * Every stage before publication reads the tree's text: storage writes it,
+ * and the layout matches unit names against unit sources and maps line ranges
+ * to byte ranges. Publication reads only identities, ranges and counts, which
+ * are settled by then, yet it is the longest stage, and the text — every file
+ * on both sides, which each unit's source shares — would otherwise be held to
+ * its end.
+ */
+function releaseSourceText(files: SourceFile[], units: AnalyzedUnit[]) {
+  for (const file of files) {
+    file.content = "";
+    file.previousContent = undefined;
+  }
+  for (const unit of units) {
+    unit.source = "";
+    unit.previousSource = undefined;
+  }
 }
 
 /**
@@ -484,6 +538,107 @@ export function ensureTimeRemaining(
   }
 }
 
+/** How many of the preceding snapshot's units one query reads. */
+const PREVIOUS_UNIT_PAGE_SIZE = 10_000;
+
+/**
+ * Reads the preceding snapshot's unit identities a page at a time.
+ *
+ * Carrying review state forward compares only identities and hashes, so the
+ * units are read without their source facts. A whole snapshot read in one
+ * query is held twice while it arrives, once as the driver's rows and once as
+ * the mapped result; pages along the snapshot's key index bound that to one
+ * page.
+ */
+async function previousReviewUnits(db: Database, snapshotId: string) {
+  const units: {
+    id: string;
+    stableKey: string;
+    semanticHash: string;
+    contentHash: string;
+  }[] = [];
+  let after: string | undefined;
+  for (;;) {
+    const page = await db
+      .select({
+        id: reviewUnits.id,
+        stableKey: reviewUnits.stableKey,
+        semanticHash: reviewUnits.semanticHash,
+        contentHash: reviewUnits.contentHash,
+      })
+      .from(reviewUnits)
+      .where(
+        and(
+          eq(reviewUnits.snapshotId, snapshotId),
+          after === undefined ? undefined : gt(reviewUnits.stableKey, after),
+        ),
+      )
+      .orderBy(asc(reviewUnits.stableKey))
+      .limit(PREVIOUS_UNIT_PAGE_SIZE);
+    for (const unit of page) units.push(unit);
+    const last = page.at(-1);
+    if (!last || page.length < PREVIOUS_UNIT_PAGE_SIZE) return units;
+    after = last.stableKey;
+  }
+}
+
+/**
+ * Stores every file's text, and the text a changed file replaced, as
+ * workspace source objects.
+ *
+ * The digests and known rows this needs are released when it returns, so
+ * nothing but the stored rows outlives the stage.
+ */
+async function storeBranchSources(
+  db: Database,
+  workspaceId: string,
+  files: SourceFile[],
+  onProgress?: (progress: number) => Promise<void>,
+) {
+  let storedFileCount = 0;
+  let lastStorageProgress: number = REPOSITORY_SYNC_PROGRESS.storing;
+  let storageProgressWrites = Promise.resolve();
+  const { knownBlobs, prepared } = await prepareSourceBlobs(
+    db,
+    workspaceId,
+    files,
+  );
+  return mapWithLimit(prepared, 4, async (entry) => {
+    const { file, current, previous } = entry;
+    const [currentBlob, previousBlob] = await Promise.all([
+      persistSourceBlob(db, {
+        workspaceId,
+        bytes: Buffer.from(current.content),
+        digest: current.digest,
+        knownBlobs,
+      }),
+      previous === undefined
+        ? undefined
+        : persistSourceBlob(db, {
+            workspaceId,
+            bytes: Buffer.from(previous.content),
+            digest: previous.digest,
+            knownBlobs,
+          }),
+    ]);
+    storedFileCount += 1;
+    const nextStorageProgress = progressWithin(
+      REPOSITORY_SYNC_PROGRESS.storing,
+      REPOSITORY_SYNC_PROGRESS.saving - 1,
+      storedFileCount,
+      files.length,
+    );
+    if (nextStorageProgress > lastStorageProgress) {
+      lastStorageProgress = nextStorageProgress;
+      storageProgressWrites = storageProgressWrites.then(() =>
+        onProgress?.(nextStorageProgress),
+      );
+      await storageProgressWrites;
+    }
+    return { file, currentBlob, previousBlob };
+  });
+}
+
 /** Synchronizes one monitored branch into a complete immutable review snapshot. */
 export async function syncRepositoryBranch(
   db: Database,
@@ -589,60 +744,14 @@ export async function syncRepositoryBranch(
   const analysis = await analyzeRepository(files);
   ensureTimeRemaining(options?.deadline, "storing", files.length, startedAt);
   await options?.onProgress?.(REPOSITORY_SYNC_PROGRESS.storing);
-  let storedFileCount = 0;
-  let lastStorageProgress: number = REPOSITORY_SYNC_PROGRESS.storing;
-  let storageProgressWrites = Promise.resolve();
-  const { knownBlobs, prepared } = await prepareSourceBlobs(
+  const storedFiles = await storeBranchSources(
     db,
     scope.repository.workspaceId,
     files,
+    options?.onProgress,
   );
-  const storedFiles = await mapWithLimit(prepared, 4, async (entry) => {
-    const { file, current, previous } = entry;
-    const [currentBlob, previousBlob] = await Promise.all([
-      persistSourceBlob(db, {
-        workspaceId: scope.repository.workspaceId,
-        bytes: Buffer.from(current.content),
-        digest: current.digest,
-        knownBlobs,
-      }),
-      previous === undefined
-        ? undefined
-        : persistSourceBlob(db, {
-            workspaceId: scope.repository.workspaceId,
-            bytes: Buffer.from(previous.content),
-            digest: previous.digest,
-            knownBlobs,
-          }),
-    ]);
-    storedFileCount += 1;
-    const nextStorageProgress = progressWithin(
-      REPOSITORY_SYNC_PROGRESS.storing,
-      REPOSITORY_SYNC_PROGRESS.saving - 1,
-      storedFileCount,
-      files.length,
-    );
-    if (nextStorageProgress > lastStorageProgress) {
-      lastStorageProgress = nextStorageProgress;
-      storageProgressWrites = storageProgressWrites.then(() =>
-        options?.onProgress?.(nextStorageProgress),
-      );
-      await storageProgressWrites;
-    }
-    return { file, currentBlob, previousBlob };
-  });
-  // Carrying review state forward compares only identities and hashes, so
-  // the preceding snapshot's units are read without their source facts.
   const previousUnits = previousSnapshot
-    ? await db
-        .select({
-          id: reviewUnits.id,
-          stableKey: reviewUnits.stableKey,
-          semanticHash: reviewUnits.semanticHash,
-          contentHash: reviewUnits.contentHash,
-        })
-        .from(reviewUnits)
-        .where(eq(reviewUnits.snapshotId, previousSnapshot.id))
+    ? await previousReviewUnits(db, previousSnapshot.id)
     : [];
   const priorByKey = new Map(
     previousUnits.map((unit) => [unit.stableKey, unit]),
@@ -691,6 +800,28 @@ export async function syncRepositoryBranch(
     files,
     storedFileByPath,
   );
+  const lineCounts = branchLineCounts(files);
+  const languageByPath = new Map<string, string>();
+  for (const unit of analysis.units) {
+    if (!languageByPath.has(unit.path)) {
+      languageByPath.set(unit.path, unit.language);
+    }
+  }
+  const snapshotFileFacts = storedFiles.map(
+    ({ file, currentBlob, previousBlob }) => ({
+      path: file.path,
+      previousPath: file.previousPath,
+      language: languageByPath.get(file.path) ?? "text",
+      changeType: file.changeType ?? "modified",
+      currentBlobId: currentBlob?.id,
+      previousBlobId: previousBlob?.id,
+      ...changedFileLineCounts(file),
+      isBinary: Boolean(file.isBinary),
+      skipReason: file.skipReason,
+    }),
+  );
+  languageByPath.clear();
+  releaseSourceText(files, analysis.units);
   ensureTimeRemaining(
     options?.deadline,
     "saving",
@@ -744,31 +875,7 @@ export async function syncRepositoryBranch(
         headSha: confirmed.sha,
         baseSha: previousSnapshot?.headSha ?? confirmed.sha,
         webUrl: confirmed.webUrl,
-        additions: files
-          .filter(({ changeType }) => changeType !== "deleted")
-          .reduce(
-            (total, file) =>
-              total +
-              Math.max(
-                0,
-                countLines(file.content) -
-                  countLines(file.previousContent ?? ""),
-              ),
-            0,
-          ),
-        deletions: files.reduce(
-          (total, file) =>
-            total +
-            (file.changeType === "deleted"
-              ? countLines(file.content)
-              : Math.max(
-                  0,
-                  countLines(file.previousContent ?? "") -
-                    countLines(file.content),
-                )),
-          0,
-        ),
-        changedFiles: repositoryChangedFileCount(files),
+        ...lineCounts,
         lastSyncedAt: new Date(),
       })
       .where(eq(pullRequests.id, latestMonitor.pullRequestId))
@@ -787,28 +894,10 @@ export async function syncRepositoryBranch(
       .returning();
     if (!snapshot) throw new Error("Could not create repository snapshot");
 
-    const languageByPath = new Map<string, string>();
-    for (const unit of analysis.units) {
-      if (!languageByPath.has(unit.path)) {
-        languageByPath.set(unit.path, unit.language);
-      }
-    }
-    const snapshotFileValues = storedFiles.map(
-      ({ file, currentBlob, previousBlob }) => {
-        return {
-          snapshotId: snapshot.id,
-          path: file.path,
-          previousPath: file.previousPath,
-          language: languageByPath.get(file.path) ?? "text",
-          changeType: file.changeType ?? "modified",
-          currentBlobId: currentBlob?.id,
-          previousBlobId: previousBlob?.id,
-          ...changedFileLineCounts(file),
-          isBinary: Boolean(file.isBinary),
-          skipReason: file.skipReason,
-        };
-      },
-    );
+    const snapshotFileValues = snapshotFileFacts.map((facts) => ({
+      snapshotId: snapshot.id,
+      ...facts,
+    }));
     const snapshotFileRows: (typeof snapshotFiles.$inferSelect)[] = [];
     for (
       let offset = 0;
