@@ -1,0 +1,26 @@
+diff --git a/dist/ClerkProvider-BXL6aMPF.cjs b/dist/ClerkProvider-BXL6aMPF.cjs
+index df41f7d21f7939abb88ae542ec04052b1fa9d8d0..550977732fcadcf4b858e2678f2103f52965ec88 100644
+--- a/dist/ClerkProvider-BXL6aMPF.cjs
++++ b/dist/ClerkProvider-BXL6aMPF.cjs
+@@ -1670,7 +1670,7 @@ const useLoadedIsomorphicClerk = (mergedOptions) => {
+ 		isomorphicClerkRef.current.__internal_updateProps({ options: mergedOptions });
+ 	}, [mergedOptions.localization]);
+ 	react.default.useEffect(() => {
+-		isomorphicClerkRef.current.on("status", setClerkStatus);
++		isomorphicClerkRef.current.on("status", setClerkStatus, { notify: true });
+ 		return () => {
+ 			if (isomorphicClerkRef.current) isomorphicClerkRef.current.off("status", setClerkStatus);
+ 			IsomorphicClerk.clearInstance();
+diff --git a/dist/ClerkProvider-Bw1cayWo.mjs b/dist/ClerkProvider-Bw1cayWo.mjs
+index d9a6134a93e03dd6c5b6afedb3906a9f03cb0a98..f7a24a716fbe81f5bd95c003ddf3b50e6c159267 100644
+--- a/dist/ClerkProvider-Bw1cayWo.mjs
++++ b/dist/ClerkProvider-Bw1cayWo.mjs
+@@ -1669,7 +1669,7 @@ const useLoadedIsomorphicClerk = (mergedOptions) => {
+ 		isomorphicClerkRef.current.__internal_updateProps({ options: mergedOptions });
+ 	}, [mergedOptions.localization]);
+ 	React.useEffect(() => {
+-		isomorphicClerkRef.current.on("status", setClerkStatus);
++		isomorphicClerkRef.current.on("status", setClerkStatus, { notify: true });
+ 		return () => {
+ 			if (isomorphicClerkRef.current) isomorphicClerkRef.current.off("status", setClerkStatus);
+ 			IsomorphicClerk.clearInstance();

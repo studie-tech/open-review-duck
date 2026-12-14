@@ -37,6 +37,9 @@ overrides:
   ws@>=8.0.0 <8.23.0: 8.23.1
   zod@>=4.0.0 <4.6.6: 4.6.6
 
+patchedDependencies:
+  '@clerk/react@6.20.1': 6ec12b6af12c11851b80840a3231505133aa98d627a51593d1555bb7087458ed
+
 importers:
 
   .:
@@ -6288,14 +6291,14 @@ snapshots:
     dependencies:
       '@clerk/backend': 3.36.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@clerk/mosaic': 0.15.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      '@clerk/react': 6.20.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@clerk/react': 6.20.1(patch_hash=6ec12b6af12c11851b80840a3231505133aa98d627a51593d1555bb7087458ed)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@clerk/shared': 4.53.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       next: 16.5.0(@babel/core@7.29.7(supports-color@8.1.1))(@opentelemetry/api@1.10.0)(@playwright/test@1.65.2)(@types/node@26.6.11)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
       server-only: 0.0.1
 
-  '@clerk/react@6.20.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@clerk/react@6.20.1(patch_hash=6ec12b6af12c11851b80840a3231505133aa98d627a51593d1555bb7087458ed)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@clerk/shared': 4.53.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       react: 19.3.1
