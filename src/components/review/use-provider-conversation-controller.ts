@@ -22,8 +22,12 @@ type DiscussionComment =
   RouterOutputs["review"]["unitDiscussion"]["comments"][number];
 
 interface ProviderConversationControllerInput {
-  /** Forgets the composer text once its comment is on the provider. */
-  clearDraft: (posted: { unitId: string; line: number }) => void;
+  /** Closes the composer once a comment from this line is on the provider. */
+  clearDraft: (posted: {
+    aiJobId?: string;
+    line: number;
+    unitId: string;
+  }) => void;
   pullRequest: WorkspacePullRequest;
   /** Stops periodic refresh once the pull request is merged or closed. */
   pullRequestEnded?: boolean;

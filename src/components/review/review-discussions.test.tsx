@@ -784,6 +784,49 @@ describe("ReviewDiscussionsPanel without discussions", () => {
     ).toBeVisible();
     expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
   });
+
+  it("reports a failed first load instead of an empty list", () => {
+    const props = {
+      pullRequest,
+      threads: [],
+      onClose: vi.fn(),
+      onOpenThread: vi.fn(),
+      onRefresh: vi.fn(),
+    };
+    const { rerender } = render(
+      <ReviewDiscussionsPanel {...props} loading={true} />,
+    );
+
+    rerender(
+      <ReviewDiscussionsPanel
+        {...props}
+        loading={false}
+        error="Failed to fetch"
+      />,
+    );
+    expect(
+      screen.queryByText("No discussions on this pull request yet"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("Couldn’t load discussions.")).toBeVisible();
+    expect(screen.getByText("Discussions didn’t load")).toBeVisible();
+
+    rerender(<ReviewDiscussionsPanel {...props} loading={false} />);
+    expect(
+      screen.getByText("No discussions on this pull request yet"),
+    ).toBeVisible();
+
+    rerender(
+      <ReviewDiscussionsPanel
+        {...props}
+        loading={false}
+        error="Failed to fetch"
+      />,
+    );
+    expect(
+      screen.getByText("No discussions on this pull request yet"),
+    ).toBeVisible();
+    expect(screen.getByText("Couldn’t refresh discussions.")).toBeVisible();
+  });
 });
 
 /** Mounts the browser with reusable provider callbacks for interaction tests. */

@@ -64,9 +64,9 @@ export function writeCommentDraft(
       storage.removeItem(key);
       return;
     }
-    const isNew = storage.getItem(key) === null;
+    // Expired drafts go first, so they cannot use up the space a new one needs.
+    if (storage.getItem(key) === null) pruneCommentDrafts(storage, now);
     storage.setItem(key, JSON.stringify({ body, savedAt: now }));
-    if (isNew) pruneCommentDrafts(storage, now);
   } catch {
     // Browser privacy settings can make local storage unavailable.
   }
@@ -93,6 +93,16 @@ function pruneCommentDrafts(storage: DraftStorage, now: number) {
     }
   }
   for (const key of expired) storage.removeItem(key);
+}
+
+/**
+ * Whether a published comment came from the line composer.
+ *
+ * AI findings and proposals post on a line without the composer, so they leave
+ * a reviewer's saved draft for that line alone.
+ */
+export function publishedFromComposer(published: { aiJobId?: string }) {
+  return published.aiJobId === undefined;
 }
 
 /** Returns the browser's local storage, when this context may use it. */

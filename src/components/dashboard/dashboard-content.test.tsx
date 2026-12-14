@@ -482,7 +482,7 @@ describe("PullRequestsContent", () => {
     });
   });
 
-  it("dismisses a failure that cannot be retried and keeps it out of the review count", async () => {
+  it("keeps recovery controls for a missing pull request and dismisses it outside the review count", async () => {
     const user = userEvent.setup();
     queryState.activeSyncs = [];
     queryState.recentSyncFailures = [
@@ -505,10 +505,10 @@ describe("PullRequestsContent", () => {
       <PullRequestsContent initialPullRequests={[]} fetchedAt={Date.now()} />,
     );
 
-    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
     expect(
-      screen.queryByRole("link", { name: "Review connection" }),
-    ).toBeNull();
+      screen.getByRole("link", { name: "Review connection" }),
+    ).toHaveAttribute("href", "/settings/providers");
     expect(
       screen.getByRole("button", { name: "Needs review, 0" }),
     ).toBeVisible();
