@@ -1,0 +1,286 @@
+import { randomUUID } from "node:crypto";
+import { appendFileSync } from "node:fs";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  providerConnections,
+  pullRequests,
+  repositories,
+  repositoryBranchMonitors,
+  reviewSnapshots,
+  reviewUnits,
+  signOffs,
+  users,
+  workspaces,
+} from "@/drizzle/schema";
+import { db } from "~/server/db";
+
+/**
+ * Measures a whole-branch synchronization at production scale: time, memory
+ * and the longest event-loop block of each stage, for a first capture and for
+ * one that carries review state forward. It only runs when asked for:
+ *
+ *   LARGE_SYNC_FILES=6000 LARGE_SYNC_REPORT=/tmp/large-sync.txt \
+ *     pnpm test:integration src/server/repo-reviews/large-sync.bench.integration.test.ts
+ *
+ * 6,000 files of this shape hold 60,000 review units.
+ */
+const FILES = Number(process.env.LARGE_SYNC_FILES ?? 0);
+const BODY_LINES = Number(process.env.LARGE_SYNC_BODY_LINES ?? 20);
+
+/** Emits a function body long enough to resemble application code. */
+function body(index: number, revision: number) {
+  const lines: string[] = [];
+  for (let line = 0; line < BODY_LINES; line += 1) {
+    lines.push(
+      line % 3 === 0
+        ? `    const value${line} = input.items.filter((item) => item.weight > ${line + (index % 7)}).length + ${revision};`
+        : line % 3 === 1
+          ? `    if (value${line - 1} > ${line * 3}) total += value${line - 1} * ${index % 11}; // adjust running total`
+          : `    total = Math.max(total, await this.store.read(\`key-${index}-${line}\`, { fallback: ${line} }));`,
+    );
+  }
+  return lines;
+}
+
+const state = vi.hoisted(() => ({
+  sha: "",
+  files: new Map<string, string>(),
+}));
+
+vi.mock("~/server/providers/credentials", () => ({
+  providerForConnection: async () => ({
+    getBranch: async () => ({
+      sha: state.sha,
+      webUrl: "https://github.com/reviewduck/large-sync/tree/main",
+    }),
+    listRepositoryFiles: async () => [...state.files.keys()],
+    getFileContent: async (_repository: string, path: string) =>
+      state.files.get(path),
+  }),
+}));
+
+const { syncRepositoryBranch } = await import("./sync");
+
+/** Builds one synthetic TypeScript module with roughly eight review units. */
+function moduleSource(index: number, revision: number) {
+  const name = `Module${index}`;
+  const dependency = index > 0 ? index - 1 : 0;
+  const lines = [
+    `import { helper${dependency}A } from "../m${dependency}/module${dependency}";`,
+    "",
+    `export interface ${name}Options {`,
+    "  readonly label: string;",
+    "  readonly count: number;",
+    "}",
+    "",
+    `export class ${name}Service {`,
+    "  private readonly cache = new Map<string, number>();",
+    "",
+    `  constructor(private readonly options: ${name}Options) {}`,
+    "",
+    "  async compute(input: { items: { weight: number }[] }) {",
+    "    let total = 0;",
+    ...body(index, revision),
+    "    return total;",
+    "  }",
+    "",
+    "  remember(key: string, value: number) {",
+    "    if (this.cache.has(key)) return this.cache.get(key);",
+    "    this.cache.set(key, value);",
+    "    return value;",
+    "  }",
+    "}",
+    "",
+  ];
+  for (const suffix of ["A", "B", "C", "D"]) {
+    lines.push(
+      `export async function helper${index}${suffix}(value: number) {`,
+      `  const doubled = value * 2 + ${index};`,
+      ...body(index + suffix.charCodeAt(0), 0).map((line) =>
+        line
+          .replace("this.store", "globalStore")
+          .replace("input.items", "[{ weight: value }]")
+          .slice(2),
+      ),
+      "  if (doubled > 100) {",
+      `    return helper${dependency}A(doubled - 100);`,
+      "  }",
+      "  return doubled;",
+      "}",
+      "",
+    );
+  }
+  return lines.join("\n");
+}
+
+/** Replaces the whole synthetic tree at a new revision. */
+function writeTree(revision: number, changedEvery: number) {
+  state.sha = revision.toString(16).padStart(40, "0");
+  for (let index = 0; index < FILES; index += 1) {
+    const path = `src/m${index}/module${index}.ts`;
+    const changed = changedEvery > 0 && index % changedEvery === 0;
+    state.files.set(path, moduleSource(index, changed ? revision : 0));
+  }
+}
+
+const fixture = {
+  userId: `large-sync-${randomUUID()}`,
+  workspaceId: randomUUID(),
+  connectionId: randomUUID(),
+  repositoryId: randomUUID(),
+  pullRequestId: randomUUID(),
+  monitorId: randomUUID(),
+};
+
+beforeAll(async () => {
+  await db.insert(users).values({ id: fixture.userId });
+  await db.insert(workspaces).values({
+    id: fixture.workspaceId,
+    ownerId: fixture.userId,
+    name: "Large sync",
+    slug: `large-sync-${randomUUID()}`,
+  });
+  await db.insert(providerConnections).values({
+    id: fixture.connectionId,
+    workspaceId: fixture.workspaceId,
+    provider: "github",
+    externalAccountId: `large-sync-${randomUUID()}`,
+    displayName: "Large sync",
+  });
+  await db.insert(repositories).values({
+    id: fixture.repositoryId,
+    workspaceId: fixture.workspaceId,
+    connectionId: fixture.connectionId,
+    externalId: `large-sync-${randomUUID()}`,
+    owner: "reviewduck",
+    name: "large-sync",
+    defaultBranch: "main",
+    webUrl: "https://github.com/reviewduck/large-sync",
+  });
+  await db.insert(pullRequests).values({
+    id: fixture.pullRequestId,
+    repositoryId: fixture.repositoryId,
+    externalId: `branch-${randomUUID()}`,
+    number: 0,
+    title: "Large sync branch",
+    authorLogin: "reviewduck",
+    sourceBranch: "main",
+    targetBranch: "main",
+    headSha: "0".repeat(40),
+    baseSha: "0".repeat(40),
+    webUrl: "https://github.com/reviewduck/large-sync/tree/main",
+  });
+  await db.insert(repositoryBranchMonitors).values({
+    id: fixture.monitorId,
+    workspaceId: fixture.workspaceId,
+    repositoryId: fixture.repositoryId,
+    pullRequestId: fixture.pullRequestId,
+    branch: "main",
+    createdBy: fixture.userId,
+  });
+}, 600_000);
+
+afterAll(async () => {
+  await db
+    .delete(pullRequests)
+    .where(eq(pullRequests.id, fixture.pullRequestId));
+  await db.delete(users).where(eq(users.id, fixture.userId));
+}, 600_000);
+
+/** Converts bytes to whole mebibytes. */
+const mb = (bytes: number) => Math.round(bytes / 1024 / 1024);
+
+/** Runs one synchronization while recording per-stage time, memory and event-loop blocking. */
+async function measuredSync(label: string, force = false) {
+  const started = performance.now();
+  let stageStarted = started;
+  let stage = "start";
+  let peakHeap = 0;
+  let peakRss = 0;
+  let lastTick = performance.now();
+  let stageAtLastTick = stage;
+  const blocks = new Map<string, number>();
+  const sampler = setInterval(() => {
+    const now = performance.now();
+    const gap = now - lastTick - 20;
+    blocks.set(
+      stageAtLastTick,
+      Math.max(blocks.get(stageAtLastTick) ?? 0, gap),
+    );
+    lastTick = now;
+    stageAtLastTick = stage;
+    const memory = process.memoryUsage();
+    peakHeap = Math.max(peakHeap, memory.heapUsed);
+    peakRss = Math.max(peakRss, memory.rss);
+  }, 20);
+  const stages: { name: string; ms: number; text: string }[] = [];
+  /** Records the stage that just ended and starts the next one. */
+  const close = (next: string) => {
+    const now = performance.now();
+    const memory = process.memoryUsage();
+    peakHeap = Math.max(peakHeap, memory.heapUsed);
+    peakRss = Math.max(peakRss, memory.rss);
+    stages.push({
+      name: stage,
+      ms: Math.round(now - stageStarted),
+      text: `rss=${mb(memory.rss)}MB peakRss=${mb(peakRss)}MB heap=${mb(memory.heapUsed)}MB peakHeap=${mb(peakHeap)}MB ext=${mb(memory.external)}MB maxRSS=${Math.round(process.resourceUsage().maxRSS / 1024)}MB`,
+    });
+    peakHeap = 0;
+    peakRss = 0;
+    stage = next;
+    stageStarted = now;
+  };
+  const names: Record<number, string> = {
+    10: "fetching",
+    18: "listing",
+    28: "downloading",
+    55: "analyzing",
+    72: "storing",
+    88: "saving",
+  };
+  const result = await syncRepositoryBranch(db, fixture.monitorId, {
+    force,
+    onProgress: async (progress) => {
+      const name = names[progress];
+      if (name) close(name);
+    },
+  });
+  close("done");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  clearInterval(sampler);
+  const rows = stages.map(
+    ({ name, ms, text }) =>
+      `${label} ${name.padEnd(12)} ${String(ms).padStart(7)}ms maxBlock=${String(Math.round(blocks.get(name) ?? 0)).padStart(6)}ms ${text}`,
+  );
+  rows.push(
+    `${label} total ${Math.round(performance.now() - started)}ms maxRSS=${Math.round(process.resourceUsage().maxRSS / 1024)}MB units=${result.unitCount}`,
+  );
+  appendFileSync(
+    process.env.LARGE_SYNC_REPORT ?? "/dev/stderr",
+    `${rows.join("\n")}\n`,
+  );
+  return result;
+}
+
+describe.skipIf(FILES === 0)("large repository synchronization", () => {
+  it("synchronizes a large branch twice", async () => {
+    writeTree(1, 0);
+    const first = await measuredSync("initial");
+    expect(first.snapshotCreated).toBe(true);
+    // Sign off a slice of units so carry-forward has work to do.
+    await db.execute(sql`
+      insert into ${signOffs} ("unitId", "userId", "semanticHash")
+      select id, ${fixture.userId}, "semanticHash" from ${reviewUnits}
+      where "snapshotId" = ${first.snapshotId} and kind <> 'file'
+      limit 5000`);
+    writeTree(2, 20);
+    const second = await measuredSync("update");
+    expect(second.snapshotCreated).toBe(true);
+    const snapshots = await db.$count(
+      reviewSnapshots,
+      eq(reviewSnapshots.pullRequestId, fixture.pullRequestId),
+    );
+    expect(snapshots).toBe(2);
+  }, 3_600_000);
+});

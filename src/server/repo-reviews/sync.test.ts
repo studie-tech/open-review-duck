@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { CURRENT_ANALYSIS_VERSION } from "~/server/analysis/engine";
 import type { db as database } from "~/server/db";
 import type { PullRequestProvider } from "~/server/providers/types";
+import { readSourceText, sourceDigest } from "~/server/storage/source-blobs";
 import {
   downloadRepositoryFiles,
   ensureTimeRemaining,
@@ -11,6 +12,12 @@ import {
   repositoryChangedFileCount,
   snapshotReadsHead,
 } from "./sync";
+
+vi.mock("~/server/storage/source-blobs", async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import("~/server/storage/source-blobs")>();
+  return { ...original, readSourceText: vi.fn(original.readSourceText) };
+});
 
 describe("repository branch source download", () => {
   it("counts a newly readable prior source without recounting unknown files", () => {
@@ -89,6 +96,95 @@ describe("repository branch source download", () => {
     expect(files[0]?.isBinary).toBeUndefined();
     expect(files[0]?.skipReason).toBeUndefined();
     expect(files[0]?.previousContent).toBeUndefined();
+  });
+
+  it("reads only changed and deleted preceding sources from storage", async () => {
+    const unchanged = "export const unchanged = true;\n";
+    /** Describes a stored object holding the given text. */
+    const blob = (id: string, content: string) => ({
+      id,
+      state: "ready",
+      objectKey: `objects/${id}`,
+      digest: sourceDigest(Buffer.from(content)),
+      encoding: "utf-8",
+    });
+    const db = {
+      query: {
+        snapshotFiles: {
+          findMany: vi.fn(async () =>
+            ["src/changed.ts", "src/removed.ts", "src/unchanged.ts"].map(
+              (path, index) => ({
+                path,
+                changeType: "modified",
+                currentBlobId: `blob-${index}`,
+                isBinary: false,
+                skipReason: null,
+              }),
+            ),
+          ),
+        },
+        sourceBlobs: {
+          findMany: vi.fn(async () => [
+            blob("blob-0", "export const changed = 1;\n"),
+            blob("blob-1", "export const removed = true;\n"),
+            blob("blob-2", unchanged),
+          ]),
+        },
+      },
+    } as unknown as typeof database;
+    const stored = new Map([
+      ["objects/blob-0", "export const changed = 1;\n"],
+      ["objects/blob-1", "export const removed = true;\n"],
+    ]);
+    vi.mocked(readSourceText).mockImplementation(async ({ objectKey }) => {
+      const text = objectKey ? stored.get(objectKey) : undefined;
+      if (text === undefined) throw new Error("unexpected storage read");
+      return text;
+    });
+    const current = new Map([
+      ["src/changed.ts", "export const changed = 2;\n"],
+      ["src/unchanged.ts", unchanged],
+    ]);
+    const provider = {
+      listRepositoryFiles: vi.fn(async () => [...current.keys()]),
+      getFileContent: vi.fn(async (_repository: string, path: string) =>
+        current.get(path),
+      ),
+    } as unknown as PullRequestProvider;
+
+    try {
+      const files = await downloadRepositoryFiles(
+        db,
+        {
+          monitorId: "monitor",
+          repositoryExternalId: "repository",
+          ref: "revision",
+          previousSnapshotId: "snapshot-1",
+        },
+        provider,
+      );
+
+      expect(
+        vi.mocked(readSourceText).mock.calls.map(([read]) => read.objectKey),
+      ).toEqual(expect.arrayContaining(["objects/blob-0", "objects/blob-1"]));
+      expect(readSourceText).toHaveBeenCalledTimes(2);
+      const byPath = new Map(files.map((file) => [file.path, file]));
+      expect(byPath.get("src/unchanged.ts")).toMatchObject({
+        content: unchanged,
+        previousContent: unchanged,
+        changeType: "modified",
+      });
+      expect(byPath.get("src/changed.ts")).toMatchObject({
+        previousContent: "export const changed = 1;\n",
+        previousSourceUnavailable: false,
+      });
+      expect(byPath.get("src/removed.ts")).toMatchObject({
+        content: "export const removed = true;\n",
+        changeType: "deleted",
+      });
+    } finally {
+      vi.mocked(readSourceText).mockReset();
+    }
   });
 
   it("stops provider reads in bounded batches once the source budget is full", async () => {

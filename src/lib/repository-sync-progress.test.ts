@@ -25,6 +25,9 @@ describe("repository sync progress", () => {
     expect(repositorySyncActivity(REPOSITORY_SYNC_PROGRESS.saving)).toBe(
       "Saving review units",
     );
+    expect(repositorySyncActivity(REPOSITORY_SYNC_PROGRESS.finishing)).toBe(
+      "Finishing synchronization",
+    );
     expect(repositorySyncActivity(REPOSITORY_SYNC_PROGRESS.completed)).toBe(
       "Repository ready",
     );

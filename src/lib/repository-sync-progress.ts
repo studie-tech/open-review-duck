@@ -6,6 +6,7 @@ export const REPOSITORY_SYNC_PROGRESS = {
   analyzing: 55,
   storing: 72,
   saving: 88,
+  finishing: 96,
   completed: 100,
 } as const;
 
@@ -21,7 +22,9 @@ export function repositorySyncActivity(progress: number) {
     return "Analyzing repository structure";
   if (progress < REPOSITORY_SYNC_PROGRESS.saving)
     return "Storing source snapshot";
-  if (progress < REPOSITORY_SYNC_PROGRESS.completed)
+  if (progress < REPOSITORY_SYNC_PROGRESS.finishing)
     return "Saving review units";
+  if (progress < REPOSITORY_SYNC_PROGRESS.completed)
+    return "Finishing synchronization";
   return "Repository ready";
 }
