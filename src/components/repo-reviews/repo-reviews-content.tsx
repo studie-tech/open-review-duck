@@ -749,7 +749,7 @@ function RepositoryCockpit({
               variant="secondary"
               className="shrink-0 self-start sm:self-auto"
               loading={sync.isPending}
-              onClick={() => sync.mutate({ monitorId: monitor.id })}
+              onClick={checkNow}
             >
               <RefreshCw className="size-3.5" />
               Check again
