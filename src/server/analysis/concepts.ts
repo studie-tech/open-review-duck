@@ -5,6 +5,7 @@ import {
   type UnitRangeSource,
   unitOwnershipRanges,
 } from "./engine";
+import { ConceptGroupDependencies } from "./concept-group-dependencies";
 import { minimumOf, visitDependenciesFirst } from "./graph-traversal";
 import { sha256 } from "./hash";
 import type { AnalyzedUnit, SourceFile } from "./types";
@@ -315,14 +316,46 @@ function buildConceptAffinityGraph(units: AnalyzedUnit[]) {
   );
 }
 
+/**
+ * How many edges a unit may have before a group asks its edge index by
+ * neighbour instead of reading the unit's edges one by one.
+ */
+const HUB_EDGE_COUNT = 256;
+
+/** The affinity edges at each unit, by graph position. */
+interface IncidentEdges {
+  positions: Map<string, number[]>;
+  /** Each hub's edges keyed by neighbour, built when a group first asks. */
+  hubs: Map<string, Map<string, number>>;
+}
+
 /** Indexes each affinity edge under both of its endpoints by graph position. */
-function incidentEdgeIndex(edges: AffinityEdge[]) {
-  const incident = new Map<string, number[]>();
+function incidentEdgeIndex(edges: AffinityEdge[]): IncidentEdges {
+  const positions = new Map<string, number[]>();
   edges.forEach((edge, position) => {
-    appendToIndex(incident, edge.left, position);
-    appendToIndex(incident, edge.right, position);
+    appendToIndex(positions, edge.left, position);
+    appendToIndex(positions, edge.right, position);
   });
-  return incident;
+  return { positions, hubs: new Map() };
+}
+
+/** Returns a hub's edges keyed by neighbour, indexing them on first use. */
+function hubEdges(
+  incident: IncidentEdges,
+  edges: AffinityEdge[],
+  hub: string,
+  positions: readonly number[],
+) {
+  const known = incident.hubs.get(hub);
+  if (known) return known;
+  const byNeighbour = new Map<string, number>();
+  for (const position of positions) {
+    const edge = edges[position];
+    if (edge)
+      byNeighbour.set(edge.left === hub ? edge.right : edge.left, position);
+  }
+  incident.hubs.set(hub, byNeighbour);
+  return byNeighbour;
 }
 
 /**
@@ -330,26 +363,38 @@ function incidentEdgeIndex(edges: AffinityEdge[]) {
  *
  * Scanning the whole graph for every group costs the product of the two, which
  * a pull request pays twice over because a group is examined once when it is
- * proposed and again when it is described. An endpoint index reaches only the
+ * proposed and again when it is described. The endpoint index reaches only the
  * edges that could possibly qualify, and restoring graph position keeps the
- * rationale wording identical to a scan of the graph itself.
+ * rationale wording identical to a scan of the graph itself. A hub that
+ * thousands of units depend on is asked only about the group's other members,
+ * so proposing a merge beside a widely used unit does not read all its edges.
  */
 function internalEdges(
   members: readonly string[],
   edges: AffinityEdge[],
-  incident: Map<string, number[]>,
+  incident: IncidentEdges,
 ) {
   const memberSet = new Set(members);
-  const positions = new Set<number>();
+  const found = new Set<number>();
   for (const member of members) {
-    for (const position of incident.get(member) ?? []) {
-      const edge = edges[position];
-      if (edge && memberSet.has(edge.left) && memberSet.has(edge.right)) {
-        positions.add(position);
+    const positions = incident.positions.get(member);
+    if (!positions) continue;
+    if (positions.length <= Math.max(memberSet.size, HUB_EDGE_COUNT)) {
+      for (const position of positions) {
+        const edge = edges[position];
+        if (edge && memberSet.has(edge.left) && memberSet.has(edge.right)) {
+          found.add(position);
+        }
       }
+      continue;
+    }
+    const byNeighbour = hubEdges(incident, edges, member, positions);
+    for (const other of memberSet) {
+      const position = byNeighbour.get(other);
+      if (position !== undefined) found.add(position);
     }
   }
-  return [...positions]
+  return [...found]
     .sort((left, right) => left - right)
     .flatMap((position) => edges[position] ?? []);
 }
@@ -461,17 +506,6 @@ function withinTwoStrongHops(
   return members.every((key) => reached.has(key));
 }
 
-/** Adds one value to the set a key holds, creating the set on first use. */
-function appendToSet<Key, Value>(
-  index: Map<Key, Set<Value>>,
-  key: Key,
-  value: Value,
-) {
-  const values = index.get(key);
-  if (values) values.add(value);
-  else index.set(key, new Set([value]));
-}
-
 /** Creates deterministic, constrained concepts from atomic review units. */
 export function clusterReviewConcepts(
   allUnits: AnalyzedUnit[],
@@ -497,60 +531,7 @@ export function clusterReviewConcepts(
     return root;
   };
 
-  // The groups each group depends on and is depended on by, kept current as
-  // groups merge so a cycle check never rereads every member's dependencies.
-  const dependsOn = new Map<string, Set<string>>();
-  const dependedOnBy = new Map<string, Set<string>>();
-  for (const unit of units) {
-    for (const dependency of unit.dependencies) {
-      if (!byKey.has(dependency) || dependency === unit.stableKey) continue;
-      appendToSet(dependsOn, unit.stableKey, dependency);
-      appendToSet(dependedOnBy, dependency, unit.stableKey);
-    }
-  }
-  /** Folds one group's dependency edges into the group it merges into. */
-  const mergeGroupDependencies = (root: string, child: string) => {
-    for (const target of dependsOn.get(child) ?? []) {
-      dependedOnBy.get(target)?.delete(child);
-      if (target === root) continue;
-      appendToSet(dependsOn, root, target);
-      appendToSet(dependedOnBy, target, root);
-    }
-    for (const source of dependedOnBy.get(child) ?? []) {
-      dependsOn.get(source)?.delete(child);
-      if (source === root) continue;
-      appendToSet(dependsOn, source, root);
-      appendToSet(dependedOnBy, root, source);
-    }
-    dependsOn.delete(child);
-    dependedOnBy.delete(child);
-  };
-  /**
-   * Reports whether one group depends on another by way of a third.
-   *
-   * Merging the two would put that third group both before and after the
-   * merged concept, and no order then shows every concept after what it
-   * needs. A direct dependency between the two is no obstacle: it simply
-   * moves inside the merged concept.
-   */
-  const reachesThroughAnotherGroup = (from: string, to: string) => {
-    const seen = new Set([from, to]);
-    const pending = [...(dependsOn.get(from) ?? [])].filter(
-      (root) => root !== to,
-    );
-    for (const root of pending) seen.add(root);
-    while (pending.length > 0) {
-      const root = pending.pop();
-      if (root === undefined) break;
-      for (const next of dependsOn.get(root) ?? []) {
-        if (next === to) return true;
-        if (seen.has(next)) continue;
-        seen.add(next);
-        pending.push(next);
-      }
-    }
-    return false;
-  };
+  const groupDependencies = new ConceptGroupDependencies(units);
 
   for (const edge of edges) {
     if (edge.score < MERGE_THRESHOLD) break;
@@ -574,8 +555,7 @@ export function clusterReviewConcepts(
         internalEdges(proposed, edges, incident),
         byKey,
       ) ||
-      reachesThroughAnotherGroup(leftRoot, rightRoot) ||
-      reachesThroughAnotherGroup(rightRoot, leftRoot)
+      groupDependencies.connectedThroughAnother(leftRoot, rightRoot)
     ) {
       continue;
     }
@@ -584,7 +564,7 @@ export function clusterReviewConcepts(
     parent.set(child, root);
     members.set(root, proposed.sort());
     members.delete(child);
-    mergeGroupDependencies(root, child);
+    groupDependencies.merge(root, child);
   }
 
   const groups = [...new Set(units.map((unit) => find(unit.stableKey)))].map(
