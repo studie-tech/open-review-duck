@@ -48,7 +48,7 @@ import {
   hostedPatBaseUrl,
   sealProviderPat,
 } from "~/server/providers/pat-credential";
-import { ProviderError } from "~/server/providers/types";
+import { type ProviderName, ProviderError } from "~/server/providers/types";
 import {
   deleteUserProviderCredential,
   listUserProviderCredentials,
@@ -100,6 +100,41 @@ function duplicateConnectionError(displayName: string) {
     code: "BAD_REQUEST",
     message: `This token is already connected as “${displayName}”. Select that connection in the list, or use a different token.`,
   });
+}
+
+/** The API each provider reaches when a connection names no URL. */
+const PUBLIC_PROVIDER_API_URLS: Partial<Record<ProviderName, string>> = {
+  github: "https://api.github.com",
+  gitlab: "https://gitlab.com/api/v4",
+};
+
+/**
+ * Fingerprints a token for the endpoint it reaches. Naming a provider's public
+ * API stores the same fingerprint as naming no URL. A stored connection may
+ * carry the hash of another spelling of the same endpoint, so `matches` holds
+ * every spelling's hash for the duplicate lookup.
+ */
+function connectionTokenFingerprints(key: {
+  workspaceId: string;
+  provider: ProviderName;
+  baseUrl: string | undefined;
+  typedBaseUrl: string | undefined;
+  token: string;
+}) {
+  const publicUrl = PUBLIC_PROVIDER_API_URLS[key.provider];
+  const endpoint = key.baseUrl === publicUrl ? "" : (key.baseUrl ?? "");
+  const spellings = new Set([
+    endpoint,
+    key.baseUrl ?? "",
+    key.typedBaseUrl ?? "",
+  ]);
+  if (!endpoint && publicUrl) spellings.add(publicUrl);
+  /** Hashes the token under one spelling of its endpoint. */
+  const hash = (spelling: string) =>
+    createHash("sha256")
+      .update(`${key.workspaceId}\0${key.provider}\0${spelling}\0${key.token}`)
+      .digest("hex");
+  return { fingerprint: hash(endpoint), matches: [...spellings].map(hash) };
 }
 
 /** Explains when another verification attempt will be accepted. */
@@ -279,6 +314,7 @@ export const providerRouter = createTRPCRouter({
           signal,
         });
       } catch (cause) {
+        if (cause instanceof TRPCError) throw cause;
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: providerConnectionErrorMessage(connection.provider, cause),
@@ -391,17 +427,19 @@ export const providerRouter = createTRPCRouter({
           });
         }
       }
-      const fingerprint = createHash("sha256")
-        .update(
-          `${workspace.id}\0${input.provider}\0${baseUrl ?? ""}\0${input.accessToken}`,
-        )
-        .digest("hex");
+      const { fingerprint, matches } = connectionTokenFingerprints({
+        workspaceId: workspace.id,
+        provider: input.provider,
+        baseUrl,
+        typedBaseUrl: input.baseUrl,
+        token: input.accessToken,
+      });
       const conflicting = await ctx.db.query.providerConnections.findFirst({
         columns: { displayName: true },
         where: and(
           eq(providerConnections.workspaceId, workspace.id),
           eq(providerConnections.provider, input.provider),
-          eq(providerConnections.credentialFingerprint, fingerprint),
+          inArray(providerConnections.credentialFingerprint, matches),
           existingConnection
             ? ne(providerConnections.id, existingConnection.id)
             : undefined,
@@ -753,6 +791,20 @@ export const providerRouter = createTRPCRouter({
         }
       }
       const removed = await ctx.db.transaction(async (tx) => {
+        // Locks the row so a token saved concurrently either commits first and
+        // its credential is seen here, or waits and then finds no connection.
+        const [locked] = await tx
+          .select({ localCredentialId: providerConnections.localCredentialId })
+          .from(providerConnections)
+          .where(
+            and(
+              eq(providerConnections.id, input.connectionId),
+              eq(providerConnections.workspaceId, workspace.id),
+            ),
+          )
+          .for("update");
+        if (!locked) return undefined;
+        const { localCredentialId } = locked;
         await tx.insert(credentialAuditEvents).values({
           workspaceId: workspace.id,
           actorId: ctx.auth.userId,
@@ -767,9 +819,9 @@ export const providerRouter = createTRPCRouter({
         });
         // Serializes disconnects of connections sharing one local credential,
         // so the last of them sees no remaining reference and deletes it.
-        if (connection.localCredentialId) {
+        if (localCredentialId) {
           await tx.execute(
-            sql`select pg_advisory_xact_lock(hashtextextended(${`local-credential:${connection.localCredentialId}`}, 0))`,
+            sql`select pg_advisory_xact_lock(hashtextextended(${`local-credential:${localCredentialId}`}, 0))`,
           );
         }
         const [deleted] = await tx
@@ -781,12 +833,12 @@ export const providerRouter = createTRPCRouter({
             ),
           )
           .returning({ id: providerConnections.id });
-        if (deleted && connection.localCredentialId) {
+        if (deleted && localCredentialId) {
           await tx
             .delete(localCredentials)
             .where(
               and(
-                eq(localCredentials.id, connection.localCredentialId),
+                eq(localCredentials.id, localCredentialId),
                 notExists(
                   tx
                     .select({ id: providerConnections.id })
@@ -794,7 +846,7 @@ export const providerRouter = createTRPCRouter({
                     .where(
                       eq(
                         providerConnections.localCredentialId,
-                        connection.localCredentialId,
+                        localCredentialId,
                       ),
                     ),
                 ),

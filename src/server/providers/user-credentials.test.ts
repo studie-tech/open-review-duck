@@ -354,6 +354,52 @@ describe("saveUserProviderCredential", () => {
       encryptedRefreshToken: `sealed:${survivingId}:refresh-token`,
     });
   });
+  it("rolls the save back when the request ends before it commits", async () => {
+    const request = new AbortController();
+    const db = {
+      transaction: async (callback: (tx: never) => Promise<unknown>) =>
+        callback(db as never),
+      query: {
+        userProviderCredentials: {
+          findFirst: vi.fn().mockResolvedValue(undefined),
+        },
+      },
+      insert: vi.fn(() => ({
+        values: vi.fn((values: { id?: string }) => {
+          if (!values.id) {
+            request.abort();
+            return Promise.resolve(undefined);
+          }
+          return {
+            onConflictDoUpdate: vi.fn().mockReturnValue({
+              returning: vi.fn().mockResolvedValue([
+                {
+                  id: values.id,
+                  connectionId: connection.id,
+                  credentialKind: "pat",
+                  displayLogin: "ada",
+                  externalAccountId: "1",
+                },
+              ]),
+            }),
+          };
+        }),
+      })),
+      update: vi.fn(),
+    };
+
+    await expect(
+      saveUserProviderCredential(db as never, {
+        userId: "user-1",
+        connection,
+        credentialKind: "pat",
+        accessToken: "access-token",
+        displayLogin: "ada",
+        externalAccountId: "1",
+        signal: request.signal,
+      }),
+    ).rejects.toMatchObject({ code: "CLIENT_CLOSED_REQUEST" });
+  });
 });
 
 describe("revokeUserProviderCredentials", () => {

@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { eq, inArray } from "drizzle-orm";
+import { createHash, randomUUID } from "node:crypto";
+import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import {
   localCredentials,
@@ -152,6 +152,73 @@ describe("provider connections", () => {
     ).resolves.toBeUndefined();
   });
 
+  it("deletes a credential a concurrent token save attaches while disconnecting", async () => {
+    const { caller, workspaceId } = await localReviewer();
+    const [connection] = await db
+      .insert(providerConnections)
+      .values({
+        workspaceId,
+        provider: "github",
+        externalAccountId: "attaching",
+        credentialKind: "local_pat",
+        displayName: "Attaching",
+      })
+      .returning({ id: providerConnections.id });
+    if (!connection) throw new Error("No connection stored");
+    const credentialId = randomUUID();
+    /** Lets the held token save commit. */
+    let commitSave = () => {};
+    const saveHeld = new Promise<void>((resolve) => {
+      commitSave = resolve;
+    });
+    /** Signals that the token save has attached its credential uncommitted. */
+    let saveStarted = () => {};
+    const saveReady = new Promise<void>((resolve) => {
+      saveStarted = resolve;
+    });
+    const save = db.transaction(async (tx) => {
+      await tx.insert(localCredentials).values({
+        id: credentialId,
+        workspaceId,
+        kind: "github_pat",
+        label: "Attaching",
+        encryptedPayload: "sealed",
+        fingerprint: `attaching-${credentialId}`,
+      });
+      await tx
+        .update(providerConnections)
+        .set({ localCredentialId: credentialId })
+        .where(eq(providerConnections.id, connection.id));
+      saveStarted();
+      await saveHeld;
+    });
+    await saveReady;
+
+    const disconnect = caller.provider.disconnect({
+      connectionId: connection.id,
+    });
+    let disconnectBlocked = false;
+    for (let attempt = 0; attempt < 200 && !disconnectBlocked; attempt++) {
+      const waiting = await db.execute<{ count: number }>(
+        sql`select count(*)::int as count from pg_stat_activity where wait_event_type = 'Lock' and query ilike '%provider_connection%'`,
+      );
+      disconnectBlocked = (waiting.rows[0]?.count ?? 0) > 0;
+      if (!disconnectBlocked) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+    commitSave();
+    await save;
+    await disconnect;
+
+    expect(disconnectBlocked).toBe(true);
+    await expect(
+      db.query.localCredentials.findFirst({
+        where: eq(localCredentials.id, credentialId),
+      }),
+    ).resolves.toBeUndefined();
+  });
+
   it("refuses a token that is already connected instead of renaming that connection", async () => {
     const { caller, workspaceId } = await localReviewer();
     const token = verifiedToken("duplicate");
@@ -198,6 +265,49 @@ describe("provider connections", () => {
       }),
     ).rejects.toMatchObject({
       message: expect.stringContaining("already connected as “Normalized”"),
+    });
+  });
+
+  it("treats the public API URL and no URL as one endpoint", async () => {
+    const { caller } = await localReviewer();
+    const token = verifiedToken("public");
+    await caller.provider.connect({
+      provider: "gitlab",
+      accessToken: token,
+      baseUrl: "https://gitlab.com/api/v4",
+      displayName: "Explicit",
+    });
+
+    await expect(
+      caller.provider.connect({
+        provider: "gitlab",
+        accessToken: token,
+        displayName: "Omitted",
+      }),
+    ).rejects.toMatchObject({
+      message: expect.stringContaining("already connected as “Explicit”"),
+    });
+  });
+
+  it("finds a connection stored under the public API URL's own fingerprint", async () => {
+    const { caller, workspaceId } = await localReviewer();
+    const token = verifiedToken("stored-public");
+    await db.insert(providerConnections).values({
+      workspaceId,
+      provider: "gitlab",
+      externalAccountId: "stored-public",
+      credentialKind: "local_pat",
+      credentialFingerprint: createHash("sha256")
+        .update(`${workspaceId}\0gitlab\0https://gitlab.com/api/v4\0${token}`)
+        .digest("hex"),
+      displayName: "Stored",
+      baseUrl: "https://gitlab.com/api/v4",
+    });
+
+    await expect(
+      caller.provider.connect({ provider: "gitlab", accessToken: token }),
+    ).rejects.toMatchObject({
+      message: expect.stringContaining("already connected as “Stored”"),
     });
   });
 
