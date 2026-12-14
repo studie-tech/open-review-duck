@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { readEvaluationLocation } from "~/components/evaluations/evaluation-model";
 import { Evaluations } from "~/components/evaluations/evaluations";
 import { protectApplicationRoute } from "~/server/auth";
 import { api } from "~/trpc/server";
@@ -9,7 +10,7 @@ export const metadata: Metadata = { title: "Evaluations" };
 export default async function EvaluationsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ finding?: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   await protectApplicationRoute();
   const access = await api.evaluations.access();
@@ -25,5 +26,11 @@ export default async function EvaluationsPage({
         </p>
       </div>
     );
-  return <Evaluations findingId={(await searchParams).finding} />;
+  const params = await searchParams;
+  const finding = Array.isArray(params.finding)
+    ? params.finding[0]
+    : params.finding;
+  return (
+    <Evaluations findingId={finding} initial={readEvaluationLocation(params)} />
+  );
 }

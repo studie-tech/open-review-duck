@@ -1,9 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { evalDatasets, evalResults, evalRuns } from "@/drizzle/schema";
-import type { EvalOutput } from "~/lib/evaluations";
-import { resolveAiModel } from "~/server/ai/models";
+import {
+  describeEvalFailure,
+  type EvalFailure,
+  type EvalOutput,
+} from "~/lib/evaluations";
+import { type ResolvedAiModel, resolveAiModel } from "~/server/ai/models";
 import { db } from "~/server/db";
+import { classifyEvaluationFailure } from "./failure";
 import { evaluateCase } from "./runner";
 import { type EvalSnapshot, openEval, sealEval } from "./store";
 
@@ -30,23 +35,49 @@ export async function executeEvaluationCase(runId: string, caseId: string) {
   );
   const example = snapshot.cases.find((entry) => entry.id === caseId);
   if (!example) throw new Error("Evaluation case missing from snapshot");
-  let output: EvalOutput;
+  let model: ResolvedAiModel;
   try {
-    const model = await resolveAiModel(db, {
+    model = await resolveAiModel(db, {
       workspaceId: dataset.workspaceId,
       provider: snapshot.provider,
       model: snapshot.model,
     });
-    output = await evaluateCase(snapshot, example, model);
-  } catch {
-    output = {
-      prediction: "error",
-      output:
-        "The provider failed, timed out, or returned an unusable response. Check AI configuration and retry in a new run.",
-      inputTokens: 0,
-      outputTokens: 0,
-    };
+  } catch (error) {
+    await persistResult(
+      dataset.workspaceId,
+      runId,
+      caseId,
+      failedOutput(classifyEvaluationFailure(error, "model")),
+    );
+    return;
   }
+  let output: EvalOutput;
+  try {
+    output = await evaluateCase(snapshot, example, model);
+  } catch (error) {
+    output = failedOutput(classifyEvaluationFailure(error, "inference"));
+  }
+  await persistResult(dataset.workspaceId, runId, caseId, output);
+}
+
+/** Records a case that produced no decision, keeping only its failure category. */
+function failedOutput(failure: EvalFailure): EvalOutput {
+  return {
+    prediction: "error",
+    output: describeEvalFailure(failure).title,
+    failure,
+    inputTokens: 0,
+    outputTokens: 0,
+  };
+}
+
+/** Stores one case outcome; a retried step never overwrites the first result. */
+async function persistResult(
+  workspaceId: string,
+  runId: string,
+  caseId: string,
+  output: EvalOutput,
+) {
   const id = randomUUID();
   await db
     .insert(evalResults)
@@ -54,7 +85,7 @@ export async function executeEvaluationCase(runId: string, caseId: string) {
       id,
       runId,
       caseId,
-      encryptedOutput: await sealEval(dataset.workspaceId, id, output),
+      encryptedOutput: await sealEval(workspaceId, id, output),
     })
     .onConflictDoNothing();
 }

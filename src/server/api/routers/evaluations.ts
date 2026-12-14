@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { start } from "workflow/api";
 import { z } from "zod";
 import {
@@ -16,12 +16,18 @@ import {
 } from "@/drizzle/schema";
 import {
   type EvalCase,
+  type EvalMode,
   type EvalOutput,
+  type EvalSplit,
   evalCaseSchema,
   evalMetrics,
+  MAX_DATASET_CASES,
+  MAX_RUN_CASES,
+  plural,
 } from "~/lib/evaluations";
 import { managedSaasModel } from "~/server/ai/plan";
 import { loadAiPromptBodies } from "~/server/ai/prompt-store";
+import type { db as database } from "~/server/db";
 import { isLocalDeployment } from "~/server/deployment";
 import {
   evaluationAccess,
@@ -29,6 +35,7 @@ import {
 } from "~/server/evaluations/access";
 import {
   type EvalSnapshot,
+  evalCasesFingerprint,
   openEval,
   sealEval,
 } from "~/server/evaluations/store";
@@ -36,6 +43,8 @@ import { openVaultSecret } from "~/server/security/vault";
 import { readSourceText } from "~/server/storage/source-blobs";
 import { evaluationWorkflow } from "~/server/workflows/evaluation";
 import { createTRPCRouter, protectedProcedure } from "../trpc";
+
+type Database = typeof database;
 
 const evaluationProcedure = protectedProcedure.use(async ({ ctx, next }) => {
   const workspace = await requireEvaluationAccess(ctx.db, ctx.auth.userId);
@@ -134,13 +143,22 @@ export const evaluationsRouter = createTRPCRouter({
         id: row.id,
       })),
     );
+    await backfillRunSummaries(ctx.db, ctx.dataset);
     const runs = await ctx.db.query.evalRuns.findMany({
       where: eq(evalRuns.datasetId, ctx.dataset.id),
       orderBy: desc(evalRuns.createdAt),
       columns: { encryptedSnapshot: false },
       limit: 100,
     });
-    return { ...ctx.dataset, cases, runs };
+    return {
+      ...ctx.dataset,
+      cases,
+      runs: runs.map((run) => ({
+        ...run,
+        mode: run.mode as EvalMode | null,
+        split: run.split as EvalSplit | null,
+      })),
+    };
   }),
   case: datasetProcedure
     .input(z.object({ id: z.uuid() }))
@@ -207,10 +225,10 @@ export const evaluationsRouter = createTRPCRouter({
             evalCases,
             eq(evalCases.datasetId, ctx.dataset.id),
           );
-          if (count >= 200)
+          if (count >= MAX_DATASET_CASES)
             throw new TRPCError({
               code: "BAD_REQUEST",
-              message: "A dataset can contain up to 200 cases",
+              message: `A dataset can contain up to ${MAX_DATASET_CASES} cases`,
             });
           await tx
             .insert(evalCases)
@@ -231,6 +249,29 @@ export const evaluationsRouter = createTRPCRouter({
           ),
         );
     }),
+  deleteDataset: datasetProcedure.mutation(async ({ ctx }) => {
+    await ctx.db.transaction(async (tx) => {
+      // Shares startRun's lock so a run cannot start while its dataset goes.
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${`eval-run:${ctx.dataset.workspaceId}`}))`,
+      );
+      const active = await tx.query.evalRuns.findFirst({
+        where: and(
+          eq(evalRuns.datasetId, ctx.dataset.id),
+          eq(evalRuns.status, "running"),
+        ),
+        columns: { id: true },
+      });
+      if (active)
+        throw new TRPCError({
+          code: "CONFLICT",
+          message:
+            "An experiment on this dataset is still running. Cancel it before deleting the dataset.",
+        });
+      // Cases, runs and results cascade with the dataset.
+      await tx.delete(evalDatasets).where(eq(evalDatasets.id, ctx.dataset.id));
+    });
+  }),
   finding: evaluationProcedure
     .input(z.object({ findingId: z.string().min(1).max(64) }))
     .query(async ({ ctx, input }) => {
@@ -320,10 +361,14 @@ export const evaluationsRouter = createTRPCRouter({
       });
     }),
   prompts: evaluationProcedure.query(async ({ ctx }) => {
-    const prompts = await loadAiPromptBodies(ctx.db);
+    const [prompts, model] = await Promise.all([
+      loadAiPromptBodies(ctx.db),
+      evaluationModel(ctx.db, ctx.evaluationWorkspace.id),
+    ]);
     return {
       discovery: prompts["deep_review.scout.system_repository"],
       verification: prompts["deep_review.refute.system"],
+      model,
     };
   }),
   startRun: datasetProcedure
@@ -333,13 +378,14 @@ export const evaluationsRouter = createTRPCRouter({
         mode: z.enum(["discovery", "verification"]),
         split: z.enum(["development", "holdout"]),
         prompt: z.string().trim().min(1).max(50_000),
+        caseIds: z.array(z.uuid()).min(1).max(MAX_RUN_CASES).optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
       const rows = await ctx.db.query.evalCases.findMany({
         where: eq(evalCases.datasetId, ctx.dataset.id),
       });
-      const cases = (
+      const eligible = (
         await Promise.all(
           rows.map(async (row) => ({
             ...(await openEval<EvalCase>(
@@ -351,21 +397,26 @@ export const evaluationsRouter = createTRPCRouter({
           })),
         )
       ).filter((row) => row.label !== "unlabeled" && row.split === input.split);
-      if (!cases.length || cases.length > 50)
+      const cases = input.caseIds
+        ? eligible.filter((row) => input.caseIds?.includes(row.id))
+        : eligible;
+      if (input.caseIds && cases.length !== new Set(input.caseIds).size)
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message: "Select a split with between 1 and 50 labeled cases",
+          message: `Some selected cases are no longer labeled ${input.split} cases. Review the selection and try again.`,
         });
-      const local = isLocalDeployment();
-      const configuration = local
-        ? await ctx.db.query.localAiConfigurations.findFirst({
-            where: eq(
-              localAiConfigurations.workspaceId,
-              ctx.dataset.workspaceId,
-            ),
-          })
-        : null;
-      if (local && !configuration)
+      if (!cases.length)
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `Label at least one ${input.split} case before running an experiment`,
+        });
+      if (cases.length > MAX_RUN_CASES)
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `A run can include at most ${MAX_RUN_CASES} cases. Choose up to ${MAX_RUN_CASES} of the ${plural(cases.length, `labeled ${input.split} case`)}.`,
+        });
+      const model = await evaluationModel(ctx.db, ctx.dataset.workspaceId);
+      if (!model)
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: "Configure an AI provider in AI assistant settings first",
@@ -380,10 +431,11 @@ export const evaluationsRouter = createTRPCRouter({
         version: 1,
         mode: input.mode,
         split: input.split,
-        provider: configuration?.provider ?? "openrouter",
-        model: configuration?.model ?? managedSaasModel(),
+        provider: model.provider,
+        model: model.model,
         prompts,
         cases,
+        casesFingerprint: evalCasesFingerprint(cases),
       };
       const id = randomUUID();
       const encryptedSnapshot = await sealEval(
@@ -417,6 +469,9 @@ export const evaluationsRouter = createTRPCRouter({
           datasetId: ctx.dataset.id,
           name: input.name,
           encryptedSnapshot,
+          mode: input.mode,
+          split: input.split,
+          caseCount: cases.length,
         });
       });
       try {
@@ -458,20 +513,23 @@ export const evaluationsRouter = createTRPCRouter({
       name: ctx.run.name,
       status: ctx.run.status,
       createdAt: ctx.run.createdAt,
+      completedAt: ctx.run.completedAt,
       snapshot: {
         version: ctx.snapshot.version,
         mode: ctx.snapshot.mode,
         split: ctx.snapshot.split,
         model: ctx.snapshot.model,
         provider: ctx.snapshot.provider,
-        prompts: ctx.snapshot.prompts,
-        casesFingerprint: createHash("sha256")
-          .update(
-            JSON.stringify(
-              [...ctx.snapshot.cases].sort((a, b) => a.id.localeCompare(b.id)),
-            ),
-          )
-          .digest("hex"),
+        // Only the prompt under test; the run screen never shows the others.
+        prompt:
+          ctx.snapshot.prompts[
+            ctx.snapshot.mode === "discovery"
+              ? "deep_review.scout.system_repository"
+              : "deep_review.refute.system"
+          ],
+        casesFingerprint:
+          ctx.snapshot.casesFingerprint ??
+          evalCasesFingerprint(ctx.snapshot.cases),
       },
       cases,
       metrics: evalMetrics(
@@ -548,4 +606,52 @@ function caseSummary(example: EvalCase) {
     ...summary
   } = example;
   return summary;
+}
+
+/** Returns the provider and model a new run would use, or null if none is set. */
+async function evaluationModel(
+  db: Database,
+  workspaceId: string,
+): Promise<{ provider: string; model: string } | null> {
+  if (isLocalDeployment()) {
+    const configuration = await db.query.localAiConfigurations.findFirst({
+      where: eq(localAiConfigurations.workspaceId, workspaceId),
+      columns: { provider: true, model: true },
+    });
+    return configuration ?? null;
+  }
+  try {
+    return { provider: "openrouter", model: managedSaasModel() };
+  } catch {
+    return null;
+  }
+}
+
+/** Copies stage, split and size onto runs captured before those columns existed. */
+async function backfillRunSummaries(
+  db: Database,
+  dataset: { id: string; workspaceId: string },
+) {
+  const legacy = await db.query.evalRuns.findMany({
+    where: and(eq(evalRuns.datasetId, dataset.id), isNull(evalRuns.mode)),
+    columns: { id: true, encryptedSnapshot: true },
+  });
+  if (!legacy.length) return;
+  await Promise.all(
+    legacy.map(async (run) => {
+      const snapshot = await openEval<EvalSnapshot>(
+        dataset.workspaceId,
+        run.id,
+        run.encryptedSnapshot,
+      );
+      await db
+        .update(evalRuns)
+        .set({
+          mode: snapshot.mode,
+          split: snapshot.split,
+          caseCount: snapshot.cases.length,
+        })
+        .where(and(eq(evalRuns.id, run.id), isNull(evalRuns.mode)));
+    }),
+  );
 }

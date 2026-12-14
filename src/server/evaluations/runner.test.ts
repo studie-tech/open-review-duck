@@ -72,8 +72,11 @@ describe("frozen review runner", () => {
   it("treats an unfinished scout as failure even with no findings", async () => {
     mocks.generate.mockResolvedValue({ text: "", totalUsage: {} });
     expect(
-      (await evaluateCase(snapshot("discovery"), example, model)).prediction,
-    ).toBe("error");
+      await evaluateCase(snapshot("discovery"), example, model),
+    ).toMatchObject({
+      prediction: "error",
+      failure: { category: "incomplete" },
+    });
   });
   it("scores a completed empty discovery as no target reported", async () => {
     mocks.generate.mockImplementation(async (request) => {
@@ -92,8 +95,11 @@ describe("frozen review runner", () => {
   ])("does not reward an unusable refuter response: %s", async (text) => {
     mocks.generate.mockResolvedValue({ text, totalUsage: {} });
     expect(
-      (await evaluateCase(snapshot("verification"), example, model)).prediction,
-    ).toBe("error");
+      await evaluateCase(snapshot("verification"), example, model),
+    ).toMatchObject({
+      prediction: "error",
+      failure: { category: "invalid_response" },
+    });
   });
   it("uses the production evidence policy for refutations", async () => {
     mocks.generate.mockResolvedValue({
@@ -110,9 +116,9 @@ describe("frozen review runner", () => {
       }),
       totalUsage: {},
     });
-    expect(
-      (await evaluateCase(snapshot("verification"), example, model)).prediction,
-    ).toBe("suppress");
+    const result = await evaluateCase(snapshot("verification"), example, model);
+    expect(result.prediction).toBe("suppress");
+    expect(result).not.toHaveProperty("failure");
     expect(mocks.generate.mock.calls[0]?.[0].prompt).not.toContain(
       example.rationale,
     );

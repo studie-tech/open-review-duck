@@ -7,11 +7,13 @@ Reviewer lab lives at `/evaluations`. The sidebar entry and “Save to evals” 
 1. Open a finding in a pull-request review or a repository report and choose **Save to evals**, or select **Add case** to record a missed bug manually.
 2. Choose a dataset. Confirm the frozen code and describe one specific target issue. Label it **Real bug**, **False positive**, or **Needs labeling**, and explain the evidence for that judgment. The AI verdict never supplies the human label.
 3. Use the **Development** split for prompt iteration. Reserve distinct examples in **Holdout** for later validation. Split related examples from the same bug/repository together to avoid leaking near-duplicates into holdout.
-4. Open **Experiments**. Choose a stage, edit a candidate system prompt, and run the labeled cases in the selected split. Candidate prompts never modify live settings.
-5. Inspect the individual outcomes. For discovery results containing findings, explicitly mark whether the model reported the target issue. An unrelated finding is not a match. Compare with a prior run on the same frozen cases.
+4. Open **Experiments**. Choose a stage and split, pick which labeled cases of that split to run, and edit a candidate system prompt. The form shows the model a run will use and points to AI assistant settings when none is configured. Candidate prompts never modify live settings.
+5. Inspect the individual outcomes. Model output is shown as readable findings or verdicts, with the raw response one click away. For discovery results containing findings, explicitly mark whether the model reported the target issue. An unrelated finding is not a match. Compare with a prior run of the same stage and split; the scores show the difference to the baseline and the outcome list can be narrowed to the cases that changed.
 6. After a promising result, test the candidate on holdout cases. To adopt it, edit the corresponding prompt in **AI assistant** settings. Adoption is deliberately a separate, explicit action.
 
-The case editor supports corrections, relabeling and moving examples between splits. Removing a case affects future runs; historical runs keep their captured copies. A dataset can contain up to 200 cases; each run accepts 1–50 labeled cases from one split. Unlabeled cases never reach the reviewer.
+The case editor supports corrections, relabeling and moving examples between splits; leaving it with unsaved edits asks first. Removing a case affects future runs; historical runs keep their captured copies. A dataset can contain up to 200 cases; each run executes 1–50 labeled cases from one split, so when a split holds more than 50, choose which to run. Unlabeled cases never reach the reviewer. Datasets can be renamed or deleted; deleting one removes its cases, runs and results, and is refused while one of its experiments is running.
+
+The selected dataset, tab, run and baseline are kept in the address, so a reload or a shared link opens the same view.
 
 ## What each mode measures
 
@@ -44,16 +46,16 @@ Migration `0017_evaluations.sql` adds four tables:
 
 - `eval_dataset`: workspace ownership and metadata.
 - `eval_case`: editable, encrypted frozen code and annotations, independent of original review retention.
-- `eval_run`: immutable encrypted inputs (all prompt bodies, model/provider identifiers, runner version, selected cases and labels), plus lifecycle status.
-- `eval_result`: unique run/case results with encrypted raw output and token usage. Human grading preserves the original model decision and records the latest grader and grading time.
+- `eval_run`: immutable encrypted inputs (all prompt bodies, model/provider identifiers, runner version, selected cases and labels, and a fingerprint of those cases), plus lifecycle status. Migration `0021_eval_run_summary.sql` adds plain stage, split and case-count columns so run history can be listed without decrypting snapshots; runs created earlier get them filled in the first time their dataset is opened.
+- `eval_result`: unique run/case results with encrypted raw output and token usage. Human grading preserves the original model decision and records the latest grader and grading time. A failed case records only a failure category (configuration, authentication, rate limit, timeout, unreachable provider, provider error, unusable response or unfinished review) and the provider's HTTP status, never the provider's message. A run in which every case failed shows those causes instead of scores.
 
 Encryption uses the existing workspace- and record-bound vault. Access requires both evaluation privileges and the dataset's workspace. Run and result lookups are constrained to their parent dataset/run. Original review findings and source blobs are also checked against the caller's workspace.
 
 Starting a run snapshots inputs before queueing a durable workflow. A PostgreSQL advisory lock limits each workspace to one active run. Cases execute sequentially, persist independently, and continue after ordinary provider failures. Discovery allows six model steps and twenty findings per case; verification uses one call. Each inference operation has a 90-second timeout and 4,096 output-token limit. Model resolution uses the existing encrypted local configuration or managed SaaS workspace key. Runs incur provider usage, and reported token totals come from provider responses; a transport failure may provide no usage even if a provider incurred cost.
 
-Dataset lists and run polling omit source bodies; case editing and frozen-source inspection fetch the selected case on demand. Baseline compatibility uses a fingerprint of the complete frozen cases, including source and annotations.
+Dataset lists and run polling omit source bodies, and run polling returns only the prompt under test; case editing and frozen-source inspection fetch the selected case on demand. Baseline compatibility uses a fingerprint of the complete frozen cases, including source and annotations, computed once when the run starts.
 
-Cancellation prevents subsequent cases; an already in-flight case can finish and remain visible. A workflow that cannot persist because of an infrastructure outage uses normal Workflow retries. Exhausted workflow steps mark the run failed and release its active slot. If the process exits between reserving a run and launching its workflow, cancel the stranded run in the UI before retrying. Durable steps skip already-persisted results, but a crash between a remote inference and its database write can repeat that inference on retry. Reproducibility means retaining inputs and decisions, not guaranteeing identical output from a stochastic or provider-updated model.
+Cancellation prevents subsequent cases; an already in-flight case can finish and remain visible, and the run view keeps polling for up to 100 seconds after a cancellation so it appears without a reload. A workflow that cannot persist because of an infrastructure outage uses normal Workflow retries. Exhausted workflow steps mark the run failed and release its active slot. If the process exits between reserving a run and launching its workflow, cancel the stranded run in the UI before retrying. Durable steps skip already-persisted results, but a crash between a remote inference and its database write can repeat that inference on retry. Reproducibility means retaining inputs and decisions, not guaranteeing identical output from a stochastic or provider-updated model.
 
 ## Validation and screenshots
 

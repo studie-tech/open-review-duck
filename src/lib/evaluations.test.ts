@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { evalCaseSchema, evalMetrics, evalOutcome } from "./evaluations";
+import {
+  describeEvalFailure,
+  evalCaseProblem,
+  evalCaseSchema,
+  evalMetrics,
+  plural,
+} from "./evaluations";
 
 describe("evaluation metrics", () => {
   it("uses negative cases as the false positive rate denominator", () => {
@@ -61,43 +67,54 @@ describe("evaluation metrics", () => {
   });
 });
 
-describe("evaluation outcomes", () => {
-  it("passes only the decision that matches the human label", () => {
-    expect(evalOutcome("bug", "report")).toEqual({
-      text: "Pass",
-      tone: "pass",
-    });
-    expect(evalOutcome("false_positive", "suppress")).toEqual({
-      text: "Pass",
-      tone: "pass",
-    });
-    expect(evalOutcome("bug", "suppress")).toEqual({
-      text: "Missed bug",
-      tone: "fail",
-    });
-    expect(evalOutcome("false_positive", "report")).toEqual({
-      text: "False alarm",
-      tone: "fail",
-    });
+describe("evaluation copy helpers", () => {
+  it("pluralizes counts", () => {
+    expect(plural(1, "case")).toBe("1 case");
+    expect(plural(0, "case")).toBe("0 cases");
+    expect(plural(2, "real bug")).toBe("2 real bugs");
+    expect(plural(1200, "case")).toBe("1,200 cases");
   });
-  it("keeps unexecuted, unmatched and unlabeled cases neutral", () => {
-    expect(evalOutcome("bug", undefined)).toEqual({
-      text: "Not executed",
-      tone: "neutral",
+  it("describes failures with their HTTP status", () => {
+    expect(
+      describeEvalFailure({ category: "authentication", status: 401 }),
+    ).toMatchObject({
+      title: "Provider rejected the credentials (HTTP 401)",
+      settings: true,
     });
-    expect(evalOutcome("bug", "ungraded")).toEqual({
-      text: "Needs matching",
-      tone: "neutral",
-    });
-    expect(evalOutcome("unlabeled", "report")).toEqual({
-      text: "Unlabeled",
-      tone: "neutral",
-    });
+    expect(describeEvalFailure(undefined).title).toBe(
+      "Provider returned an error",
+    );
   });
-  it("marks provider failures as failed", () => {
-    expect(evalOutcome("unlabeled", "error")).toEqual({
-      text: "Execution failed",
-      tone: "fail",
+  it("names the field that failed validation", () => {
+    const result = evalCaseSchema.safeParse({
+      title: " ",
+      path: "a.ts",
+      source: "x",
+      finding: "Bug",
+      label: "bug",
     });
+    expect(result.error?.issues[0]?.message).toBe("Add the case title.");
+  });
+  it("gives the browser the same messages as the server schema", () => {
+    const draft = {
+      title: "Null user",
+      path: " ",
+      source: "x",
+      previousSource: "",
+      finding: "Bug",
+      existingCode: "",
+      rationale: "r".repeat(5_001),
+    };
+    expect(evalCaseProblem(draft)).toBe("Add the file path.");
+    expect(
+      evalCaseSchema.safeParse({ ...draft, label: "bug" }).error?.issues[0]
+        ?.message,
+    ).toBe("Add the file path.");
+    expect(evalCaseProblem({ ...draft, path: "a.ts" })).toBe(
+      "Shorten the rationale to 5,000 characters or fewer.",
+    );
+    expect(
+      evalCaseProblem({ ...draft, path: "a.ts", rationale: "" }),
+    ).toBeNull();
   });
 });
