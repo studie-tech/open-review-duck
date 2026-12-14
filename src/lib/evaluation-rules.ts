@@ -154,7 +154,7 @@ const failureCopy: Record<
   },
   incomplete: {
     title: "Review did not finish",
-    hint: "The model used all six steps without declaring the file reviewed.",
+    hint: "The model stopped without declaring the file reviewed: it either used all six steps or answered without calling finish_file. Check the raw response.",
     settings: false,
   },
 };
