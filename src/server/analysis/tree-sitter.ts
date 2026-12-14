@@ -252,6 +252,36 @@ export function syntaxDescendants(root: SyntaxNode) {
   return nodes;
 }
 
+/**
+ * Reports whether any node of a source's syntax tree lies more than `limit`
+ * levels below the root. The walk stops at the first node that does.
+ */
+export function syntaxNestsDeeperThan(
+  language: TreeSitterLanguage,
+  source: string,
+  limit: number,
+) {
+  return withSyntaxTree(language, source, (tree) => {
+    const cursor = tree.walk();
+    let depth = 0;
+    try {
+      while (true) {
+        if (cursor.gotoFirstChild()) {
+          depth += 1;
+          if (depth > limit) return true;
+          continue;
+        }
+        while (!cursor.gotoNextSibling()) {
+          if (!cursor.gotoParent()) return false;
+          depth -= 1;
+        }
+      }
+    } finally {
+      cursor.delete();
+    }
+  });
+}
+
 /** Returns the exact UTF-16 source range represented by a syntax node. */
 export function nodeText(source: string, node: SyntaxNode) {
   return source.slice(node.startIndex, node.endIndex);

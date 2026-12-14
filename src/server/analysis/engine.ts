@@ -36,6 +36,7 @@ import {
 } from "./parsers/tree-sitter-adapter";
 import {
   blockCloserLines,
+  syntaxNestsDeeperThan,
   type TreeSitterLanguage,
   withSyntaxTree,
 } from "./tree-sitter";
@@ -683,15 +684,15 @@ function disambiguateStableKeys(units: RawUnit[]) {
 }
 
 /** Parses one file without deciding which declarations belong to the PR diff. */
-function rawFileReviewUnits(file: SourceFile) {
+function rawFileReviewUnits(file: SourceFile, reviewWhole?: boolean) {
   const adapter =
     file.isBinary || file.skipReason ? undefined : languageAdapterForFile(file);
-  if (adapter?.reviewsWholeFile) {
+  if (reviewWhole ?? adapter?.reviewsWholeFile) {
     // The file already covers every line, so there is no uncovered remainder
     // for module units to pick up and no preamble to set aside as context.
     return {
       adapter,
-      reviewUnits: [wholeFileDeclaration(file, adapter.language)],
+      reviewUnits: [wholeFileDeclaration(file, adapter?.language)],
     };
   }
   const analyzed = adapter
@@ -2176,17 +2177,81 @@ function importMapsFromAnalyzedFiles(files: SourceFile[]) {
   );
 }
 
-/** Extracts file-local facts before cross-file dependency resolution. */
+/**
+ * How deep a file's syntax may nest before it is no longer split into
+ * declarations.
+ *
+ * Handwritten code stays within a few dozen levels. Generated code — a
+ * concatenation of thousands of terms, a fluent chain of thousands of calls,
+ * an `else if` ladder per enum member — nests one level per term, and the
+ * declaration extractor's cost grows with the cube of that depth.
+ */
+export const MAXIMUM_DECLARATION_SYNTAX_DEPTH = 500;
+
+/** Reports whether either side of a file nests too deeply to split. */
+function nestsTooDeeply(file: SourceFile, language: SupportedLanguage) {
+  if (language === "text") return false;
+  return [file.content, file.previousContent].some(
+    (source) =>
+      source !== undefined &&
+      syntaxNestsDeeperThan(language, source, MAXIMUM_DECLARATION_SYNTAX_DEPTH),
+  );
+}
+
+/** Reports whether an error is the engine refusing to grow the call stack. */
+function isCallStackExhaustion(error: unknown) {
+  return (
+    error instanceof RangeError && /maximum call stack/i.test(error.message)
+  );
+}
+
+/** Explains why a file is reviewed whole instead of declaration by declaration. */
+function warnReviewedWhole(file: SourceFile) {
+  console.warn(
+    `${file.path} nests too deeply to split into declarations; it is reviewed as a whole file`,
+  );
+}
+
+/**
+ * Extracts file-local facts before cross-file dependency resolution.
+ *
+ * A file whose syntax nests too deeply to follow — generated code thousands of
+ * levels deep — is reviewed as one whole-file unit, the way a data document
+ * is, rather than stalling or failing the revision it belongs to.
+ */
 export function extractFileAnalysis(file: SourceFile): CountedUnit[] {
-  const { adapter, reviewUnits: unscopedReviewUnits } =
-    rawFileReviewUnits(file);
+  const adapter =
+    file.isBinary || file.skipReason ? undefined : languageAdapterForFile(file);
+  if (adapter?.reviewsWholeFile) return extractFileUnits(file, true);
+  if (adapter && nestsTooDeeply(file, adapter.language)) {
+    warnReviewedWhole(file);
+    return extractFileUnits(file, true);
+  }
+  try {
+    return extractFileUnits(file, false);
+  } catch (error) {
+    if (!isCallStackExhaustion(error)) throw error;
+    warnReviewedWhole(file);
+    return extractFileUnits(file, true);
+  }
+}
+
+/** Extracts one file's review units, either declaration by declaration or whole. */
+function extractFileUnits(
+  file: SourceFile,
+  reviewWhole: boolean,
+): CountedUnit[] {
+  const { adapter, reviewUnits: unscopedReviewUnits } = rawFileReviewUnits(
+    file,
+    reviewWhole,
+  );
   const changeType = file.changeType ?? "modified";
   // Scoping exists to decide which of a file's declarations a revision
   // touched. A file reviewed whole has one, and it answers for every line on
   // both sides, so the only question left is whether the revision touched
   // the file at all — a mode change and some rebases report a file as
   // modified with both sides identical, and scoping is what drops those.
-  const scopedReviewUnits = adapter?.reviewsWholeFile
+  const scopedReviewUnits = reviewWhole
     ? !file.reviewWholeFile &&
       revisionComparesSides(file) &&
       file.previousContent === file.content
