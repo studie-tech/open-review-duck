@@ -8,9 +8,13 @@ export async function selectByIdsInChunks<Id, Row>(
 ): Promise<Row[]> {
   const rows: Row[] = [];
   for (let offset = 0; offset < ids.length; offset += SELECT_IDS_CHUNK_SIZE) {
-    rows.push(
-      ...(await select(ids.slice(offset, offset + SELECT_IDS_CHUNK_SIZE))),
-    );
+    // A chunk can return many rows per identifier, more than a spread call
+    // may pass as arguments.
+    for (const row of await select(
+      ids.slice(offset, offset + SELECT_IDS_CHUNK_SIZE),
+    )) {
+      rows.push(row);
+    }
   }
   return rows;
 }

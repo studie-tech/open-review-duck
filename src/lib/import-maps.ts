@@ -351,7 +351,9 @@ export function importMapsFromProjectFiles(
     const directory = importConfigDirectory(path);
     const name = fileName(path);
     if (name === "package.json") {
-      mappings.push(...mappingsFromPackageJson(content, directory));
+      for (const mapping of mappingsFromPackageJson(content, directory)) {
+        mappings.push(mapping);
+      }
       return;
     }
     if (
@@ -363,15 +365,19 @@ export function importMapsFromProjectFiles(
       seenTsconfig.add(path);
       const parsed = mappingsFromTsconfig(content, directory);
       if (parsed.extends) applyFile(parsed.extends);
-      mappings.push(...parsed.mappings);
+      for (const mapping of parsed.mappings) mappings.push(mapping);
       return;
     }
     if (name === "go.mod") {
-      mappings.push(...mappingsFromGoMod(content, directory));
+      for (const mapping of mappingsFromGoMod(content, directory)) {
+        mappings.push(mapping);
+      }
       return;
     }
     if (name === "composer.json") {
-      mappings.push(...mappingsFromComposerJson(content, directory));
+      for (const mapping of mappingsFromComposerJson(content, directory)) {
+        mappings.push(mapping);
+      }
       return;
     }
     if (name === "Cargo.toml") {
