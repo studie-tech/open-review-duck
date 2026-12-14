@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { setFlagsFromString } from "node:v8";
 import {
   Language,
   Parser,
@@ -12,11 +13,39 @@ export type TreeSitterLanguage = Exclude<SupportedLanguage, "text">;
 const assetDirectory = join(process.cwd(), "public", "tree-sitter");
 let parserInitialization: Promise<void> | undefined;
 
+/**
+ * Keeps WebAssembly on V8's baseline compiler where its optimizing compiler
+ * cannot afford a grammar.
+ *
+ * A grammar's lexer and parse functions are among the largest functions V8
+ * ever compiles. Once parsing makes them hot, V8 13 recompiles them with
+ * TurboFan, and for the TypeScript grammar that one compilation briefly needs
+ * over two gigabytes, more than a serverless invocation has; V8 14 compiles
+ * the same functions in a few hundred megabytes. Baseline code parses about
+ * half as fast and compiles in a few megabytes. The flags are process-wide,
+ * take effect for code compiled after they are set, and must all be set
+ * together: the baseline-only flag alone does not stop dynamic tier-up when it
+ * is set at runtime.
+ */
+const BASELINE_WASM_FLAGS = [
+  "--liftoff-only",
+  "--no-wasm-tier-up",
+  "--no-wasm-dynamic-tiering",
+];
+
+const OPTIMIZING_COMPILER_EXHAUSTS_MEMORY =
+  Number.parseInt(process.versions.v8, 10) < 14;
+
 /** Initializes the Tree-sitter runtime only when a request begins source analysis. */
 function initializeParser() {
-  parserInitialization ??= Parser.init({
-    locateFile: () => join(assetDirectory, "tree-sitter.wasm"),
-  });
+  if (!parserInitialization) {
+    if (OPTIMIZING_COMPILER_EXHAUSTS_MEMORY) {
+      setFlagsFromString(BASELINE_WASM_FLAGS.join(" "));
+    }
+    parserInitialization = Parser.init({
+      locateFile: () => join(assetDirectory, "tree-sitter.wasm"),
+    });
+  }
   return parserInitialization;
 }
 
