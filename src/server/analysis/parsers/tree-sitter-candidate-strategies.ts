@@ -52,18 +52,30 @@ export function createCandidateExtractor(toolkit: CandidateToolkit) {
     return value.replace(/^["']|["']$/g, "");
   }
 
-  /** Returns the sections reachable from a node without crossing a section. */
+  /**
+   * Returns the sections reachable from a node without crossing a section, in
+   * document order. Wrappers between sections can nest arbitrarily deep, so
+   * they are walked with an explicit stack.
+   */
   function sectionChildren(
     node: SyntaxNode,
     sections: ReadonlySet<string>,
   ): SyntaxNode[] {
-    return node.namedChildren.flatMap((child) =>
-      child === null
-        ? []
-        : sections.has(child.type)
-          ? [child]
-          : sectionChildren(child, sections),
-    );
+    const found: SyntaxNode[] = [];
+    const pending = [...node.namedChildren].reverse();
+    while (pending.length > 0) {
+      const child = pending.pop();
+      if (!child) continue;
+      if (sections.has(child.type)) {
+        found.push(child);
+        continue;
+      }
+      const children = child.namedChildren;
+      for (let index = children.length - 1; index >= 0; index -= 1) {
+        pending.push(children[index] ?? null);
+      }
+    }
+    return found;
   }
 
   /** Returns the label a section leads with, such as a key or a tag name. */
