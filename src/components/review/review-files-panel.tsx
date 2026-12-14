@@ -846,8 +846,9 @@ export const ReviewFilesPanel = memo(function ReviewFilesPanel({
       return;
     }
     if (event.key === " ") {
-      // A checkbox handles its own Space; a row control signs off its row.
-      if (target instanceof HTMLInputElement) return;
+      // Checkboxes and the Resume button handle their own Space; only a row
+      // control signs off its row.
+      if (!target.id.startsWith("review-file-tree-")) return;
       event.preventDefault();
       toggleRow(current);
       return;
