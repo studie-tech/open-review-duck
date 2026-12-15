@@ -27,6 +27,7 @@ import { SYNC_QUIET_PERIOD_MS } from "~/server/sync/coalescing";
 import {
   reopenPendingFollowUps,
   startPullRequestSync,
+  startPullRequestSyncFollowUp,
 } from "../workflows/service";
 import { maintainRepositoryAfterSync } from "../workflows/sync-settlement";
 import { providerConnectionErrorMessage } from "./connection-error";
@@ -80,6 +81,11 @@ export async function reconcileRepositoryIntake(
     repositoryId: string;
     force?: boolean;
     retryFailed?: boolean;
+    /**
+     * Someone asked for this check by hand: changed pull requests start at
+     * once instead of waiting for the automatic runs before them to settle.
+     */
+    checkNow?: boolean;
   },
 ) {
   const repository = await db.query.repositories.findFirst({
@@ -102,7 +108,7 @@ async function reconcileIntakeForRepository(
   db: Database,
   repository: Repository,
   access: ConnectionAccess,
-  options: { force?: boolean; retryFailed?: boolean },
+  options: { force?: boolean; retryFailed?: boolean; checkNow?: boolean },
 ) {
   if (repository.reviewIntakeMode === "manual") {
     return {
@@ -200,6 +206,7 @@ async function reconcileIntakeForRepository(
           ),
         db
           .selectDistinctOn([syncRuns.pullRequestNumber], {
+            id: syncRuns.id,
             number: syncRuns.pullRequestNumber,
             status: syncRuns.status,
             completedAt: syncRuns.completedAt,
@@ -277,8 +284,10 @@ async function reconcileIntakeForRepository(
       (candidate) =>
         !activeNumbers.has(candidate.number) &&
         // A follow-up its last run still owes opens through the pending
-        // follow-ups, waiting as long as its chain has earned.
-        !latestByNumber.get(candidate.number)?.followUpRequestedAt &&
+        // follow-ups, waiting as long as its chain has earned; a check by
+        // hand opens it at once below.
+        (options.checkNow ||
+          !latestByNumber.get(candidate.number)?.followUpRequestedAt) &&
         differsFromKnown(candidate),
     );
     const retryFailed = shouldRetryFailedAutomaticSync(options);
@@ -301,10 +310,15 @@ async function reconcileIntakeForRepository(
     const toQueue = eligible.slice(0, automaticSyncSlots(analyzing.size));
 
     for (const candidate of toQueue) {
-      const continued = continuesAutomaticChain(
-        latestByNumber.get(candidate.number),
-        now,
-      );
+      const latest = latestByNumber.get(candidate.number);
+      if (options.checkNow && latest?.followUpRequestedAt) {
+        // Opened at once, carrying the queues the ended run had; the start
+        // below joins it with this repository's own queue.
+        await startPullRequestSyncFollowUp(db, latest.id, { immediate: true });
+      }
+      const continued = options.checkNow
+        ? undefined
+        : continuesAutomaticChain(latest, now);
       await startPullRequestSync(db, {
         workspaceId: repository.workspaceId,
         repositoryId: repository.id,

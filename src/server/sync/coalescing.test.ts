@@ -25,16 +25,29 @@ describe("follow-up waits", () => {
     expect(followUpQuietMs(100)).toBe(SYNC_MAX_DEFERRAL_MS);
   });
 
-  it("waits the given period after the request, bounded by the longest wait", () => {
+  it("waits until the later of the quiet period and a backed-off start", () => {
     const openedAt = new Date("2026-12-01T00:00:00Z");
+    const pushedAt = new Date(openedAt.getTime() - 600_000);
+    // A push long before the follow-up opened still waits from the opening.
     expect(
-      deferredStart({ openedAt, requestedAt: openedAt, quietMs: 60_000 }),
-    ).toEqual(new Date(openedAt.getTime() + 60_000));
+      deferredStart({
+        openedAt,
+        requestedAt: pushedAt,
+        notBefore: new Date(openedAt.getTime() + 2 * SYNC_QUIET_PERIOD_MS),
+      }),
+    ).toEqual(new Date(openedAt.getTime() + 2 * SYNC_QUIET_PERIOD_MS));
     expect(
       deferredStart({
         openedAt,
         requestedAt: openedAt,
-        quietMs: SYNC_MAX_DEFERRAL_MS * 2,
+        notBefore: new Date(openedAt.getTime() + 1_000),
+      }),
+    ).toEqual(new Date(openedAt.getTime() + SYNC_QUIET_PERIOD_MS));
+    expect(
+      deferredStart({
+        openedAt,
+        requestedAt: openedAt,
+        notBefore: new Date(openedAt.getTime() + 2 * SYNC_MAX_DEFERRAL_MS),
       }),
     ).toEqual(new Date(openedAt.getTime() + SYNC_MAX_DEFERRAL_MS));
   });

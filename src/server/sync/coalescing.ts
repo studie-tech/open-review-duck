@@ -37,11 +37,13 @@ export function deferredStart(input: {
   openedAt: Date;
   requestedAt: Date;
   current?: Date | null;
-  /** The wait after the request, if longer than the quiet period. */
-  quietMs?: number;
+  /** The earliest start regardless of the request, for a backed-off run. */
+  notBefore?: Date;
 }) {
-  const settled =
-    input.requestedAt.getTime() + (input.quietMs ?? SYNC_QUIET_PERIOD_MS);
+  const settled = Math.max(
+    input.requestedAt.getTime() + SYNC_QUIET_PERIOD_MS,
+    input.notBefore?.getTime() ?? 0,
+  );
   const latest = input.openedAt.getTime() + SYNC_MAX_DEFERRAL_MS;
   return new Date(
     Math.min(Math.max(settled, input.current?.getTime() ?? 0), latest),
@@ -64,7 +66,10 @@ export const FOLLOW_UPS_AT_QUIET_PERIOD = 3;
  *
  * Every follow-up needs a new head, so none is ever dropped. A pull request
  * pushed to faster than it can be analyzed waits twice as long with each
- * further follow-up, up to the longest wait, so its load stays bounded.
+ * further follow-up, up to the longest wait, so its load stays bounded. The
+ * wait counts from when the follow-up opens, that is when the run before it
+ * ended, not from the push: a push early in a long analysis would otherwise
+ * have spent the wait before the analysis was even over.
  */
 export function followUpQuietMs(followUpCount: number) {
   const beyond = followUpCount - FOLLOW_UPS_AT_QUIET_PERIOD;
