@@ -23,6 +23,7 @@ import {
   providerScopeForUnit,
   reviewUnitContainsLine,
 } from "~/server/review/provider-thread";
+import { holdPublishedUnits } from "~/server/review/published-snapshots";
 import { providerSyncErrorMessage } from "~/server/sync/error";
 import type { publishReviewCommentSchema } from "~/validators/review";
 
@@ -160,22 +161,27 @@ export async function publishReviewComment(
   );
   if (!comment && !existingCommentFound) {
     const publicationLeaseToken = randomUUID();
-    [comment] = await db
-      .insert(reviewComments)
-      .values({
-        unitId: scope.unitId,
-        userId,
-        aiJobId: input.aiJobId,
-        aiFindingIndex: aiResultIndex,
-        source,
-        body,
-        line: input.line,
-        status: "publishing",
-        publicationLeaseToken,
-        publishedAs,
-      })
-      .onConflictDoNothing()
-      .returning();
+    // The comment is recorded before it is posted, on a snapshot retention
+    // cannot retire until the record exists.
+    [comment] = await db.transaction(async (tx) => {
+      await holdPublishedUnits(tx, [scope.unitId]);
+      return tx
+        .insert(reviewComments)
+        .values({
+          unitId: scope.unitId,
+          userId,
+          aiJobId: input.aiJobId,
+          aiFindingIndex: aiResultIndex,
+          source,
+          body,
+          line: input.line,
+          status: "publishing",
+          publicationLeaseToken,
+          publishedAs,
+        })
+        .onConflictDoNothing()
+        .returning();
+    });
   }
   if (!comment) {
     comment =

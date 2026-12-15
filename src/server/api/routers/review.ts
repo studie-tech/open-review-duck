@@ -47,11 +47,11 @@ import {
   providerSupportsBranchUpdate,
 } from "~/lib/provider-lifecycle";
 import { providerConnectionRecovery } from "~/lib/provider-permission-recovery";
-import { activeReviewStreak } from "~/lib/review-streak";
 import {
   matchesPullRequestRepository,
   parsePullRequestLink,
 } from "~/lib/pull-request-link";
+import { activeReviewStreak } from "~/lib/review-streak";
 import {
   definitionIsWhereTheNameWasRead,
   localDefinitionForPeek,
@@ -130,6 +130,10 @@ import {
   scopedProviderLifecycle,
 } from "~/server/review/provider-thread";
 import { publishReviewComment } from "~/server/review/publish-comment";
+import {
+  holdPublishedUnits,
+  publishedSnapshot,
+} from "~/server/review/published-snapshots";
 import {
   removePullRequestFromQueue,
   restorePullRequestToQueue,
@@ -413,7 +417,10 @@ export const reviewRouter = createTRPCRouter({
           .where(accessiblePullRequest(ctx.auth.userId, input.pullRequestId))
           .limit(1),
         ctx.db.query.reviewSnapshots.findMany({
-          where: eq(reviewSnapshots.pullRequestId, input.pullRequestId),
+          where: and(
+            eq(reviewSnapshots.pullRequestId, input.pullRequestId),
+            publishedSnapshot(),
+          ),
           orderBy: [desc(reviewSnapshots.version)],
           limit: 2,
         }),
@@ -2440,6 +2447,9 @@ export const reviewRouter = createTRPCRouter({
         input,
         "review-reply",
       );
+      // The reply is recorded after the provider accepts it, so a retired
+      // revision is refused before anything is posted.
+      await ctx.db.transaction((tx) => holdPublishedUnits(tx, [input.unitId]));
       try {
         const thread = await attachedProviderThread(
           listingProvider,
@@ -2476,20 +2486,23 @@ export const reviewRouter = createTRPCRouter({
         // A reply opens no conversation, so this row exists to say who wrote
         // it. Without it the reply would be the one thing ReviewDuck posts
         // that any other member could rewrite or remove.
-        await ctx.db.insert(reviewComments).values({
-          unitId: input.unitId,
-          userId: ctx.auth.userId,
-          source: "user",
-          body: input.body,
-          line: thread.line,
-          status: "published",
-          publishedAs,
-          providerCommentExternalId: ledgerReplyId(
-            scope.connection.provider,
-            thread.externalId,
-            reply.externalId,
-          ),
-          publishedAt: new Date(),
+        await ctx.db.transaction(async (tx) => {
+          await holdPublishedUnits(tx, [input.unitId]);
+          await tx.insert(reviewComments).values({
+            unitId: input.unitId,
+            userId: ctx.auth.userId,
+            source: "user",
+            body: input.body,
+            line: thread.line,
+            status: "published",
+            publishedAs,
+            providerCommentExternalId: ledgerReplyId(
+              scope.connection.provider,
+              thread.externalId,
+              reply.externalId,
+            ),
+            publishedAt: new Date(),
+          });
         });
         return reply;
       } catch (cause) {

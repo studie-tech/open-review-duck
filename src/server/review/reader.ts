@@ -19,6 +19,7 @@ import {
 } from "~/lib/reader-index";
 import type { db as database } from "~/server/db";
 import { accessiblePullRequest } from "~/server/review/provider-thread";
+import { publishedSnapshot } from "~/server/review/published-snapshots";
 import { workspaceFileContext } from "~/server/review/units";
 
 type Database = typeof database;
@@ -59,6 +60,7 @@ async function precedingSnapshotId(db: Database, snapshot: ReaderSnapshot) {
       and(
         eq(reviewSnapshots.pullRequestId, snapshot.pullRequestId),
         lt(reviewSnapshots.version, snapshot.version),
+        publishedSnapshot(),
       ),
     )
     .orderBy(desc(reviewSnapshots.version))
@@ -98,6 +100,7 @@ export function priorSignOffOfUnit(
       and(
         eq(priorSnapshots.pullRequestId, snapshot.pullRequestId),
         lt(priorSnapshots.version, snapshot.version),
+        publishedSnapshot(priorSnapshots),
         eq(priorSignOffs.userId, userId),
         isNull(priorSignOffs.invalidatedAt),
       ),
@@ -355,7 +358,12 @@ export async function readerIndex(
         headSha: reviewSnapshots.headSha,
       })
       .from(reviewSnapshots)
-      .where(eq(reviewSnapshots.pullRequestId, pullRequestId))
+      .where(
+        and(
+          eq(reviewSnapshots.pullRequestId, pullRequestId),
+          publishedSnapshot(),
+        ),
+      )
       .orderBy(desc(reviewSnapshots.version))
       .limit(2),
   ]);
