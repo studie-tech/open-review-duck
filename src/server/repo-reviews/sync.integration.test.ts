@@ -14,6 +14,8 @@ import {
 } from "@/drizzle/schema";
 import { REPOSITORY_SYNC_PROGRESS } from "~/lib/repository-sync-progress";
 import { db } from "~/server/db";
+import { reviewStatsTransaction } from "~/server/review/experience";
+import { withdrawSignOffs } from "~/server/review/sign-off";
 
 const branch = vi.hoisted(() => ({
   sha: "",
@@ -137,7 +139,7 @@ beforeAll(async () => {
   await db.insert(pullRequests).values({
     id: fixture.pullRequestId,
     repositoryId: fixture.repositoryId,
-    externalId: `branch-${randomUUID()}`,
+    externalId: `repository-branch:${fixture.monitorId}`,
     number: 0,
     title: "Repository sync branch",
     authorLogin: "reviewduck",
@@ -292,5 +294,45 @@ describe("repository branch synchronization", () => {
     expect(forced.snapshotCreated).toBe(true);
     expect(forced.snapshotId).not.toBe(latest.id);
     expect(await snapshots()).toHaveLength(before.length + 1);
+  });
+
+  it("does not carry a sign-off taken back while the next snapshot was analyzed", async () => {
+    const published = await publishedHead("b1", 40);
+    const unit = await db.query.reviewUnits.findFirst({
+      where: and(
+        eq(reviewUnits.snapshotId, published.id),
+        eq(reviewUnits.name, "read3"),
+      ),
+    });
+    if (!unit) throw new Error("expected the read3 unit");
+    await db.insert(signOffs).values({
+      unitId: unit.id,
+      userId: fixture.userId,
+      semanticHash: unit.semanticHash,
+    });
+
+    commit("b2", 40, new Map([[9, 1]]));
+    const next = await syncRepositoryBranch(db, fixture.monitorId, {
+      onProgress: async (progress) => {
+        if (progress !== REPOSITORY_SYNC_PROGRESS.saving) return;
+        await reviewStatsTransaction(db, fixture.userId, (tx) =>
+          withdrawSignOffs(tx, fixture.userId, [unit.id]),
+        );
+      },
+    });
+
+    expect(next.snapshotCreated).toBe(true);
+    const carried = await db
+      .select({ id: signOffs.id })
+      .from(signOffs)
+      .innerJoin(reviewUnits, eq(reviewUnits.id, signOffs.unitId))
+      .where(
+        and(
+          eq(reviewUnits.snapshotId, next.snapshotId),
+          eq(reviewUnits.name, "read3"),
+          isNull(signOffs.invalidatedAt),
+        ),
+      );
+    expect(carried).toEqual([]);
   });
 });

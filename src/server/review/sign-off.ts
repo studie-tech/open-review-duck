@@ -53,6 +53,7 @@ export async function currentSnapshotFileForMember(
       pullRequestId: pullRequests.id,
       repositoryId: pullRequests.repositoryId,
       number: pullRequests.number,
+      externalId: pullRequests.externalId,
     })
     .from(snapshotFiles)
     .innerJoin(
@@ -407,8 +408,32 @@ export async function lockConceptLayoutForReviewer(
   }
 }
 
+/** The review subject whose snapshots a publication lock guards. */
+interface PublishedPullRequest {
+  repositoryId: string;
+  number: number;
+  externalId: string;
+}
+
 /**
- * Waits for, and then holds off, snapshot publication of these pull requests.
+ * The advisory lock a synchronization holds while it publishes a snapshot:
+ * `repository-branch:<monitorId>` for a monitored repository branch, whose
+ * review subject carries that as its external id, and
+ * `<repositoryId>:<number>` for a pull request.
+ */
+function snapshotPublicationLockKey({
+  repositoryId,
+  number,
+  externalId,
+}: PublishedPullRequest) {
+  return externalId.startsWith("repository-branch:")
+    ? externalId
+    : `${repositoryId}:${number}`;
+}
+
+/**
+ * Waits for, and then holds off, snapshot publication of these pull requests
+ * and monitored branches.
  *
  * Publication copies each active sign-off onto the new snapshot, so a sign-off
  * write that ran beside it could be copied in its old state: an undone review
@@ -418,14 +443,10 @@ export async function lockConceptLayoutForReviewer(
  */
 export async function holdSnapshotPublication(
   tx: ReviewTransaction,
-  pullRequests: ReadonlyArray<{ repositoryId: string; number: number }>,
+  pullRequests: ReadonlyArray<PublishedPullRequest>,
 ) {
   const keys = [
-    ...new Set(
-      pullRequests.map(
-        ({ repositoryId, number }) => `${repositoryId}:${number}`,
-      ),
-    ),
+    ...new Set(pullRequests.map(snapshotPublicationLockKey)),
   ].sort();
   for (const key of keys) {
     await tx.execute(
@@ -455,6 +476,7 @@ export async function withdrawSignOffs(
       pullRequestId: pullRequests.id,
       repositoryId: pullRequests.repositoryId,
       number: pullRequests.number,
+      externalId: pullRequests.externalId,
     })
     .from(reviewUnits)
     .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
@@ -560,6 +582,7 @@ export async function persistSignOffs(
       snapshotId: reviewUnits.snapshotId,
       repositoryId: pullRequests.repositoryId,
       number: pullRequests.number,
+      externalId: pullRequests.externalId,
     })
     .from(reviewUnits)
     .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
@@ -897,6 +920,7 @@ export async function persistUnreviews(
       pullRequestId: pullRequests.id,
       repositoryId: pullRequests.repositoryId,
       number: pullRequests.number,
+      externalId: pullRequests.externalId,
       semanticHash: reviewUnits.semanticHash,
       snapshotId: reviewUnits.snapshotId,
       stableKey: reviewUnits.stableKey,
@@ -937,13 +961,7 @@ export async function persistUnreviews(
       sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${pullRequestId}:${userId}`}))`,
     );
   }
-  await holdSnapshotPublication(
-    tx,
-    requestedUnits.map(({ repositoryId, number }) => ({
-      repositoryId,
-      number,
-    })),
-  );
+  await holdSnapshotPublication(tx, requestedUnits);
   const lockKeys = requestedUnits
     .map(({ id }) => `${id}:${userId}`)
     .sort()
