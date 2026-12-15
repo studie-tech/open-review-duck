@@ -560,6 +560,16 @@ export const aiRouter = createTRPCRouter({
         ),
       });
       if (!job) throw new TRPCError({ code: "NOT_FOUND" });
+      // A run that finished while the request was in flight keeps the outcome
+      // it reached: relabelling a completed review as cancelled would hide a
+      // full result behind a stopped one.
+      if (
+        terminalStatuses.includes(
+          job.status as (typeof terminalStatuses)[number],
+        )
+      ) {
+        return { status: job.status as (typeof terminalStatuses)[number] };
+      }
       if (job.workflowRunId) {
         const workflow = await ctx.db.query.workflowRuns.findFirst({
           where: eq(workflowRuns.id, job.workflowRunId),

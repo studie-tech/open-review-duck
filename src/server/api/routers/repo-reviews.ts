@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, getTableName, inArray, isNull, sql } from "drizzle-orm";
 import {
   aiJobs,
+  aiReviewItems,
   providerConnections,
   pullRequests,
   repositories,
@@ -11,10 +12,11 @@ import {
   repositoryReviewRules,
   reviewSnapshots,
 } from "@/drizzle/schema";
-import { managedAiPlanTier } from "~/server/ai/plan";
+import { managedAiPlanTier, managedAiPlanUsage } from "~/server/ai/plan";
 import { createAiJob, scheduleAiJob } from "~/server/ai/service";
 import { mapAiStartError } from "~/server/ai/start-errors";
 import type { db as database } from "~/server/db";
+import { isLocalDeployment } from "~/server/deployment";
 import { providerConnectionErrorMessage } from "~/server/providers/connection-error";
 import { providerForConnection } from "~/server/providers/credentials";
 import type { ProviderName, RepositoryBranch } from "~/server/providers/types";
@@ -26,6 +28,8 @@ import {
   type RepositoryReviewRuleSnapshot,
   repositoryRuleDigest,
 } from "~/server/repo-reviews/rules";
+import { estimateRepositoryReviewRun } from "~/server/repo-reviews/run-estimate";
+import { splitStoppedCoverage } from "~/server/repo-reviews/stopped-coverage";
 import { deepReviewRunPayload } from "~/server/review/deep/payload";
 import {
   snapshotFileCounts,
@@ -174,6 +178,59 @@ function syncProgressView(
         error: run.error,
       }
     : null;
+}
+
+/** Loads the newest snapshot of a monitor, refusing before the first sync. */
+async function latestMonitorSnapshot(db: Database, pullRequestId: string) {
+  const snapshot = await db.query.reviewSnapshots.findFirst({
+    where: eq(reviewSnapshots.pullRequestId, pullRequestId),
+    orderBy: [desc(reviewSnapshots.version)],
+  });
+  if (!snapshot) {
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "Wait for the repository's first synchronization to finish.",
+    });
+  }
+  return snapshot;
+}
+
+/**
+ * Loads the enabled rules a run of this purpose applies, refusing a compliance
+ * check that would have none.
+ */
+async function runRules(
+  db: Database,
+  monitorId: string,
+  purpose: "code" | "compliance",
+): Promise<RepositoryReviewRuleSnapshot[]> {
+  if (purpose !== "compliance") return [];
+  const rows = await db.query.repositoryReviewRules.findMany({
+    columns: {
+      id: true,
+      version: true,
+      title: true,
+      instruction: true,
+      pathGlob: true,
+      scope: true,
+      severity: true,
+    },
+    where: and(
+      eq(repositoryReviewRules.monitorId, monitorId),
+      eq(repositoryReviewRules.enabled, true),
+      isNull(repositoryReviewRules.archivedAt),
+    ),
+  });
+  if (rows.length === 0) {
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "Add and enable at least one compliance rule first.",
+    });
+  }
+  return rows.map((row) => ({
+    ...row,
+    scope: ruleScopeSchema.parse(row.scope),
+  }));
 }
 
 /** Keys the newest run of one monitor snapshot by pull request and purpose. */
@@ -653,48 +710,8 @@ export const repoReviewsRouter = createTRPCRouter({
         10,
         10 * 60_000,
       );
-      const snapshot = await ctx.db.query.reviewSnapshots.findFirst({
-        where: eq(reviewSnapshots.pullRequestId, scope.monitor.pullRequestId),
-        orderBy: [desc(reviewSnapshots.version)],
-      });
-      if (!snapshot) {
-        throw new TRPCError({
-          code: "PRECONDITION_FAILED",
-          message: "Wait for the repository's first synchronization to finish.",
-        });
-      }
-      const rules: RepositoryReviewRuleSnapshot[] =
-        input.purpose === "compliance"
-          ? await ctx.db.query.repositoryReviewRules
-              .findMany({
-                columns: {
-                  id: true,
-                  version: true,
-                  title: true,
-                  instruction: true,
-                  pathGlob: true,
-                  scope: true,
-                  severity: true,
-                },
-                where: and(
-                  eq(repositoryReviewRules.monitorId, input.monitorId),
-                  eq(repositoryReviewRules.enabled, true),
-                  isNull(repositoryReviewRules.archivedAt),
-                ),
-              })
-              .then((rows) =>
-                rows.map((row) => ({
-                  ...row,
-                  scope: ruleScopeSchema.parse(row.scope),
-                })),
-              )
-          : [];
-      if (input.purpose === "compliance" && rules.length === 0) {
-        throw new TRPCError({
-          code: "PRECONDITION_FAILED",
-          message: "Add and enable at least one compliance rule first.",
-        });
-      }
+      await latestMonitorSnapshot(ctx.db, scope.monitor.pullRequestId);
+      const rules = await runRules(ctx.db, input.monitorId, input.purpose);
       try {
         const planTier = managedAiPlanTier((feature) =>
           ctx.auth.has({ feature }),
@@ -728,6 +745,46 @@ export const repoReviewsRouter = createTRPCRouter({
       }
     }),
 
+  runEstimate: protectedProcedure
+    .input(startRunSchema)
+    .query(async ({ ctx, input }) => {
+      const scope = await monitorScope(
+        ctx.db,
+        ctx.auth.userId,
+        input.monitorId,
+      );
+      const [snapshot, rules] = await Promise.all([
+        latestMonitorSnapshot(ctx.db, scope.monitor.pullRequestId),
+        runRules(ctx.db, input.monitorId, input.purpose),
+      ]);
+      const planUsage = isLocalDeployment()
+        ? null
+        : await managedAiPlanUsage(ctx.db, {
+            userId: ctx.auth.userId,
+            tier: managedAiPlanTier((feature) => ctx.auth.has({ feature })),
+          });
+      const estimate = await estimateRepositoryReviewRun(ctx.db, {
+        workspaceId: scope.workspace.id,
+        snapshotId: snapshot.id,
+        reviewPurpose: input.purpose,
+        reviewRules: rules,
+        remainingTokens: planUsage?.remainingTokens ?? null,
+      });
+      return {
+        ...estimate,
+        ruleCount: rules.length,
+        planUsage: planUsage
+          ? {
+              usedTokens: planUsage.usedTokens,
+              runningTokens: planUsage.runningTokens,
+              limitTokens: planUsage.limitTokens,
+              remainingTokens: planUsage.remainingTokens,
+              resetsAt: planUsage.resetsAt,
+            }
+          : null,
+      };
+    }),
+
   history: protectedProcedure
     .input(monitorIdSchema)
     .query(async ({ ctx, input }) => {
@@ -736,27 +793,58 @@ export const repoReviewsRouter = createTRPCRouter({
         ctx.auth.userId,
         input.monitorId,
       );
-      return ctx.db.query.aiJobs.findMany({
-        columns: {
-          id: true,
-          status: true,
-          progress: true,
-          reviewPurpose: true,
-          ruleConfigDigest: true,
-          createdAt: true,
-          completedAt: true,
-          error: true,
-        },
-        where: and(
-          eq(aiJobs.pullRequestId, scope.monitor.pullRequestId),
-          eq(aiJobs.userId, ctx.auth.userId),
-          eq(aiJobs.kind, "review"),
-          eq(aiJobs.reviewScope, "repository_snapshot"),
-          isNull(aiJobs.parentJobId),
-        ),
-        orderBy: [desc(aiJobs.createdAt)],
-        limit: 30,
-      });
+      const run = sql.raw(`"${getTableName(aiJobs)}"`);
+      const items = sql.raw(`"${getTableName(aiReviewItems)}"`);
+      const rows = await ctx.db
+        .select({
+          id: aiJobs.id,
+          status: aiJobs.status,
+          progress: aiJobs.progress,
+          reviewPurpose: aiJobs.reviewPurpose,
+          ruleConfigDigest: aiJobs.ruleConfigDigest,
+          createdAt: aiJobs.createdAt,
+          completedAt: aiJobs.completedAt,
+          error: aiJobs.error,
+          // The parent holds the run's tokens only once it settles; until
+          // then they sit on its children, so a live run reads them there.
+          tokensUsed: sql<string>`greatest(
+            ${run}."inputTokens" + ${run}."outputTokens",
+            coalesce((
+              select sum(run_child."inputTokens" + run_child."outputTokens")
+              from ${run} as run_child
+              where run_child."parentJobId" = ${run}."id"
+            ), 0)
+          )`,
+          filesReviewed: sql<string>`(
+            select count(*) from ${items}
+            where ${items}."parentJobId" = ${run}."id"
+              and ${items}."childJobId" is not null
+              and ${items}."state" in ('completed', 'reused')
+          )`,
+          filesPlanned: sql<string>`(
+            select count(*) from ${items}
+            where ${items}."parentJobId" = ${run}."id"
+              and ${items}."childJobId" is not null
+          )`,
+        })
+        .from(aiJobs)
+        .where(
+          and(
+            eq(aiJobs.pullRequestId, scope.monitor.pullRequestId),
+            eq(aiJobs.userId, ctx.auth.userId),
+            eq(aiJobs.kind, "review"),
+            eq(aiJobs.reviewScope, "repository_snapshot"),
+            isNull(aiJobs.parentJobId),
+          ),
+        )
+        .orderBy(desc(aiJobs.createdAt))
+        .limit(30);
+      return rows.map((row) => ({
+        ...row,
+        tokensUsed: Number(row.tokensUsed),
+        filesReviewed: Number(row.filesReviewed),
+        filesPlanned: Number(row.filesPlanned),
+      }));
     }),
 
   deleteReport: protectedProcedure
@@ -811,6 +899,21 @@ export const repoReviewsRouter = createTRPCRouter({
         ),
       });
       if (!job) throw new TRPCError({ code: "NOT_FOUND" });
-      return deepReviewRunPayload(ctx.db, job);
+      const [payload, starts] = await Promise.all([
+        deepReviewRunPayload(ctx.db, job),
+        ctx.db
+          .select({ itemId: aiReviewItems.id, startedAt: aiJobs.startedAt })
+          .from(aiReviewItems)
+          .leftJoin(aiJobs, eq(aiJobs.id, aiReviewItems.childJobId))
+          .where(eq(aiReviewItems.parentJobId, job.id)),
+      ]);
+      return splitStoppedCoverage(
+        payload,
+        new Set(
+          starts.flatMap(({ itemId, startedAt }) =>
+            startedAt ? [itemId] : [],
+          ),
+        ),
+      );
     }),
 });

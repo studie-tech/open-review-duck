@@ -16,6 +16,7 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   X,
 } from "lucide-react";
@@ -61,6 +62,10 @@ import {
   repositoryReportFilename,
   repositoryReviewReport,
 } from "~/lib/repository-review-report";
+import {
+  repositoryRunName,
+  repositoryRunStatusLabel,
+} from "~/lib/repository-run-estimate";
 import { activeRunStatuses } from "~/lib/repository-run-progress";
 import { repositorySyncActivity } from "~/lib/repository-sync-progress";
 import { shortRevision } from "~/lib/review-revision";
@@ -69,8 +74,11 @@ import {
   useSearchParamsHistory,
   writeSearchParams,
 } from "~/lib/search-param-state";
+import { formatTokenCount } from "~/lib/token-usage";
 import { cn } from "~/lib/utils";
 import { api, type RouterOutputs } from "~/trpc/react";
+import { RunLaunchDialog } from "./run-launch-dialog";
+import { RunStopDialog, type StoppableRun } from "./run-stop-dialog";
 import { useLiveRepositoryProgress } from "./use-live-repository-progress";
 
 type Monitors = RouterOutputs["repoReviews"]["list"];
@@ -103,7 +111,7 @@ function RunStatus({ status, progress }: { status: string; progress: number }) {
                 : "bg-mist/50",
         )}
       />
-      {active ? `${progress}%` : status.replaceAll("_", " ")}
+      {active ? `${progress}%` : repositoryRunStatusLabel(status)}
     </span>
   );
 }
@@ -477,6 +485,8 @@ function RepositoryCockpit({
   const [findingJobId, setFindingJobId] = useState<string>();
   const [confirmingRemoval, setConfirmingRemoval] = useState(false);
   const [pendingCheck, setPendingCheck] = useState<RepositoryCheckStart>();
+  const [launching, setLaunching] = useState<RunPurpose>();
+  const [stopping, setStopping] = useState<StoppableRun>();
   const aiConfiguration = api.ai.configuration.useQuery();
   const aiOff = aiConfiguration.data?.mode === "off";
   const sync = api.repoReviews.sync.useMutation({
@@ -540,6 +550,7 @@ function RepositoryCockpit({
   // start the same runs the cards do.
   const run = api.repoReviews.startRun.useMutation({
     onSuccess: (result, variables) => {
+      setLaunching(undefined);
       toast.success(
         variables.purpose === "code"
           ? "Code audit started"
@@ -548,11 +559,13 @@ function RepositoryCockpit({
       void Promise.all([
         utils.repoReviews.list.invalidate(),
         utils.repoReviews.history.invalidate({ monitorId: monitor.id }),
+        utils.ai.planUsage.invalidate(),
       ]);
       setFindingJobId(result.job.id);
       onSection("findings");
     },
-    onError: (error) =>
+    onError: (error) => {
+      setLaunching(undefined);
       toast.error("Could not start review", {
         description: error.message,
         ...(isAiSetupError(error.message)
@@ -563,10 +576,14 @@ function RepositoryCockpit({
               },
             }
           : {}),
-      }),
+      });
+    },
   });
-  /** Starts a code audit or compliance run for this monitor. */
-  const runStart = run.mutate;
+  /**
+   * Asks to start a code audit or compliance run for this monitor. Every
+   * launch path lands here, and the run itself starts only once the reviewer
+   * confirms the estimate in the launch dialog.
+   */
   const startRun = useCallback(
     (purpose: RunPurpose) => {
       if (purpose === "compliance" && enabledRuleCount === 0) {
@@ -578,17 +595,26 @@ function RepositoryCockpit({
         navigate("/settings/ai");
         return;
       }
-      runStart({ monitorId: monitor.id, purpose });
+      setLaunching(purpose);
     },
-    [
-      aiOff,
-      aiUnconfigured,
-      enabledRuleCount,
-      monitor.id,
-      navigate,
-      onSection,
-      runStart,
-    ],
+    [aiOff, aiUnconfigured, enabledRuleCount, navigate, onSection],
+  );
+  const openFindings = useCallback(
+    (jobId: string) => {
+      setFindingJobId(jobId);
+      onSection("findings");
+    },
+    [onSection],
+  );
+  const codeRun = monitor.latestCodeRun;
+  const complianceRun = monitor.latestComplianceRun;
+  const activeRuns = useMemo(
+    () =>
+      [codeRun, complianceRun].filter(
+        (item): item is NonNullable<typeof item> =>
+          Boolean(item && activeRunStatuses.has(item.status)),
+      ),
+    [codeRun, complianceRun],
   );
 
   /** Monitor-level quick actions; page-wide actions live in RepoReviewsContent. */
@@ -649,8 +675,18 @@ function RepositoryCockpit({
           activeRunStatuses.has(monitor.latestComplianceRun?.status ?? ""),
         onSelect: () => startRun("compliance"),
       },
+      ...activeRuns.map((active) => ({
+        id: `cockpit-stop-${active.reviewPurpose}`,
+        label: `Stop ${repositoryRunName(active.reviewPurpose)}`,
+        description: "Keep the findings so far and stop spending tokens",
+        group: "Repository actions",
+        icon: <Square className="size-4" />,
+        onSelect: () =>
+          setStopping({ id: active.id, reviewPurpose: active.reviewPurpose }),
+      })),
     ],
     [
+      activeRuns,
       aiOff,
       aiUnconfigured,
       checkNow,
@@ -745,6 +781,25 @@ function RepositoryCockpit({
             onConfirm={() => remove.mutate({ monitorId: monitor.id })}
           />
         )}
+        {launching && (
+          <RunLaunchDialog
+            monitorId={monitor.id}
+            purpose={launching}
+            repositoryLabel={`${monitor.repositoryOwner}/${monitor.repositoryName} · ${monitor.branch}`}
+            pending={run.isPending}
+            onCancel={() => setLaunching(undefined)}
+            onConfirm={() =>
+              run.mutate({ monitorId: monitor.id, purpose: launching })
+            }
+          />
+        )}
+        {stopping && (
+          <RunStopDialog
+            monitorId={monitor.id}
+            run={stopping}
+            onClose={() => setStopping(undefined)}
+          />
+        )}
         {monitor.lastError && !monitor.activeSync && (
           <div
             role="alert"
@@ -818,6 +873,8 @@ function RepositoryCockpit({
             enabledRuleCount={enabledRuleCount}
             aiUnconfigured={aiUnconfigured}
             startRun={startRun}
+            onStop={setStopping}
+            onOpenFindings={openFindings}
             runPendingPurpose={
               run.isPending ? (run.variables?.purpose ?? undefined) : undefined
             }
@@ -833,9 +890,21 @@ function RepositoryCockpit({
             requestedJobId={findingJobId}
             runPending={run.isPending}
             startRun={startRun}
+            onStop={setStopping}
           />
         )}
-        {section === "rules" && <Rules monitor={monitor} />}
+        {section === "rules" && (
+          <Rules
+            aiOff={aiOff}
+            aiUnconfigured={aiUnconfigured}
+            complianceRunning={
+              (run.isPending && run.variables?.purpose === "compliance") ||
+              activeRunStatuses.has(complianceRun?.status ?? "")
+            }
+            monitor={monitor}
+            startRun={startRun}
+          />
+        )}
         {section === "history" && (
           <History
             aiOff={aiOff}
@@ -843,10 +912,8 @@ function RepositoryCockpit({
             monitor={monitor}
             runPending={run.isPending}
             startRun={startRun}
-            onOpenFindings={(jobId) => {
-              setFindingJobId(jobId);
-              onSection("findings");
-            }}
+            onStop={setStopping}
+            onOpenFindings={openFindings}
           />
         )}
       </div>
@@ -863,12 +930,16 @@ function Overview({
   enabledRuleCount,
   aiUnconfigured,
   startRun,
+  onStop,
+  onOpenFindings,
   runPendingPurpose,
   now,
 }: {
   aiOff: boolean;
   monitor: Monitors[number];
   onSection: (section: Section) => void;
+  onStop: (run: StoppableRun) => void;
+  onOpenFindings: (jobId: string) => void;
   rules: {
     isLoading: boolean;
   };
@@ -888,12 +959,18 @@ function Overview({
     reviewableFiles: 0,
     nonReviewableFiles: 0,
   };
-  const codeRunning =
-    runPendingPurpose === "code" ||
-    activeRunStatuses.has(monitor.latestCodeRun?.status ?? "");
+  const activeCodeRun =
+    monitor.latestCodeRun && activeRunStatuses.has(monitor.latestCodeRun.status)
+      ? monitor.latestCodeRun
+      : undefined;
+  const activeComplianceRun =
+    monitor.latestComplianceRun &&
+    activeRunStatuses.has(monitor.latestComplianceRun.status)
+      ? monitor.latestComplianceRun
+      : undefined;
+  const codeRunning = runPendingPurpose === "code" || Boolean(activeCodeRun);
   const complianceRunning =
-    runPendingPurpose === "compliance" ||
-    activeRunStatuses.has(monitor.latestComplianceRun?.status ?? "");
+    runPendingPurpose === "compliance" || Boolean(activeComplianceRun);
   const firstSyncFailed =
     !monitor.snapshot && !monitor.activeSync && Boolean(monitor.lastError);
   return (
@@ -972,7 +1049,15 @@ function Overview({
             ) : undefined
           }
           action={
-            aiUnconfigured ? (
+            activeCodeRun ? (
+              <RunningActions
+                onOpen={() => onOpenFindings(activeCodeRun.id)}
+                onStop={() =>
+                  onStop({ id: activeCodeRun.id, reviewPurpose: "code" })
+                }
+                stopLabel="Stop code audit"
+              />
+            ) : aiUnconfigured ? (
               <AiSetupAction />
             ) : (
               <Button
@@ -1007,7 +1092,18 @@ function Overview({
           }
           action={
             <div className="space-y-2">
-              {aiUnconfigured && enabledRuleCount > 0 ? (
+              {activeComplianceRun ? (
+                <RunningActions
+                  onOpen={() => onOpenFindings(activeComplianceRun.id)}
+                  onStop={() =>
+                    onStop({
+                      id: activeComplianceRun.id,
+                      reviewPurpose: "compliance",
+                    })
+                  }
+                  stopLabel="Stop compliance check"
+                />
+              ) : aiUnconfigured && enabledRuleCount > 0 ? (
                 <AiSetupAction />
               ) : (
                 <Button
@@ -1107,14 +1203,21 @@ function Metric({
   value,
   detail,
   accent = false,
+  className,
 }: {
   label: string;
   value: string;
   detail: string;
   accent?: boolean;
+  className?: string;
 }) {
   return (
-    <div className="min-w-0 rounded-2xl border border-line bg-surface px-3 py-3 @lg/overview:px-5 @lg/overview:py-4">
+    <div
+      className={cn(
+        "min-w-0 rounded-2xl border border-line bg-surface px-3 py-3 @lg/overview:px-5 @lg/overview:py-4",
+        className,
+      )}
+    >
       <div className="text-[10px] font-medium uppercase tracking-[0.12em] text-mist @lg/overview:text-xs @lg/overview:tracking-[0.14em]">
         {label}
       </div>
@@ -1129,6 +1232,35 @@ function Metric({
       <div className="mt-1 text-[11px] leading-4 text-mist @lg/overview:text-xs">
         {detail}
       </div>
+    </div>
+  );
+}
+
+/** Follows or stops a run in flight from the card that started it. */
+function RunningActions({
+  onOpen,
+  onStop,
+  stopLabel,
+}: {
+  onOpen: () => void;
+  onStop: () => void;
+  stopLabel: string;
+}) {
+  return (
+    <div className="flex gap-2">
+      <Button variant="secondary" className="min-w-0 flex-1" onClick={onOpen}>
+        View progress
+        <ChevronRight className="ml-auto size-4" />
+      </Button>
+      <Button
+        variant="danger"
+        className="shrink-0"
+        aria-label={stopLabel}
+        onClick={onStop}
+      >
+        <Square className="size-3.5 fill-current" />
+        Stop
+      </Button>
     </div>
   );
 }
@@ -1214,6 +1346,7 @@ function Findings({
   requestedJobId,
   runPending,
   startRun,
+  onStop,
 }: {
   aiOff: boolean;
   canEvaluate?: boolean;
@@ -1222,6 +1355,7 @@ function Findings({
   requestedJobId?: string;
   runPending: boolean;
   startRun: (purpose: RunPurpose) => void;
+  onStop: (run: StoppableRun) => void;
 }) {
   const history = api.repoReviews.history.useQuery(
     { monitorId: monitor.id },
@@ -1353,8 +1487,12 @@ function Findings({
       />
     );
   }
+  const notReviewed = payload?.coverage.notReviewed ?? 0;
+  const runActive = Boolean(
+    selectedRun && activeRunStatuses.has(selectedRun.status),
+  );
   return (
-    <div className="space-y-5">
+    <div className="@container/findings space-y-5">
       <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
         <select
           aria-label="Review run"
@@ -1368,7 +1506,7 @@ function Findings({
           {runs.map((run) => (
             <option key={run.id} value={run.id} suppressHydrationWarning>
               {run.reviewPurpose === "compliance" ? "Compliance" : "Code audit"}{" "}
-              · {run.status.replaceAll("_", " ")} ·{" "}
+              · {repositoryRunStatusLabel(run.status)} ·{" "}
               {run.createdAt.toLocaleString()}
             </option>
           ))}
@@ -1436,11 +1574,41 @@ function Findings({
           }
         />
       )}
-      {selectedRun && activeRunStatuses.has(selectedRun.status) && (
-        <div className="rounded-2xl border border-amber-400/20 bg-amber-400/7 p-4">
-          <div className="flex items-center justify-between text-xs text-amber-700 dark:text-amber-200">
-            <span>Reviewing repository snapshot…</span>
-            <span>{selectedRun.progress}%</span>
+      {selectedRun && runActive && (
+        <div
+          className="rounded-2xl border border-amber-400/20 bg-amber-400/7 p-4"
+          role="status"
+          aria-label="Run progress"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 text-xs text-amber-800 dark:text-amber-100">
+              <p className="font-medium">
+                Reviewing repository snapshot… {selectedRun.progress}%
+              </p>
+              <p className="mt-1 text-amber-800/80 dark:text-amber-100/75">
+                {selectedRun.filesPlanned > 0
+                  ? `${selectedRun.filesReviewed.toLocaleString("en-US")} of ${selectedRun.filesPlanned.toLocaleString("en-US")} files reviewed · `
+                  : "Planning which files to review · "}
+                <span className="tabular-nums">
+                  {formatTokenCount(selectedRun.tokensUsed)}
+                </span>{" "}
+                tokens used so far
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="danger"
+              className="shrink-0"
+              onClick={() =>
+                onStop({
+                  id: selectedRun.id,
+                  reviewPurpose: selectedRun.reviewPurpose,
+                })
+              }
+            >
+              <Square className="size-3 fill-current" />
+              Stop
+            </Button>
           </div>
           <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-ink/30">
             <div
@@ -1449,6 +1617,14 @@ function Findings({
             />
           </div>
         </div>
+      )}
+      {selectedRun?.status === "cancelled" && payload && (
+        <p className="rounded-2xl border border-line bg-surface-subtle/50 px-4 py-3 text-xs leading-5 text-mist">
+          This {repositoryRunName(selectedRun.reviewPurpose)} was stopped after
+          reviewing {countLabel(payload.coverage.completed, "file")} and using{" "}
+          {formatTokenCount(selectedRun.tokensUsed)} tokens. Its findings are
+          kept below; files it never reached are counted as not reviewed.
+        </p>
       )}
       {findings.error && (
         <div
@@ -1459,28 +1635,69 @@ function Findings({
         </div>
       )}
       {payload && (
-        <div className="grid gap-3 sm:grid-cols-4">
+        // A stopped run adds a fifth card. The grid keeps every row full: the
+        // headline count spans the phone layout, mid widths pair the two
+        // coverage outcomes beneath the three report counts, and wide panels
+        // show all five side by side.
+        <div
+          className={cn(
+            "grid grid-cols-2 gap-3",
+            notReviewed > 0
+              ? "@xl/findings:grid-cols-6 @5xl/findings:grid-cols-5"
+              : "@xl/findings:grid-cols-4",
+          )}
+        >
           <Metric
             label="Findings"
             value={String(payload.findings.length)}
             detail={`${payload.coverage.completed} items covered`}
+            className={
+              notReviewed > 0
+                ? "col-span-2 @xl/findings:col-span-2 @5xl/findings:col-span-1"
+                : undefined
+            }
           />
           <Metric
             label="Selected"
             value={String(selected.size)}
             detail="Included in report"
             accent={selected.size > 0}
+            className={
+              notReviewed > 0
+                ? "@xl/findings:col-span-2 @5xl/findings:col-span-1"
+                : undefined
+            }
           />
           <Metric
             label="Waived"
             value={String(payload.coverage.waived)}
             detail="Explicit coverage exclusions"
+            className={
+              notReviewed > 0
+                ? "@xl/findings:col-span-2 @5xl/findings:col-span-1"
+                : undefined
+            }
           />
+          {notReviewed > 0 && (
+            <Metric
+              label="Not reviewed"
+              value={String(notReviewed)}
+              detail={
+                runActive ? "Waiting for an agent" : "Run stopped before these"
+              }
+              className="@xl/findings:col-span-3 @5xl/findings:col-span-1"
+            />
+          )}
           <Metric
             label="Failed"
             value={String(payload.coverage.failed)}
             detail="Coverage gaps"
             accent={payload.coverage.failed > 0}
+            className={
+              notReviewed > 0
+                ? "@xl/findings:col-span-3 @5xl/findings:col-span-1"
+                : undefined
+            }
           />
         </div>
       )}
@@ -1610,8 +1827,21 @@ function Findings({
 }
 
 /** Manages versioned file and repository compliance rules. */
-function Rules({ monitor }: { monitor: Monitors[number] }) {
+function Rules({
+  aiOff,
+  aiUnconfigured,
+  complianceRunning,
+  monitor,
+  startRun,
+}: {
+  aiOff: boolean;
+  aiUnconfigured: boolean;
+  complianceRunning: boolean;
+  monitor: Monitors[number];
+  startRun: (purpose: RunPurpose) => void;
+}) {
   const rules = api.repoReviews.rules.useQuery({ monitorId: monitor.id });
+  const enabledRules = rules.data?.filter(({ enabled }) => enabled).length ?? 0;
   const utils = api.useUtils();
   const [editingId, setEditingId] = useState<string>();
   const [ruleToArchive, setRuleToArchive] = useState<{
@@ -1680,13 +1910,53 @@ function Rules({ monitor }: { monitor: Monitors[number] }) {
   };
   return (
     <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_360px]">
-      <div>
-        <div className="mb-4">
-          <h3 className="font-semibold text-cloud">Active rules</h3>
-          <p className="mt-1 text-xs leading-5 text-mist">
-            File rules fan out only to matching paths. Repository rules run in
-            the cross-file survey. Every run stores an immutable copy.
-          </p>
+      <div className="@container/rules">
+        <div className="mb-4 flex flex-col gap-3 @lg/rules:flex-row @lg/rules:items-start @lg/rules:justify-between">
+          <div className="min-w-0">
+            <h3 className="font-semibold text-cloud">Active rules</h3>
+            <p className="mt-1 text-xs leading-5 text-mist">
+              File rules fan out only to matching paths. Repository rules run in
+              the cross-file survey. Every run stores an immutable copy.
+            </p>
+          </div>
+          {aiUnconfigured ? (
+            <Button asChild size="sm" variant="secondary" className="shrink-0">
+              <Link href="/settings/ai">
+                <Sparkles className="size-3.5" /> Set up AI to check rules
+              </Link>
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              className="shrink-0"
+              loading={complianceRunning}
+              disabled={
+                aiOff ||
+                !monitor.snapshot ||
+                enabledRules === 0 ||
+                complianceRunning
+              }
+              title={
+                aiOff
+                  ? "AI assistance is turned off"
+                  : enabledRules === 0
+                    ? "Enable at least one rule first"
+                    : undefined
+              }
+              onClick={() => startRun("compliance")}
+            >
+              <ShieldCheck className="size-3.5" />
+              {complianceRunning
+                ? "Checking…"
+                : rules.data
+                  ? `Check ${countLabel(enabledRules, "rule")}`
+                  : "Check rules"}
+              <ShortcutHint
+                shortcut={cockpitShortcuts.runCompliance}
+                className="max-sm:hidden"
+              />
+            </Button>
+          )}
         </div>
         <div className="space-y-3">
           {(rules.data ?? []).map((rule) => (
@@ -1903,6 +2173,7 @@ function History({
   enabledRuleCount,
   monitor,
   onOpenFindings,
+  onStop,
   runPending,
   startRun,
 }: {
@@ -1910,6 +2181,7 @@ function History({
   enabledRuleCount: number;
   monitor: Monitors[number];
   onOpenFindings: (jobId: string) => void;
+  onStop: (run: StoppableRun) => void;
   runPending: boolean;
   startRun: (purpose: RunPurpose) => void;
 }) {
@@ -1924,37 +2196,64 @@ function History({
   );
   return (
     <div className="space-y-2">
-      {(history.data ?? []).map((run) => (
-        <button
-          key={run.id}
-          type="button"
-          onClick={() => onOpenFindings(run.id)}
-          className="flex w-full items-center gap-4 rounded-2xl border border-line bg-surface p-4 text-left hover:border-line-strong"
-        >
-          <span className="flex size-10 items-center justify-center rounded-xl bg-surface-subtle text-lime">
-            {run.reviewPurpose === "compliance" ? (
-              <ShieldCheck className="size-5" />
-            ) : (
-              <Code2 className="size-5" />
-            )}
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="block text-sm font-semibold text-cloud">
-              {run.reviewPurpose === "compliance"
-                ? "Compliance check"
-                : "Code audit"}
-            </span>
-            <span
-              className="mt-1 block text-xs text-mist"
-              suppressHydrationWarning
+      {(history.data ?? []).map((run) => {
+        const active = activeRunStatuses.has(run.status);
+        return (
+          <div
+            key={run.id}
+            className="flex items-center gap-2 rounded-2xl border border-line bg-surface pr-2 hover:border-line-strong"
+          >
+            <button
+              type="button"
+              onClick={() => onOpenFindings(run.id)}
+              className="flex min-w-0 flex-1 items-center gap-4 rounded-2xl p-4 text-left"
             >
-              {run.createdAt.toLocaleString()}
-            </span>
-          </span>
-          <RunStatus status={run.status} progress={run.progress} />
-          <ChevronRight className="size-4 text-mist" />
-        </button>
-      ))}
+              <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-surface-subtle text-lime">
+                {run.reviewPurpose === "compliance" ? (
+                  <ShieldCheck className="size-5" />
+                ) : (
+                  <Code2 className="size-5" />
+                )}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm font-semibold text-cloud">
+                  {run.reviewPurpose === "compliance"
+                    ? "Compliance check"
+                    : "Code audit"}
+                </span>
+                <span
+                  className="mt-1 block text-xs text-mist"
+                  suppressHydrationWarning
+                >
+                  {run.createdAt.toLocaleString()}
+                  {run.filesPlanned > 0 &&
+                    ` · ${run.filesReviewed.toLocaleString("en-US")} of ${run.filesPlanned.toLocaleString("en-US")} files`}
+                  {run.tokensUsed > 0 &&
+                    ` · ${formatTokenCount(run.tokensUsed)} tokens${active ? " so far" : ""}`}
+                </span>
+              </span>
+              <RunStatus status={run.status} progress={run.progress} />
+              {!active && (
+                <ChevronRight className="size-4 shrink-0 text-mist" />
+              )}
+            </button>
+            {active && (
+              <Button
+                size="sm"
+                variant="danger"
+                className="shrink-0"
+                aria-label={`Stop ${repositoryRunName(run.reviewPurpose)}`}
+                onClick={() =>
+                  onStop({ id: run.id, reviewPurpose: run.reviewPurpose })
+                }
+              >
+                <Square className="size-3 fill-current" />
+                <span className="max-sm:sr-only">Stop</span>
+              </Button>
+            )}
+          </div>
+        );
+      })}
       {!history.isLoading && history.data?.length === 0 && (
         <NoRunsYet
           aiOff={aiOff}

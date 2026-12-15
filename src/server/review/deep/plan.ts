@@ -368,6 +368,109 @@ async function sourcePolicyReason(
 }
 
 /**
+ * Splits the snapshot's files into those a run would dispatch and those it
+ * waives, before any source is read.
+ *
+ * Shared by sealing and by the pre-launch preview so the two cannot disagree
+ * about which files a run covers. A compliance run only reviews files that at
+ * least one file rule applies to.
+ */
+function partitionPlanCandidates(
+  files: readonly PlanFile[],
+  parent: Pick<ReviewParentJob, "reviewPurpose" | "reviewRules">,
+  options: Pick<SealReviewPlanOptions, "maxSourceBytes">,
+) {
+  const complianceRules = parent.reviewRules ?? [];
+  const allCandidates = files.map((file) => file.candidate);
+  const withoutApplicableRule =
+    parent.reviewPurpose === "compliance"
+      ? allCandidates.filter(
+          (file) =>
+            applicableRepositoryRules(complianceRules, file.path, "file")
+              .length === 0,
+        )
+      : [];
+  const withoutApplicableRulePaths = new Set(
+    withoutApplicableRule.map(({ path }) => path),
+  );
+  const selection = selectReviewFiles(
+    allCandidates.filter(({ path }) => !withoutApplicableRulePaths.has(path)),
+    { maxSourceBytes: options.maxSourceBytes ?? DEFAULT_MAX_SOURCE_BYTES },
+  );
+  return {
+    selected: selection.selected,
+    waived: [
+      ...selection.waived,
+      ...withoutApplicableRule.map((file) => ({
+        file,
+        reason: "no_applicable_rule" as const,
+      })),
+    ] satisfies WaivedPlanFile[],
+  };
+}
+
+/**
+ * Reports whether a plan gets the cross-file survey agent: any run that
+ * reviews a file does, and so does a compliance run with a repository rule.
+ */
+function planNeedsSurvey(
+  selectedCount: number,
+  parent: Pick<ReviewParentJob, "reviewPurpose" | "reviewRules">,
+) {
+  return (
+    selectedCount > 0 ||
+    (parent.reviewPurpose === "compliance" &&
+      (parent.reviewRules ?? []).some((rule) => rule.scope === "repository"))
+  );
+}
+
+export interface ReviewPlanPreview {
+  /** Files a run would dispatch an agent for, with their source size. */
+  selected: Array<{ path: string; sourceBytes: number }>;
+  /** Files a run would record as waived, with the reason it would give. */
+  waived: Array<{ path: string; reason: ReviewExcludeReason }>;
+  /** Whether the run would also dispatch the cross-file survey agent. */
+  survey: boolean;
+}
+
+/**
+ * Predicts the plan a run of this snapshot would seal, without sealing it.
+ *
+ * Path rules, including the protected-path half of the source policy, are
+ * applied exactly as sealing applies them. A secret found inside a file's
+ * source is not: detecting one means reading every file, so such a file is
+ * counted as selected here and waived only when the run seals its plan.
+ */
+export async function previewReviewPlan(
+  reader: Reader,
+  input: Pick<ReviewParentJob, "snapshotId" | "reviewPurpose" | "reviewRules">,
+): Promise<ReviewPlanPreview> {
+  const files = await loadPlanFiles(reader, input.snapshotId);
+  const selection = partitionPlanCandidates(files, input, {});
+  const preview: ReviewPlanPreview = {
+    survey: false,
+    selected: [],
+    waived: selection.waived.map(({ file, reason }) => ({
+      path: file.path,
+      reason,
+    })),
+  };
+  for (const file of selection.selected) {
+    const decision = sourcePolicyDecision(file.path, "");
+    if (decision.allowed) {
+      preview.selected.push({
+        path: file.path,
+        sourceBytes: file.sourceBytes,
+      });
+    } else {
+      preview.waived.push({ path: file.path, reason: decision.reason });
+    }
+  }
+  preview.survey = planNeedsSurvey(preview.selected.length, input);
+  return preview;
+}
+
+/**
  * Freezes the coverage denominator and creates every child job at once.
  *
  * The whole plan is one transaction under one advisory lock, taken before any
@@ -391,32 +494,8 @@ export async function sealReviewPlan(
   if (!snapshot) throw new Error("Deep review snapshot not found");
   const files = await loadPlanFiles(db, parent.snapshotId);
   const byPath = new Map(files.map((file) => [file.candidate.path, file]));
-  const complianceRules = parent.reviewRules ?? [];
-  const allCandidates = files.map((file) => file.candidate);
-  const withoutApplicableRule =
-    parent.reviewPurpose === "compliance"
-      ? allCandidates.filter(
-          (file) =>
-            applicableRepositoryRules(complianceRules, file.path, "file")
-              .length === 0,
-        )
-      : [];
-  const withoutApplicableRulePaths = new Set(
-    withoutApplicableRule.map(({ path }) => path),
-  );
-  const candidateFiles = allCandidates.filter(
-    ({ path }) => !withoutApplicableRulePaths.has(path),
-  );
-  const selection = selectReviewFiles(candidateFiles, {
-    maxSourceBytes: options.maxSourceBytes ?? DEFAULT_MAX_SOURCE_BYTES,
-  });
-  const waived: WaivedPlanFile[] = [
-    ...selection.waived,
-    ...withoutApplicableRule.map((file) => ({
-      file,
-      reason: "no_applicable_rule" as const,
-    })),
-  ];
+  const selection = partitionPlanCandidates(files, parent, options);
+  const waived: WaivedPlanFile[] = [...selection.waived];
   const selected: ReviewCandidateFile[] = [];
   // Read outside the transaction: the source is object storage I/O, which has
   // no business holding a database transaction open. Only the decision is
@@ -504,12 +583,7 @@ export async function sealReviewPlan(
       addItem(candidate, childId, null);
     }
     for (const entry of waived) addItem(entry.file, null, entry.reason);
-    const needsSurvey =
-      selected.length > 0 ||
-      (current.reviewPurpose === "compliance" &&
-        (current.reviewRules ?? []).some(
-          (rule) => rule.scope === "repository",
-        ));
+    const needsSurvey = planNeedsSurvey(selected.length, current);
     const surveyJobId = needsSurvey ? randomUUID() : null;
     if (surveyJobId) {
       childRows.push(

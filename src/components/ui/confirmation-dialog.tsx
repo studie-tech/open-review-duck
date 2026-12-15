@@ -48,6 +48,7 @@ export function ConfirmationDialog({
   confirmDisabled = false,
   pending = false,
   pendingLabel,
+  size = "md",
   title,
   onCancel,
   onConfirm,
@@ -60,6 +61,8 @@ export function ConfirmationDialog({
   confirmDisabled?: boolean;
   pending?: boolean;
   pendingLabel?: ReactNode;
+  /** `lg` gives room to a description that lays figures out side by side. */
+  size?: "md" | "lg";
   title: string;
   onCancel: () => void;
   onConfirm: () => void;
@@ -129,7 +132,10 @@ export function ConfirmationDialog({
       }}
     >
       <form
-        className="bg-panel relative w-full max-w-md rounded-2xl border border-line-strong p-5 shadow-2xl shadow-black/30 sm:p-6"
+        className={cn(
+          "bg-panel relative w-full rounded-2xl border border-line-strong p-5 shadow-2xl shadow-black/30 sm:p-6",
+          size === "lg" ? "max-w-xl" : "max-w-md",
+        )}
         onSubmit={(event) => {
           event.preventDefault();
           if (!pending && !confirmDisabled) onConfirm();
