@@ -136,8 +136,8 @@ export function RepositoryData({
           Source snapshot retention
         </h3>
         <p className="text-mist mt-0.5 text-xs leading-5">
-          Older source snapshots of each pull request are deleted once either
-          limit is passed. The snapshot under review is always kept. This
+          The snapshot under review is always kept. Older ones stay only while
+          review history still needs them, and never past either limit. This
           deployment allows up to {limits.days}{" "}
           {limits.days === 1 ? "day" : "days"} and {limits.snapshots}{" "}
           {limits.snapshots === 1 ? "snapshot" : "snapshots"}.

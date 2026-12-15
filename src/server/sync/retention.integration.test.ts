@@ -11,21 +11,34 @@ import {
   vi,
 } from "vitest";
 import {
+  aiJobs,
   providerConnections,
   pullRequests,
   repositories,
+  reviewComments,
   reviewSnapshots,
+  reviewUnits,
+  signOffs,
   users,
+  workspaceMembers,
   workspaces,
 } from "@/drizzle/schema";
+import { reviewRouter } from "~/server/api/routers/review";
+import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
+import { readerFile, readerIndex } from "~/server/review/reader";
 import { pruneExpiredReviewSnapshots } from "./retention";
+import {
+  deleteReviewSnapshot,
+  SNAPSHOT_DELETION_BATCH_SIZE,
+} from "./snapshot-deletion";
 
 const fixture = {
   userId: `integration-${randomUUID()}`,
   workspaceId: randomUUID(),
   connectionId: randomUUID(),
   repositoryId: randomUUID(),
+  historyRepositoryId: randomUUID(),
   retainedPullRequestId: randomUUID(),
   agedPullRequestId: randomUUID(),
   countedPullRequestId: randomUUID(),
@@ -46,9 +59,13 @@ const snapshot = (pullRequestId: string, version: number, createdAt: Date) => ({
 });
 
 /** Builds the columns a pull request needs beyond its identity. */
-const pullRequest = (id: string, number: number) => ({
+const pullRequest = (
+  id: string,
+  number: number,
+  repositoryId = fixture.repositoryId,
+) => ({
   id,
-  repositoryId: fixture.repositoryId,
+  repositoryId,
   externalId: `pull-request-${randomUUID()}`,
   number,
   title: `Integration pull request ${number}`,
@@ -60,6 +77,20 @@ const pullRequest = (id: string, number: number) => ({
   webUrl: `https://github.com/reviewduck/integration/pull/${number}`,
 });
 
+/** Builds the columns a repository needs beyond its identity and retention. */
+const repository = (id: string, retentionSnapshots: number) => ({
+  id,
+  workspaceId: fixture.workspaceId,
+  connectionId: fixture.connectionId,
+  externalId: `repository-${randomUUID()}`,
+  owner: "reviewduck",
+  name: `integration-${retentionSnapshots}`,
+  defaultBranch: "main",
+  webUrl: "https://github.com/reviewduck/integration",
+  sourceRetentionDays: 30,
+  sourceRetentionSnapshots: retentionSnapshots,
+});
+
 beforeAll(async () => {
   await db.insert(users).values({ id: fixture.userId });
   await db.insert(workspaces).values({
@@ -68,6 +99,11 @@ beforeAll(async () => {
     name: "Integration workspace",
     slug: `integration-${randomUUID()}`,
   });
+  await db.insert(workspaceMembers).values({
+    workspaceId: fixture.workspaceId,
+    userId: fixture.userId,
+    role: "owner",
+  });
   await db.insert(providerConnections).values({
     id: fixture.connectionId,
     workspaceId: fixture.workspaceId,
@@ -75,18 +111,12 @@ beforeAll(async () => {
     externalAccountId: "integration-account",
     displayName: "Integration connection",
   });
-  await db.insert(repositories).values({
-    id: fixture.repositoryId,
-    workspaceId: fixture.workspaceId,
-    connectionId: fixture.connectionId,
-    externalId: `repository-${randomUUID()}`,
-    owner: "reviewduck",
-    name: "integration",
-    defaultBranch: "main",
-    webUrl: "https://github.com/reviewduck/integration",
-    sourceRetentionDays: 30,
-    sourceRetentionSnapshots: 2,
-  });
+  await db
+    .insert(repositories)
+    .values([
+      repository(fixture.repositoryId, 2),
+      repository(fixture.historyRepositoryId, 5),
+    ]);
   await db
     .insert(pullRequests)
     .values([
@@ -97,37 +127,12 @@ beforeAll(async () => {
     ]);
 });
 
-beforeEach(async () => {
-  await db
-    .delete(reviewSnapshots)
-    .where(
-      inArray(reviewSnapshots.pullRequestId, [
-        fixture.retainedPullRequestId,
-        fixture.agedPullRequestId,
-        fixture.countedPullRequestId,
-        fixture.singlePullRequestId,
-      ]),
-    );
-  await db
-    .insert(reviewSnapshots)
-    .values([
-      snapshot(fixture.retainedPullRequestId, 1, daysAgo(3)),
-      snapshot(fixture.retainedPullRequestId, 2, daysAgo(1)),
-      snapshot(fixture.agedPullRequestId, 1, daysAgo(40)),
-      snapshot(fixture.agedPullRequestId, 2, daysAgo(1)),
-      snapshot(fixture.countedPullRequestId, 1, daysAgo(4)),
-      snapshot(fixture.countedPullRequestId, 2, daysAgo(3)),
-      snapshot(fixture.countedPullRequestId, 3, daysAgo(2)),
-      snapshot(fixture.countedPullRequestId, 4, daysAgo(1)),
-      snapshot(fixture.singlePullRequestId, 1, daysAgo(60)),
-    ]);
-});
-
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
 afterAll(async () => {
+  await db.delete(workspaces).where(eq(workspaces.id, fixture.workspaceId));
   await db.delete(users).where(eq(users.id, fixture.userId));
 });
 
@@ -142,12 +147,34 @@ async function survivingVersions(pullRequestId: string) {
 }
 
 describe("pruneExpiredReviewSnapshots", () => {
-  it("prunes past both boundaries one snapshot per transaction", async () => {
-    const transaction = vi.spyOn(db, "transaction");
+  beforeEach(async () => {
+    await db
+      .delete(reviewSnapshots)
+      .where(
+        inArray(reviewSnapshots.pullRequestId, [
+          fixture.retainedPullRequestId,
+          fixture.agedPullRequestId,
+          fixture.countedPullRequestId,
+          fixture.singlePullRequestId,
+        ]),
+      );
+    await db
+      .insert(reviewSnapshots)
+      .values([
+        snapshot(fixture.retainedPullRequestId, 1, daysAgo(3)),
+        snapshot(fixture.retainedPullRequestId, 2, daysAgo(1)),
+        snapshot(fixture.agedPullRequestId, 1, daysAgo(40)),
+        snapshot(fixture.agedPullRequestId, 2, daysAgo(1)),
+        snapshot(fixture.countedPullRequestId, 1, daysAgo(4)),
+        snapshot(fixture.countedPullRequestId, 2, daysAgo(3)),
+        snapshot(fixture.countedPullRequestId, 3, daysAgo(2)),
+        snapshot(fixture.countedPullRequestId, 4, daysAgo(1)),
+        snapshot(fixture.singlePullRequestId, 1, daysAgo(60)),
+      ]);
+  });
 
-    expect(await pruneExpiredReviewSnapshots(db, fixture.repositoryId)).toEqual(
-      3,
-    );
+  it("prunes past both boundaries", async () => {
+    expect(await pruneExpiredReviewSnapshots(db, fixture.repositoryId)).toBe(3);
 
     expect(await survivingVersions(fixture.retainedPullRequestId)).toEqual([
       1, 2,
@@ -157,7 +184,6 @@ describe("pruneExpiredReviewSnapshots", () => {
       3, 4,
     ]);
     expect(await survivingVersions(fixture.singlePullRequestId)).toEqual([1]);
-    expect(transaction).toHaveBeenCalledTimes(3);
   });
 
   it("opens no transaction for pull requests that cannot lose a snapshot", async () => {
@@ -199,5 +225,463 @@ describe("pruneExpiredReviewSnapshots", () => {
     expect(await survivingVersions(fixture.countedPullRequestId)).toEqual([
       1, 2, 3, 4,
     ]);
+  });
+
+  it("finishes a deletion an earlier sweep left half done", async () => {
+    const [half] = await db
+      .select({ id: reviewSnapshots.id })
+      .from(reviewSnapshots)
+      .where(eq(reviewSnapshots.pullRequestId, fixture.retainedPullRequestId))
+      .orderBy(asc(reviewSnapshots.version))
+      .limit(1);
+    if (!half) throw new Error("The fixture snapshot is missing");
+    await db
+      .update(reviewSnapshots)
+      .set({ version: sql`-${reviewSnapshots.version}` })
+      .where(eq(reviewSnapshots.id, half.id));
+
+    await pruneExpiredReviewSnapshots(db, fixture.repositoryId);
+
+    expect(await survivingVersions(fixture.retainedPullRequestId)).toEqual([2]);
+  });
+});
+
+/** Seeds one heavy snapshot: files, units, edges, concepts and every per-unit record. */
+async function seedHeavySnapshot(input: {
+  workspaceId: string;
+  pullRequestId: string;
+  snapshotId: string;
+  units: number;
+  files: number;
+  concepts: number;
+}) {
+  const { snapshotId, units, files, concepts } = input;
+  await db.execute(sql`
+    insert into open_review_duck_snapshot_file (id, "snapshotId", path, language, "changeType")
+    select md5(${snapshotId} || 'file' || g)::uuid, ${snapshotId}, 'src/file-' || g || '.ts', 'typescript', 'modified'
+    from generate_series(0, ${files - 1}) g`);
+  await db.execute(sql`
+    insert into open_review_duck_review_unit (id, "snapshotId", "snapshotFileId", "stableKey", path, language, kind, name, "startLine", "endLine", "contentHash", "semanticHash", "reviewOrder")
+    select md5(${snapshotId} || 'unit' || g)::uuid, ${snapshotId}, md5(${snapshotId} || 'file' || (g % ${files}))::uuid,
+      'key-' || g, 'src/file-' || (g % ${files}) || '.ts', 'typescript',
+      (case when g % 8 = 0 then 'file' else 'function' end)::symbol_kind, 'unit' || g, 1, 2, md5(g::text), md5(g::text), g / 3
+    from generate_series(0, ${units - 1}) g`);
+  // Each unit depends on units in far-away batches, so edges cross every
+  // batch boundary in both directions.
+  await db.execute(sql`
+    insert into open_review_duck_review_unit_dependency ("unitId", "dependencyId")
+    select distinct md5(${snapshotId} || 'unit' || g)::uuid, md5(${snapshotId} || 'unit' || ((g * 7 + j * 1013) % ${units}))::uuid
+    from generate_series(0, ${units - 1}) g cross join generate_series(1, 5) j
+    where g <> (g * 7 + j * 1013) % ${units}`);
+  for (const [layout, userId] of [
+    ["baseline", null],
+    ["personal", fixture.userId],
+  ] as const) {
+    await db.execute(sql`
+      insert into open_review_duck_review_concept_layout (id, "snapshotId", "userId", source)
+      values (md5(${snapshotId} || ${layout})::uuid, ${snapshotId}, ${userId}, 'deterministic')`);
+    await db.execute(sql`
+      insert into open_review_duck_review_concept (id, "layoutId", "stableKey", title, "reviewOrder", "changedLineCount", "fileCount")
+      select md5(${snapshotId} || ${layout} || g)::uuid, md5(${snapshotId} || ${layout})::uuid, 'concept-' || g, 'Concept', g, 1, 1
+      from generate_series(0, ${concepts - 1}) g`);
+    await db.execute(sql`
+      insert into open_review_duck_review_concept_member ("layoutId", "conceptId", "unitId", "snapshotId", "memberOrder")
+      select md5(${snapshotId} || ${layout})::uuid, md5(${snapshotId} || ${layout} || (g % ${concepts}))::uuid, md5(${snapshotId} || 'unit' || g)::uuid, ${snapshotId}, g
+      from generate_series(0, ${units - 1}) g where g % 8 <> 0`);
+    await db.execute(sql`
+      insert into open_review_duck_review_concept_dependency ("layoutId", "conceptId", "dependencyId")
+      select distinct md5(${snapshotId} || ${layout})::uuid, md5(${snapshotId} || ${layout} || g)::uuid, md5(${snapshotId} || ${layout} || ((g * 31 + j * 977) % ${concepts}))::uuid
+      from generate_series(0, ${concepts - 1}) g cross join generate_series(1, 2) j
+      where g <> (g * 31 + j * 977) % ${concepts}`);
+  }
+  await db.execute(sql`
+    insert into open_review_duck_sign_off ("unitId", "userId", "semanticHash")
+    select md5(${snapshotId} || 'unit' || g)::uuid, ${fixture.userId}, md5(g::text)
+    from generate_series(1, ${units - 1}, 7) g`);
+  await db.execute(sql`
+    insert into open_review_duck_review_wait ("unitId", "userId")
+    select md5(${snapshotId} || 'unit' || g)::uuid, ${fixture.userId}
+    from generate_series(2, ${units - 1}, 50) g`);
+  await db.execute(sql`
+    insert into open_review_duck_review_comment ("unitId", "userId", source, body, line)
+    select md5(${snapshotId} || 'unit' || g)::uuid, ${fixture.userId}, 'user', 'Comment', 1
+    from generate_series(3, ${units - 1}, 100) g`);
+  /** Builds a top-level AI job on this snapshot. */
+  const job = (kind: "review" | "explain", unitId: string | null) => ({
+    id: randomUUID(),
+    workspaceId: input.workspaceId,
+    pullRequestId: input.pullRequestId,
+    snapshotId,
+    unitId,
+    userId: fixture.userId,
+    kind,
+  });
+  const review = job("review", null);
+  const [explained] = await db
+    .select({ id: reviewUnits.id })
+    .from(reviewUnits)
+    .where(eq(reviewUnits.snapshotId, snapshotId))
+    .orderBy(asc(reviewUnits.reviewOrder))
+    .limit(1);
+  await db
+    .insert(aiJobs)
+    .values([review, job("explain", explained?.id ?? null)]);
+  await db.execute(sql`
+    insert into open_review_duck_review_session ("pullRequestId", "userId", "snapshotId")
+    values (${input.pullRequestId}, ${fixture.userId}, ${snapshotId})`);
+  return { reviewJobId: review.id };
+}
+
+/** Seeds a pull request whose older snapshot the newer one's AI run still points into. */
+async function seedPrunablePullRequest(number: number) {
+  const pullRequestId = randomUUID();
+  await db
+    .insert(pullRequests)
+    .values(pullRequest(pullRequestId, number, fixture.historyRepositoryId));
+  const old = snapshot(pullRequestId, 1, daysAgo(2));
+  const current = snapshot(pullRequestId, 2, daysAgo(1));
+  await db.insert(reviewSnapshots).values([old, current]);
+  const units = SNAPSHOT_DELETION_BATCH_SIZE * 2 + 500;
+  await seedHeavySnapshot({
+    workspaceId: fixture.workspaceId,
+    pullRequestId,
+    snapshotId: old.id,
+    units,
+    files: SNAPSHOT_DELETION_BATCH_SIZE + 100,
+    concepts: SNAPSHOT_DELETION_BATCH_SIZE + 200,
+  });
+  const { reviewJobId } = await seedHeavySnapshot({
+    workspaceId: fixture.workspaceId,
+    pullRequestId,
+    snapshotId: current.id,
+    units: 40,
+    files: 5,
+    concepts: 4,
+  });
+  // The current snapshot's AI run quotes a file and anchors a finding in the
+  // old snapshot, and a sync run produced the old snapshot.
+  const blobId = randomUUID();
+  await db.execute(sql`
+    insert into open_review_duck_source_blob (id, "workspaceId", digest, storage, "byteLength")
+    values (${blobId}, ${fixture.workspaceId}, ${blobId}, 'local', 1)`);
+  await db.execute(sql`
+    insert into open_review_duck_ai_job_evidence ("jobId", "snapshotFileId", "sourceBlobId", path, digest, "startByte", "endByte", "startLine", "endLine")
+    values (${reviewJobId}, md5(${old.id} || 'file' || 4)::uuid, ${blobId}, 'src/file-4.ts', 'd', 0, 1, 1, 1)`);
+  const itemId = randomUUID();
+  const childJobId = randomUUID();
+  await db.execute(sql`
+    insert into open_review_duck_ai_job (id, "workspaceId", "pullRequestId", "snapshotId", "userId", kind, "parentJobId")
+    values (${childJobId}, ${fixture.workspaceId}, ${pullRequestId}, ${current.id}, ${fixture.userId}, 'review_file', ${reviewJobId})`);
+  await db.execute(sql`
+    insert into open_review_duck_ai_review_item (id, "parentJobId", "childJobId", "workspaceId", path, "changeType", fingerprint)
+    values (${itemId}, ${reviewJobId}, ${childJobId}, ${fixture.workspaceId}, 'src/file-4.ts', 'modified', 'f')`);
+  await db.execute(sql`
+    insert into open_review_duck_ai_review_finding (id, "itemId", "jobId", "workspaceId", severity, category, "encryptedContent", "unitId")
+    values (${randomUUID()}, ${itemId}, ${childJobId}, ${fixture.workspaceId}, 'high', 'bug', 'x', md5(${old.id} || 'unit' || 12)::uuid)`);
+  await db.execute(sql`
+    insert into open_review_duck_sync_run ("workspaceId", "repositoryId", "pullRequestNumber", "resultSnapshotId")
+    values (${fixture.workspaceId}, ${fixture.historyRepositoryId}, ${number}, ${old.id})`);
+  return {
+    pullRequestId,
+    oldSnapshotId: old.id,
+    currentSnapshotId: current.id,
+  };
+}
+
+/** Counts every row of a pull request's snapshot graph, table by table. */
+async function snapshotGraph(pullRequestId: string) {
+  const { rows } = await db.execute<Record<string, string>>(sql`
+    with s as (select id from open_review_duck_review_snapshot where "pullRequestId" = ${pullRequestId}),
+      u as (select id from open_review_duck_review_unit where "snapshotId" in (select id from s)),
+      l as (select id from open_review_duck_review_concept_layout where "snapshotId" in (select id from s)),
+      j as (select id from open_review_duck_ai_job where "pullRequestId" = ${pullRequestId})
+    select
+      (select count(*) from s) as snapshots,
+      (select count(*) from open_review_duck_snapshot_file where "snapshotId" in (select id from s)) as files,
+      (select count(*) from u) as units,
+      (select count(*) from open_review_duck_review_unit_dependency where "unitId" in (select id from u) or "dependencyId" in (select id from u)) as dependencies,
+      (select count(*) from l) as layouts,
+      (select count(*) from open_review_duck_review_concept where "layoutId" in (select id from l)) as concepts,
+      (select count(*) from open_review_duck_review_concept_member where "layoutId" in (select id from l)) as members,
+      (select count(*) from open_review_duck_review_concept_dependency where "layoutId" in (select id from l)) as concept_dependencies,
+      (select count(*) from open_review_duck_sign_off where "unitId" in (select id from u)) as sign_offs,
+      (select count(*) from open_review_duck_review_wait where "unitId" in (select id from u)) as waits,
+      (select count(*) from open_review_duck_review_comment where "unitId" in (select id from u)) as comments,
+      (select count(*) from j) as jobs,
+      (select count(*) from open_review_duck_ai_job_evidence where "jobId" in (select id from j)) as evidence,
+      (select count(*) from open_review_duck_ai_review_finding where "jobId" in (select id from j)) as findings,
+      (select count(*) from open_review_duck_ai_review_finding where "jobId" in (select id from j) and "unitId" is null) as unanchored_findings,
+      (select count(*) from open_review_duck_review_session where "pullRequestId" = ${pullRequestId}) as sessions,
+      (select count(*) from open_review_duck_sync_run sr join open_review_duck_pull_request p on p."repositoryId" = sr."repositoryId" and p.number = sr."pullRequestNumber" where p.id = ${pullRequestId}) as sync_runs,
+      (select count(*) from open_review_duck_sync_run sr join open_review_duck_pull_request p on p."repositoryId" = sr."repositoryId" and p.number = sr."pullRequestNumber" where p.id = ${pullRequestId} and sr."resultSnapshotId" is null) as detached_sync_runs`);
+  return rows[0];
+}
+
+describe("deleteReviewSnapshot", () => {
+  it("leaves exactly what the cascading delete leaves", async () => {
+    const cascaded = await seedPrunablePullRequest(101);
+    const bulk = await seedPrunablePullRequest(102);
+    expect(await snapshotGraph(bulk.pullRequestId)).toEqual(
+      await snapshotGraph(cascaded.pullRequestId),
+    );
+
+    await db
+      .delete(reviewSnapshots)
+      .where(eq(reviewSnapshots.id, cascaded.oldSnapshotId));
+    let steps = 0;
+    expect(
+      await deleteReviewSnapshot((work) => {
+        steps += 1;
+        return db.transaction(work);
+      }, bulk.oldSnapshotId),
+    ).toBe(true);
+
+    const remaining = await snapshotGraph(bulk.pullRequestId);
+    expect(remaining).toEqual(await snapshotGraph(cascaded.pullRequestId));
+    // Only the current snapshot's own rows survive: its evidence and finding
+    // lost what pointed into the deleted snapshot, as the foreign keys say.
+    expect(remaining).toMatchObject({
+      snapshots: "1",
+      units: "40",
+      evidence: "0",
+      findings: "1",
+      unanchored_findings: "1",
+      sync_runs: "1",
+      detached_sync_runs: "1",
+    });
+    // Units, concepts and files each took several bounded batches.
+    expect(steps).toBeGreaterThan(8);
+  });
+
+  it("can stop between any two steps and finish later", async () => {
+    const cascaded = await seedPrunablePullRequest(103);
+    const bulk = await seedPrunablePullRequest(104);
+    await db
+      .delete(reviewSnapshots)
+      .where(eq(reviewSnapshots.id, cascaded.oldSnapshotId));
+
+    for (let allowed = 1; ; allowed += 3) {
+      let steps = 0;
+      const removed = await deleteReviewSnapshot((work) => {
+        steps += 1;
+        if (steps > allowed) throw new Error("deadline");
+        return db.transaction(work);
+      }, bulk.oldSnapshotId).catch(() => false);
+      // A half-deleted snapshot is never the newest or previous revision.
+      const [latest] = await db
+        .select({ id: reviewSnapshots.id })
+        .from(reviewSnapshots)
+        .where(eq(reviewSnapshots.pullRequestId, bulk.pullRequestId))
+        .orderBy(sql`${reviewSnapshots.version} desc`)
+        .limit(2);
+      expect(latest?.id).toBe(bulk.currentSnapshotId);
+      if (removed) break;
+    }
+    expect(await snapshotGraph(bulk.pullRequestId)).toEqual(
+      await snapshotGraph(cascaded.pullRequestId),
+    );
+  });
+});
+
+interface UnitSpec {
+  key: string;
+  semanticHash: string;
+  requiresReReview?: boolean;
+  signedOff?: boolean;
+}
+
+/** Publishes one snapshot of the history pull request with the given units. */
+async function publish(
+  pullRequestId: string,
+  version: number,
+  units: UnitSpec[],
+) {
+  const published = snapshot(pullRequestId, version, daysAgo(10 - version));
+  await db.insert(reviewSnapshots).values(published);
+  const rows = await db
+    .insert(reviewUnits)
+    .values(
+      units.map((unit, reviewOrder) => ({
+        snapshotId: published.id,
+        stableKey: unit.key,
+        path: "src/history.ts",
+        language: "typescript",
+        kind: "function" as const,
+        name: unit.key,
+        startLine: reviewOrder * 10 + 1,
+        endLine: reviewOrder * 10 + 5,
+        contentHash: unit.semanticHash,
+        semanticHash: unit.semanticHash,
+        reviewOrder,
+        requiresReReview: unit.requiresReReview ?? false,
+      })),
+    )
+    .returning({ id: reviewUnits.id, stableKey: reviewUnits.stableKey });
+  const idByKey = new Map(rows.map(({ id, stableKey }) => [stableKey, id]));
+  const signed = units.filter(({ signedOff }) => signedOff);
+  if (signed.length > 0) {
+    await db.insert(signOffs).values(
+      signed.map((unit) => ({
+        unitId: idByKey.get(unit.key) as string,
+        userId: fixture.userId,
+        semanticHash: unit.semanticHash,
+        signedOffAt: daysAgo(10 - version),
+      })),
+    );
+  }
+  return { snapshotId: published.id, idByKey };
+}
+
+/** Reads every review state the reader and the workspace derive from history. */
+async function reviewStates(pullRequestId: string, snapshotId: string) {
+  const workspace = await createCallerFactory(reviewRouter)({
+    db,
+    auth: { userId: fixture.userId, has: () => true },
+    headers: new Headers(),
+  }).workspace({ pullRequestId });
+  return {
+    index: await readerIndex(db, fixture.userId, pullRequestId),
+    file: (
+      await readerFile(db, fixture.userId, {
+        pullRequestId,
+        snapshotId,
+        path: "src/history.ts",
+      })
+    ).units.map(
+      ({
+        name,
+        status,
+        signOffOrigin,
+        revisionState,
+        changedSinceSignOff,
+      }) => ({
+        name,
+        status,
+        signOffOrigin,
+        revisionState,
+        changedSinceSignOff,
+      }),
+    ),
+    workspace: workspace.units.map(
+      ({
+        stableKey,
+        status,
+        signOffOrigin,
+        revisionState,
+        changedSinceSignOff,
+      }) => ({
+        stableKey,
+        status,
+        signOffOrigin,
+        revisionState,
+        changedSinceSignOff,
+      }),
+    ),
+    previousSnapshotId: workspace.previousSnapshot?.id ?? null,
+  };
+}
+
+describe("history-preserving retention", () => {
+  it("keeps exactly the snapshots that review states read", async () => {
+    const pullRequestId = randomUUID();
+    await db
+      .insert(pullRequests)
+      .values(pullRequest(pullRequestId, 201, fixture.historyRepositoryId));
+    // alpha: signed on v1, changed on v2 and again on v5, so v5 asks whether
+    //        it changed since the reviewer's sign-off, which only v1 holds.
+    // beta:  signed on v2 and carried unchanged into the newest snapshot.
+    // gamma: signed on v3, changed on v4, unchanged on v5; only v3 can tell
+    //        a later revision that changes it again.
+    // delta: commented on v2 only.
+    await publish(pullRequestId, 1, [
+      { key: "alpha", semanticHash: "a1", signedOff: true },
+      { key: "beta", semanticHash: "b1" },
+      { key: "gamma", semanticHash: "g1" },
+    ]);
+    const v2 = await publish(pullRequestId, 2, [
+      { key: "alpha", semanticHash: "a2", requiresReReview: true },
+      { key: "beta", semanticHash: "b1", signedOff: true },
+      { key: "gamma", semanticHash: "g1" },
+      { key: "delta", semanticHash: "d1" },
+    ]);
+    await publish(pullRequestId, 3, [
+      { key: "alpha", semanticHash: "a2" },
+      { key: "beta", semanticHash: "b1", signedOff: true },
+      { key: "gamma", semanticHash: "g1", signedOff: true },
+    ]);
+    const v4 = await publish(pullRequestId, 4, [
+      { key: "alpha", semanticHash: "a2" },
+      { key: "beta", semanticHash: "b1", signedOff: true },
+      { key: "gamma", semanticHash: "g2", requiresReReview: true },
+    ]);
+    const v5 = await publish(pullRequestId, 5, [
+      { key: "alpha", semanticHash: "a3", requiresReReview: true },
+      { key: "beta", semanticHash: "b1", signedOff: true },
+      { key: "gamma", semanticHash: "g2" },
+      { key: "epsilon", semanticHash: "e1" },
+    ]);
+    await db.insert(reviewComments).values({
+      unitId: v2.idByKey.get("delta") as string,
+      userId: fixture.userId,
+      source: "user",
+      body: "Why?",
+      line: 1,
+    });
+    const before = await reviewStates(pullRequestId, v5.snapshotId);
+    expect(
+      before.workspace.find(({ stableKey }) => stableKey === "alpha"),
+    ).toMatchObject({ status: "changed", changedSinceSignOff: true });
+
+    await pruneExpiredReviewSnapshots(db, fixture.historyRepositoryId);
+
+    // v1 and v3 hold the only sign-offs on alpha and gamma, v2 a comment and
+    // v4 is the previous snapshot; with the comment gone v2 would go too.
+    expect(await survivingVersions(pullRequestId)).toEqual([1, 2, 3, 4, 5]);
+    await db
+      .delete(reviewComments)
+      .where(eq(reviewComments.unitId, v2.idByKey.get("delta") as string));
+    await pruneExpiredReviewSnapshots(db, fixture.historyRepositoryId);
+    expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 4, 5]);
+    expect(await reviewStates(pullRequestId, v5.snapshotId)).toEqual(before);
+    expect(before.previousSnapshotId).toBe(v4.snapshotId);
+
+    // A later revision that changes gamma again still finds the sign-off v3
+    // holds, and v1 stays for alpha while v4, now older than the previous
+    // snapshot, holds nothing the newest does not repeat.
+    const v6 = await publish(pullRequestId, 6, [
+      { key: "alpha", semanticHash: "a3" },
+      { key: "beta", semanticHash: "b1", signedOff: true },
+      { key: "gamma", semanticHash: "g3", requiresReReview: true },
+      { key: "epsilon", semanticHash: "e1" },
+    ]);
+    await pruneExpiredReviewSnapshots(db, fixture.historyRepositoryId);
+    expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 5, 6]);
+    const after = await reviewStates(pullRequestId, v6.snapshotId);
+    expect(
+      after.workspace.find(({ stableKey }) => stableKey === "gamma"),
+    ).toMatchObject({ status: "changed", changedSinceSignOff: true });
+  });
+
+  it("keeps a snapshot an AI run belongs to", async () => {
+    const pullRequestId = randomUUID();
+    await db
+      .insert(pullRequests)
+      .values(pullRequest(pullRequestId, 202, fixture.historyRepositoryId));
+    const units = [{ key: "alpha", semanticHash: "a1" }];
+    const v1 = await publish(pullRequestId, 1, units);
+    await publish(pullRequestId, 2, units);
+    await publish(pullRequestId, 3, units);
+    await publish(pullRequestId, 4, units);
+    await db.insert(aiJobs).values({
+      workspaceId: fixture.workspaceId,
+      pullRequestId,
+      snapshotId: v1.snapshotId,
+      userId: fixture.userId,
+      kind: "review",
+    });
+
+    await pruneExpiredReviewSnapshots(db, fixture.historyRepositoryId);
+
+    expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 4]);
   });
 });
