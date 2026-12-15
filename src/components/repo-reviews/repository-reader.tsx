@@ -15,8 +15,10 @@ import {
   LoaderCircle,
   PanelLeftClose,
   PanelLeftOpen,
+  RotateCcw,
   Search,
   ShieldCheck,
+  TriangleAlert,
   Undo2,
   X,
 } from "lucide-react";
@@ -87,15 +89,37 @@ const READER_COLUMN_QUERY = "(min-width: 768px)";
 type RuleSeverity = "critical" | "high" | "medium" | "low";
 
 /**
- * A snapshot never changes, and the reader keeps its own review state once
- * the index arrives, so neither the index nor a file's units are refetched
- * behind the reviewer's back.
+ * A snapshot's files and units never change, so a file opened once is kept
+ * for as long as the reader shows that snapshot.
  */
 const SNAPSHOT_QUERY_OPTIONS = {
   staleTime: Number.POSITIVE_INFINITY,
   refetchOnWindowFocus: false,
   refetchOnReconnect: false,
 } as const;
+
+/**
+ * The index holds the reviewer's progress and names the newest snapshot,
+ * and both change outside the reader: on the pull-request page, in another
+ * tab, or when the branch syncs. Opening the reader shows the cached index
+ * at once and reads it again; while the reader is open, its own sign-offs
+ * are written into the cached index.
+ */
+const INDEX_QUERY_OPTIONS = {
+  refetchOnMount: "always",
+  refetchOnWindowFocus: false,
+  refetchOnReconnect: false,
+} as const;
+
+type ReviewFileManifest = Omit<ReaderIndex["files"][number], "unitStates">;
+
+/** A file's manifest row without the review states that change under it. */
+function fileManifest({
+  unitStates: _unitStates,
+  ...file
+}: ReaderIndex["files"][number]): ReviewFileManifest {
+  return file;
+}
 
 /** Starts a file-scoped compliance rule beside the code that inspired it. */
 function newRuleForm(path: string) {
@@ -126,7 +150,7 @@ function firstUnreadFile(files: readonly ReaderEntry[]) {
 export function RepositoryReader({ monitor }: { monitor: Monitor }) {
   const index = api.review.readerIndex.useQuery(
     { pullRequestId: monitor.pullRequestId },
-    SNAPSHOT_QUERY_OPTIONS,
+    INDEX_QUERY_OPTIONS,
   );
   if (!index.data) {
     return (
@@ -145,28 +169,37 @@ export function RepositoryReader({ monitor }: { monitor: Monitor }) {
     <LoadedRepositoryReader
       key={index.data.snapshot?.id ?? "empty"}
       index={index.data}
+      indexRefreshing={index.isFetching}
       monitor={monitor}
     />
   );
 }
 
-/** The reader over one snapshot's loaded index. */
+/**
+ * The reader over one snapshot's loaded index.
+ *
+ * Review progress is read from the cached index itself, so a refresh that
+ * brings sign-offs made elsewhere shows up in place, and the reader's own
+ * sign-offs are written there before they are saved.
+ */
 function LoadedRepositoryReader({
   index,
+  indexRefreshing,
   monitor,
 }: {
   index: ReaderIndex;
+  indexRefreshing: boolean;
   monitor: Monitor;
 }) {
   const snapshotId = index.snapshot?.id;
-  // The tree order is fixed for a snapshot, so it is worked out once and
-  // review progress is laid over it rather than re-sorted on every sign-off.
-  const orderedFiles = useMemo(
-    () => sortByReviewFileTreeOrder(index.files),
-    [index.files],
+  // The files and their tree order are fixed for a snapshot, so they are
+  // worked out once and review progress is laid over them.
+  const [orderedFiles] = useState(() =>
+    sortByReviewFileTreeOrder(index.files.map(fileManifest)),
   );
-  const [unitStates, setUnitStates] = useState(
+  const unitStates = useMemo(
     () => new Map(index.files.map((file) => [file.id, file.unitStates])),
+    [index.files],
   );
   const unitStatesRef = useRef(unitStates);
   unitStatesRef.current = unitStates;
@@ -212,6 +245,11 @@ function LoadedRepositoryReader({
     activeFileId === undefined ? -1 : (fileIndexById.get(activeFileId) ?? -1);
   const activeFile =
     activeFileIndex >= 0 ? reviewFiles[activeFileIndex] : undefined;
+  // The tree's rows only render again when their own file changes, so the
+  // handlers it is given read the latest files through refs and keep their
+  // identity across sign-offs.
+  const reviewFilesRef = useRef(reviewFiles);
+  reviewFilesRef.current = reviewFiles;
 
   const [search, setSearch] = useState("");
   // "auto" shows the path as a column beside the code where there is room and
@@ -220,6 +258,8 @@ function LoadedRepositoryReader({
     "auto",
   );
   const wideReader = useMediaQuery(READER_COLUMN_QUERY, true);
+  const wideReaderRef = useRef(wideReader);
+  wideReaderRef.current = wideReader;
   const sidebarOpen =
     pathPanel === "open" || (pathPanel === "auto" && wideReader);
   const readerRef = useRef<HTMLElement>(null);
@@ -241,6 +281,14 @@ function LoadedRepositoryReader({
   const [pendingFiles, setPendingFiles] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const pendingFilesRef = useRef(pendingFiles);
+  pendingFilesRef.current = pendingFiles;
+  const indexRefreshingRef = useRef(indexRefreshing);
+  indexRefreshingRef.current = indexRefreshing;
+  // A save cancels an index refresh that would otherwise land over its
+  // optimistic state, and the refresh runs again once every save is in.
+  const savesInFlight = useRef(0);
+  const refreshCancelled = useRef(false);
   const fileToggleRollbacks = useRef(new Map<string, string>());
   const searchInputRef = useRef<HTMLInputElement>(null);
   const codeScrollRef = useRef<HTMLDivElement>(null);
@@ -255,6 +303,8 @@ function LoadedRepositoryReader({
   );
 
   const utils = api.useUtils();
+  const utilsRef = useRef(utils);
+  utilsRef.current = utils;
   const details = api.review.readerFile.useQuery(
     {
       pullRequestId: monitor.pullRequestId,
@@ -275,6 +325,14 @@ function LoadedRepositoryReader({
     units: ReaderUnit[];
     context?: ReaderFileContext;
   }>();
+  // The file read ahead and the downloads it started. Opening that file
+  // joins those downloads rather than starting them again.
+  const readAhead = useRef<{
+    path: string;
+    downloads: Map<string, Promise<Uint8Array>>;
+    controller: AbortController;
+  }>(undefined);
+  useEffect(() => () => readAhead.current?.controller.abort(), []);
 
   // Only the open file's units and its whole-file context are downloaded,
   // and they share one source object, so opening a file costs one verified
@@ -285,8 +343,12 @@ function LoadedRepositoryReader({
     const path = data.units[0]?.path ?? data.context?.path;
     if (!path) return;
     let live = true;
+    let settled = false;
     const controller = new AbortController();
-    const downloads = new Map<string, Promise<Uint8Array>>();
+    const shared =
+      readAhead.current?.path === path ? readAhead.current : undefined;
+    const downloads =
+      shared?.downloads ?? new Map<string, Promise<Uint8Array>>();
     void Promise.all([
       hydratePrivateReviewSources(
         data.units,
@@ -312,6 +374,7 @@ function LoadedRepositoryReader({
         : undefined,
     ])
       .then(([units, context]) => {
+        settled = true;
         if (!live) return;
         setHydrated({
           path,
@@ -330,6 +393,7 @@ function LoadedRepositoryReader({
         }
       })
       .catch((cause: unknown) => {
+        settled = true;
         if (!live || controller.signal.aborted) return;
         setHydrated({ path, units: data.units });
         readerToast.error("Repository source files could not be loaded", {
@@ -340,14 +404,24 @@ function LoadedRepositoryReader({
     return () => {
       live = false;
       controller.abort();
+      // Downloads this load started end with it, so a later visit to the
+      // file must not join them.
+      if (!settled && shared && readAhead.current === shared) {
+        shared.controller.abort();
+        readAhead.current = undefined;
+      }
     };
   }, [details.data, snapshotId]);
 
   const activeHydrated =
     activeFile && hydrated?.path === activeFile.path ? hydrated : undefined;
-  const sourceLoading = Boolean(
+  const awaitingSource = Boolean(
     activeFile && activeFile.totalUnits > 0 && !activeHydrated,
   );
+  const sourceError =
+    awaitingSource && details.isError ? details.error.message : undefined;
+  const sourceLoading = awaitingSource && !sourceError;
+  const refetchDetails = details.refetch;
   const activeFileStates = activeFile
     ? unitStates.get(activeFile.id)
     : undefined;
@@ -362,42 +436,48 @@ function LoadedRepositoryReader({
 
   const nextFile =
     activeFileIndex >= 0 ? reviewFiles[activeFileIndex + 1] : undefined;
+  const activePath = activeFile?.path;
   // Reads the next file ahead once the open one is on screen, so stepping
-  // forward finds its units and source already loaded.
+  // forward finds its units and source already loaded. A read-ahead is only
+  // dropped for another file, never because the reviewer reached it.
   useEffect(() => {
     if (!snapshotId || !activeHydrated || !nextFile) return;
     if (nextFile.totalUnits === 0) return;
-    const controller = new AbortController();
-    const input = {
-      pullRequestId: monitor.pullRequestId,
-      snapshotId,
+    if (readAhead.current?.path === nextFile.path) return;
+    if (readAhead.current && readAhead.current.path !== activePath) {
+      readAhead.current.controller.abort();
+    }
+    const entry = {
       path: nextFile.path,
+      downloads: new Map<string, Promise<Uint8Array>>(),
+      controller: new AbortController(),
     };
-    void utils.review.readerFile
-      .fetch(input, SNAPSHOT_QUERY_OPTIONS)
+    readAhead.current = entry;
+    void utilsRef.current.review.readerFile
+      .fetch(
+        {
+          pullRequestId: monitor.pullRequestId,
+          snapshotId,
+          path: nextFile.path,
+        },
+        SNAPSHOT_QUERY_OPTIONS,
+      )
       .then((data) => {
-        if (controller.signal.aborted) return;
+        if (entry.controller.signal.aborted) return;
         const sources = data.context ? [data.context] : data.units.slice(0, 1);
         return hydratePrivateReviewSources(
           sources,
           snapshotId,
-          new Map(),
+          entry.downloads,
           1,
-          controller.signal,
+          entry.controller.signal,
           undefined,
           undefined,
           sourceCache.current ?? undefined,
         );
       })
       .catch(() => undefined);
-    return () => controller.abort();
-  }, [
-    activeHydrated,
-    monitor.pullRequestId,
-    nextFile,
-    snapshotId,
-    utils.review.readerFile,
-  ]);
+  }, [activeHydrated, activePath, monitor.pullRequestId, nextFile, snapshotId]);
 
   /** Opens one file at its top with every per-file view reset. */
   const openFile = useCallback((file: ReaderEntry) => {
@@ -419,35 +499,56 @@ function LoadedRepositoryReader({
         return;
       }
       const position = fileIndexById.get(file.id);
-      const entry = position === undefined ? undefined : reviewFiles[position];
+      const entry =
+        position === undefined ? undefined : reviewFilesRef.current[position];
       if (!entry) return;
       openFile(entry);
-      if (!wideReader) setPathPanel("closed");
+      if (!wideReaderRef.current) setPathPanel("closed");
     },
-    [fileIndexById, openFile, reviewFiles, wideReader],
+    [fileIndexById, openFile],
   );
 
-  /** Replaces one file's encoded unit states. */
+  const indexInput = useMemo(
+    () => ({ pullRequestId: monitor.pullRequestId }),
+    [monitor.pullRequestId],
+  );
+  /** Replaces one file's encoded unit states in the cached index. */
   const setFileStates = useCallback(
     (fileId: string, update: (states: string) => string) => {
-      setUnitStates((current) => {
-        const next = new Map(current);
-        next.set(fileId, update(current.get(fileId) ?? ""));
-        return next;
+      utilsRef.current.review.readerIndex.setData(indexInput, (current) => {
+        if (!current?.snapshot || current.snapshot.id !== snapshotId) {
+          return current;
+        }
+        return {
+          ...current,
+          files: current.files.map((file) =>
+            file.id === fileId
+              ? { ...file, unitStates: update(file.unitStates) }
+              : file,
+          ),
+        };
       });
     },
-    [],
+    [indexInput, snapshotId],
   );
 
   /** Releases one saved file without disturbing the others still in flight. */
-  const resolvePendingFile = useCallback((snapshotFileId: string) => {
-    fileToggleRollbacks.current.delete(snapshotFileId);
-    setPendingFiles((current) => {
-      const next = new Set(current);
-      next.delete(snapshotFileId);
-      return next;
-    });
-  }, []);
+  const resolvePendingFile = useCallback(
+    (snapshotFileId: string) => {
+      fileToggleRollbacks.current.delete(snapshotFileId);
+      setPendingFiles((current) => {
+        const next = new Set(current);
+        next.delete(snapshotFileId);
+        return next;
+      });
+      savesInFlight.current = Math.max(0, savesInFlight.current - 1);
+      if (savesInFlight.current === 0 && refreshCancelled.current) {
+        refreshCancelled.current = false;
+        void utilsRef.current.review.readerIndex.invalidate(indexInput);
+      }
+    },
+    [indexInput],
+  );
 
   /** Puts a file's states back as they were before a save that failed. */
   const rollBackFile = useCallback(
@@ -510,11 +611,20 @@ function LoadedRepositoryReader({
    */
   const toggleReviewFile = useCallback(
     (file: ReviewFileEntry) => {
-      if (pendingFiles.has(file.id) || file.totalUnits === 0) return;
+      if (pendingFilesRef.current.has(file.id) || file.totalUnits === 0) {
+        return;
+      }
+      if (indexRefreshingRef.current) {
+        refreshCancelled.current = true;
+        void utilsRef.current.review.readerIndex.cancel(indexInput);
+      }
+      savesInFlight.current += 1;
       fileToggleRollbacks.current.set(
         file.id,
         unitStatesRef.current.get(file.id) ?? "",
       );
+      const pending = new Set(pendingFilesRef.current).add(file.id);
+      pendingFilesRef.current = pending;
       setPendingFiles((current) => new Set(current).add(file.id));
       if (file.state === "reviewed") {
         setFileStates(file.id, unreviewReaderUnitStates);
@@ -527,7 +637,7 @@ function LoadedRepositoryReader({
         durationSeconds: 0,
       });
     },
-    [pendingFiles, setFileStates, signOffFileStart, unreviewFileStart],
+    [indexInput, setFileStates, signOffFileStart, unreviewFileStart],
   );
 
   /** Opens the next file with unread units, wrapping once past the end. */
@@ -1136,7 +1246,27 @@ function LoadedRepositoryReader({
                 ref={codeScrollRef}
                 className="min-h-0 flex-1 overflow-auto [overflow-anchor:none]"
               >
-                {sourceLoading ? (
+                {sourceError ? (
+                  <div
+                    role="alert"
+                    className="flex h-full items-center justify-center p-6 text-center"
+                  >
+                    <div className="max-w-sm">
+                      <TriangleAlert className="text-coral mx-auto size-8" />
+                      <h2 className="text-cloud mt-4 font-semibold">
+                        This file could not be opened
+                      </h2>
+                      <p className="text-mist mt-2 text-sm">{sourceError}</p>
+                      <Button
+                        className="mt-5"
+                        size="sm"
+                        onClick={() => void refetchDetails()}
+                      >
+                        <RotateCcw className="size-4" /> Try again
+                      </Button>
+                    </div>
+                  </div>
+                ) : sourceLoading ? (
                   <div className="text-mist flex h-full items-center justify-center gap-2 text-sm">
                     <LoaderCircle className="size-4 animate-spin" /> Loading
                     verified source…
