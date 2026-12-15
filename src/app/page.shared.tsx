@@ -450,7 +450,7 @@ export default async function Home() {
             <span>GitHub</span>
             <span>GitLab</span>
             <span>Azure DevOps</span>
-            <span className="h-4 w-px bg-line" />
+            <span className="hidden h-4 w-px bg-line sm:block" />
             <span>60+ languages supported</span>
           </div>
         </div>
