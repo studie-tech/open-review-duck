@@ -113,6 +113,47 @@ describe("hydratePrivateReviewSources", () => {
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/api/source/blob");
   });
 
+  it("asks again for an object whose download failed", async () => {
+    const source = "export const retried = true;\n";
+    const digest = createHash("sha256").update(source).digest("base64");
+    const fetchMock = vi
+      .fn(
+        async (_input: string | URL | Request) =>
+          new Response(source, { headers: { Digest: `sha-256=${digest}` } }),
+      )
+      .mockResolvedValueOnce(new Response("unavailable", { status: 503 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const unit = {
+      currentBlobId: "blob",
+      previousBlobId: null,
+      startByte: 0,
+      endByte: Buffer.byteLength(source),
+      previousStartByte: null,
+      previousEndByte: null,
+      path: "src/retried.ts",
+    };
+    const downloads = new Map<string, Promise<Uint8Array>>();
+
+    const failed = await hydratePrivateReviewSources(
+      [unit],
+      "snapshot",
+      downloads,
+      1,
+    );
+    expect(failed.failures).toHaveLength(1);
+    expect(downloads.has("blob")).toBe(false);
+
+    const retried = await hydratePrivateReviewSources(
+      [unit],
+      "snapshot",
+      downloads,
+      1,
+    );
+    expect(retried.failures).toEqual([]);
+    expect(retried.units[0]).toMatchObject({ source });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("publishes successful units incrementally and forwards cancellation", async () => {
     const source = "ready\n";
     const digest = createHash("sha256").update(source).digest("hex");

@@ -421,7 +421,12 @@ function LoadedRepositoryReader({
   const sourceError =
     awaitingSource && details.isError ? details.error.message : undefined;
   const sourceLoading = awaitingSource && !sourceError;
+  const detailsRefetching = details.isFetching;
   const refetchDetails = details.refetch;
+  /** Loads the open file again unless a load is already under way. */
+  const retryDetails = useCallback(() => {
+    if (!detailsRefetching) void refetchDetails();
+  }, [detailsRefetching, refetchDetails]);
   const activeFileStates = activeFile
     ? unitStates.get(activeFile.id)
     : undefined;
@@ -544,6 +549,9 @@ function LoadedRepositoryReader({
       savesInFlight.current = Math.max(0, savesInFlight.current - 1);
       if (savesInFlight.current === 0 && refreshCancelled.current) {
         refreshCancelled.current = false;
+        // The refresh starts before the next render reports it, and a save
+        // made in between has to know there is one to cancel.
+        indexRefreshingRef.current = true;
         void utilsRef.current.review.readerIndex.invalidate(indexInput);
       }
     },
@@ -614,10 +622,10 @@ function LoadedRepositoryReader({
       if (pendingFilesRef.current.has(file.id) || file.totalUnits === 0) {
         return;
       }
-      if (indexRefreshingRef.current) {
-        refreshCancelled.current = true;
-        void utilsRef.current.review.readerIndex.cancel(indexInput);
-      }
+      // Cancelling when nothing is loading costs nothing, and a refresh that
+      // did not report itself yet could otherwise land over this save.
+      if (indexRefreshingRef.current) refreshCancelled.current = true;
+      void utilsRef.current.review.readerIndex.cancel(indexInput);
       savesInFlight.current += 1;
       fileToggleRollbacks.current.set(
         file.id,
@@ -1260,9 +1268,19 @@ function LoadedRepositoryReader({
                       <Button
                         className="mt-5"
                         size="sm"
-                        onClick={() => void refetchDetails()}
+                        disabled={detailsRefetching}
+                        onClick={retryDetails}
                       >
-                        <RotateCcw className="size-4" /> Try again
+                        {detailsRefetching ? (
+                          <>
+                            <LoaderCircle className="size-4 animate-spin" />{" "}
+                            Trying again…
+                          </>
+                        ) : (
+                          <>
+                            <RotateCcw className="size-4" /> Try again
+                          </>
+                        )}
                       </Button>
                     </div>
                   </div>
