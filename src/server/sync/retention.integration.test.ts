@@ -26,10 +26,15 @@ import {
 import { reviewRouter } from "~/server/api/routers/review";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
+import {
+  holdPublishedUnits,
+  RETIRED_SNAPSHOT_MESSAGE,
+} from "~/server/review/published-snapshots";
 import { readerFile, readerIndex } from "~/server/review/reader";
 import { pruneExpiredReviewSnapshots } from "./retention";
 import {
   deleteReviewSnapshot,
+  retireSnapshot,
   SNAPSHOT_DELETION_BATCH_SIZE,
 } from "./snapshot-deletion";
 
@@ -47,6 +52,9 @@ const fixture = {
 
 /** Returns a timestamp the given number of days before the fixture run. */
 const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000);
+
+/** Returns a timestamp the given number of hours before the fixture run. */
+const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000);
 
 /** Builds the columns a snapshot needs beyond its identity and ordering. */
 const snapshot = (pullRequestId: string, version: number, createdAt: Date) => ({
@@ -326,6 +334,53 @@ async function seedHeavySnapshot(input: {
   await db
     .insert(aiJobs)
     .values([review, job("explain", explained?.id ?? null)]);
+  // A deep review: a child agent with a covered and a waived item, a finding
+  // with a location and grounding evidence, and the run's turns, tool calls,
+  // streamed chunks, stream lease and usage.
+  const childJobId = randomUUID();
+  const itemId = randomUUID();
+  const findingId = randomUUID();
+  const evidenceId = randomUUID();
+  const blobId = randomUUID();
+  await db.execute(sql`
+    insert into open_review_duck_ai_job (id, "workspaceId", "pullRequestId", "snapshotId", "userId", kind, "parentJobId")
+    values (${childJobId}, ${input.workspaceId}, ${input.pullRequestId}, ${snapshotId}, ${fixture.userId}, 'review_file', ${review.id})`);
+  await db.execute(sql`
+    insert into open_review_duck_ai_review_item (id, "parentJobId", "childJobId", "workspaceId", path, "changeType", fingerprint)
+    values (${itemId}, ${review.id}, ${childJobId}, ${input.workspaceId}, 'src/file-1.ts', 'modified', 'f1'),
+      (${randomUUID()}, ${review.id}, null, ${input.workspaceId}, 'src/file-2.ts', 'modified', 'f2')`);
+  await db.execute(sql`
+    insert into open_review_duck_ai_review_finding (id, "itemId", "jobId", "workspaceId", severity, category, "encryptedContent", "unitId")
+    values (${findingId}, ${itemId}, ${childJobId}, ${input.workspaceId}, 'high', 'bug', 'x', md5(${snapshotId} || 'unit' || 9)::uuid)`);
+  await db.execute(sql`
+    insert into open_review_duck_ai_review_finding_location ("findingId", position, path, "encryptedExistingCode")
+    values (${findingId}, 0, 'src/file-1.ts', 'x')`);
+  await db.execute(sql`
+    insert into open_review_duck_source_blob (id, "workspaceId", digest, storage, "byteLength")
+    values (${blobId}, ${input.workspaceId}, ${blobId}, 'local', 1)`);
+  await db.execute(sql`
+    insert into open_review_duck_ai_job_evidence (id, "jobId", "snapshotFileId", "sourceBlobId", path, digest, "startByte", "endByte", "startLine", "endLine")
+    values (${evidenceId}, ${childJobId}, md5(${snapshotId} || 'file' || 1)::uuid, ${blobId}, 'src/file-1.ts', 'd', 0, 1, 1, 1)`);
+  await db.execute(sql`
+    insert into open_review_duck_ai_review_finding_evidence ("findingId", "evidenceId", "jobId")
+    values (${findingId}, ${evidenceId}, ${childJobId})`);
+  for (const jobId of [review.id, childJobId]) {
+    await db.execute(sql`
+      insert into open_review_duck_ai_job_turn ("jobId", sequence, role, "encryptedContent")
+      select ${jobId}, g, 'assistant', 'x' from generate_series(0, 2) g`);
+    await db.execute(sql`
+      insert into open_review_duck_ai_job_chunk ("jobId", sequence, kind, "encryptedContent")
+      select ${jobId}, g, 'text', 'x' from generate_series(0, 4) g`);
+  }
+  await db.execute(sql`
+    insert into open_review_duck_ai_job_tool_call ("jobId", "turnSequence", "toolCallId", "toolName", "encryptedInput")
+    values (${childJobId}, 0, 'call-0', 'read_file', 'x')`);
+  await db.execute(sql`
+    insert into open_review_duck_ai_stream_lease ("jobId", "userId", "expiresAt")
+    values (${review.id}, ${fixture.userId}, now())`);
+  await db.execute(sql`
+    insert into open_review_duck_ai_usage_ledger ("workspaceId", "jobId", month, kind, "microUsd", "providerReference")
+    values (${input.workspaceId}, ${review.id}, '2026-12', 'review', 1, ${input.pullRequestId})`);
   await db.execute(sql`
     insert into open_review_duck_review_session ("pullRequestId", "userId", "snapshotId")
     values (${input.pullRequestId}, ${fixture.userId}, ${snapshotId})`);
@@ -411,6 +466,15 @@ async function snapshotGraph(pullRequestId: string) {
       (select count(*) from open_review_duck_ai_job_evidence where "jobId" in (select id from j)) as evidence,
       (select count(*) from open_review_duck_ai_review_finding where "jobId" in (select id from j)) as findings,
       (select count(*) from open_review_duck_ai_review_finding where "jobId" in (select id from j) and "unitId" is null) as unanchored_findings,
+      (select count(*) from open_review_duck_ai_review_finding_location where "findingId" in (select id from open_review_duck_ai_review_finding where "jobId" in (select id from j))) as finding_locations,
+      (select count(*) from open_review_duck_ai_review_finding_evidence where "jobId" in (select id from j)) as finding_evidence,
+      (select count(*) from open_review_duck_ai_review_item where "parentJobId" in (select id from j)) as review_items,
+      (select count(*) from open_review_duck_ai_job_turn where "jobId" in (select id from j)) as turns,
+      (select count(*) from open_review_duck_ai_job_tool_call where "jobId" in (select id from j)) as tool_calls,
+      (select count(*) from open_review_duck_ai_job_chunk where "jobId" in (select id from j)) as chunks,
+      (select count(*) from open_review_duck_ai_stream_lease where "jobId" in (select id from j)) as stream_leases,
+      (select count(*) from open_review_duck_ai_usage_ledger where "providerReference" = ${pullRequestId}) as usage,
+      (select count(*) from open_review_duck_ai_usage_ledger where "providerReference" = ${pullRequestId} and "jobId" is null) as detached_usage,
       (select count(*) from open_review_duck_review_session where "pullRequestId" = ${pullRequestId}) as sessions,
       (select count(*) from open_review_duck_sync_run sr join open_review_duck_pull_request p on p."repositoryId" = sr."repositoryId" and p.number = sr."pullRequestNumber" where p.id = ${pullRequestId}) as sync_runs,
       (select count(*) from open_review_duck_sync_run sr join open_review_duck_pull_request p on p."repositoryId" = sr."repositoryId" and p.number = sr."pullRequestNumber" where p.id = ${pullRequestId} and sr."resultSnapshotId" is null) as detached_sync_runs`);
@@ -438,14 +502,26 @@ describe("deleteReviewSnapshot", () => {
 
     const remaining = await snapshotGraph(bulk.pullRequestId);
     expect(remaining).toEqual(await snapshotGraph(cascaded.pullRequestId));
-    // Only the current snapshot's own rows survive: its evidence and finding
-    // lost what pointed into the deleted snapshot, as the foreign keys say.
+    // Only the current snapshot's own rows survive: the old snapshot's AI
+    // runs went with every record they kept, the current run lost the
+    // evidence quoting the old snapshot, its finding there lost its anchor,
+    // and the old run's usage stays on the books without its job.
     expect(remaining).toMatchObject({
       snapshots: "1",
       units: "40",
-      evidence: "0",
-      findings: "1",
+      jobs: "4",
+      evidence: "1",
+      findings: "2",
       unanchored_findings: "1",
+      finding_locations: "1",
+      finding_evidence: "1",
+      review_items: "3",
+      turns: "6",
+      tool_calls: "1",
+      chunks: "10",
+      stream_leases: "1",
+      usage: "2",
+      detached_usage: "1",
       sync_runs: "1",
       detached_sync_runs: "1",
     });
@@ -496,7 +572,7 @@ async function publish(
   version: number,
   units: UnitSpec[],
 ) {
-  const published = snapshot(pullRequestId, version, daysAgo(10 - version));
+  const published = snapshot(pullRequestId, version, hoursAgo(10 - version));
   await db.insert(reviewSnapshots).values(published);
   const rows = await db
     .insert(reviewUnits)
@@ -525,7 +601,7 @@ async function publish(
         unitId: idByKey.get(unit.key) as string,
         userId: fixture.userId,
         semanticHash: unit.semanticHash,
-        signedOffAt: daysAgo(10 - version),
+        signedOffAt: hoursAgo(10 - version),
       })),
     );
   }
@@ -683,5 +759,143 @@ describe("history-preserving retention", () => {
     await pruneExpiredReviewSnapshots(db, fixture.historyRepositoryId);
 
     expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 4]);
+  });
+
+  it("looks for unneeded snapshots inside both limits only after a recent publication", async () => {
+    const pullRequestId = randomUUID();
+    await db
+      .insert(pullRequests)
+      .values(pullRequest(pullRequestId, 203, fixture.historyRepositoryId));
+    const units = [{ key: "alpha", semanticHash: "a1" }];
+    await publish(pullRequestId, 1, units);
+    await publish(pullRequestId, 2, units);
+    const v3 = await publish(pullRequestId, 3, units);
+    await db
+      .update(reviewSnapshots)
+      .set({ createdAt: sql`${reviewSnapshots.createdAt} - interval '3 days'` })
+      .where(eq(reviewSnapshots.pullRequestId, pullRequestId));
+
+    // Every snapshot is inside both limits and nothing was published for
+    // days, so the sweep does not plan this pull request at all.
+    await pruneExpiredReviewSnapshots(db, fixture.historyRepositoryId);
+    expect(await survivingVersions(pullRequestId)).toEqual([1, 2, 3]);
+
+    await db
+      .update(reviewSnapshots)
+      .set({ createdAt: new Date() })
+      .where(eq(reviewSnapshots.id, v3.snapshotId));
+    await pruneExpiredReviewSnapshots(db, fixture.historyRepositoryId);
+    expect(await survivingVersions(pullRequestId)).toEqual([2, 3]);
+  });
+
+  it("keeps a snapshot that gains review history while the sweep waits for the lock", async () => {
+    const repositoryId = randomUUID();
+    await db.insert(repositories).values(repository(repositoryId, 5));
+    const pullRequestId = randomUUID();
+    await db
+      .insert(pullRequests)
+      .values(pullRequest(pullRequestId, 204, repositoryId));
+    const units = [{ key: "alpha", semanticHash: "a1" }];
+    const v1 = await publish(pullRequestId, 1, units);
+    await publish(pullRequestId, 2, units);
+    await publish(pullRequestId, 3, units);
+    await publish(pullRequestId, 4, units);
+
+    let releaseLock!: () => void;
+    const lockReleased = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let lockHeld!: () => void;
+    const holding = new Promise<void>((resolve) => {
+      lockHeld = resolve;
+    });
+    // A synchronization or sign-off holds the publication lock.
+    const contender = db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${`${repositoryId}:204`}))`,
+      );
+      lockHeld();
+      await lockReleased;
+    });
+    await holding;
+    try {
+      const sweep = pruneExpiredReviewSnapshots(db, repositoryId);
+      // The sweep planned v1 without the lock and now waits to retire it.
+      await expect
+        .poll(async () => {
+          const { rows } = await db.execute<{ waiting: number }>(
+            sql`select count(*)::int as waiting from pg_locks where locktype = 'advisory' and not granted`,
+          );
+          return rows[0]?.waiting;
+        })
+        .toBeGreaterThan(0);
+      await db.insert(reviewComments).values({
+        unitId: v1.idByKey.get("alpha") as string,
+        userId: fixture.userId,
+        source: "user",
+        body: "Still relevant",
+        line: 1,
+      });
+      releaseLock();
+      expect(await sweep).toBe(1);
+    } finally {
+      releaseLock();
+      await contender;
+    }
+    // The comment changed what v1 was judged on, so the sweep planned again
+    // and deleted v2 instead.
+    expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 4]);
+  });
+});
+
+describe("retired snapshots", () => {
+  it("are skipped by every read of an older revision and refuse new review state", async () => {
+    const pullRequestId = randomUUID();
+    await db
+      .insert(pullRequests)
+      .values(pullRequest(pullRequestId, 301, fixture.historyRepositoryId));
+    const v1 = await publish(pullRequestId, 1, [
+      { key: "alpha", semanticHash: "a1" },
+    ]);
+    const v2 = await publish(pullRequestId, 2, [
+      { key: "alpha", semanticHash: "a2", requiresReReview: true },
+    ]);
+    const v3 = await publish(pullRequestId, 3, [
+      { key: "alpha", semanticHash: "a3", requiresReReview: true },
+    ]);
+    await db.transaction((tx) => retireSnapshot(tx, v2.snapshotId));
+
+    const states = await reviewStates(pullRequestId, v3.snapshotId);
+    expect(states.previousSnapshotId).toBe(v1.snapshotId);
+    expect(states.index.snapshot?.id).toBe(v3.snapshotId);
+
+    // A reviewer whose page still shows v2 cannot sign off, wait on or
+    // comment on its units.
+    const caller = createCallerFactory(reviewRouter)({
+      db,
+      auth: { userId: fixture.userId, has: () => true },
+      headers: new Headers(),
+    });
+    const retiredUnitId = v2.idByKey.get("alpha") as string;
+    await expect(
+      caller.signOff({ unitId: retiredUnitId, durationSeconds: 5 }),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: RETIRED_SNAPSHOT_MESSAGE,
+    });
+    await expect(
+      db.transaction((tx) => holdPublishedUnits(tx, [retiredUnitId])),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(
+      db.transaction((tx) =>
+        holdPublishedUnits(tx, [v3.idByKey.get("alpha") as string]),
+      ),
+    ).resolves.toBeUndefined();
+    expect(
+      await db
+        .select({ id: signOffs.id })
+        .from(signOffs)
+        .where(eq(signOffs.unitId, retiredUnitId)),
+    ).toEqual([]);
   });
 });

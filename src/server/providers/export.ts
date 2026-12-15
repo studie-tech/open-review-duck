@@ -1,4 +1,4 @@
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import {
   aiJobs,
   pullRequests,
@@ -11,6 +11,7 @@ import {
   signOffs,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import { publishedSnapshot } from "~/server/review/published-snapshots";
 import { snapshotDependencies } from "~/server/review/unit-dependencies";
 
 type Database = typeof database;
@@ -34,7 +35,12 @@ export async function exportRepositoryReviewData(
     ? await db
         .select()
         .from(reviewSnapshots)
-        .where(inArray(reviewSnapshots.pullRequestId, pullRequestIds))
+        .where(
+          and(
+            inArray(reviewSnapshots.pullRequestId, pullRequestIds),
+            publishedSnapshot(),
+          ),
+        )
     : [];
   const snapshotIds = snapshots.map(({ id }) => id);
   const units = snapshotIds.length

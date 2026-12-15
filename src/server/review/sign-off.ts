@@ -1,7 +1,17 @@
 import "server-only";
 
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, exists, inArray, isNull, or, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  exists,
+  inArray,
+  isNull,
+  lte,
+  or,
+  sql,
+} from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
   providerConnections,
@@ -30,6 +40,10 @@ import {
   reviewExperience,
   reviewStatsTransaction,
 } from "./experience";
+import {
+  holdPublishedUnits,
+  RETIRED_SNAPSHOT_MESSAGE,
+} from "./published-snapshots";
 import {
   assignProviderThreadsToUnits,
   providerActivityForUnit,
@@ -700,6 +714,43 @@ export async function persistSignOffs(
         : requested;
     resolved.push({ input, pullRequestId: requested.pullRequestId, unit });
   }
+  // A reviewer may still sign off a unit of an older snapshot, which
+  // retention can retire while the page is open. Such a sign-off would be
+  // deleted with the snapshot, so the reviewer is asked to refresh instead.
+  // Retirement takes the publication lock held above, so this cannot race it.
+  const retiredSnapshotIds = new Set(
+    (
+      await tx
+        .select({ id: reviewSnapshots.id })
+        .from(reviewSnapshots)
+        .where(
+          and(
+            inArray(reviewSnapshots.id, [
+              ...new Set(resolved.map(({ unit }) => unit.snapshotId)),
+            ]),
+            lte(reviewSnapshots.version, 0),
+          ),
+        )
+    ).map(({ id }) => id),
+  );
+  if (retiredSnapshotIds.size > 0) {
+    for (const { input, unit } of resolved) {
+      if (retiredSnapshotIds.has(unit.snapshotId)) {
+        outcomes.set(input.unitId, {
+          code: "CONFLICT",
+          message: RETIRED_SNAPSHOT_MESSAGE,
+          ok: false,
+        });
+      }
+    }
+    resolved.splice(
+      0,
+      resolved.length,
+      ...resolved.filter(
+        ({ unit }) => !retiredSnapshotIds.has(unit.snapshotId),
+      ),
+    );
+  }
   if (resolved.length === 0) return outcomes;
 
   const targetUnitIds = [...new Set(resolved.map(({ unit }) => unit.id))];
@@ -1275,6 +1326,12 @@ export async function beginReviewWaits(
     await withdrawSignOffs(
       tx,
       userId,
+      units.map(({ unitId }) => unitId),
+    );
+    // Withdrawing took the publication lock, which retirement needs, so a
+    // retired snapshot is refused here instead of gaining a wait.
+    await holdPublishedUnits(
+      tx,
       units.map(({ unitId }) => unitId),
     );
     const waitingSince = new Date();

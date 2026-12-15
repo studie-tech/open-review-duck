@@ -2,12 +2,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   providerForReviewerWrite: vi.fn(),
+  holdPublishedUnits: vi.fn(),
   providerScopeForUnit: vi.fn(),
   reviewUnitContainsLine: vi.fn(() => true),
 }));
 
 vi.mock("~/server/providers/user-credentials", () => ({
   providerForReviewerWrite: mocks.providerForReviewerWrite,
+}));
+
+vi.mock("~/server/review/published-snapshots", () => ({
+  holdPublishedUnits: mocks.holdPublishedUnits,
 }));
 
 vi.mock("~/server/review/provider-thread", () => ({
@@ -127,6 +132,7 @@ describe("publishReviewComment", () => {
         })),
       })),
       update,
+      transaction: vi.fn((work: (tx: unknown) => unknown) => work(db)),
     };
     mocks.providerForReviewerWrite.mockResolvedValue({
       publishedAs: "workspace",
@@ -153,5 +159,6 @@ describe("publishReviewComment", () => {
     ).rejects.toThrow(
       "GitHub only accepts comments on changed lines and the 3 lines around them.",
     );
+    expect(mocks.holdPublishedUnits).toHaveBeenCalledWith(db, [scope.unitId]);
   });
 });

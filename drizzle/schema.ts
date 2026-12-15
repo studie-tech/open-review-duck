@@ -1654,6 +1654,9 @@ export const aiReviewItems = createTable(
     // A finding names the job that produced it, and that claim is only
     // trustworthy if the item's own agent can be reached through the pair.
     uniqueIndex("ai_review_item_child_scope_idx").on(t.id, t.childJobId),
+    // Deleting a job checks both keys that name it as an item's agent. Without
+    // an index leading with the child each check reads every item.
+    index("ai_review_item_child_job_idx").on(t.childJobId),
   ],
 );
 
