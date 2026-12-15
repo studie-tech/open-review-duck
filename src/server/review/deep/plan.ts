@@ -1,7 +1,7 @@
 import "server-only";
 
 import { createHash, randomUUID } from "node:crypto";
-import { asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
   aiJobs,
   aiReviewItems,
@@ -181,6 +181,13 @@ export function reviewItemFingerprint(input: ReviewItemFingerprintInput) {
     .join("");
   return createHash("sha256").update(material).digest("hex");
 }
+
+/** Parent statuses a plan must not be sealed under: the run already ended. */
+const STOPPED_PARENT_STATUSES: ReadonlySet<string> = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+]);
 
 /** Loads the deep-review parent whose plan is being sealed. */
 async function readReviewParent(reader: Reader, parentJobId: string) {
@@ -519,6 +526,23 @@ export async function sealReviewPlan(
     await tx.execute(
       sql`select pg_advisory_xact_lock(hashtext(${`deep-review:plan:${parentJobId}`}))`,
     );
+    // The row lock orders this seal against a stop: `ai.cancel` writes the
+    // parent row before it closes the tree, so either the stop lands first and
+    // is seen here, or it waits until the children below exist and closes them.
+    const [lock] = await tx
+      .select({ status: aiJobs.status, cancelledAt: aiJobs.cancelledAt })
+      .from(aiJobs)
+      .where(eq(aiJobs.id, parentJobId))
+      .for("update");
+    if (!lock || lock.cancelledAt || STOPPED_PARENT_STATUSES.has(lock.status)) {
+      return sealedReviewPlan({
+        parentJobId,
+        ruleConfigDigest,
+        skipped: true,
+        items: [],
+        surveyJobId: null,
+      });
+    }
     const current = await readReviewParent(tx, parentJobId);
     const raced = await readSealedPlan(tx, current);
     if (raced) return raced;
@@ -631,7 +655,12 @@ export async function sealReviewPlan(
         ruleConfigDigest,
         deepReviewTerminalState: needsSurvey ? null : "skipped",
       })
-      .where(eq(aiJobs.id, parentJobId));
+      .where(
+        and(
+          eq(aiJobs.id, parentJobId),
+          inArray(aiJobs.status, ["queued", "running"]),
+        ),
+      );
     items.sort(compareSealedItems);
     return sealedReviewPlan({
       parentJobId,
