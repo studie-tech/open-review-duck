@@ -220,7 +220,7 @@ class SweepDeadlineReached extends Error {}
 const TRANSACTION_GRACE_MILLISECONDS = 1_000;
 
 /**
- * The longest a planning or retiring statement may run.
+ * The longest a planning, retiring or other unbatched statement may run.
  *
  * The database pool abandons a query after 20 seconds on the client side,
  * which leaves the statement running and fails with a client error the sweep
@@ -230,11 +230,11 @@ const TRANSACTION_GRACE_MILLISECONDS = 1_000;
 const STATEMENT_MILLISECONDS = 15_000;
 
 /**
- * The longest a deletion step's statement may run.
+ * The longest a statement of a batched deletion step may run.
  *
- * A deletion step that times out is repeated with a smaller batch, so a short
+ * A batched step that times out is repeated with a smaller batch, so a short
  * limit costs little when a batch is too large and leaves the rest of the
- * sweep its time.
+ * sweep its time. Steps that cannot shrink keep the longer limit.
  */
 const DELETION_STATEMENT_MILLISECONDS = 5_000;
 
@@ -580,11 +580,12 @@ export async function pruneExpiredReviewSnapshots(
   /**
    * Runs the deletion steps of one snapshot. A retired snapshot needs no
    * publication lock, but each step claims the snapshot, and a sweep that
-   * finds another deleting it leaves the snapshot to that one.
+   * finds another deleting it leaves the snapshot to that one. Only batched
+   * steps, which shrink when they time out, run under the deletion limit.
    */
   const deletionSteps =
     (snapshotId: string): SnapshotDeletionStep =>
-    (work) =>
+    (work, { batched = false } = {}) =>
       bounded(
         async (tx) => {
           const [claim] = await tx
@@ -595,7 +596,7 @@ export async function pruneExpiredReviewSnapshots(
           if (!claim?.claimed) throw new SnapshotBusy();
           return work(tx);
         },
-        { statementMilliseconds: deletionStatementMilliseconds },
+        batched ? { statementMilliseconds: deletionStatementMilliseconds } : {},
       );
 
   let deleted = 0;

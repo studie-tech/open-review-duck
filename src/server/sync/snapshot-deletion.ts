@@ -40,9 +40,14 @@ import type { db as database } from "~/server/db";
 type Database = typeof database;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
-/** Runs one bounded step of a snapshot deletion in its own transaction. */
+/**
+ * Runs one bounded step of a snapshot deletion in its own transaction.
+ * `batched` marks a step whose size shrinks when it times out, which can
+ * therefore run under a tighter statement limit than one that cannot.
+ */
 export type SnapshotDeletionStep = <T>(
   work: (tx: Transaction) => Promise<T>,
+  options?: { batched?: boolean },
 ) => Promise<T>;
 
 /** The bounds of one kind of batch, in rows or ids per statement. */
@@ -177,7 +182,7 @@ async function adaptiveStep<T>(
     const started = performance.now();
     let result: T;
     try {
-      result = await step((tx) => work(tx, size));
+      result = await step((tx) => work(tx, size), { batched: true });
     } catch (cause) {
       if (!isStatementTimeout(cause)) throw cause;
       if (size <= BATCH_LIMITS[kind].min) {
@@ -197,12 +202,14 @@ async function adaptiveStep<T>(
 
 /**
  * Repeats a step that removes up to a batch of rows until one removes fewer,
- * so nothing it looks for is left.
+ * so nothing it looks for is left. With `untilEmpty`, it repeats until a step
+ * removes nothing, for work whose removals can expose more rows to remove.
  */
 async function drain(
   step: SnapshotDeletionStep,
   kind: BatchKind,
   work: (tx: Transaction, limit: number) => Promise<number>,
+  { untilEmpty = false }: { untilEmpty?: boolean } = {},
 ) {
   for (;;) {
     const { result, size } = await adaptiveStep(
@@ -211,7 +218,7 @@ async function drain(
       work,
       (removed, size) => removed >= size,
     );
-    if (result < size) return;
+    if (untilEmpty ? result === 0 : result < size) return;
   }
 }
 
@@ -431,16 +438,25 @@ async function deleteAiJobs(tx: Transaction, jobIds: string[]) {
   await tx.delete(aiJobs).where(inArray(aiJobs.id, jobIds));
 }
 
-/** Removes a snapshot's AI jobs a few job trees' worth at a time. */
+/**
+ * Removes a snapshot's AI jobs a few job trees' worth at a time. Removing a
+ * job's last children leaves it childless, so this repeats until no job of
+ * the snapshot is left.
+ */
 async function deleteSnapshotAiJobs(
   step: SnapshotDeletionStep,
   snapshotId: string,
 ) {
-  await drain(step, "aiJobs", async (tx, limit) => {
-    const jobIds = await childlessSnapshotJobs(tx, snapshotId, limit);
-    if (jobIds.length > 0) await deleteAiJobs(tx, jobIds);
-    return jobIds.length;
-  });
+  await drain(
+    step,
+    "aiJobs",
+    async (tx, limit) => {
+      const jobIds = await childlessSnapshotJobs(tx, snapshotId, limit);
+      if (jobIds.length > 0) await deleteAiJobs(tx, jobIds);
+      return jobIds.length;
+    },
+    { untilEmpty: true },
+  );
 }
 
 /**
