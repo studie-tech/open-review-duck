@@ -278,7 +278,9 @@ async function insertMovedPullRequest(
 
 describe("automatic intake after synchronizations end", () => {
   it("does not restart a pull request whose latest run a reviewer cancelled", async () => {
-    await insertMovedPullRequest("cancelled");
+    await insertMovedPullRequest("cancelled", {
+      completedAt: new Date(Date.now() - 10_000),
+    });
     await reconcileRepositoryIntake(db, {
       workspaceId: fixture.workspaceId,
       repositoryId: repositoryId(0),
@@ -287,16 +289,20 @@ describe("automatic intake after synchronizations end", () => {
     });
     expect(mocks.startPullRequestSync).not.toHaveBeenCalled();
 
-    // Check now asks again.
+    // Check now asks again, and starts at once.
     await reconcileRepositoryIntake(db, {
       workspaceId: fixture.workspaceId,
       repositoryId: repositoryId(0),
       force: true,
+      checkNow: true,
     });
     expect(mocks.startPullRequestSync).toHaveBeenCalledOnce();
     expect(mocks.startPullRequestSync).toHaveBeenCalledWith(
       db,
-      expect.not.objectContaining({ reviewer: true }),
+      expect.not.objectContaining({ reviewer: true, defer: true }),
+    );
+    expect(mocks.startPullRequestSync.mock.calls[0]?.[1]).not.toHaveProperty(
+      "defer",
     );
   });
 
@@ -311,7 +317,9 @@ describe("automatic intake after synchronizations end", () => {
       changed: 0,
       queued: 0,
     });
-    await reconcileWorkspaceIntake(db, fixture.workspaceId);
+    await expect(
+      reconcileWorkspaceIntake(db, fixture.workspaceId),
+    ).resolves.toMatchObject({ checked: 1, queued: 1 });
     const repository = await db.query.repositories.findFirst({
       where: eq(repositories.id, repositoryId(0)),
     });
@@ -386,6 +394,55 @@ describe("checking a repository by hand", () => {
     expect(mocks.startPullRequestSync).toHaveBeenCalledWith(
       db,
       expect.not.objectContaining({ defer: true }),
+    );
+  });
+
+  it("starts a run waiting for the pull request to settle at once", async () => {
+    await insertMovedPullRequest("completed");
+    // State refresh already tracks the head the waiting run will read.
+    await db
+      .update(pullRequests)
+      .set({ headSha: "c".repeat(40) })
+      .where(eq(pullRequests.repositoryId, repositoryId(0)));
+    await db.insert(syncRuns).values({
+      workspaceId: fixture.workspaceId,
+      repositoryId: repositoryId(0),
+      pullRequestNumber: 5,
+      deferredUntil: new Date(Date.now() + 60_000),
+    });
+    await reconcileRepositoryIntake(db, {
+      workspaceId: fixture.workspaceId,
+      repositoryId: repositoryId(0),
+      force: true,
+      retryFailed: false,
+    });
+    expect(mocks.startPullRequestSync).not.toHaveBeenCalled();
+    await checkNow();
+    expect(mocks.startPullRequestSync).toHaveBeenCalledOnce();
+    expect(mocks.startPullRequestSync.mock.calls[0]?.[1]).toMatchObject({
+      pullRequestNumber: 5,
+    });
+    expect(mocks.startPullRequestSync.mock.calls[0]?.[1]).not.toHaveProperty(
+      "defer",
+    );
+  });
+
+  it("opens a follow-up the last run owes even for a head already tracked", async () => {
+    await insertMovedPullRequest("completed", {
+      followUpRequestedAt: new Date(Date.now() - 10_000),
+    });
+    await db
+      .update(pullRequests)
+      .set({ headSha: "c".repeat(40) })
+      .where(eq(pullRequests.repositoryId, repositoryId(0)));
+    const latest = await db.query.syncRuns.findFirst({
+      where: eq(syncRuns.repositoryId, repositoryId(0)),
+    });
+    await checkNow();
+    expect(mocks.startPullRequestSyncFollowUp).toHaveBeenCalledWith(
+      db,
+      latest?.id,
+      { immediate: true },
     );
   });
 
