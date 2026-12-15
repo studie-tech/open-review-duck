@@ -11,17 +11,19 @@ describe("splitStoppedCoverage", () => {
         { id: "error", state: "failed", failureClass: "provider" },
         { id: "interrupted", state: "failed", failureClass: "cancelled" },
         { id: "queued", state: "failed", failureClass: "cancelled" },
-        { id: "swept", state: "failed", failureClass: "unknown" },
+        { id: "lost-connection", state: "failed", failureClass: "provider" },
       ],
     };
     const split = splitStoppedCoverage(
       payload,
       new Set(["done", "error", "interrupted"]),
     );
-    expect(split.coverage).toMatchObject({ failed: 1, notReviewed: 3 });
+    // A file that failed on its own before its first turn stays a failure,
+    // even though the run was cancelled afterwards.
+    expect(split.coverage).toMatchObject({ failed: 2, notReviewed: 2 });
     expect(
       split.items.filter((item) => item.notReviewed).map(({ id }) => id),
-    ).toEqual(["interrupted", "queued", "swept"]);
+    ).toEqual(["interrupted", "queued"]);
   });
 
   it("counts files a run-wide limit stopped before their first turn", () => {
