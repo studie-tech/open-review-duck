@@ -43,6 +43,7 @@ import {
   forgetSnapshotDeletionBatchSizes,
   retireSnapshot,
   SNAPSHOT_DELETION_BATCH_SIZE,
+  type SnapshotDeletionStep,
   snapshotDeletionBatchSize,
 } from "./snapshot-deletion";
 
@@ -638,6 +639,76 @@ describe("deleteReviewSnapshot", () => {
     ).toEqual([]);
   });
 
+  it("leaves nothing for a unit's or the snapshot's referential actions to remove", async () => {
+    const seeded = await seedPrunablePullRequest(106);
+    await db.execute(sql`
+      insert into open_review_duck_review_snapshot_dependency_graph ("snapshotId", "unitCount", "edgeCount", graph)
+      values (${seeded.oldSnapshotId}, 1, 0, '\\x00'::bytea)`);
+    const { rows: tables } = await db.execute<{ name: string }>(sql`
+      select distinct conrelid::regclass::text as name from pg_constraint
+      where contype = 'f' and confrelid in (
+        'open_review_duck_review_unit'::regclass,
+        'open_review_duck_review_snapshot'::regclass
+      )`);
+    // A referential action runs inside the client's delete of the unit or
+    // snapshot, so a row of another table changed during that statement
+    // was left to the action.
+    const name = `retention_test_${randomUUID().replaceAll("-", "")}`;
+    await db.execute(
+      sql.raw(`
+        create function ${name}() returns trigger language plpgsql as $$
+        declare
+          deleting text := substring(current_query() from '^[[:space:]]*delete from "?(open_review_duck_review_(?:unit|snapshot))"?[[:space:]]');
+        begin
+          if current_setting('retention_test.watch', true) = 'on'
+            and deleting is not null and deleting <> TG_TABLE_NAME then
+            raise exception '% rows were left to a cascade from %', TG_TABLE_NAME, deleting;
+          end if;
+          return null;
+        end $$`),
+    );
+    for (const { name: table } of tables) {
+      await db.execute(
+        sql.raw(
+          `create trigger ${name} after delete or update on ${table} for each row execute function ${name}()`,
+        ),
+      );
+    }
+    /** Runs each deletion step with the cascade watch turned on. */
+    const watched: SnapshotDeletionStep = (work) =>
+      db.transaction(async (tx) => {
+        await tx.execute(
+          sql`select set_config('retention_test.watch', 'on', true)`,
+        );
+        return work(tx);
+      });
+    try {
+      const [signed] = await db
+        .select({ unitId: signOffs.unitId })
+        .from(signOffs)
+        .innerJoin(reviewUnits, eq(reviewUnits.id, signOffs.unitId))
+        .where(eq(reviewUnits.snapshotId, seeded.currentSnapshotId))
+        .limit(1);
+      if (!signed) throw new Error("The fixture sign-off is missing");
+      // Deleting a signed-off unit directly leaves its sign-off to the
+      // cascade, which the trigger reports.
+      await expect(
+        watched((tx) =>
+          tx.delete(reviewUnits).where(eq(reviewUnits.id, signed.unitId)),
+        ),
+      ).rejects.toThrow();
+
+      expect(await deleteReviewSnapshot(watched, seeded.oldSnapshotId)).toBe(
+        true,
+      );
+    } finally {
+      for (const { name: table } of tables) {
+        await db.execute(sql.raw(`drop trigger ${name} on ${table}`));
+      }
+      await db.execute(sql.raw(`drop function ${name}()`));
+    }
+  });
+
   it("can stop between any two steps and finish later", async () => {
     const cascaded = await seedPrunablePullRequest(103);
     const bulk = await seedPrunablePullRequest(104);
@@ -767,6 +838,65 @@ async function reviewStates(pullRequestId: string, snapshotId: string) {
 }
 
 describe("history-preserving retention", () => {
+  it("plans a pull request with many large revisions from one snapshot at a time", {
+    timeout: 60_000,
+  }, async () => {
+    const repositoryId = randomUUID();
+    await db.insert(repositories).values(repository(repositoryId, 5));
+    const pullRequestId = randomUUID();
+    await db
+      .insert(pullRequests)
+      .values(pullRequest(pullRequestId, 151, repositoryId));
+    const revisions = 150;
+    const units = 300;
+    await db.execute(sql`
+      insert into open_review_duck_review_snapshot (id, "pullRequestId", "headSha", "baseSha", version, "createdAt")
+      select md5(${pullRequestId} || v)::uuid, ${pullRequestId}, repeat('a', 40), repeat('b', 40), v,
+        now() - (${revisions} - v) * interval '10 minutes'
+      from generate_series(1, ${revisions}) v`);
+    await db.execute(sql`
+      insert into open_review_duck_review_unit (id, "snapshotId", "stableKey", path, language, kind, name, "startLine", "endLine", "contentHash", "semanticHash", "reviewOrder")
+      select md5(${pullRequestId} || v || '-' || g)::uuid, md5(${pullRequestId} || v)::uuid, 'key-' || g, 'src/large.ts', 'typescript', 'function', 'unit' || g, 1, 2, md5(g::text), md5(g::text), g
+      from generate_series(1, ${revisions}) v cross join generate_series(0, ${units - 1}) g`);
+    // Most units are signed off and carried onto every later revision.
+    await db.execute(sql`
+      insert into open_review_duck_sign_off ("unitId", "userId", "semanticHash")
+      select md5(${pullRequestId} || v || '-' || g)::uuid, ${fixture.userId}, md5(g::text)
+      from generate_series(1, ${revisions}) v cross join generate_series(0, ${units - 1}) g
+      where g % 4 <> 0`);
+    await db.execute(
+      sql`analyze open_review_duck_review_unit, open_review_duck_sign_off`,
+    );
+
+    const transaction = db.transaction.bind(db);
+    const durations: number[] = [];
+    vi.spyOn(db, "transaction").mockImplementation((async (
+      ...args: Parameters<typeof db.transaction>
+    ) => {
+      const started = performance.now();
+      try {
+        return await transaction(...args);
+      } finally {
+        durations.push(performance.now() - started);
+      }
+    }) as typeof db.transaction);
+    const { deleted } = await pruneExpiredReviewSnapshots(
+      db,
+      repositoryId,
+      Date.now() + 3_000,
+    );
+
+    expect(deleted).toBeGreaterThan(0);
+    // The plan and the decision under the lock each read one revision.
+    const [planned, retired] = durations;
+    expect(planned).toBeLessThan(1_000);
+    expect(retired).toBeLessThan(1_000);
+    // Oldest first: the deadline may stop the next deletion half done.
+    const versions = await survivingVersions(pullRequestId);
+    expect(versions.map(Math.abs)[0]).toBe(deleted + 1);
+    expect(versions.at(-1)).toBe(revisions);
+  });
+
   it("keeps exactly the snapshots that review states read", async () => {
     const pullRequestId = randomUUID();
     await db

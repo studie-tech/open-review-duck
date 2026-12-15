@@ -27,6 +27,7 @@ import {
   reviewConceptMembers,
   reviewConcepts,
   reviewSessions,
+  reviewSnapshotDependencyGraphs,
   reviewSnapshots,
   reviewUnitDependencies,
   reviewUnits,
@@ -497,11 +498,15 @@ async function deleteSnapshotUnits(
     );
     if (walk.length === 0) return;
     const unitIds = walk.map(({ id }) => id);
-    await inBatches(step, "memberships", unitIds, (tx, batch) =>
-      tx
+    // Waits and sign-offs went with the review state; deleting any that
+    // remain here keeps them out of the units' referential actions.
+    await inBatches(step, "memberships", unitIds, async (tx, batch) => {
+      await tx
         .delete(reviewConceptMembers)
-        .where(inArray(reviewConceptMembers.unitId, batch)),
-    );
+        .where(inArray(reviewConceptMembers.unitId, batch));
+      await tx.delete(reviewWaits).where(inArray(reviewWaits.unitId, batch));
+      await tx.delete(signOffs).where(inArray(signOffs.unitId, batch));
+    });
     const walkIds = uuidArray(unitIds);
     await drain(step, "unitEdges", (tx, limit) =>
       deleteEdgeRows(
@@ -654,11 +659,14 @@ export async function deleteReviewSnapshot(
   await deleteSnapshotUnits(step, snapshotId);
   await deleteSnapshotConcepts(step, snapshotId);
   await deleteSnapshotFiles(step, snapshotId);
-  const removed = await step((tx) =>
-    tx
+  const removed = await step(async (tx) => {
+    await tx
+      .delete(reviewSnapshotDependencyGraphs)
+      .where(eq(reviewSnapshotDependencyGraphs.snapshotId, snapshotId));
+    return tx
       .delete(reviewSnapshots)
       .where(eq(reviewSnapshots.id, snapshotId))
-      .returning({ id: reviewSnapshots.id }),
-  );
+      .returning({ id: reviewSnapshots.id });
+  });
   return removed.length > 0;
 }
