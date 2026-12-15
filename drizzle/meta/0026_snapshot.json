@@ -1,5 +1,5 @@
 {
-  "id": "f9db7a9c-04ae-4039-b4ec-023d86300a54",
+  "id": "20ce0634-b748-4e0e-894a-945fcddda3e0",
   "prevId": "38ddb4c4-c390-4263-a31e-8f383eade7df",
   "version": "7",
   "dialect": "postgresql",
@@ -1692,6 +1692,22 @@
           ],
           "isUnique": false,
           "where": "\"open_review_duck_ai_review_finding\".\"unitId\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "ai_review_finding_merged_idx": {
+          "name": "ai_review_finding_merged_idx",
+          "columns": [
+            {
+              "expression": "mergedIntoId",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"open_review_duck_ai_review_finding\".\"mergedIntoId\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}

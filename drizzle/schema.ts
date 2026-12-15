@@ -1708,6 +1708,11 @@ export const aiReviewFindings = createTable(
     index("ai_review_finding_unit_idx")
       .on(t.unitId)
       .where(sql`${t.unitId} is not null`),
+    // Deleting a finding detaches the duplicates merged into it. Few findings
+    // are merged, so the index holds only those.
+    index("ai_review_finding_merged_idx")
+      .on(t.mergedIntoId)
+      .where(sql`${t.mergedIntoId} is not null`),
     foreignKey({
       columns: [t.mergedIntoId],
       foreignColumns: [t.id],

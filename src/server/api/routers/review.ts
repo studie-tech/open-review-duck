@@ -236,6 +236,18 @@ const RECENT_PULL_REQUEST_LIMIT = 6;
 /** Failed preparations listed at once; the inbox folds those past its first few. */
 const RECENT_SYNC_FAILURE_LIMIT = 20;
 
+/** Reports whether a write failed because a row it references is gone. */
+function isForeignKeyViolation(cause: unknown) {
+  for (
+    let current: unknown = cause, depth = 0;
+    current && typeof current === "object" && depth < 4;
+    current = (current as { cause?: unknown }).cause, depth++
+  ) {
+    if ((current as { code?: unknown }).code === "23503") return true;
+  }
+  return false;
+}
+
 export const reviewRouter = createTRPCRouter({
   dashboard: protectedProcedure.query(({ ctx }) =>
     openQueuedPullRequests(ctx.db, ctx.auth.userId),
@@ -2485,10 +2497,14 @@ export const reviewRouter = createTRPCRouter({
         });
         // A reply opens no conversation, so this row exists to say who wrote
         // it. Without it the reply would be the one thing ReviewDuck posts
-        // that any other member could rewrite or remove.
-        await ctx.db.transaction(async (tx) => {
-          await holdPublishedUnits(tx, [input.unitId]);
-          await tx.insert(reviewComments).values({
+        // that any other member could rewrite or remove. The provider has
+        // accepted the reply, so it is recorded even if retention retired the
+        // revision meanwhile: refusing now would invite posting it twice. If
+        // retention already removed the unit, the row would have gone with
+        // it anyway.
+        await ctx.db
+          .insert(reviewComments)
+          .values({
             unitId: input.unitId,
             userId: ctx.auth.userId,
             source: "user",
@@ -2502,8 +2518,10 @@ export const reviewRouter = createTRPCRouter({
               reply.externalId,
             ),
             publishedAt: new Date(),
+          })
+          .catch((cause: unknown) => {
+            if (!isForeignKeyViolation(cause)) throw cause;
           });
-        });
         return reply;
       } catch (cause) {
         throw providerThreadError(scope.connection.provider, cause);

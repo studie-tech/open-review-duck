@@ -189,17 +189,22 @@ async function deleteSnapshotReviewState(
 /**
  * Picks AI jobs of a snapshot that no other job runs under: jobs run on the
  * snapshot or on one of its units, and the jobs they started, deepest first.
+ *
+ * The two kinds of root are separate selects, so each is answered by its own
+ * index rather than one scan of every job testing both conditions.
  */
 async function childlessSnapshotJobs(tx: Transaction, snapshotId: string) {
   const jobTable = sql.identifier(getTableName(aiJobs));
   const unitTable = sql.identifier(getTableName(reviewUnits));
   const { rows } = await tx.execute<{ id: string }>(sql`
     with recursive tree(id) as (
-      select id from ${jobTable}
-      where "snapshotId" = ${snapshotId}
-        or "unitId" in (
-          select id from ${unitTable} where "snapshotId" = ${snapshotId}
-        )
+      (
+        select id from ${jobTable} where "snapshotId" = ${snapshotId}
+        union
+        select job.id from ${jobTable} job
+        inner join ${unitTable} unit on unit.id = job."unitId"
+        where unit."snapshotId" = ${snapshotId}
+      )
       union
       select child.id from ${jobTable} child
       inner join tree on child."parentJobId" = tree.id

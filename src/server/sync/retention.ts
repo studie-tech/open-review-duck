@@ -235,6 +235,27 @@ class SweepDeadlineReached extends Error {}
 const TRANSACTION_GRACE_MILLISECONDS = 1_000;
 
 /**
+ * The longest any sweep statement may run.
+ *
+ * The database pool abandons a query after 20 seconds on the client side,
+ * which leaves the statement running and fails with a client error the sweep
+ * cannot tell from any other. Cancelling it on the server first rolls the
+ * step back with a timeout the sweep recognizes, so it stops cleanly.
+ */
+const STATEMENT_MILLISECONDS = 15_000;
+
+/** Raised when another sweep is deleting the same snapshot at this moment. */
+class SnapshotBusy extends Error {}
+
+/**
+ * The advisory lock one deletion step of a snapshot holds, so two sweeps
+ * never run steps of the same snapshot side by side.
+ */
+function snapshotDeletionLockKey(snapshotId: string) {
+  return `snapshot-deletion:${snapshotId}`;
+}
+
+/**
  * How recently a pull request must have published for a sweep to look for
  * snapshots it no longer needs while it is within both limits.
  *
@@ -266,10 +287,15 @@ function publicationLockKey(scope: RetentionScope) {
 }
 
 /**
- * Summarizes what could make a snapshot worth keeping: the pull request's
- * newest snapshot, and the active sign-offs, comments and AI runs on the
- * snapshot. A sweep deletes a snapshot only if this has not changed since it
- * decided to.
+ * Summarizes what the decision to delete a snapshot depends on, so a sweep
+ * deletes it only if none of it changed since the decision.
+ *
+ * Whether a snapshot is needed depends on the whole pull request: a newer
+ * sign-off withdrawn can leave an older snapshot holding the only one, and a
+ * comment or AI run on another snapshot can change which snapshots the count
+ * limit leaves room for. So besides the snapshot's own active sign-offs this
+ * covers the newest snapshot, the pull request's active sign-off count and
+ * latest withdrawal, and its comments and AI runs.
  */
 async function keepReasonsFingerprint(
   tx: Transaction,
@@ -279,6 +305,16 @@ async function keepReasonsFingerprint(
     .select({ id: reviewUnits.id })
     .from(reviewUnits)
     .where(eq(reviewUnits.snapshotId, scope.snapshotId));
+  const pullRequestUnits = tx
+    .select({ id: reviewUnits.id })
+    .from(reviewUnits)
+    .innerJoin(reviewSnapshots, eq(reviewSnapshots.id, reviewUnits.snapshotId))
+    .where(
+      and(
+        eq(reviewSnapshots.pullRequestId, scope.pullRequestId),
+        gt(reviewSnapshots.version, 0),
+      ),
+    );
   const [newest] = await tx
     .select({ id: reviewSnapshots.id })
     .from(reviewSnapshots)
@@ -290,7 +326,7 @@ async function keepReasonsFingerprint(
     )
     .orderBy(desc(reviewSnapshots.version))
     .limit(1);
-  const [signedOff] = await tx
+  const [own] = await tx
     .select({
       ids: sql<string>`md5(coalesce(string_agg(${signOffs.id}::text, ',' order by ${signOffs.id}), ''))`,
     })
@@ -301,17 +337,34 @@ async function keepReasonsFingerprint(
         isNull(signOffs.invalidatedAt),
       ),
     );
+  const [signedOff] = await tx
+    .select({
+      active: sql<number>`count(*) filter (where ${signOffs.invalidatedAt} is null)::int`,
+      lastWithdrawn: sql<string | null>`max(${signOffs.invalidatedAt})::text`,
+    })
+    .from(signOffs)
+    .where(inArray(signOffs.unitId, pullRequestUnits));
   const [commented] = await tx
     .select({ count: sql<number>`count(*)::int` })
     .from(reviewComments)
-    .where(inArray(reviewComments.unitId, snapshotUnits));
+    .where(inArray(reviewComments.unitId, pullRequestUnits));
   const [ran] = await tx
     .select({ count: sql<number>`count(*)::int` })
     .from(aiJobs)
     .where(
-      and(eq(aiJobs.snapshotId, scope.snapshotId), isNull(aiJobs.parentJobId)),
+      and(
+        eq(aiJobs.pullRequestId, scope.pullRequestId),
+        isNull(aiJobs.parentJobId),
+      ),
     );
-  return [newest?.id, signedOff?.ids, commented?.count, ran?.count].join("|");
+  return [
+    newest?.id,
+    own?.ids,
+    signedOff?.active,
+    signedOff?.lastWithdrawn,
+    commented?.count,
+    ran?.count,
+  ].join("|");
 }
 
 /** The next snapshot one pull request's retention would delete, if any. */
@@ -463,7 +516,7 @@ export async function pruneExpiredReviewSnapshots(
       return await db.transaction(
         async (tx) => {
           await tx.execute(
-            sql`select set_config('statement_timeout', ${`${remainingMilliseconds}ms`}, true), set_config('transaction_timeout', ${`${remainingMilliseconds + TRANSACTION_GRACE_MILLISECONDS}ms`}, true)`,
+            sql`select set_config('statement_timeout', ${`${Math.min(remainingMilliseconds, STATEMENT_MILLISECONDS)}ms`}, true), set_config('transaction_timeout', ${`${remainingMilliseconds + TRANSACTION_GRACE_MILLISECONDS}ms`}, true)`,
           );
           if (options.lockKey) {
             await tx.execute(
@@ -485,8 +538,23 @@ export async function pruneExpiredReviewSnapshots(
       throw cause;
     }
   };
-  /** Runs one deletion step; a retired snapshot needs no lock. */
-  const step: SnapshotDeletionStep = (work) => bounded(work);
+  /**
+   * Runs the deletion steps of one snapshot. A retired snapshot needs no
+   * publication lock, but each step claims the snapshot, and a sweep that
+   * finds another deleting it leaves the snapshot to that one.
+   */
+  const deletionSteps =
+    (snapshotId: string): SnapshotDeletionStep =>
+    (work) =>
+      bounded(async (tx) => {
+        const [claim] = await tx
+          .execute<{ claimed: boolean }>(
+            sql`select pg_try_advisory_xact_lock(hashtext(${snapshotDeletionLockKey(snapshotId)})) as claimed`,
+          )
+          .then(({ rows }) => rows);
+        if (!claim?.claimed) throw new SnapshotBusy();
+        return work(tx);
+      });
 
   let deleted = 0;
   try {
@@ -504,6 +572,15 @@ export async function pruneExpiredReviewSnapshots(
         // have arrived. Retire it only if nothing it was judged on changed.
         const retired = await bounded(
           async (tx) => {
+            // Lock the row before reading anything. A comment or wait that
+            // holds the snapshot published either committed before this
+            // lock, and the fingerprint sees it, or waits for retirement and
+            // is refused.
+            await tx
+              .select({ id: reviewSnapshots.id })
+              .from(reviewSnapshots)
+              .where(eq(reviewSnapshots.id, plan.snapshotId))
+              .for("update");
             const fingerprint = await keepReasonsFingerprint(tx, {
               pullRequestId: current.pullRequestId,
               snapshotId: plan.snapshotId,
@@ -524,7 +601,21 @@ export async function pruneExpiredReviewSnapshots(
           continue;
         }
       }
-      if (await deleteReviewSnapshot(step, plan.snapshotId)) deleted += 1;
+      try {
+        if (
+          await deleteReviewSnapshot(
+            deletionSteps(plan.snapshotId),
+            plan.snapshotId,
+          )
+        ) {
+          deleted += 1;
+        }
+      } catch (cause) {
+        // Another sweep is deleting this snapshot; it finishes the pull
+        // request's backlog too.
+        if (cause instanceof SnapshotBusy) continue;
+        throw cause;
+      }
       if (plan.more) scopes.push(current);
     }
   } catch (cause) {
