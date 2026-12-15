@@ -38,10 +38,30 @@ function remoteUrlErrorMessage(label: string, cause: RemoteUrlError) {
   }
 }
 
+/** Where a provider request was aimed, when it concerned one repository. */
+type ProviderErrorContext = {
+  repository?: { owner: string; name: string };
+};
+
+/** Explains a repository the provider no longer returns. */
+function missingRepositoryMessage(
+  provider: ProviderName,
+  label: string,
+  repository: { owner: string; name: string },
+) {
+  const fullName = `${repository.owner}/${repository.name}`;
+  const access =
+    provider === "github"
+      ? "removed from the GitHub App installation's selected repositories, or the token can no longer see it"
+      : "or the token can no longer see it";
+  return `${label} could not find ${fullName}. It may have been renamed, transferred or deleted, ${access}.`;
+}
+
 /** Normalizes provider connection failures into actionable copy. */
 export function providerConnectionErrorMessage(
   provider: ProviderName,
   cause: unknown,
+  context: ProviderErrorContext = {},
 ) {
   const label = providerLabel(provider);
   if (cause instanceof RemoteUrlError) {
@@ -62,6 +82,9 @@ export function providerConnectionErrorMessage(
     return `${label} accepted the token but blocked access. ${permissionHelp[provider]}`;
   }
   if (kind === "not_found") {
+    if (context.repository) {
+      return missingRepositoryMessage(provider, label, context.repository);
+    }
     return provider === "github"
       ? "GitHub could not find this API endpoint. Check the Enterprise API URL, or leave it empty for github.com."
       : `${label} could not find this API endpoint. Check the provider URL and try again.`;

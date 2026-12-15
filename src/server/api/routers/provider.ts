@@ -1085,7 +1085,9 @@ export const providerRouter = createTRPCRouter({
           cause.message.toLowerCase().includes("rate limit");
         throw new TRPCError({
           code: rateLimited ? "TOO_MANY_REQUESTS" : "BAD_GATEWAY",
-          message: providerConnectionErrorMessage(connection.provider, cause),
+          message: providerConnectionErrorMessage(connection.provider, cause, {
+            repository,
+          }),
           cause,
         });
       }
@@ -1306,6 +1308,7 @@ export const providerRouter = createTRPCRouter({
                         message: providerConnectionErrorMessage(
                           connection.provider,
                           cause,
+                          { repository },
                         ),
                         repositoryId: repository.id,
                         repositoryName: repository.name,
