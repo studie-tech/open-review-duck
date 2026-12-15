@@ -31,6 +31,11 @@ export const reviewWorkspaceSchema = z.object({
   pullRequestId: z.string().uuid(),
 });
 
+export const readerFileSchema = reviewWorkspaceSchema.extend({
+  snapshotId: z.string().uuid(),
+  path: z.string().min(1).max(4_096),
+});
+
 export const mergePullRequestSchema = reviewWorkspaceSchema.extend({
   bypassRequirements: z.boolean().default(false),
   bypassReason: z.string().trim().max(500).optional(),

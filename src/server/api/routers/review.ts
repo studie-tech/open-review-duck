@@ -3,15 +3,16 @@ import {
   and,
   desc,
   eq,
+  exists,
   gte,
   inArray,
   isNull,
-  lt,
   ne,
   notInArray,
   or,
   sql,
 } from "drizzle-orm";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import {
   aiJobs,
@@ -129,6 +130,11 @@ import {
   restorePullRequestToQueue,
 } from "~/server/review/queue";
 import {
+  priorSignOffOfUnit,
+  readerFile,
+  readerIndex,
+} from "~/server/review/reader";
+import {
   assertSnapshotIsCurrent,
   beginReviewWaits,
   conceptLayoutSnapshotId,
@@ -186,6 +192,7 @@ import {
   mergePullRequestSchema,
   providerReviewDecisionSchema,
   publishReviewCommentSchema,
+  readerFileSchema,
   releaseReviewWaitsSchema,
   replacePersonalConceptLayoutSchema,
   replyToReviewThreadSchema,
@@ -413,127 +420,126 @@ export const reviewRouter = createTRPCRouter({
         };
       // The unit list, the reviewer's concept layouts and their sign-offs on
       // earlier revisions depend only on the snapshot, so they are one round.
-      const [storedUnits, storedFiles, layouts, priorSignedUnits, priorUnits] =
-        await Promise.all([
-          ctx.db.query.reviewUnits.findMany({
-            where: eq(reviewUnits.snapshotId, snapshot.id),
-            orderBy: [reviewUnits.reviewOrder],
-            columns: WORKSPACE_UNIT_COLUMNS,
-          }),
-          ctx.db.query.snapshotFiles.findMany({
-            where: eq(snapshotFiles.snapshotId, snapshot.id),
-            orderBy: [snapshotFiles.path],
-            columns: {
-              id: true,
-              path: true,
-              previousPath: true,
-              changeType: true,
-              additions: true,
-              deletions: true,
-              isBinary: true,
-              skipReason: true,
-            },
-          }),
-          ctx.db
-            .select()
-            .from(reviewConceptLayouts)
-            .where(
-              and(
-                eq(reviewConceptLayouts.snapshotId, snapshot.id),
-                or(
-                  eq(reviewConceptLayouts.userId, ctx.auth.userId),
-                  isNull(reviewConceptLayouts.userId),
-                ),
-              ),
-            ),
-          snapshot.version > 1
-            ? ctx.db
-                .selectDistinct({ stableKey: reviewUnits.stableKey })
-                .from(signOffs)
-                .innerJoin(reviewUnits, eq(signOffs.unitId, reviewUnits.id))
-                .innerJoin(
-                  reviewSnapshots,
-                  eq(reviewUnits.snapshotId, reviewSnapshots.id),
-                )
-                .where(
-                  and(
-                    eq(signOffs.userId, ctx.auth.userId),
-                    isNull(signOffs.invalidatedAt),
-                    eq(reviewSnapshots.pullRequestId, pullRequest.id),
-                    lt(reviewSnapshots.version, snapshot.version),
-                  ),
-                )
-            : [],
-          previousSnapshot
-            ? ctx.db.query.reviewUnits.findMany({
-                where: eq(reviewUnits.snapshotId, previousSnapshot.id),
-                columns: { stableKey: true },
-              })
-            : [],
-        ]);
-      const activeLayout =
-        layouts.find(({ userId }) => userId === ctx.auth.userId) ??
-        layouts.find(({ userId }) => userId === null);
-      // Source hydration, per-unit review state and the concepts of the active
-      // layout are all derived from that round and are independent of one
-      // another, so they issue together instead of one after the next.
-      const reviewableUnitIds = storedUnits
-        .filter(({ kind }) => kind !== "file")
-        .map(({ id }) => id);
+      // Only a unit a revision changed can have changed since a sign-off, so
+      // earlier sign-offs are looked up for those units alone.
+      const priorSignOff = priorSignOffOfUnit(ctx.db, ctx.auth.userId, {
+        pullRequestId: pullRequest.id,
+        version: snapshot.version,
+      });
+      /**
+       * Joins a unit reference to the snapshot's reviewable units. Reading
+       * dependencies, sign-offs and waits this way rather than by listing
+       * unit ids keeps a whole-repository snapshot from sending tens of
+       * thousands of parameters.
+       */
+      const reviewableUnitOf = (unitId: AnyPgColumn) =>
+        and(
+          eq(reviewUnits.id, unitId),
+          eq(reviewUnits.snapshotId, snapshot.id),
+          sql`${reviewUnits.kind} <> 'file'`,
+        );
       const [
-        allUnits,
+        storedUnits,
+        storedFiles,
+        layouts,
+        priorSignedUnits,
+        priorUnits,
         dependencyRows,
         userSignOffs,
         userWaits,
-        storedConcepts,
       ] = await Promise.all([
-        unitsWithoutSource(storedUnits),
-        reviewableUnitIds.length
+        ctx.db.query.reviewUnits.findMany({
+          where: eq(reviewUnits.snapshotId, snapshot.id),
+          orderBy: [reviewUnits.reviewOrder],
+          columns: WORKSPACE_UNIT_COLUMNS,
+        }),
+        ctx.db.query.snapshotFiles.findMany({
+          where: eq(snapshotFiles.snapshotId, snapshot.id),
+          orderBy: [snapshotFiles.path],
+          columns: {
+            id: true,
+            path: true,
+            previousPath: true,
+            changeType: true,
+            additions: true,
+            deletions: true,
+            isBinary: true,
+            skipReason: true,
+          },
+        }),
+        ctx.db
+          .select()
+          .from(reviewConceptLayouts)
+          .where(
+            and(
+              eq(reviewConceptLayouts.snapshotId, snapshot.id),
+              or(
+                eq(reviewConceptLayouts.userId, ctx.auth.userId),
+                isNull(reviewConceptLayouts.userId),
+              ),
+            ),
+          ),
+        priorSignOff
           ? ctx.db
-              .select({
-                unitId: reviewUnitDependencies.unitId,
-                dependencyId: reviewUnitDependencies.dependencyId,
-              })
-              .from(reviewUnitDependencies)
-              .where(inArray(reviewUnitDependencies.unitId, reviewableUnitIds))
-          : [],
-        reviewableUnitIds.length
-          ? ctx.db
-              .select({
-                unitId: signOffs.unitId,
-                signedOffAt: signOffs.signedOffAt,
-              })
-              .from(signOffs)
+              .select({ stableKey: reviewUnits.stableKey })
+              .from(reviewUnits)
               .where(
                 and(
-                  eq(signOffs.userId, ctx.auth.userId),
-                  inArray(signOffs.unitId, reviewableUnitIds),
-                  isNull(signOffs.invalidatedAt),
+                  eq(reviewUnits.snapshotId, snapshot.id),
+                  eq(reviewUnits.requiresReReview, true),
+                  exists(priorSignOff),
                 ),
               )
           : [],
-        reviewableUnitIds.length
-          ? ctx.db
-              .select({
-                unitId: reviewWaits.unitId,
-                waitingSince: reviewWaits.waitingSince,
-              })
-              .from(reviewWaits)
-              .where(
-                and(
-                  eq(reviewWaits.userId, ctx.auth.userId),
-                  inArray(reviewWaits.unitId, reviewableUnitIds),
-                ),
-              )
-          : [],
-        activeLayout
-          ? ctx.db.query.reviewConcepts.findMany({
-              where: eq(reviewConcepts.layoutId, activeLayout.id),
-              orderBy: [reviewConcepts.reviewOrder],
-              columns: WORKSPACE_CONCEPT_COLUMNS,
+        previousSnapshot
+          ? ctx.db.query.reviewUnits.findMany({
+              where: eq(reviewUnits.snapshotId, previousSnapshot.id),
+              columns: { stableKey: true },
             })
           : [],
+        ctx.db
+          .select({
+            unitId: reviewUnitDependencies.unitId,
+            dependencyId: reviewUnitDependencies.dependencyId,
+          })
+          .from(reviewUnitDependencies)
+          .innerJoin(
+            reviewUnits,
+            reviewableUnitOf(reviewUnitDependencies.unitId),
+          ),
+        ctx.db
+          .select({
+            unitId: signOffs.unitId,
+            signedOffAt: signOffs.signedOffAt,
+          })
+          .from(signOffs)
+          .innerJoin(reviewUnits, reviewableUnitOf(signOffs.unitId))
+          .where(
+            and(
+              eq(signOffs.userId, ctx.auth.userId),
+              isNull(signOffs.invalidatedAt),
+            ),
+          ),
+        ctx.db
+          .select({
+            unitId: reviewWaits.unitId,
+            waitingSince: reviewWaits.waitingSince,
+          })
+          .from(reviewWaits)
+          .innerJoin(reviewUnits, reviewableUnitOf(reviewWaits.unitId))
+          .where(eq(reviewWaits.userId, ctx.auth.userId)),
       ]);
+      const activeLayout =
+        layouts.find(({ userId }) => userId === ctx.auth.userId) ??
+        layouts.find(({ userId }) => userId === null);
+      const storedConcepts = activeLayout
+        ? await ctx.db.query.reviewConcepts.findMany({
+            where: eq(reviewConcepts.layoutId, activeLayout.id),
+            orderBy: [reviewConcepts.reviewOrder],
+            columns: WORKSPACE_CONCEPT_COLUMNS,
+          })
+        : [];
+      const allUnits = unitsWithoutSource(storedUnits);
       const units = allUnits.filter(({ kind }) => kind !== "file");
       const fileContexts = allUnits
         .filter(({ kind }) => kind === "file")
@@ -710,6 +716,16 @@ export const reviewRouter = createTRPCRouter({
         units: workspaceUnits,
       };
     }),
+
+  readerIndex: protectedProcedure
+    .input(reviewWorkspaceSchema)
+    .query(({ ctx, input }) =>
+      readerIndex(ctx.db, ctx.auth.userId, input.pullRequestId),
+    ),
+
+  readerFile: protectedProcedure
+    .input(readerFileSchema)
+    .query(({ ctx, input }) => readerFile(ctx.db, ctx.auth.userId, input)),
 
   movedCode: protectedProcedure
     .input(
