@@ -14,5 +14,9 @@ process.env.STORAGE_ID_KEY ??=
 process.env.LOCAL_DATA_DIR = mkdtempSync(
   path.join(tmpdir(), "reviewduck-test-data-"),
 );
+// Coalescing tests assert waiting rows and timer starts, so the waits are
+// fixed whatever the shell exports.
+process.env.SYNC_QUIET_PERIOD_SECONDS = "180";
+process.env.SYNC_MAX_DEFERRAL_SECONDS = "900";
 process.env.OPENROUTER_MANAGEMENT_KEY ??=
   "integration-openrouter-management-key";

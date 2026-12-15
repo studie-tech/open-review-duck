@@ -3116,13 +3116,13 @@ export const reviewRouter = createTRPCRouter({
     .input(z.object({ syncId: z.string().uuid() }))
     .mutation(async ({ ctx, input }) => {
       const [sync] = await ctx.db
-        .select({ runId: workflowRuns.providerRunId })
+        .select({ status: syncRuns.status, runId: workflowRuns.providerRunId })
         .from(syncRuns)
         .innerJoin(
           workspaceMembers,
           eq(syncRuns.workspaceId, workspaceMembers.workspaceId),
         )
-        .innerJoin(workflowRuns, eq(syncRuns.workflowRunId, workflowRuns.id))
+        .leftJoin(workflowRuns, eq(syncRuns.workflowRunId, workflowRuns.id))
         .where(
           and(
             eq(syncRuns.id, input.syncId),
@@ -3131,12 +3131,25 @@ export const reviewRouter = createTRPCRouter({
         )
         .limit(1);
       if (!sync) throw new TRPCError({ code: "NOT_FOUND" });
-      await cancelWorkflowRun(ctx.db, sync.runId);
-      await ctx.db
+      // Only a run still waiting, starting or analyzing is cancelled; one
+      // that has already ended keeps its outcome.
+      const [cancelled] = await ctx.db
         .update(syncRuns)
-        .set({ status: "cancelled", completedAt: new Date() })
-        .where(eq(syncRuns.id, input.syncId));
-      await settleQuietly(ctx.db, input.syncId, { cancelled: true });
+        .set({
+          status: "cancelled",
+          completedAt: new Date(),
+          deferredUntil: null,
+        })
+        .where(
+          and(
+            eq(syncRuns.id, input.syncId),
+            inArray(syncRuns.status, ["queued", "running"]),
+          ),
+        )
+        .returning({ id: syncRuns.id });
+      if (!cancelled) return { status: sync.status };
+      if (sync.runId) await cancelWorkflowRun(ctx.db, sync.runId);
+      await settleQuietly(ctx.db, input.syncId);
       return { status: "cancelled" as const };
     }),
 

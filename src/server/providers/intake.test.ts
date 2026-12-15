@@ -13,7 +13,8 @@ vi.mock("../workflows/service", () => ({
 }));
 
 import type { db as database } from "~/server/db";
-import { reconcileWorkspaceIntake } from "./intake";
+import { SYNC_QUIET_PERIOD_MS } from "~/server/sync/coalescing";
+import { continuesAutomaticChain, reconcileWorkspaceIntake } from "./intake";
 import {
   automaticSyncSlots,
   shouldRetryFailedAutomaticSync,
@@ -137,5 +138,56 @@ describe("workspace intake reconciliation", () => {
       expect.anything(),
     );
     expect(result).toEqual({ checked: 0, queued: 0, stateChanges: 0 });
+  });
+});
+
+describe("continuing an automatic chain", () => {
+  const now = new Date("2026-12-01T12:00:00Z");
+  /** Returns the instant a number of milliseconds before now. */
+  function ago(milliseconds: number) {
+    return new Date(now.getTime() - milliseconds);
+  }
+
+  it("continues after an automatic run that ended within the quiet period", () => {
+    expect(
+      continuesAutomaticChain(
+        {
+          completedAt: ago(1_000),
+          reviewerRequestedAt: null,
+          followUpCount: 4,
+        },
+        now,
+      ),
+    ).toEqual({ followUpCount: 5 });
+  });
+
+  it("starts fresh after a quiet period, a reviewer's run, or no ended run", () => {
+    expect(
+      continuesAutomaticChain(
+        {
+          completedAt: ago(SYNC_QUIET_PERIOD_MS),
+          reviewerRequestedAt: null,
+          followUpCount: 4,
+        },
+        now,
+      ),
+    ).toBeUndefined();
+    expect(
+      continuesAutomaticChain(
+        {
+          completedAt: ago(1_000),
+          reviewerRequestedAt: ago(2_000),
+          followUpCount: null,
+        },
+        now,
+      ),
+    ).toBeUndefined();
+    expect(
+      continuesAutomaticChain(
+        { completedAt: null, reviewerRequestedAt: null, followUpCount: null },
+        now,
+      ),
+    ).toBeUndefined();
+    expect(continuesAutomaticChain(undefined, now)).toBeUndefined();
   });
 });

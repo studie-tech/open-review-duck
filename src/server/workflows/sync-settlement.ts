@@ -37,8 +37,9 @@ const DUE_REPOSITORIES_PER_PASS = 25;
  * ended: completed, failed, recovered, cancelled, or never started.
  *
  * The follow-up run that pushes during it asked for is opened first; a
- * failure there is thrown so a durable step retries it. A run a reviewer
- * cancelled opens none: cancelling must not restart the pull request.
+ * failure there is thrown so a durable step retries it. Only the pushes'
+ * newer head is followed up, so a cancelled run is not restarted; its
+ * follow-up waits like an automatic one.
  *
  * Repository-wide maintenance walks the whole repository and lists its open
  * pull requests at the provider. Only a run's own workflow performs it; an
@@ -49,21 +50,14 @@ const DUE_REPOSITORIES_PER_PASS = 25;
 export async function settleEndedPullRequestSync(
   db: Database,
   syncId: string,
-  options: { maintain: "now" | "later"; followUp?: boolean },
+  options: { maintain: "now" | "later" },
 ) {
   const run = await db.query.syncRuns.findFirst({
     columns: { id: true, repositoryId: true, workspaceId: true },
     where: eq(syncRuns.id, syncId),
   });
   if (!run) return;
-  if (options.followUp === false) {
-    await db
-      .update(syncRuns)
-      .set({ followUpRequestedAt: null })
-      .where(eq(syncRuns.id, run.id));
-  } else {
-    await startPullRequestSyncFollowUp(db, run.id);
-  }
+  await startPullRequestSyncFollowUp(db, run.id);
   if (options.maintain === "now") {
     await maintainRepositoryAfterSync(db, run);
   } else {
@@ -84,7 +78,7 @@ async function markRepositoryMaintenanceDue(
 
 /**
  * Retires expired snapshots and continues automatic intake for a repository
- * once its last run in flight has ended.
+ * once its last run in flight has ended, within the deadline if one is given.
  *
  * Both walk the whole repository. While another run is starting or analyzing
  * they are left to it: it ends through its own workflow, which maintains, or
@@ -94,6 +88,7 @@ async function markRepositoryMaintenanceDue(
 export async function maintainRepositoryAfterSync(
   db: Database,
   run: { id?: string; repositoryId: string; workspaceId: string },
+  options: { deadline?: number } = {},
 ) {
   const startedAt = new Date();
   const recent = new Date(startedAt.getTime() - MAINTENANCE_IN_FLIGHT_MS);
@@ -108,7 +103,12 @@ export async function maintainRepositoryAfterSync(
     ),
   });
   if (other) return false;
-  await cleanupPullRequestSources(db, run.repositoryId);
+  await cleanupPullRequestSources(db, run.repositoryId, options.deadline);
+  // Out of time, retention may have stopped early and intake would list the
+  // provider past the deadline: the mark stays for the next catch-up.
+  if (options.deadline !== undefined && Date.now() >= options.deadline) {
+    return false;
+  }
   try {
     const { reconcileRepositoryIntake } = await import(
       "~/server/providers/intake"
@@ -157,7 +157,9 @@ export async function maintainDueRepositories(
   let maintained = 0;
   for (const repository of due) {
     if (Date.now() >= options.deadline) break;
-    if (await maintainRepositoryAfterSync(db, repository)) maintained += 1;
+    if (await maintainRepositoryAfterSync(db, repository, options)) {
+      maintained += 1;
+    }
   }
   return maintained;
 }
