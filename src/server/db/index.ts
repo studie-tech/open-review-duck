@@ -20,7 +20,6 @@ const pool =
       max: reviewPoolSize({
         configured: env.DATABASE_POOL_MAX,
         toolSlots: env.DEEP_REVIEW_TOOL_SLOTS,
-        executionSlots: env.DEEP_REVIEW_EXECUTION_SLOTS,
         development: env.NODE_ENV !== "production",
       }),
       idleTimeoutMillis: 20_000,
