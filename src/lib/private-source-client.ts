@@ -165,12 +165,26 @@ async function hydratePrivateReviewSource<Unit extends PrivateSourceRange>(
   signal?: AbortSignal,
   reusable?: VerifiedPrivateSourceCache,
 ) {
-  /** Deduplicates downloads while hydrating related review units. */
+  /**
+   * Deduplicates downloads while hydrating related review units. A download
+   * that fails leaves the map, so the next unit or load that needs the
+   * object asks for it again.
+   */
   const load = (blobId: string) => {
     let pending = cache.get(blobId);
     if (!pending) {
-      pending = privateObject(blobId, snapshotId, unit.path, signal, reusable);
-      cache.set(blobId, pending);
+      const download = privateObject(
+        blobId,
+        snapshotId,
+        unit.path,
+        signal,
+        reusable,
+      );
+      download.catch(() => {
+        if (cache.get(blobId) === download) cache.delete(blobId);
+      });
+      cache.set(blobId, download);
+      pending = download;
     }
     return pending;
   };

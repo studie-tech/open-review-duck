@@ -67,6 +67,7 @@ const readerQueries = vi.hoisted(() => {
     index: undefined as unknown,
     indexOptions: undefined as unknown,
     indexFetching: false,
+    fileFetching: false,
     files: new Map<string, unknown>(),
     fileErrors: new Map<string, { message: string }>(),
     fetchFile: vi.fn(),
@@ -173,6 +174,7 @@ vi.mock("~/trpc/react", async () => {
                   ? undefined
                   : readerQueries.files.get(input.path),
               isError: Boolean(error),
+              isFetching: readerQueries.fileFetching,
               error,
               refetch: readerQueries.refetchFile,
             };
@@ -403,6 +405,7 @@ afterEach(() => {
   readerQueries.index = undefined;
   readerQueries.error = null;
   readerQueries.indexFetching = false;
+  readerQueries.fileFetching = false;
   readerQueries.files = new Map();
   readerQueries.fileErrors = new Map();
   sequence = 0;
@@ -873,6 +876,73 @@ describe("RepositoryReader", () => {
     expect(screen.queryByText(/Loading verified source/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /try again/i }));
     expect(readerQueries.refetchFile).toHaveBeenCalled();
+  });
+
+  it("does not restart a file load that is already under way", async () => {
+    readerQueries.fileErrors.set("src/slow.ts", { message: "Bad gateway" });
+    readerQueries.fileFetching = true;
+    render(
+      <ShellHarness>
+        <TestReader data={makeData([makeUnit({ path: "src/slow.ts" })])} />
+      </ShellHarness>,
+    );
+
+    const retry = await screen.findByRole("button", { name: /trying again/i });
+    expect(retry).toBeDisabled();
+    fireEvent.click(retry);
+    expect(readerQueries.refetchFile).not.toHaveBeenCalled();
+  });
+
+  it("cancels a refresh the reader started before saving the next file", async () => {
+    const first = makeUnit({ path: "src/first.ts", snapshotFileId: "file-1" });
+    const second = makeUnit({
+      path: "src/second.ts",
+      snapshotFileId: "file-2",
+    });
+    readerQueries.indexFetching = true;
+    render(
+      <ShellHarness>
+        <TestReader data={makeData([first, second])} />
+      </ShellHarness>,
+    );
+    await sourceLoaded();
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: /in src\/first\.ts/i }),
+    );
+    expect(readerQueries.cancelIndex).toHaveBeenCalledTimes(1);
+    const options = mutationSpies.signOffOptions.mock.calls.at(-1)?.[0] as {
+      onSuccess: (result: {
+        snapshotFileId: string;
+        signedUnitIds: string[];
+      }) => void;
+    };
+
+    // The cancelled refresh has settled by the time the first save lands.
+    readerQueries.indexFetching = false;
+    act(() => {
+      readerQueries.setIndex({ ...(readerQueries.index as object) });
+    });
+    // The refresh that follows the first save has not been rendered yet when
+    // the second file is saved.
+    act(() => {
+      options.onSuccess({
+        snapshotFileId: "file-1",
+        signedUnitIds: [first.id],
+      });
+      fireEvent.click(
+        screen.getByRole("checkbox", { name: /in src\/second\.ts/i }),
+      );
+    });
+    expect(readerQueries.invalidateIndex).toHaveBeenCalledTimes(1);
+    expect(readerQueries.cancelIndex).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      options.onSuccess({
+        snapshotFileId: "file-2",
+        signedUnitIds: [second.id],
+      });
+    });
+    expect(readerQueries.invalidateIndex).toHaveBeenCalledTimes(2);
   });
 
   it("keeps the tree's handlers across a sign-off", async () => {
