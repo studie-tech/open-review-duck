@@ -15,6 +15,7 @@ import {
   aiReviewFindings,
   aiReviewItems,
   reviewSnapshotDependencyGraphs,
+  reviewUnits,
 } from "@/drizzle/schema";
 import {
   encodeUnitDependencyGraph,
@@ -84,6 +85,7 @@ function tableName(table: unknown): string {
   if (table === aiJobEvidence) return "ai_job_evidence";
   if (table === reviewSnapshotDependencyGraphs)
     return "review_snapshot_dependency_graph";
+  if (table === reviewUnits) return "review_unit";
   return "unknown";
 }
 
@@ -704,6 +706,10 @@ describe("validateDeepReviewSurveyFindings", () => {
 describe("deepReviewSurveyPromptInput", () => {
   it("carries the shape of the change and no file bodies", async () => {
     const { database } = fakeDatabase({
+      review_unit: [
+        { id: "unit-1", reviewOrder: 0, stableKey: "src/a.ts:compute" },
+        { id: "unit-2", reviewOrder: 1, stableKey: "src/b.ts:use" },
+      ],
       // unit-1 depends on unit-2, numbered by their review order.
       review_snapshot_dependency_graph: [
         {
@@ -750,8 +756,6 @@ describe("deepReviewSurveyPromptInput", () => {
             kind: "function",
             startLine: 1,
             endLine: 3,
-            reviewOrder: 0,
-            stableKey: "src/a.ts:compute",
           },
           {
             id: "unit-2",
@@ -760,8 +764,6 @@ describe("deepReviewSurveyPromptInput", () => {
             kind: "function",
             startLine: 1,
             endLine: 2,
-            reviewOrder: 1,
-            stableKey: "src/b.ts:use",
           },
         ],
       } as never as Partial<DeepReviewContext>),
@@ -781,6 +783,48 @@ describe("deepReviewSurveyPromptInput", () => {
     ]);
     expect(input.fileFindings).toEqual([
       { path: "src/a.ts", severity: "high", title: "Null deref" },
+    ]);
+  });
+
+  it("reads a snapshot larger than the units the run loads", async () => {
+    // The run loads only the first two of three units; the graph numbers all
+    // three, and the edges touching the third are left out.
+    const { database } = fakeDatabase({
+      review_unit: [
+        { id: "unit-3", reviewOrder: 2, stableKey: "src/c.ts:late" },
+        { id: "unit-1", reviewOrder: 0, stableKey: "src/a.ts:compute" },
+        { id: "unit-2", reviewOrder: 1, stableKey: "src/b.ts:use" },
+      ],
+      review_snapshot_dependency_graph: [
+        {
+          unitCount: 3,
+          edgeCount: 3,
+          graph: encodeUnitDependencyGraph(
+            unitDependencyGraphFromAdjacency([[1, 2], [], [1]]),
+          ),
+        },
+      ],
+    });
+    const input = await deepReviewSurveyPromptInput(database, {
+      job,
+      parentJobId: "00000000-0000-4000-8000-000000000001",
+      repository: fakeRepository({
+        snapshot: { id: "snapshot-larger-than-loaded" },
+        changedFiles: () => [],
+        units: async () => [
+          { id: "unit-1", path: "src/a.ts", name: "compute", kind: "function" },
+          { id: "unit-2", path: "src/b.ts", name: "use", kind: "function" },
+        ],
+      } as never as Partial<DeepReviewContext>),
+    });
+    expect(input.dependencies).toEqual([
+      {
+        fromPath: "src/a.ts",
+        fromName: "compute",
+        toPath: "src/b.ts",
+        toName: "use",
+        kind: "function",
+      },
     ]);
   });
 });

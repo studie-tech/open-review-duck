@@ -8,6 +8,7 @@ import {
   snapshotUnitDependencies,
   snapshotUnitOrder,
   type UnitDependencyGraph,
+  unitDependencyGraphCache,
   unitDependencyGraphFromAdjacency,
   unitDependencyTargets,
 } from "./unit-dependency-graph";
@@ -258,5 +259,48 @@ describe("snapshot unit dependencies", () => {
     expect(() => snapshotUnitDependencies(["a", "b"], graph)).toThrow(
       "has 4 units but the snapshot has 2",
     );
+  });
+});
+
+describe("the decoded graph cache", () => {
+  /** A graph of the given number of edges, all from node 0. */
+  const graphOf = (edges: number) =>
+    unitDependencyGraphFromAdjacency([
+      Array.from({ length: edges }, (_, index) => index),
+      ...Array.from({ length: Math.max(0, edges - 1) }, () => []),
+    ]);
+
+  it("counts a graph stored twice for one snapshot once", () => {
+    const cache = unitDependencyGraphCache(10);
+    // Two requests that miss together both decode and both store.
+    cache.set("a", graphOf(4));
+    cache.set("a", graphOf(4));
+    cache.set("a", graphOf(4));
+    expect(cache.edgeCount).toBe(4);
+    expect(cache.size).toBe(1);
+    cache.set("b", graphOf(6));
+    expect(cache.edgeCount).toBe(10);
+    expect(cache.get("a")?.edgeCount).toBe(4);
+    expect(cache.get("b")?.edgeCount).toBe(6);
+  });
+
+  it("drops the least recently read graph beyond the budget", () => {
+    const cache = unitDependencyGraphCache(10);
+    cache.set("a", graphOf(4));
+    cache.set("b", graphOf(4));
+    cache.get("a");
+    cache.set("c", graphOf(4));
+    expect(cache.get("b")).toBeUndefined();
+    expect(cache.get("a")).toBeDefined();
+    expect(cache.get("c")).toBeDefined();
+    expect(cache.edgeCount).toBe(8);
+  });
+
+  it("does not keep a graph larger than the budget", () => {
+    const cache = unitDependencyGraphCache(10);
+    cache.set("a", graphOf(4));
+    cache.set("a", graphOf(11));
+    expect(cache.get("a")).toBeUndefined();
+    expect(cache.edgeCount).toBe(0);
   });
 });

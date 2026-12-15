@@ -23,7 +23,6 @@ import type { db as database } from "~/server/db";
 import { selectByIdsInChunks } from "~/server/db/select-in-chunks";
 import { observeOperation } from "~/server/observability/sentry";
 import { providerForConnection } from "~/server/providers/credentials";
-import { snapshotDependencies } from "~/server/review/unit-dependencies";
 import { reviewSnapshotSourcesAvailable } from "~/server/storage/snapshot-sources";
 import {
   persistSourceBlob,
@@ -365,17 +364,8 @@ export async function syncPullRequest(
     }
     const previousUnits = preexistingUnits;
     const previousUnitIds = previousUnits.map((unit) => unit.id);
-    const previousDependencies = preexistingSnapshot
-      ? await snapshotDependencies(tx, preexistingSnapshot.id, previousUnits)
-      : undefined;
-    const previousStableKeyById = new Map(
-      previousUnits.map((unit) => [unit.id, unit.stableKey]),
-    );
-    /** Names a previous unit's dependencies by stable key. */
-    const previousDependencyKeys = (unitId: string) =>
-      (previousDependencies?.dependenciesOf(unitId) ?? []).flatMap(
-        (dependencyId) => previousStableKeyById.get(dependencyId) ?? [],
-      );
+    // Reconciliation compares semantic hashes alone, so the previous units
+    // are rebuilt without their dependencies.
     const previousAnalysisUnits = previousUnits.map(
       (unit): AnalyzedUnit => ({
         stableKey: unit.stableKey,
@@ -394,7 +384,7 @@ export async function syncPullRequest(
         changeType: unit.changeType,
         complexity: unit.complexity,
         changedLineCount: unit.changedLineCount,
-        dependencies: previousDependencyKeys(unit.id),
+        dependencies: [],
         depth: unit.depth,
         reviewOrder: unit.reviewOrder,
       }),

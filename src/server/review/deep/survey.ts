@@ -14,7 +14,7 @@ import {
   pullRequests,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
-import { snapshotDependencies } from "~/server/review/unit-dependencies";
+import { loadSnapshotDependencies } from "~/server/review/unit-dependencies";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
 import {
   type AnchorRange,
@@ -646,8 +646,11 @@ export async function deepReviewSurveyPromptInput(
   if (!pullRequest) throw new Error("Deep review pull request not found");
   const units = await input.repository.units();
   const unitById = new Map(units.map((unit) => [unit.id, unit]));
+  // The run loads at most a bounded prefix of a large snapshot's units, while
+  // the graph numbers all of them; edges are read whole and narrowed to the
+  // loaded units below.
   const edges = (
-    await snapshotDependencies(db, input.repository.snapshot.id, units)
+    await loadSnapshotDependencies(db, input.repository.snapshot.id)
   ).edges();
   const dependencies: SurveyPromptDependencyEdge[] = [];
   for (const edge of edges) {

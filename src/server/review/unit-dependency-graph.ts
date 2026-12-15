@@ -343,3 +343,50 @@ export function snapshotUnitDependencies(
     },
   };
 }
+
+/**
+ * Keeps decoded graphs by snapshot id within a budget of edges, dropping the
+ * least recently read first. A graph larger than the whole budget is not kept.
+ */
+export function unitDependencyGraphCache(edgeBudget: number) {
+  const graphs = new Map<string, UnitDependencyGraph>();
+  let edgeCount = 0;
+  return {
+    /** Returns a kept graph and marks it the most recently read. */
+    get(snapshotId: string) {
+      const graph = graphs.get(snapshotId);
+      if (graph) {
+        graphs.delete(snapshotId);
+        graphs.set(snapshotId, graph);
+      }
+      return graph;
+    },
+    /**
+     * Keeps a graph, replacing any kept for the same snapshot: two requests
+     * that miss together both decode, and the second stores over the first.
+     */
+    set(snapshotId: string, graph: UnitDependencyGraph) {
+      const replaced = graphs.get(snapshotId);
+      if (replaced) {
+        graphs.delete(snapshotId);
+        edgeCount -= replaced.edgeCount;
+      }
+      if (graph.edgeCount > edgeBudget) return;
+      graphs.set(snapshotId, graph);
+      edgeCount += graph.edgeCount;
+      for (const [key, kept] of graphs) {
+        if (edgeCount <= edgeBudget) break;
+        graphs.delete(key);
+        edgeCount -= kept.edgeCount;
+      }
+    },
+    /** How many edges the kept graphs hold together. */
+    get edgeCount() {
+      return edgeCount;
+    },
+    /** How many graphs are kept. */
+    get size() {
+      return graphs.size;
+    },
+  };
+}

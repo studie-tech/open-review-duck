@@ -14,6 +14,7 @@ import {
   snapshotUnitDependencies,
   snapshotUnitOrder,
   type UnitDependencyGraph,
+  unitDependencyGraphCache,
 } from "./unit-dependency-graph";
 
 type Database = typeof database;
@@ -21,26 +22,11 @@ type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 type Reader = Database | Transaction;
 
 /**
- * How many edges of decoded graphs this process keeps, about sixteen megabytes.
- *
- * A stored graph never changes, so the review workspace of a repository
+ * Decoded graphs this process keeps, four million edges or about sixteen
+ * megabytes. A stored graph never changes, so the review workspace of a repository
  * snapshot reads and decodes its million edges once rather than on every load.
  */
-const GRAPH_CACHE_EDGE_BUDGET = 4_000_000;
-const graphCache = new Map<string, UnitDependencyGraph>();
-let cachedEdgeCount = 0;
-
-/** Keeps a decoded graph, dropping the least recently read beyond the budget. */
-function cacheGraph(snapshotId: string, graph: UnitDependencyGraph) {
-  if (graph.edgeCount > GRAPH_CACHE_EDGE_BUDGET) return;
-  graphCache.set(snapshotId, graph);
-  cachedEdgeCount += graph.edgeCount;
-  for (const [key, cached] of graphCache) {
-    if (cachedEdgeCount <= GRAPH_CACHE_EDGE_BUDGET) break;
-    graphCache.delete(key);
-    cachedEdgeCount -= cached.edgeCount;
-  }
-}
+const graphCache = unitDependencyGraphCache(4_000_000);
 
 /**
  * Reads and decodes a snapshot's stored graph, or returns null for a snapshot
@@ -51,11 +37,7 @@ export async function readSnapshotDependencyGraph(
   snapshotId: string,
 ): Promise<UnitDependencyGraph | null> {
   const cached = graphCache.get(snapshotId);
-  if (cached) {
-    graphCache.delete(snapshotId);
-    graphCache.set(snapshotId, cached);
-    return cached;
-  }
+  if (cached) return cached;
   const [row] = await db
     .select({
       unitCount: reviewSnapshotDependencyGraphs.unitCount,
@@ -71,7 +53,7 @@ export async function readSnapshotDependencyGraph(
       `The dependency graph of snapshot ${snapshotId} does not match its recorded size`,
     );
   }
-  cacheGraph(snapshotId, graph);
+  graphCache.set(snapshotId, graph);
   return graph;
 }
 
