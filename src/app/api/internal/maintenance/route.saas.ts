@@ -13,11 +13,11 @@ import { reconcileReviewStats } from "~/server/review/experience";
 import { hasBearerToken } from "~/server/security/bearer-token";
 import { pruneExpiredRateLimits } from "~/server/security/rate-limit";
 import { pruneAllOrphanSourceBlobs } from "~/server/storage/source-blobs";
-import { pruneExpiredReviewSnapshots } from "~/server/sync/retention";
 import {
   recoverAbandonedAiJobs,
   recoverAbandonedPullRequestSyncs,
 } from "~/server/workflows/recovery";
+import { pruneReviewSnapshotsAndDrain } from "~/server/workflows/retention-drain-start";
 import { reopenPendingFollowUps } from "~/server/workflows/service";
 import { maintainDueRepositories } from "~/server/workflows/sync-settlement";
 
@@ -40,7 +40,7 @@ export async function POST(request: NextRequest) {
     pullRequestFollowUps: () => reopenPendingFollowUps(db, { deadline }),
     repositorySyncMaintenance: () => maintainDueRepositories(db, { deadline }),
     aiRuns: () => recoverAbandonedAiJobs(db),
-    snapshots: () => pruneExpiredReviewSnapshots(db, undefined, deadline),
+    snapshots: () => pruneReviewSnapshotsAndDrain(db, undefined, deadline),
     reviewStats: () => reconcileReviewStats(db, { deadline }),
     rateLimits: () => pruneExpiredRateLimits(db),
     streamLeases: () => pruneExpiredAiStreamLeases(db),
