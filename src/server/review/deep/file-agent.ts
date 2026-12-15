@@ -50,7 +50,7 @@ import {
   deepReviewFileTools,
 } from "./file-tools";
 import { deepReviewTreeLockKey } from "./finalize";
-import { withTransientRetry } from "./provider-retry";
+import { RunHaltedError, withTransientRetry } from "./provider-retry";
 import { sanitizeReason } from "./redaction";
 import {
   DEEP_REVIEW_PLAN_MAX_CHECKPOINTS,
@@ -502,6 +502,16 @@ async function executeDeepReviewTurn(
   } catch (cause) {
     // The whole point of the catch: this file is now failed coverage, and the
     // other files of the run never learn that it happened.
+    if (cause instanceof RunHaltedError) {
+      return await closeItem(db, {
+        job,
+        item,
+        state: "failed",
+        failureClass: cause.failureClass,
+        reason: cause.message,
+        error: cause.message,
+      });
+    }
     const reason = sanitizeReason(cause);
     return await closeItem(db, {
       job,
@@ -512,6 +522,34 @@ async function executeDeepReviewTurn(
       error: reason,
     });
   }
+}
+
+/**
+ * Re-reads whether the run was stopped or ran out of time since the turn began.
+ *
+ * Only cancellation and the wall clock are checked: a retry spends nothing
+ * until it succeeds, so the tree's spend has not moved since the gate read it.
+ */
+async function readRunHalt(db: Database, parentJobId: string) {
+  const parent = await db.query.aiJobs.findFirst({
+    columns: { startedAt: true, cancelledAt: true, status: true },
+    where: eq(aiJobs.id, parentJobId),
+  });
+  if (!parent) return null;
+  return deepReviewRunStop({
+    parent: {
+      ...parent,
+      reservedInputTokens: 0,
+      reservedOutputTokens: 0,
+      reservedMicroUsd: 0,
+    },
+    usage: {
+      toolCalls: 0,
+      sourceBytes: 0,
+      consumedTokens: 0,
+      consumedMicroUsd: 0,
+    },
+  });
 }
 
 /** Runs the model for one turn and records whatever it settles the item as. */
@@ -614,29 +652,31 @@ async function runAgentTurn(
 
   const tools = finalTurn ? closingTools(allTools) : allTools;
   const result = await observeOperation(agent.operation, "ai.model", () =>
-    withTransientRetry(() =>
-      generateText({
-        model: resolved.model,
-        system: agent.systemPrompt,
-        messages: finalTurn
-          ? [
-              ...messages,
-              {
-                role: "user" as const,
-                content: input.prompts["deep_review.final_turn"],
-              },
-            ]
-          : messages,
-        tools,
-        stopWhen: stepCountIs(1),
-        maxRetries: 0,
-        maxOutputTokens: turnBudget.limit
-          ? CLOSING_TURN_MAX_OUTPUT_TOKENS
-          : turnBudget.maxOutputTokens,
-        timeout: Math.min(MAX_TURN_TIMEOUT_MS, env.AI_MAX_DURATION_MS),
-        providerOptions: resolved.providerOptions,
-        telemetry: { isEnabled: false },
-      }),
+    withTransientRetry(
+      () =>
+        generateText({
+          model: resolved.model,
+          system: agent.systemPrompt,
+          messages: finalTurn
+            ? [
+                ...messages,
+                {
+                  role: "user" as const,
+                  content: input.prompts["deep_review.final_turn"],
+                },
+              ]
+            : messages,
+          tools,
+          stopWhen: stepCountIs(1),
+          maxRetries: 0,
+          maxOutputTokens: turnBudget.limit
+            ? CLOSING_TURN_MAX_OUTPUT_TOKENS
+            : turnBudget.maxOutputTokens,
+          timeout: Math.min(MAX_TURN_TIMEOUT_MS, env.AI_MAX_DURATION_MS),
+          providerOptions: resolved.providerOptions,
+          telemetry: { isEnabled: false },
+        }),
+      { halted: () => readRunHalt(db, parent.id) },
     ),
   );
   const sequenceStart = messages.length;

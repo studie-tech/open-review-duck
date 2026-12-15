@@ -3,6 +3,7 @@ import {
   MAX_RETRY_DELAY_MS,
   providerRetryDelay,
   RATE_LIMIT_ATTEMPTS,
+  RunHaltedError,
   retryAfterMs,
   TRANSPORT_ATTEMPTS,
   withTransientRetry,
@@ -122,6 +123,52 @@ describe("withTransientRetry", () => {
     });
     await expect(withTransientRetry(throttled, { sleep })).rejects.toThrow();
     expect(sleep).toHaveBeenCalledTimes(2);
+  });
+
+  it("makes no further call once the run is stopped during a wait", async () => {
+    let stopped = false;
+    const sleep = vi.fn(async () => {
+      stopped = true;
+    });
+    const halted = vi.fn(async () =>
+      stopped
+        ? {
+            failureClass: "cancelled" as const,
+            reason: "The review was cancelled before this file was reviewed.",
+          }
+        : null,
+    );
+    const throttled = vi.fn(async () => {
+      throw apiError(429, { "retry-after": "30" });
+    });
+
+    const failure = withTransientRetry(throttled, { sleep, halted });
+
+    await expect(failure).rejects.toBeInstanceOf(RunHaltedError);
+    await expect(failure).rejects.toMatchObject({
+      failureClass: "cancelled",
+      message: "The review was cancelled before this file was reviewed.",
+    });
+    expect(throttled).toHaveBeenCalledTimes(1);
+    expect(sleep).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not wait at all for a run that already reached its limit", async () => {
+    const sleep = vi.fn(async () => undefined);
+    const halted = vi.fn(async () => ({
+      failureClass: "timeout" as const,
+      reason:
+        "The review reached its time limit before this file was reviewed.",
+    }));
+    const broken = vi.fn(async () => {
+      throw new Error("fetch failed");
+    });
+
+    await expect(
+      withTransientRetry(broken, { sleep, halted }),
+    ).rejects.toMatchObject({ failureClass: "timeout" });
+    expect(broken).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
   });
 
   it("does not retry a decision such as a budget stop", async () => {
