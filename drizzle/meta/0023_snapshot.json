@@ -1,5 +1,5 @@
 {
-  "id": "c97b800a-2ad7-412f-a785-e42ab25c2c46",
+  "id": "f7fb910b-8358-4b52-b447-d2e5faf1e679",
   "prevId": "1fb79f3f-213b-4b5c-9a90-bcb01c3c2fa1",
   "version": "7",
   "dialect": "postgresql",
@@ -5817,6 +5817,13 @@
           "primaryKey": false,
           "notNull": true
         },
+        "carriedOver": {
+          "name": "carriedOver",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
         "invalidatedAt": {
           "name": "invalidatedAt",
           "type": "timestamp with time zone",
@@ -5887,7 +5894,7 @@
             }
           ],
           "isUnique": false,
-          "where": "\"open_review_duck_review_event\".\"invalidatedAt\" is null",
+          "where": "\"open_review_duck_review_event\".\"invalidatedAt\" is null and not \"open_review_duck_review_event\".\"carriedOver\"",
           "concurrently": false,
           "method": "btree",
           "with": {}

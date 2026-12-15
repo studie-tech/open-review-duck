@@ -9,12 +9,13 @@ CREATE TABLE "open_review_duck_review_event" (
 	"durationSeconds" integer NOT NULL,
 	"complexity" integer NOT NULL,
 	"experience" integer NOT NULL,
+	"carriedOver" boolean DEFAULT false NOT NULL,
 	"invalidatedAt" timestamp with time zone
 );
 --> statement-breakpoint
 CREATE UNIQUE INDEX "review_event_key_idx" ON "open_review_duck_review_event" USING btree ("userId","signedOffAt","semanticHash","durationSeconds");
 --> statement-breakpoint
-CREATE INDEX "review_event_active_idx" ON "open_review_duck_review_event" USING btree ("userId","signedOffAt","durationSeconds","experience") WHERE "open_review_duck_review_event"."invalidatedAt" is null;
+CREATE INDEX "review_event_active_idx" ON "open_review_duck_review_event" USING btree ("userId","signedOffAt","durationSeconds","experience") WHERE "open_review_duck_review_event"."invalidatedAt" is null and not "open_review_duck_review_event"."carriedOver";
 --> statement-breakpoint
 INSERT INTO "open_review_duck_review_event" ("userId", "semanticHash", "signedOffAt", "durationSeconds", "complexity", "experience")
 SELECT DISTINCT ON (s."userId", s."signedOffAt", s."semanticHash", s."durationSeconds")
@@ -26,14 +27,12 @@ WHERE s."invalidatedAt" IS NULL
 ORDER BY s."userId", s."signedOffAt", s."semanticHash", s."durationSeconds", u."createdAt"
 ON CONFLICT DO NOTHING;
 --> statement-breakpoint
-UPDATE "open_review_duck_user" AS reviewer
-SET "experiencePoints" = totals."experience"
-FROM (
-	SELECT r."id", coalesce(sum(e."experience"), 0)::integer AS "experience"
-	FROM "open_review_duck_user" r
-	LEFT JOIN "open_review_duck_review_event" e ON e."userId" = r."id" AND e."invalidatedAt" IS NULL
-	GROUP BY r."id"
-) AS totals
-WHERE totals."id" = reviewer."id" AND reviewer."experiencePoints" <> totals."experience";
+INSERT INTO "open_review_duck_review_event" ("userId", "semanticHash", "signedOffAt", "durationSeconds", "complexity", "experience", "carriedOver")
+SELECT r."id", '', now(), 0, 0, r."experiencePoints" - coalesce(sum(e."experience"), 0)::integer, true
+FROM "open_review_duck_user" r
+LEFT JOIN "open_review_duck_review_event" e ON e."userId" = r."id" AND e."invalidatedAt" IS NULL
+GROUP BY r."id", r."experiencePoints"
+HAVING r."experiencePoints" > coalesce(sum(e."experience"), 0)
+ON CONFLICT DO NOTHING;
 --> statement-breakpoint
 ALTER TABLE "open_review_duck_review_event" ADD CONSTRAINT "open_review_duck_review_event_userId_open_review_duck_user_id_fk" FOREIGN KEY ("userId") REFERENCES "public"."open_review_duck_user"("id") ON DELETE cascade ON UPDATE no action;
