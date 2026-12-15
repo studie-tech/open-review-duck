@@ -247,13 +247,14 @@ function unitStateRowFromFlags(character: string): UnitStateRow {
  * Lists a snapshot's files with the review-state flags of their units for one
  * reviewer, in a single statement.
  *
- * Each kind of state is joined as a set: the reviewer's active sign-offs on
- * the snapshot's units grouped per unit, their waits, and the previous
- * snapshot's stable keys. Only units a revision marked for re-review look
- * for earlier sign-offs on their stable key, and there are few of them. Each
- * file then carries one flag character per unit in review order, so a whole
- * repository crosses the wire as one short row per file rather than a row
- * per unit.
+ * Each unit answers its state through the same index probes as
+ * {@link unitStateColumns}, so the work grows with the snapshot's units and
+ * never with the reviewer's history or the pull request's earlier snapshots.
+ * Each state is referenced once below, because the planner inlines the
+ * subquery and would otherwise run a probe once per reference. The states
+ * are then packed into one flag character per unit and gathered
+ * per file in review order, so a whole repository crosses the wire as one
+ * short row per file rather than a row per unit.
  */
 async function readerIndexFiles(
   db: Database,
@@ -261,90 +262,74 @@ async function readerIndexFiles(
   snapshot: ReaderSnapshot,
   previousSnapshotId: string | null,
 ) {
-  const result = await db.execute<{
-    id: string;
-    path: string;
-    previousPath: string | null;
-    changeType: (typeof snapshotFiles.$inferSelect)["changeType"];
-    additions: number;
-    deletions: number;
-    isBinary: boolean;
-    skipReason: string | null;
-    unitFlags: string | null;
-  }>(sql`
-    select
-      file.id,
-      file.path,
-      file."previousPath",
-      file."changeType",
-      file.additions,
-      file.deletions,
-      file."isBinary",
-      file."skipReason",
-      unit_flags.flags as "unitFlags"
-    from ${snapshotFiles} file
-    left join (
-      select
-        unit.path,
-        string_agg(
-          chr(
-            ${flagLiteral(UNIT_FLAG_BASE)}
-            + case
-                when signed.earliest is null then 0
-                when signed.earliest < snapshot."createdAt"
-                  then ${flagLiteral(UNIT_FLAG.signed + UNIT_FLAG.signedBeforeSnapshot)}
-                else ${flagLiteral(UNIT_FLAG.signed)}
-              end
-            + case when wait."unitId" is null then 0 else ${flagLiteral(UNIT_FLAG.waiting)} end
-            + case when previous_unit."stableKey" is null then 0
-                else ${flagLiteral(UNIT_FLAG.existedBefore)} end
-            + case when unit."requiresReReview"
-                then ${flagLiteral(UNIT_FLAG.requiresReReview)} else 0 end
-            + case when signed_before.id is null then 0
-                else ${flagLiteral(UNIT_FLAG.changedSinceSignOff)} end
-          ),
-          ''
-          order by unit."reviewOrder", unit.id
-        ) as flags
-      from ${reviewUnits} unit
-      join ${reviewSnapshots} snapshot on snapshot.id = unit."snapshotId"
-      left join (
-        select sign_off."unitId", min(sign_off."signedOffAt") as earliest
-        from ${signOffs} sign_off
-        join ${reviewUnits} signed_unit on signed_unit.id = sign_off."unitId"
-        where signed_unit."snapshotId" = ${snapshot.id}
-          and sign_off."userId" = ${userId}
-          and sign_off."invalidatedAt" is null
-        group by sign_off."unitId"
-      ) signed on signed."unitId" = unit.id
-      left join ${reviewWaits} wait
-        on wait."unitId" = unit.id and wait."userId" = ${userId}
-      left join ${reviewUnits} previous_unit
-        on previous_unit."snapshotId" = ${previousSnapshotId}
-        and previous_unit."stableKey" = unit."stableKey"
-      left join (
-        select distinct changed_unit.id
-        from ${reviewUnits} changed_unit
-        join ${reviewSnapshots} prior_snapshot
-          on prior_snapshot."pullRequestId" = ${snapshot.pullRequestId}
-          and prior_snapshot.version < ${snapshot.version}
-        join ${reviewUnits} prior_unit
-          on prior_unit."snapshotId" = prior_snapshot.id
-          and prior_unit."stableKey" = changed_unit."stableKey"
-        join ${signOffs} prior_sign_off
-          on prior_sign_off."unitId" = prior_unit.id
-          and prior_sign_off."userId" = ${userId}
-          and prior_sign_off."invalidatedAt" is null
-        where changed_unit."snapshotId" = ${snapshot.id}
-          and changed_unit.kind <> 'file'
-          and changed_unit."requiresReReview"
-      ) signed_before on signed_before.id = unit.id
-      where unit."snapshotId" = ${snapshot.id} and unit.kind <> 'file'
-      group by unit.path
-    ) unit_flags on unit_flags.path = file.path
-    where file."snapshotId" = ${snapshot.id}
-  `);
-  return result.rows;
+  const state = unitStateColumns(db, userId, snapshot, previousSnapshotId);
+  const units = db
+    .select({
+      path: reviewUnits.path,
+      reviewOrder: reviewUnits.reviewOrder,
+      id: reviewUnits.id,
+      signOffPreserved: sql<boolean | null>`${state.signOffPreserved}`.as(
+        "signOffPreserved",
+      ),
+      waiting: sql<boolean>`${state.waiting}`.as("waiting"),
+      existedBefore: sql<boolean>`${state.existedBefore}`.as("existedBefore"),
+      changedSinceSignOff: sql<boolean>`${state.changedSinceSignOff}`.as(
+        "changedSinceSignOff",
+      ),
+      requiresReReview: reviewUnits.requiresReReview,
+    })
+    .from(reviewUnits)
+    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
+    .where(
+      and(
+        eq(reviewUnits.snapshotId, snapshot.id),
+        sql`${reviewUnits.kind} <> 'file'`,
+      ),
+    )
+    .as("reader_unit_state");
+  const unitFlags = db
+    .select({
+      path: units.path,
+      flags: sql<string>`string_agg(
+        chr(
+          ${flagLiteral(UNIT_FLAG_BASE)}
+          + coalesce(
+              ${units.signOffPreserved}::int
+                * ${flagLiteral(UNIT_FLAG.signedBeforeSnapshot)}
+                + ${flagLiteral(UNIT_FLAG.signed)},
+              0
+            )
+          + case when ${units.waiting}
+              then ${flagLiteral(UNIT_FLAG.waiting)} else 0 end
+          + case when ${units.existedBefore}
+              then ${flagLiteral(UNIT_FLAG.existedBefore)} else 0 end
+          + case when ${units.requiresReReview}
+              then ${flagLiteral(UNIT_FLAG.requiresReReview)} else 0 end
+          + case when ${units.changedSinceSignOff}
+              then ${flagLiteral(UNIT_FLAG.changedSinceSignOff)} else 0 end
+        ),
+        ''
+        order by ${units.reviewOrder}, ${units.id}
+      )`.as("flags"),
+    })
+    .from(units)
+    .groupBy(units.path)
+    .as("reader_unit_flags");
+  return db
+    .select({
+      id: snapshotFiles.id,
+      path: snapshotFiles.path,
+      previousPath: snapshotFiles.previousPath,
+      changeType: snapshotFiles.changeType,
+      additions: snapshotFiles.additions,
+      deletions: snapshotFiles.deletions,
+      isBinary: snapshotFiles.isBinary,
+      skipReason: snapshotFiles.skipReason,
+      unitFlags: unitFlags.flags,
+    })
+    .from(snapshotFiles)
+    .leftJoin(unitFlags, eq(unitFlags.path, snapshotFiles.path))
+    .where(eq(snapshotFiles.snapshotId, snapshot.id));
 }
 
 /**
