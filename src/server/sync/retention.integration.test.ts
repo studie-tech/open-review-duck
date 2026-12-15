@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
   afterAll,
   afterEach,
@@ -34,11 +34,16 @@ import {
   RETIRED_SNAPSHOT_MESSAGE,
 } from "~/server/review/published-snapshots";
 import { readerFile, readerIndex } from "~/server/review/reader";
-import { pruneExpiredReviewSnapshots } from "./retention";
+import {
+  forgetStalledSnapshotDeletions,
+  pruneExpiredReviewSnapshots,
+} from "./retention";
 import {
   deleteReviewSnapshot,
+  forgetSnapshotDeletionBatchSizes,
   retireSnapshot,
   SNAPSHOT_DELETION_BATCH_SIZE,
+  snapshotDeletionBatchSize,
 } from "./snapshot-deletion";
 
 const fixture = {
@@ -140,6 +145,8 @@ beforeAll(async () => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  forgetSnapshotDeletionBatchSizes();
+  forgetStalledSnapshotDeletions();
 });
 
 afterAll(async () => {
@@ -380,7 +387,7 @@ async function seedHeavySnapshot(input: {
     values (${childJobId}, 0, 'call-0', 'read_file', 'x')`);
   await db.execute(sql`
     insert into open_review_duck_ai_stream_lease ("jobId", "userId", "expiresAt")
-    values (${review.id}, ${fixture.userId}, now())`);
+    values (${review.id}, ${fixture.userId}, now() + interval '1 hour')`);
   await db.execute(sql`
     insert into open_review_duck_ai_usage_ledger ("workspaceId", "jobId", month, kind, "microUsd", "providerReference")
     values (${input.workspaceId}, ${review.id}, '2026-12', 'review', 1, ${input.pullRequestId})`);
@@ -391,11 +398,14 @@ async function seedHeavySnapshot(input: {
 }
 
 /** Seeds a pull request whose older snapshot the newer one's AI run still points into. */
-async function seedPrunablePullRequest(number: number) {
+async function seedPrunablePullRequest(
+  number: number,
+  repositoryId = fixture.historyRepositoryId,
+) {
   const pullRequestId = randomUUID();
   await db
     .insert(pullRequests)
-    .values(pullRequest(pullRequestId, number, fixture.historyRepositoryId));
+    .values(pullRequest(pullRequestId, number, repositoryId));
   const old = snapshot(pullRequestId, 1, daysAgo(2));
   const current = snapshot(pullRequestId, 2, daysAgo(1));
   await db.insert(reviewSnapshots).values([old, current]);
@@ -438,7 +448,7 @@ async function seedPrunablePullRequest(number: number) {
     values (${randomUUID()}, ${itemId}, ${childJobId}, ${fixture.workspaceId}, 'high', 'bug', 'x', md5(${old.id} || 'unit' || 12)::uuid)`);
   await db.execute(sql`
     insert into open_review_duck_sync_run ("workspaceId", "repositoryId", "pullRequestNumber", "resultSnapshotId")
-    values (${fixture.workspaceId}, ${fixture.historyRepositoryId}, ${number}, ${old.id})`);
+    values (${fixture.workspaceId}, ${repositoryId}, ${number}, ${old.id})`);
   return {
     pullRequestId,
     oldSnapshotId: old.id,
@@ -1048,6 +1058,230 @@ describe("concurrent retention", () => {
       "ai_review_finding_merged_idx",
       "ai_review_item_child_job_idx",
     ]);
+  });
+});
+
+/**
+ * Makes every delete from a table fail as a statement timeout once it removes
+ * more than `limit` rows matching `matching`, a condition on the deleted row
+ * `o`. Returns a function that removes the trigger again.
+ */
+async function timeOutLargeDeletes(
+  table: string,
+  matching: string,
+  limit: number,
+) {
+  const name = `retention_test_${randomUUID().replaceAll("-", "")}`;
+  await db.execute(
+    sql.raw(`
+      create function ${name}() returns trigger language plpgsql as $$
+      begin
+        if (select count(*) from old_rows o where ${matching}) > ${limit} then
+          raise exception 'canceling statement due to statement timeout'
+            using errcode = '57014';
+        end if;
+        return null;
+      end $$`),
+  );
+  await db.execute(
+    sql.raw(
+      `create trigger ${name} after delete on ${table} referencing old table as old_rows for each statement execute function ${name}()`,
+    ),
+  );
+  return async () => {
+    await db.execute(sql.raw(`drop trigger ${name} on ${table}`));
+    await db.execute(sql.raw(`drop function ${name}()`));
+  };
+}
+
+/**
+ * Makes every delete from a table take `milliseconds` per removed row
+ * matching `matching`, a condition on the deleted row `o`. Returns a function
+ * that removes the trigger again.
+ */
+async function slowDeletes(
+  table: string,
+  matching: string,
+  milliseconds: number,
+) {
+  const name = `retention_test_${randomUUID().replaceAll("-", "")}`;
+  await db.execute(
+    sql.raw(`
+      create function ${name}() returns trigger language plpgsql as $$
+      begin
+        perform pg_sleep((select count(*) from old_rows o where ${matching}) * ${milliseconds} / 1000.0);
+        return null;
+      end $$`),
+  );
+  await db.execute(
+    sql.raw(
+      `create trigger ${name} after delete on ${table} referencing old table as old_rows for each statement execute function ${name}()`,
+    ),
+  );
+  return async () => {
+    await db.execute(sql.raw(`drop trigger ${name} on ${table}`));
+    await db.execute(sql.raw(`drop function ${name}()`));
+  };
+}
+
+/** Seeds a heavy retired snapshot and a twin deleted by cascade to compare with. */
+async function seedRetiredTwins(numbers: [number, number]) {
+  const repositoryId = randomUUID();
+  await db.insert(repositories).values(repository(repositoryId, 5));
+  const cascaded = await seedPrunablePullRequest(numbers[0], repositoryId);
+  const bulk = await seedPrunablePullRequest(numbers[1], repositoryId);
+  await db
+    .delete(reviewSnapshots)
+    .where(eq(reviewSnapshots.id, cascaded.oldSnapshotId));
+  await db.transaction((tx) => retireSnapshot(tx, bulk.oldSnapshotId));
+  return { repositoryId, cascaded, bulk };
+}
+
+describe("adaptive deletion batches", () => {
+  it("halves a step that times out and still finishes the snapshot", {
+    timeout: 120_000,
+  }, async () => {
+    const { repositoryId, cascaded, bulk } = await seedRetiredTwins([301, 302]);
+    const snapshotId = `'${bulk.oldSnapshotId}'`;
+    const restore = [
+      await timeOutLargeDeletes(
+        "open_review_duck_review_unit",
+        `o."snapshotId" = ${snapshotId}`,
+        40,
+      ),
+      await timeOutLargeDeletes(
+        "open_review_duck_review_unit_dependency",
+        `exists (select 1 from open_review_duck_review_unit u where u.id = o."unitId" and u."snapshotId" = ${snapshotId})`,
+        300,
+      ),
+      await timeOutLargeDeletes(
+        "open_review_duck_review_concept_dependency",
+        `o."layoutId" in (select id from open_review_duck_review_concept_layout where "snapshotId" = ${snapshotId})`,
+        200,
+      ),
+      await timeOutLargeDeletes(
+        "open_review_duck_snapshot_file",
+        `o."snapshotId" = ${snapshotId}`,
+        30,
+      ),
+    ];
+    try {
+      expect(
+        await pruneExpiredReviewSnapshots(
+          db,
+          repositoryId,
+          Date.now() + 100_000,
+        ),
+      ).toBe(1);
+    } finally {
+      for (const remove of restore) await remove();
+    }
+
+    expect(snapshotDeletionBatchSize("units")).toBeLessThanOrEqual(40);
+    expect(snapshotDeletionBatchSize("unitEdges")).toBeLessThanOrEqual(300);
+    expect(snapshotDeletionBatchSize("conceptEdges")).toBeLessThanOrEqual(200);
+    expect(snapshotDeletionBatchSize("files")).toBeLessThanOrEqual(30);
+    expect(await snapshotGraph(bulk.pullRequestId)).toEqual(
+      await snapshotGraph(cascaded.pullRequestId),
+    );
+  });
+
+  it("moves on to other pull requests when a step times out at its smallest batch", async () => {
+    const repositoryId = randomUUID();
+    await db.insert(repositories).values(repository(repositoryId, 5));
+    const stuck = randomUUID();
+    const other = randomUUID();
+    await db
+      .insert(pullRequests)
+      .values([
+        pullRequest(stuck, 311, repositoryId),
+        pullRequest(other, 312, repositoryId),
+      ]);
+    const units = [{ key: "alpha", semanticHash: "a1" }];
+    const [stuckOld] = [
+      await publish(stuck, 1, units),
+      await publish(stuck, 2, units),
+    ];
+    const [otherOld] = [
+      await publish(other, 1, units),
+      await publish(other, 2, units),
+    ];
+    if (!stuckOld || !otherOld) throw new Error("The fixture is missing");
+    // The stuck pull request published last, so its turn comes first.
+    await db
+      .update(reviewSnapshots)
+      .set({ createdAt: hoursAgo(1) })
+      .where(
+        and(
+          eq(reviewSnapshots.pullRequestId, stuck),
+          eq(reviewSnapshots.version, 2),
+        ),
+      );
+    for (const { snapshotId } of [stuckOld, otherOld]) {
+      await db.transaction((tx) => retireSnapshot(tx, snapshotId));
+    }
+    const restore = await timeOutLargeDeletes(
+      "open_review_duck_review_unit",
+      `o."snapshotId" = '${stuckOld.snapshotId}'`,
+      0,
+    );
+    try {
+      const started = Date.now();
+      expect(
+        await pruneExpiredReviewSnapshots(
+          db,
+          repositoryId,
+          Date.now() + 60_000,
+        ),
+      ).toBe(1);
+      expect(Date.now() - started).toBeLessThan(10_000);
+      expect(await survivingVersions(stuck)).toEqual([-1, 2]);
+      expect(await survivingVersions(other)).toEqual([2]);
+    } finally {
+      await restore();
+    }
+    expect(await pruneExpiredReviewSnapshots(db, repositoryId)).toBe(1);
+    expect(await survivingVersions(stuck)).toEqual([2]);
+  });
+
+  it("deletes a large snapshot under a low statement limit", {
+    timeout: 120_000,
+  }, async () => {
+    const { repositoryId, cascaded, bulk } = await seedRetiredTwins([321, 322]);
+    const snapshotId = `'${bulk.oldSnapshotId}'`;
+    // Every unit or edge deleted costs time, so a statement deleting more
+    // than about 120 units or 2,400 edges runs into the 250 ms limit, which
+    // the batches reach as they grow.
+    const restore = [
+      await slowDeletes(
+        "open_review_duck_review_unit",
+        `o."snapshotId" = ${snapshotId}`,
+        2,
+      ),
+      await slowDeletes(
+        "open_review_duck_review_unit_dependency",
+        `exists (select 1 from open_review_duck_review_unit u where u.id = o."unitId" and u."snapshotId" = ${snapshotId})`,
+        0.1,
+      ),
+    ];
+    try {
+      expect(
+        await pruneExpiredReviewSnapshots(
+          db,
+          repositoryId,
+          Date.now() + 100_000,
+          { deletionStatementMilliseconds: 250 },
+        ),
+      ).toBe(1);
+    } finally {
+      for (const remove of restore) await remove();
+    }
+
+    expect(snapshotDeletionBatchSize("units")).toBeLessThanOrEqual(100);
+    expect(snapshotDeletionBatchSize("unitEdges")).toBeLessThanOrEqual(2_000);
+    expect(await snapshotGraph(bulk.pullRequestId)).toEqual(
+      await snapshotGraph(cascaded.pullRequestId),
+    );
   });
 });
 
