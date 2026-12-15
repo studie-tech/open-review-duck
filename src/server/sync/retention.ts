@@ -36,8 +36,8 @@ type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
  * How long a sweep runs when its caller sets no deadline.
  *
  * A sweep after a synchronization or a settings change must not hold its
- * request for as long as a large backlog would take; the daily maintenance
- * run and later synchronizations continue where it stops.
+ * request for as long as a large backlog would take; the retention drain it
+ * hands the rest to continues where it stops.
  */
 const DEFAULT_SWEEP_MILLISECONDS = 25_000;
 
@@ -507,9 +507,19 @@ async function sweepScopes(
     );
 }
 
+/** What one retention sweep did. */
+export interface RetentionSweep {
+  /** Snapshots the sweep deleted. */
+  deleted: number;
+  /** Whether the sweep left snapshots that a later one should delete. */
+  more: boolean;
+}
+
 /**
  * Sweeps the snapshots retention no longer keeps, for every repository or
- * one selected repository, and returns how many it deleted.
+ * one selected repository. Reports how many it deleted, and whether it left
+ * work behind: it stopped at its deadline, or skipped a pull request whose
+ * deletion kept timing out.
  *
  * Work is bounded by the deadline, not by a number of snapshots, and shared
  * out in turns: each pull request loses one snapshot per turn, so one pull
@@ -532,7 +542,7 @@ export async function pruneExpiredReviewSnapshots(
   {
     deletionStatementMilliseconds = DELETION_STATEMENT_MILLISECONDS,
   }: { deletionStatementMilliseconds?: number } = {},
-) {
+): Promise<RetentionSweep> {
   /**
    * Runs one unit of work in a transaction that cannot outlive the deadline.
    *
@@ -600,6 +610,7 @@ export async function pruneExpiredReviewSnapshots(
       );
 
   let deleted = 0;
+  let stalled = false;
   try {
     const scopes = stalledLast(await sweepScopes(db, repositoryId), Date.now());
     const replanned = new Set<string>();
@@ -668,6 +679,7 @@ export async function pruneExpiredReviewSnapshots(
           isStatementTimeout(cause)
         ) {
           stalledPullRequests.set(current.pullRequestId, Date.now());
+          stalled = true;
           console.warn(
             `Snapshot retention skipped pull request ${current.pullRequestId} for now: a deletion step kept timing out`,
             cause,
@@ -680,8 +692,8 @@ export async function pruneExpiredReviewSnapshots(
   } catch (cause) {
     // The deadline stops the sweep between or inside steps; every step that
     // finished has committed, and the next sweep resumes from there.
-    if (cause instanceof SweepDeadlineReached) return deleted;
+    if (cause instanceof SweepDeadlineReached) return { deleted, more: true };
     throw cause;
   }
-  return deleted;
+  return { deleted, more: stalled };
 }

@@ -154,6 +154,13 @@ afterAll(async () => {
   await db.delete(users).where(eq(users.id, fixture.userId));
 });
 
+/** Sweeps like `pruneExpiredReviewSnapshots` and returns how many it deleted. */
+async function prunedCount(
+  ...args: Parameters<typeof pruneExpiredReviewSnapshots>
+) {
+  return (await pruneExpiredReviewSnapshots(...args)).deleted;
+}
+
 /** Returns the surviving snapshot versions of one pull request. */
 async function survivingVersions(pullRequestId: string) {
   const rows = await db
@@ -192,7 +199,7 @@ describe("pruneExpiredReviewSnapshots", () => {
   });
 
   it("prunes past both boundaries", async () => {
-    expect(await pruneExpiredReviewSnapshots(db, fixture.repositoryId)).toBe(3);
+    expect(await prunedCount(db, fixture.repositoryId)).toBe(3);
 
     expect(await survivingVersions(fixture.retainedPullRequestId)).toEqual([
       1, 2,
@@ -205,12 +212,12 @@ describe("pruneExpiredReviewSnapshots", () => {
   });
 
   it("opens no transaction for pull requests that cannot lose a snapshot", async () => {
-    await pruneExpiredReviewSnapshots(db, fixture.repositoryId);
+    await prunedCount(db, fixture.repositoryId);
     const transaction = vi.spyOn(db, "transaction");
 
     // The newest snapshot is always kept, so a pull request whose only
     // snapshot is old has nothing to prune.
-    expect(await pruneExpiredReviewSnapshots(db, fixture.repositoryId)).toBe(0);
+    expect(await prunedCount(db, fixture.repositoryId)).toBe(0);
     expect(transaction).not.toHaveBeenCalled();
   });
 
@@ -233,7 +240,7 @@ describe("pruneExpiredReviewSnapshots", () => {
     await holding;
     try {
       await expect(
-        pruneExpiredReviewSnapshots(db, fixture.repositoryId, Date.now() + 500),
+        prunedCount(db, fixture.repositoryId, Date.now() + 500),
       ).resolves.toBe(0);
     } finally {
       releaseLock();
@@ -243,6 +250,40 @@ describe("pruneExpiredReviewSnapshots", () => {
     expect(await survivingVersions(fixture.countedPullRequestId)).toEqual([
       1, 2, 3, 4,
     ]);
+  });
+
+  it("reports whether it left work behind", async () => {
+    let releaseLock!: () => void;
+    const lockReleased = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let lockHeld!: () => void;
+    const holding = new Promise<void>((resolve) => {
+      lockHeld = resolve;
+    });
+    const contender = db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${`${fixture.repositoryId}:2`})), pg_advisory_xact_lock(hashtext(${`${fixture.repositoryId}:3`}))`,
+      );
+      lockHeld();
+      await lockReleased;
+    });
+    await holding;
+    try {
+      expect(
+        await pruneExpiredReviewSnapshots(
+          db,
+          fixture.repositoryId,
+          Date.now() + 500,
+        ),
+      ).toEqual({ deleted: 0, more: true });
+    } finally {
+      releaseLock();
+      await contender;
+    }
+    expect(await pruneExpiredReviewSnapshots(db, fixture.repositoryId)).toEqual(
+      { deleted: 3, more: false },
+    );
   });
 
   it("finishes a deletion an earlier sweep left half done", async () => {
@@ -258,7 +299,7 @@ describe("pruneExpiredReviewSnapshots", () => {
       .set({ version: sql`-${reviewSnapshots.version}` })
       .where(eq(reviewSnapshots.id, half.id));
 
-    await pruneExpiredReviewSnapshots(db, fixture.repositoryId);
+    await prunedCount(db, fixture.repositoryId);
 
     expect(await survivingVersions(fixture.retainedPullRequestId)).toEqual([2]);
   });
@@ -776,7 +817,7 @@ describe("history-preserving retention", () => {
       before.workspace.find(({ stableKey }) => stableKey === "alpha"),
     ).toMatchObject({ status: "changed", changedSinceSignOff: true });
 
-    await pruneExpiredReviewSnapshots(db, fixture.historyRepositoryId);
+    await prunedCount(db, fixture.historyRepositoryId);
 
     // v1 and v3 hold the only sign-offs on alpha and gamma, v2 a comment and
     // v4 is the previous snapshot; with the comment gone v2 would go too.
@@ -784,7 +825,7 @@ describe("history-preserving retention", () => {
     await db
       .delete(reviewComments)
       .where(eq(reviewComments.unitId, v2.idByKey.get("delta") as string));
-    await pruneExpiredReviewSnapshots(db, fixture.historyRepositoryId);
+    await prunedCount(db, fixture.historyRepositoryId);
     expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 4, 5]);
     expect(await reviewStates(pullRequestId, v5.snapshotId)).toEqual(before);
     expect(before.previousSnapshotId).toBe(v4.snapshotId);
@@ -798,7 +839,7 @@ describe("history-preserving retention", () => {
       { key: "gamma", semanticHash: "g3", requiresReReview: true },
       { key: "epsilon", semanticHash: "e1" },
     ]);
-    await pruneExpiredReviewSnapshots(db, fixture.historyRepositoryId);
+    await prunedCount(db, fixture.historyRepositoryId);
     expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 5, 6]);
     const after = await reviewStates(pullRequestId, v6.snapshotId);
     expect(
@@ -824,7 +865,7 @@ describe("history-preserving retention", () => {
       kind: "review",
     });
 
-    await pruneExpiredReviewSnapshots(db, fixture.historyRepositoryId);
+    await prunedCount(db, fixture.historyRepositoryId);
 
     expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 4]);
   });
@@ -845,14 +886,14 @@ describe("history-preserving retention", () => {
 
     // Every snapshot is inside both limits and nothing was published for
     // days, so the sweep does not plan this pull request at all.
-    await pruneExpiredReviewSnapshots(db, fixture.historyRepositoryId);
+    await prunedCount(db, fixture.historyRepositoryId);
     expect(await survivingVersions(pullRequestId)).toEqual([1, 2, 3]);
 
     await db
       .update(reviewSnapshots)
       .set({ createdAt: new Date() })
       .where(eq(reviewSnapshots.id, v3.snapshotId));
-    await pruneExpiredReviewSnapshots(db, fixture.historyRepositoryId);
+    await prunedCount(db, fixture.historyRepositoryId);
     expect(await survivingVersions(pullRequestId)).toEqual([2, 3]);
   });
 
@@ -887,7 +928,7 @@ describe("history-preserving retention", () => {
     });
     await holding;
     try {
-      const sweep = pruneExpiredReviewSnapshots(db, repositoryId);
+      const sweep = prunedCount(db, repositoryId);
       // The sweep planned v1 without the lock and now waits to retire it.
       await expect
         .poll(async () => {
@@ -1000,7 +1041,7 @@ describe("concurrent retention", () => {
       });
     });
     await holding;
-    const sweep = pruneExpiredReviewSnapshots(db, repositoryId);
+    const sweep = prunedCount(db, repositoryId);
     await someoneWaits();
     release();
     await comment;
@@ -1035,7 +1076,7 @@ describe("concurrent retention", () => {
     );
     let sweep: Promise<number>;
     try {
-      sweep = pruneExpiredReviewSnapshots(db, repositoryId);
+      sweep = prunedCount(db, repositoryId);
       await someoneWaits();
       // v2's sign-off is withdrawn while the sweep waits, so v1 now holds
       // the only active one; v1's own sign-offs did not change.
@@ -1066,12 +1107,12 @@ describe("concurrent retention", () => {
       ),
     );
     try {
-      expect(await pruneExpiredReviewSnapshots(db, repositoryId)).toBe(0);
+      expect(await prunedCount(db, repositoryId)).toBe(0);
       expect(await survivingVersions(pullRequestId)).toEqual([-1, 2, 3, 4]);
     } finally {
       await other.release();
     }
-    expect(await pruneExpiredReviewSnapshots(db, repositoryId)).toBe(2);
+    expect(await prunedCount(db, repositoryId)).toBe(2);
     expect(await survivingVersions(pullRequestId)).toEqual([3, 4]);
   });
 
@@ -1089,13 +1130,7 @@ describe("concurrent retention", () => {
     );
     try {
       const started = Date.now();
-      expect(
-        await pruneExpiredReviewSnapshots(
-          db,
-          repositoryId,
-          Date.now() + 60_000,
-        ),
-      ).toBe(0);
+      expect(await prunedCount(db, repositoryId, Date.now() + 60_000)).toBe(0);
       // The lock wait is cancelled at the statement limit, not by the
       // client's twenty-second query timeout or the minute-long deadline.
       expect(Date.now() - started).toBeLessThan(19_000);
@@ -1221,13 +1256,7 @@ describe("adaptive deletion batches", () => {
       ),
     ];
     try {
-      expect(
-        await pruneExpiredReviewSnapshots(
-          db,
-          repositoryId,
-          Date.now() + 100_000,
-        ),
-      ).toBe(1);
+      expect(await prunedCount(db, repositoryId, Date.now() + 100_000)).toBe(1);
     } finally {
       for (const remove of restore) await remove();
     }
@@ -1282,20 +1311,14 @@ describe("adaptive deletion batches", () => {
     );
     try {
       const started = Date.now();
-      expect(
-        await pruneExpiredReviewSnapshots(
-          db,
-          repositoryId,
-          Date.now() + 60_000,
-        ),
-      ).toBe(1);
+      expect(await prunedCount(db, repositoryId, Date.now() + 60_000)).toBe(1);
       expect(Date.now() - started).toBeLessThan(10_000);
       expect(await survivingVersions(stuck)).toEqual([-1, 2]);
       expect(await survivingVersions(other)).toEqual([2]);
     } finally {
       await restore();
     }
-    expect(await pruneExpiredReviewSnapshots(db, repositoryId)).toBe(1);
+    expect(await prunedCount(db, repositoryId)).toBe(1);
     expect(await survivingVersions(stuck)).toEqual([2]);
   });
 
@@ -1319,12 +1342,9 @@ describe("adaptive deletion batches", () => {
     );
     try {
       expect(
-        await pruneExpiredReviewSnapshots(
-          db,
-          repositoryId,
-          Date.now() + 60_000,
-          { deletionStatementMilliseconds: 100 },
-        ),
+        await prunedCount(db, repositoryId, Date.now() + 60_000, {
+          deletionStatementMilliseconds: 100,
+        }),
       ).toBe(1);
     } finally {
       await restore();
@@ -1354,12 +1374,9 @@ describe("adaptive deletion batches", () => {
     ];
     try {
       expect(
-        await pruneExpiredReviewSnapshots(
-          db,
-          repositoryId,
-          Date.now() + 100_000,
-          { deletionStatementMilliseconds: 250 },
-        ),
+        await prunedCount(db, repositoryId, Date.now() + 100_000, {
+          deletionStatementMilliseconds: 250,
+        }),
       ).toBe(1);
     } finally {
       for (const remove of restore) await remove();

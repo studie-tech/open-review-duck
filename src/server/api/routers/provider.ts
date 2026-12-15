@@ -48,7 +48,7 @@ import {
   hostedPatBaseUrl,
   sealProviderPat,
 } from "~/server/providers/pat-credential";
-import { type ProviderName, ProviderError } from "~/server/providers/types";
+import { ProviderError, type ProviderName } from "~/server/providers/types";
 import {
   deleteUserProviderCredential,
   listUserProviderCredentials,
@@ -66,8 +66,8 @@ import {
 } from "~/server/security/rate-limit";
 import { assertSafeRemoteUrl } from "~/server/security/remote-url";
 import { sealVaultSecret } from "~/server/security/vault";
-import { pruneExpiredReviewSnapshots } from "~/server/sync/retention";
 import { recoverAbandonedPullRequestSyncs } from "~/server/workflows/recovery";
+import { pruneReviewSnapshotsAndDrain } from "~/server/workflows/retention-drain-start";
 import {
   requirePersonalWorkspaceAdministrator,
   requireWorkspaceMembership,
@@ -1676,10 +1676,9 @@ export const providerRouter = createTRPCRouter({
       if (!updated) throw new TRPCError({ code: "NOT_FOUND" });
       return {
         updated: true as const,
-        prunedSnapshots: await pruneExpiredReviewSnapshots(
-          ctx.db,
-          input.repositoryId,
-        ),
+        prunedSnapshots: (
+          await pruneReviewSnapshotsAndDrain(ctx.db, input.repositoryId)
+        ).deleted,
       };
     }),
 });

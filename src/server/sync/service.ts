@@ -28,13 +28,13 @@ import {
   persistSourceBlob,
   prepareSourceBlobs,
 } from "~/server/storage/source-blobs";
+import { pruneReviewSnapshotsAndDrain } from "~/server/workflows/retention-drain-start";
 import { createSyncArtifactCache } from "./artifact-cache";
 import { analyzeFilesIncrementally } from "./incremental-analysis";
 import {
   persistSnapshotAnalysis,
   prepareSnapshotAnalysis,
 } from "./persist-snapshot-analysis";
-import { pruneExpiredReviewSnapshots } from "./retention";
 import {
   assertCompleteChangedFileSet,
   reviewSnapshotCanBeReused,
@@ -561,7 +561,7 @@ export async function cleanupPullRequestSources(
   deadline?: number,
 ) {
   try {
-    await pruneExpiredReviewSnapshots(db, repositoryId, deadline);
+    await pruneReviewSnapshotsAndDrain(db, repositoryId, deadline);
   } catch (cause) {
     console.error("Source-retention cleanup will be retried", {
       name: cause instanceof Error ? cause.name : "UnknownError",

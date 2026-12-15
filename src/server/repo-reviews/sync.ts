@@ -37,7 +37,7 @@ import {
   persistSnapshotAnalysis,
   prepareSnapshotAnalysis,
 } from "~/server/sync/persist-snapshot-analysis";
-import { pruneExpiredReviewSnapshots } from "~/server/sync/retention";
+import { pruneReviewSnapshotsAndDrain } from "~/server/workflows/retention-drain-start";
 import { analyzeRepository } from "./isolated-analysis";
 
 type Database = typeof database;
@@ -973,11 +973,12 @@ export async function pruneRepositoryBranchSnapshots(
       where: eq(repositoryBranchMonitors.id, monitorId),
     });
     if (!monitor) return 0;
-    return await pruneExpiredReviewSnapshots(
+    const sweep = await pruneReviewSnapshotsAndDrain(
       db,
       monitor.repositoryId,
       deadline,
     );
+    return sweep.deleted;
   } catch {
     // Retention is maintenance rather than part of a successful branch sync.
     return 0;
