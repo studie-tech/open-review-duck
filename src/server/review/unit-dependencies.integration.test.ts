@@ -149,17 +149,26 @@ describe("reading unit dependencies from either storage", () => {
     const workspace = await caller.workspace({
       pullRequestId: fixture.pullRequestId,
     });
-    const survey = await deepReviewSurveyPromptInput(db, {
-      job: {
-        pullRequestId: fixture.pullRequestId,
-      } as typeof aiJobs.$inferSelect,
-      parentJobId: randomUUID(),
-      repository: {
-        snapshot: { id: fixture.snapshotId },
-        units: async () => units,
-        changedFiles: () => [],
-      } as unknown as DeepReviewContext,
-    });
+    /** Builds the survey prompt from the given share of the snapshot's units. */
+    const surveyOf = (loaded: typeof units) =>
+      deepReviewSurveyPromptInput(db, {
+        job: {
+          pullRequestId: fixture.pullRequestId,
+        } as typeof aiJobs.$inferSelect,
+        parentJobId: randomUUID(),
+        repository: {
+          snapshot: { id: fixture.snapshotId },
+          units: async () => loaded,
+          changedFiles: () => [],
+        } as unknown as DeepReviewContext,
+      });
+    const survey = await surveyOf(units);
+    // A run over a large snapshot loads only its first units in review order.
+    const surveyOfPrefix = await surveyOf(
+      [...units]
+        .sort((left, right) => left.reviewOrder - right.reviewOrder)
+        .slice(0, Math.ceil(units.length / 2)),
+    );
     const reviewable = units
       .filter(({ kind }) => kind !== "file")
       .sort((left, right) => left.reviewOrder - right.reviewOrder);
@@ -204,6 +213,7 @@ describe("reading unit dependencies from either storage", () => {
         dependencies,
       })),
       survey: survey.dependencies,
+      surveyOfPrefix: surveyOfPrefix.dependencies,
       conceptOrder: concepts
         .sort((left, right) => left.reviewOrder - right.reviewOrder)
         .map(({ stableKey }) => stableKey),
@@ -291,6 +301,8 @@ describe("reading unit dependencies from either storage", () => {
       );
     }
     expect(fromGraph.survey.length).toBe(expected.length);
+    expect(fromGraph.surveyOfPrefix.length).toBeGreaterThan(0);
+    expect(fromGraph.surveyOfPrefix.length).toBeLessThan(expected.length);
     expect(fromGraph.conceptEdges.length).toBeGreaterThan(0);
     const layouts = await db
       .select({ version: reviewConceptLayouts.version })

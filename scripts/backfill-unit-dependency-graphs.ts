@@ -6,9 +6,11 @@
  *     [--dry-run] [--limit <snapshots>] [--pause-ms <milliseconds>]
  *
  * Newest snapshots go first, since those are the ones still read. Each
- * snapshot is one read of its units, one read of its edges and one insert, with
- * a pause after it so that the database keeps serving the application. The
- * per-edge rows stay where they are. Rerunning resumes where a run stopped, and
+ * snapshot is one read of its units, one read of its edges and one insert.
+ * After each the run pauses at least as long as that snapshot took, and never
+ * less than `--pause-ms` (250 by default), so it keeps the database busy at
+ * most half the time and leaves the rest to the application. The per-edge rows
+ * stay where they are. Rerunning resumes where a run stopped, and
  * a snapshot whose edges cannot all be numbered is reported and left to the
  * per-edge rows.
  */
@@ -156,9 +158,11 @@ try {
     for (const snapshot of batch) {
       if (converted + skipped >= limit) break visiting;
       after = snapshot;
+      const startedAt = performance.now();
       if ((await backfillSnapshot(snapshot.id)) === "converted") converted += 1;
       else skipped += 1;
-      await new Promise((resolve) => setTimeout(resolve, pauseMilliseconds));
+      const pause = Math.max(pauseMilliseconds, performance.now() - startedAt);
+      await new Promise((resolve) => setTimeout(resolve, pause));
     }
   }
   console.log(
