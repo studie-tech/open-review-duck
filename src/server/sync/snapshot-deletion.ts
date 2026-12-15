@@ -40,45 +40,223 @@ import type { db as database } from "~/server/db";
 type Database = typeof database;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
-/**
- * Rows of one kind removed per statement.
- *
- * Every unit, concept and file still fires its foreign keys' referential
- * actions once per row, and a unit carries about twenty dependency edges, so
- * a batch of this size stays well inside a statement timeout even on a small
- * database while keeping the number of round trips per snapshot low.
- */
-export const SNAPSHOT_DELETION_BATCH_SIZE = 1_000;
-
-/**
- * AI jobs removed per step.
- *
- * A job brings its turns, tool calls, streamed chunks, evidence, review items
- * and findings with it, so a step takes far fewer jobs than it takes rows of
- * a single table.
- */
-export const AI_JOB_DELETION_BATCH_SIZE = 25;
-
 /** Runs one bounded step of a snapshot deletion in its own transaction. */
 export type SnapshotDeletionStep = <T>(
   work: (tx: Transaction) => Promise<T>,
 ) => Promise<T>;
 
-/** Where the next batch of a keyset walk starts, if there is one. */
-interface Cursor<T> {
-  more: boolean;
-  after?: T;
+/** The bounds of one kind of batch, in rows or ids per statement. */
+interface BatchLimits {
+  start: number;
+  min: number;
+  max: number;
 }
 
-/** Continues a keyset walk after a batch, or ends it when the batch was short. */
-function nextCursor<Row, T>(
-  batch: readonly Row[],
-  key: (row: Row) => T,
-): Cursor<T> {
-  const last = batch.at(-1);
-  return batch.length < SNAPSHOT_DELETION_BATCH_SIZE || last === undefined
-    ? { more: false }
-    : { more: true, after: key(last) };
+/**
+ * How many rows each kind of step handles at once.
+ *
+ * Every unit, concept and file still fires its foreign keys' referential
+ * actions once per row, so what fits in a statement depends on how busy and
+ * how large the database is. Each kind starts small, doubles after a run of
+ * fast full batches and halves after a statement timeout, down to its
+ * minimum.
+ */
+const BATCH_LIMITS = {
+  reviewState: { start: 250, min: 10, max: 1_000 },
+  aiJobs: { start: 5, min: 1, max: 25 },
+  memberships: { start: 250, min: 10, max: 1_000 },
+  unitEdges: { start: 1_000, min: 10, max: 10_000 },
+  units: { start: 100, min: 10, max: 1_000 },
+  conceptEdges: { start: 1_000, min: 10, max: 10_000 },
+  concepts: { start: 250, min: 10, max: 1_000 },
+  files: { start: 100, min: 10, max: 1_000 },
+} satisfies Record<string, BatchLimits>;
+
+type BatchKind = keyof typeof BATCH_LIMITS;
+
+/**
+ * How many units, concepts or files a deletion reads at a time. Their
+ * batches are slices of one such walk.
+ */
+export const SNAPSHOT_DELETION_BATCH_SIZE = 1_000;
+
+/** A step faster than this counts towards growing its batch. */
+const FAST_STEP_MILLISECONDS = 1_000;
+
+/** Fast full batches in a row after which a batch doubles. */
+const FAST_STEPS_TO_GROW = 4;
+
+/**
+ * How long a batch size that timed out stays out of reach. Growing back to
+ * it at once would cost another timeout every few steps.
+ */
+const CEILING_MILLISECONDS = 10 * 60 * 1_000;
+
+/** Batch sizes this process has learned, by kind of step. */
+const learnedSizes = new Map<BatchKind, number>();
+
+/** Fast full batches in a row, by kind of step. */
+const fastStreaks = new Map<BatchKind, number>();
+
+/** The smallest batch that recently timed out, by kind of step. */
+const ceilings = new Map<BatchKind, { size: number; until: number }>();
+
+/** The batch size a kind of step uses next. */
+export function snapshotDeletionBatchSize(kind: BatchKind) {
+  return learnedSizes.get(kind) ?? BATCH_LIMITS[kind].start;
+}
+
+/** Forgets the batch sizes this process learned, as a new process would. */
+export function forgetSnapshotDeletionBatchSizes() {
+  learnedSizes.clear();
+  fastStreaks.clear();
+  ceilings.clear();
+}
+
+/** Records how one step of a kind went and picks the kind's next size. */
+function learn(
+  kind: BatchKind,
+  size: number,
+  outcome: "timedOut" | "fastFull" | "other",
+) {
+  const limits: BatchLimits = BATCH_LIMITS[kind];
+  const now = Date.now();
+  if (outcome === "timedOut") {
+    fastStreaks.set(kind, 0);
+    ceilings.set(kind, { size, until: now + CEILING_MILLISECONDS });
+    learnedSizes.set(kind, Math.max(limits.min, Math.floor(size / 2)));
+    return;
+  }
+  const streak = outcome === "fastFull" ? (fastStreaks.get(kind) ?? 0) + 1 : 0;
+  if (streak < FAST_STEPS_TO_GROW) {
+    fastStreaks.set(kind, streak);
+    return;
+  }
+  fastStreaks.set(kind, 0);
+  const ceiling = ceilings.get(kind);
+  const grown = Math.min(limits.max, size * 2);
+  if (ceiling && ceiling.until > now && grown >= ceiling.size) return;
+  learnedSizes.set(kind, grown);
+}
+
+/** Reports whether PostgreSQL cancelled a statement at its statement timeout. */
+export function isStatementTimeout(cause: unknown) {
+  for (
+    let current: unknown = cause, depth = 0;
+    current && typeof current === "object" && depth < 4;
+    current = (current as { cause?: unknown }).cause, depth++
+  ) {
+    if ((current as { code?: unknown }).code === "57014") return true;
+  }
+  return false;
+}
+
+/**
+ * Raised when a step times out even at its smallest batch, so the snapshot
+ * cannot be deleted right now and the sweep should move on.
+ */
+export class SnapshotDeletionStalled extends Error {}
+
+/**
+ * Runs one batched step at the size learned for its kind.
+ *
+ * A statement timeout rolls back only that step: the batch halves and the
+ * step runs again, until it fits or the batch is at its minimum. Errors other
+ * than a statement timeout, including the sweep's own deadline, pass through.
+ * `full` tells whether the step had a whole batch to handle, as only those
+ * show that a larger batch might fit.
+ */
+async function adaptiveStep<T>(
+  step: SnapshotDeletionStep,
+  kind: BatchKind,
+  work: (tx: Transaction, size: number) => Promise<T>,
+  full: (result: T, size: number) => boolean,
+): Promise<{ result: T; size: number }> {
+  for (;;) {
+    const size = snapshotDeletionBatchSize(kind);
+    const started = performance.now();
+    let result: T;
+    try {
+      result = await step((tx) => work(tx, size));
+    } catch (cause) {
+      if (!isStatementTimeout(cause)) throw cause;
+      if (size <= BATCH_LIMITS[kind].min) {
+        throw new SnapshotDeletionStalled(
+          `A ${kind} step timed out at ${size} rows`,
+          { cause },
+        );
+      }
+      learn(kind, size, "timedOut");
+      continue;
+    }
+    const fast = performance.now() - started < FAST_STEP_MILLISECONDS;
+    learn(kind, size, fast && full(result, size) ? "fastFull" : "other");
+    return { result, size };
+  }
+}
+
+/**
+ * Repeats a step that removes up to a batch of rows until one removes fewer,
+ * so nothing it looks for is left.
+ */
+async function drain(
+  step: SnapshotDeletionStep,
+  kind: BatchKind,
+  work: (tx: Transaction, limit: number) => Promise<number>,
+) {
+  for (;;) {
+    const { result, size } = await adaptiveStep(
+      step,
+      kind,
+      work,
+      (removed, size) => removed >= size,
+    );
+    if (result < size) return;
+  }
+}
+
+/** Runs a step over these ids a batch at a time, in order. */
+async function inBatches(
+  step: SnapshotDeletionStep,
+  kind: BatchKind,
+  ids: readonly string[],
+  work: (tx: Transaction, batch: string[]) => Promise<unknown>,
+) {
+  for (let offset = 0; offset < ids.length; ) {
+    const start = offset;
+    const { size } = await adaptiveStep(
+      step,
+      kind,
+      (tx, size) => work(tx, ids.slice(start, start + size)),
+      (_, size) => start + size <= ids.length,
+    );
+    offset = start + size;
+  }
+}
+
+/** A list of ids as one uuid array parameter of a statement. */
+function uuidArray(ids: readonly string[]) {
+  return sql`${`{${ids.join(",")}}`}::uuid[]`;
+}
+
+/**
+ * Removes up to `limit` rows of an edge table that match `matches`, by
+ * physical row address. An edge table has no single-column key, and a unit or
+ * concept can have thousands of edges, so edges are counted out in rows
+ * rather than in the units or concepts they belong to.
+ */
+async function deleteEdgeRows(
+  tx: Transaction,
+  table: typeof reviewUnitDependencies | typeof reviewConceptDependencies,
+  matches: ReturnType<typeof sql>,
+  limit: number,
+) {
+  const name = sql.identifier(getTableName(table));
+  const result = await tx.execute(sql`
+    delete from ${name} where ctid = any(array(
+      select ctid from ${name} where ${matches} limit ${limit}
+    ))`);
+  return result.rowCount ?? 0;
 }
 
 /**
@@ -100,16 +278,6 @@ export async function retireSnapshot(tx: Transaction, snapshotId: string) {
     );
 }
 
-/** Repeats a step that handles one batch until a batch comes back short. */
-async function drain(
-  step: SnapshotDeletionStep,
-  work: (tx: Transaction) => Promise<number>,
-) {
-  while ((await step(work)) >= SNAPSHOT_DELETION_BATCH_SIZE) {
-    // Each pass removed a full batch, so more may remain.
-  }
-}
-
 /**
  * Removes the review state reviewers keep on a snapshot's units: sign-offs,
  * waits and comments, and the unit anchors of findings filed from other
@@ -126,48 +294,48 @@ async function deleteSnapshotReviewState(
       .select({ id: reviewUnits.id })
       .from(reviewUnits)
       .where(eq(reviewUnits.snapshotId, snapshotId));
-  await drain(step, async (tx) => {
+  await drain(step, "reviewState", async (tx, limit) => {
     const batch = tx
       .select({ id: signOffs.id })
       .from(signOffs)
       .where(inArray(signOffs.unitId, units(tx)))
-      .limit(SNAPSHOT_DELETION_BATCH_SIZE);
+      .limit(limit);
     const removed = await tx
       .delete(signOffs)
       .where(inArray(signOffs.id, batch))
       .returning({ id: signOffs.id });
     return removed.length;
   });
-  await drain(step, async (tx) => {
+  await drain(step, "reviewState", async (tx, limit) => {
     const batch = tx
       .select({ id: reviewWaits.id })
       .from(reviewWaits)
       .where(inArray(reviewWaits.unitId, units(tx)))
-      .limit(SNAPSHOT_DELETION_BATCH_SIZE);
+      .limit(limit);
     const removed = await tx
       .delete(reviewWaits)
       .where(inArray(reviewWaits.id, batch))
       .returning({ id: reviewWaits.id });
     return removed.length;
   });
-  await drain(step, async (tx) => {
+  await drain(step, "reviewState", async (tx, limit) => {
     const batch = tx
       .select({ id: reviewComments.id })
       .from(reviewComments)
       .where(inArray(reviewComments.unitId, units(tx)))
-      .limit(SNAPSHOT_DELETION_BATCH_SIZE);
+      .limit(limit);
     const removed = await tx
       .delete(reviewComments)
       .where(inArray(reviewComments.id, batch))
       .returning({ id: reviewComments.id });
     return removed.length;
   });
-  await drain(step, async (tx) => {
+  await drain(step, "reviewState", async (tx, limit) => {
     const batch = tx
       .select({ id: aiReviewFindings.id })
       .from(aiReviewFindings)
       .where(inArray(aiReviewFindings.unitId, units(tx)))
-      .limit(SNAPSHOT_DELETION_BATCH_SIZE);
+      .limit(limit);
     const detached = await tx
       .update(aiReviewFindings)
       .set({ unitId: null })
@@ -193,7 +361,11 @@ async function deleteSnapshotReviewState(
  * The two kinds of root are separate selects, so each is answered by its own
  * index rather than one scan of every job testing both conditions.
  */
-async function childlessSnapshotJobs(tx: Transaction, snapshotId: string) {
+async function childlessSnapshotJobs(
+  tx: Transaction,
+  snapshotId: string,
+  limit: number,
+) {
   const jobTable = sql.identifier(getTableName(aiJobs));
   const unitTable = sql.identifier(getTableName(reviewUnits));
   const { rows } = await tx.execute<{ id: string }>(sql`
@@ -213,7 +385,7 @@ async function childlessSnapshotJobs(tx: Transaction, snapshotId: string) {
     where not exists (
       select 1 from ${jobTable} started where started."parentJobId" = tree.id
     )
-    limit ${AI_JOB_DELETION_BATCH_SIZE}`);
+    limit ${limit}`);
   return rows.map(({ id }) => id);
 }
 
@@ -264,24 +436,23 @@ async function deleteSnapshotAiJobs(
   step: SnapshotDeletionStep,
   snapshotId: string,
 ) {
-  for (let more = true; more; ) {
-    more = await step(async (tx) => {
-      const jobIds = await childlessSnapshotJobs(tx, snapshotId);
-      if (jobIds.length > 0) await deleteAiJobs(tx, jobIds);
-      return jobIds.length > 0;
-    });
-  }
+  await drain(step, "aiJobs", async (tx, limit) => {
+    const jobIds = await childlessSnapshotJobs(tx, snapshotId, limit);
+    if (jobIds.length > 0) await deleteAiJobs(tx, jobIds);
+    return jobIds.length;
+  });
 }
 
 /**
  * Removes the units of a snapshot, their concept memberships and every
- * dependency edge that touches them, a batch of units at a time.
+ * dependency edge that touches them, a walk of units at a time.
  *
  * Both ends of an edge are deleted explicitly. An edge whose dependency is in
- * this batch but whose dependent is in a later one would otherwise be removed
- * by the unit's referential action, one statement per edge.
+ * this walk but whose dependent is in a later one would otherwise be removed
+ * by the unit's referential action, one statement per edge. Edges are counted
+ * out in rows rather than units, since one unit can have thousands.
  *
- * The edges and memberships of a batch are committed before its units go.
+ * The edges and memberships of a walk are committed before its units go.
  * Each unit still checks the referencing indexes for rows naming it, and once
  * those deletions are committed the checks can skip the dead entries instead
  * of visiting every deleted edge again, which halves the cost of the unit
@@ -291,54 +462,58 @@ async function deleteSnapshotUnits(
   step: SnapshotDeletionStep,
   snapshotId: string,
 ) {
-  // Review order need not be unique, so each batch starts at the last order
+  // Review order need not be unique, so each walk starts at the last order
   // the previous one reached; the units it removed there are gone already.
-  for (let cursor: Cursor<number> = { more: true }; cursor.more; ) {
-    const { after } = cursor;
-    const batch = await step(async (tx) => {
-      const units = await tx
+  for (let after: number | undefined, more = true; more; ) {
+    const from = after;
+    const walk = await step((tx) =>
+      tx
         .select({ id: reviewUnits.id, reviewOrder: reviewUnits.reviewOrder })
         .from(reviewUnits)
         .where(
           and(
             eq(reviewUnits.snapshotId, snapshotId),
-            after === undefined
-              ? undefined
-              : gte(reviewUnits.reviewOrder, after),
+            from === undefined ? undefined : gte(reviewUnits.reviewOrder, from),
           ),
         )
         .orderBy(asc(reviewUnits.reviewOrder))
-        .limit(SNAPSHOT_DELETION_BATCH_SIZE);
-      const unitIds = units.map(({ id }) => id);
-      if (unitIds.length > 0) {
-        await tx
-          .delete(reviewConceptMembers)
-          .where(inArray(reviewConceptMembers.unitId, unitIds));
-        await tx
-          .delete(reviewUnitDependencies)
-          .where(inArray(reviewUnitDependencies.unitId, unitIds));
-        await tx
-          .delete(reviewUnitDependencies)
-          .where(inArray(reviewUnitDependencies.dependencyId, unitIds));
-      }
-      return units;
-    });
-    if (batch.length === 0) return;
-    await step((tx) =>
-      tx.delete(reviewUnits).where(
-        inArray(
-          reviewUnits.id,
-          batch.map(({ id }) => id),
-        ),
+        .limit(SNAPSHOT_DELETION_BATCH_SIZE),
+    );
+    if (walk.length === 0) return;
+    const unitIds = walk.map(({ id }) => id);
+    await inBatches(step, "memberships", unitIds, (tx, batch) =>
+      tx
+        .delete(reviewConceptMembers)
+        .where(inArray(reviewConceptMembers.unitId, batch)),
+    );
+    const walkIds = uuidArray(unitIds);
+    await drain(step, "unitEdges", (tx, limit) =>
+      deleteEdgeRows(
+        tx,
+        reviewUnitDependencies,
+        sql`"unitId" = any(${walkIds})`,
+        limit,
       ),
     );
-    cursor = nextCursor(batch, ({ reviewOrder }) => reviewOrder);
+    await drain(step, "unitEdges", (tx, limit) =>
+      deleteEdgeRows(
+        tx,
+        reviewUnitDependencies,
+        sql`"dependencyId" = any(${walkIds})`,
+        limit,
+      ),
+    );
+    await inBatches(step, "units", unitIds, (tx, batch) =>
+      tx.delete(reviewUnits).where(inArray(reviewUnits.id, batch)),
+    );
+    after = walk.at(-1)?.reviewOrder;
+    more = walk.length === SNAPSHOT_DELETION_BATCH_SIZE;
   }
 }
 
 /**
- * Removes the concept layouts of a snapshot, a batch of concepts and the
- * edges touching them at a time. Their memberships went with the units.
+ * Removes the concept layouts of a snapshot: every edge of a layout first,
+ * then its concepts a walk at a time. Their memberships went with the units.
  */
 async function deleteSnapshotConcepts(
   step: SnapshotDeletionStep,
@@ -351,12 +526,20 @@ async function deleteSnapshotConcepts(
       .where(eq(reviewConceptLayouts.snapshotId, snapshotId)),
   );
   for (const { id: layoutId } of layouts) {
-    // Each batch resumes past the last order it removed, so the index scan
-    // starts beyond the entries earlier batches left dead.
-    for (let cursor: Cursor<number> = { more: true }; cursor.more; ) {
-      const { after } = cursor;
-      cursor = await step(async (tx) => {
-        const batch = await tx
+    await drain(step, "conceptEdges", (tx, limit) =>
+      deleteEdgeRows(
+        tx,
+        reviewConceptDependencies,
+        sql`"layoutId" = ${layoutId}`,
+        limit,
+      ),
+    );
+    // Each walk resumes past the last order it removed, so the index scan
+    // starts beyond the entries earlier walks left dead.
+    for (let after: number | undefined, more = true; more; ) {
+      const from = after;
+      const walk = await step((tx) =>
+        tx
           .select({
             id: reviewConcepts.id,
             reviewOrder: reviewConcepts.reviewOrder,
@@ -365,29 +548,23 @@ async function deleteSnapshotConcepts(
           .where(
             and(
               eq(reviewConcepts.layoutId, layoutId),
-              after === undefined
+              from === undefined
                 ? undefined
-                : gt(reviewConcepts.reviewOrder, after),
+                : gt(reviewConcepts.reviewOrder, from),
             ),
           )
           .orderBy(asc(reviewConcepts.reviewOrder))
-          .limit(SNAPSHOT_DELETION_BATCH_SIZE);
-        const conceptIds = batch.map(({ id }) => id);
-        if (conceptIds.length > 0) {
-          await tx
-            .delete(reviewConceptDependencies)
-            .where(
-              or(
-                inArray(reviewConceptDependencies.conceptId, conceptIds),
-                inArray(reviewConceptDependencies.dependencyId, conceptIds),
-              ),
-            );
-          await tx
-            .delete(reviewConcepts)
-            .where(inArray(reviewConcepts.id, conceptIds));
-        }
-        return nextCursor(batch, ({ reviewOrder }) => reviewOrder);
-      });
+          .limit(SNAPSHOT_DELETION_BATCH_SIZE),
+      );
+      await inBatches(
+        step,
+        "concepts",
+        walk.map(({ id }) => id),
+        (tx, batch) =>
+          tx.delete(reviewConcepts).where(inArray(reviewConcepts.id, batch)),
+      );
+      after = walk.at(-1)?.reviewOrder;
+      more = walk.length === SNAPSHOT_DELETION_BATCH_SIZE;
     }
   }
   await step((tx) =>
@@ -402,28 +579,34 @@ async function deleteSnapshotFiles(
   step: SnapshotDeletionStep,
   snapshotId: string,
 ) {
-  for (let cursor: Cursor<string> = { more: true }; cursor.more; ) {
-    const { after } = cursor;
-    cursor = await step(async (tx) => {
-      const batch = await tx
+  for (let after: string | undefined, more = true; more; ) {
+    const from = after;
+    const walk = await step((tx) =>
+      tx
         .select({ id: snapshotFiles.id, path: snapshotFiles.path })
         .from(snapshotFiles)
         .where(
           and(
             eq(snapshotFiles.snapshotId, snapshotId),
-            after === undefined ? undefined : gt(snapshotFiles.path, after),
+            from === undefined ? undefined : gt(snapshotFiles.path, from),
           ),
         )
         .orderBy(asc(snapshotFiles.path))
-        .limit(SNAPSHOT_DELETION_BATCH_SIZE);
-      if (batch.length === 0) return { more: false };
-      const fileIds = batch.map(({ id }) => id);
-      await tx
-        .delete(aiJobEvidence)
-        .where(inArray(aiJobEvidence.snapshotFileId, fileIds));
-      await tx.delete(snapshotFiles).where(inArray(snapshotFiles.id, fileIds));
-      return nextCursor(batch, ({ path }) => path);
-    });
+        .limit(SNAPSHOT_DELETION_BATCH_SIZE),
+    );
+    await inBatches(
+      step,
+      "files",
+      walk.map(({ id }) => id),
+      async (tx, batch) => {
+        await tx
+          .delete(aiJobEvidence)
+          .where(inArray(aiJobEvidence.snapshotFileId, batch));
+        await tx.delete(snapshotFiles).where(inArray(snapshotFiles.id, batch));
+      },
+    );
+    after = walk.at(-1)?.path;
+    more = walk.length === SNAPSHOT_DELETION_BATCH_SIZE;
   }
 }
 
@@ -437,9 +620,11 @@ async function deleteSnapshotFiles(
  * children first lets each cascade find nothing to do.
  *
  * Every step commits on its own and is safe to repeat, so a deadline can stop
- * the deletion between any two steps and a later call finishes it. The first
- * step retires the snapshot, which keeps it out of every read and refuses
- * writes to it until it is gone. The foreign keys stay in place.
+ * the deletion between any two steps and a later call finishes it. A step
+ * that hits its statement timeout is rolled back and repeated with a smaller
+ * batch. The first step retires the snapshot, which keeps it out of every
+ * read and refuses writes to it until it is gone. The foreign keys stay in
+ * place.
  *
  * Returns whether this call removed the snapshot row.
  */

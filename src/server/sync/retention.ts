@@ -23,7 +23,9 @@ import {
 import type { db as database } from "~/server/db";
 import {
   deleteReviewSnapshot,
+  isStatementTimeout,
   retireSnapshot,
+  SnapshotDeletionStalled,
   type SnapshotDeletionStep,
 } from "./snapshot-deletion";
 
@@ -205,23 +207,6 @@ async function snapshotsHoldingReviewHistory(
   );
 }
 
-/**
- * Reports whether PostgreSQL stopped work at one of the sweep's timeouts: a
- * statement cancelled at `statement_timeout`, or a session ended at
- * `transaction_timeout`.
- */
-function isTimeout(cause: unknown) {
-  for (
-    let current: unknown = cause, depth = 0;
-    current && typeof current === "object" && depth < 4;
-    current = (current as { cause?: unknown }).cause, depth++
-  ) {
-    const { code } = current as { code?: unknown };
-    if (code === "57014" || code === "25P04") return true;
-  }
-  return false;
-}
-
 /** Raised when a sweep's deadline stops its work. */
 class SweepDeadlineReached extends Error {}
 
@@ -235,14 +220,49 @@ class SweepDeadlineReached extends Error {}
 const TRANSACTION_GRACE_MILLISECONDS = 1_000;
 
 /**
- * The longest any sweep statement may run.
+ * The longest a planning or retiring statement may run.
  *
  * The database pool abandons a query after 20 seconds on the client side,
  * which leaves the statement running and fails with a client error the sweep
  * cannot tell from any other. Cancelling it on the server first rolls the
- * step back with a timeout the sweep recognizes, so it stops cleanly.
+ * step back with a timeout the sweep recognizes.
  */
 const STATEMENT_MILLISECONDS = 15_000;
+
+/**
+ * The longest a deletion step's statement may run.
+ *
+ * A deletion step that times out is repeated with a smaller batch, so a short
+ * limit costs little when a batch is too large and leaves the rest of the
+ * sweep its time.
+ */
+const DELETION_STATEMENT_MILLISECONDS = 5_000;
+
+/**
+ * How long a pull request whose deletion stalled goes to the back of later
+ * sweeps in this process, so the pull requests behind it get their turns.
+ */
+const STALLED_BACKOFF_MILLISECONDS = 60 * 60 * 1_000;
+
+/** When each pull request's deletion last stalled in this process. */
+const stalledPullRequests = new Map<string, number>();
+
+/** Orders recently stalled pull requests after every other one. */
+function stalledLast(scopes: RetentionScope[], now: number) {
+  /** Reports whether the pull request's deletion stalled within the backoff. */
+  const recentlyStalled = (scope: RetentionScope) =>
+    now - (stalledPullRequests.get(scope.pullRequestId) ?? -Infinity) <
+    STALLED_BACKOFF_MILLISECONDS;
+  return [
+    ...scopes.filter((scope) => !recentlyStalled(scope)),
+    ...scopes.filter(recentlyStalled),
+  ];
+}
+
+/** Forgets which pull requests stalled, as a new process would. */
+export function forgetStalledSnapshotDeletions() {
+  stalledPullRequests.clear();
+}
 
 /** Raised when another sweep is deleting the same snapshot at this moment. */
 class SnapshotBusy extends Error {}
@@ -499,24 +519,45 @@ async function sweepScopes(
  * unlocked, because a retired snapshot is out of every read and refuses
  * writes. Every step commits on its own, so the next sweep resumes exactly
  * where this one stopped.
+ *
+ * Only the deadline ends a sweep. A deletion step that hits its statement
+ * limit is repeated with a smaller batch, and a pull request whose step does
+ * not fit even then waits for a later sweep while the others take their
+ * turns.
  */
 export async function pruneExpiredReviewSnapshots(
   db: Database,
   repositoryId?: string,
   deadline = Date.now() + DEFAULT_SWEEP_MILLISECONDS,
+  {
+    deletionStatementMilliseconds = DELETION_STATEMENT_MILLISECONDS,
+  }: { deletionStatementMilliseconds?: number } = {},
 ) {
-  /** Runs one unit of work in a transaction that cannot outlive the deadline. */
+  /**
+   * Runs one unit of work in a transaction that cannot outlive the deadline.
+   *
+   * A statement that reaches its own limit before the deadline fails with
+   * its timeout, for the caller to handle; only the deadline ends the sweep.
+   */
   const bounded = async <T>(
     work: (tx: Transaction) => Promise<T>,
-    options: { lockKey?: string; repeatableRead?: boolean } = {},
+    options: {
+      lockKey?: string;
+      repeatableRead?: boolean;
+      statementMilliseconds?: number;
+    } = {},
   ) => {
     const remainingMilliseconds = deadline - Date.now();
     if (remainingMilliseconds <= 0) throw new SweepDeadlineReached();
+    const statementMilliseconds = Math.min(
+      remainingMilliseconds,
+      options.statementMilliseconds ?? STATEMENT_MILLISECONDS,
+    );
     try {
       return await db.transaction(
         async (tx) => {
           await tx.execute(
-            sql`select set_config('statement_timeout', ${`${Math.min(remainingMilliseconds, STATEMENT_MILLISECONDS)}ms`}, true), set_config('transaction_timeout', ${`${remainingMilliseconds + TRANSACTION_GRACE_MILLISECONDS}ms`}, true)`,
+            sql`select set_config('statement_timeout', ${`${statementMilliseconds}ms`}, true), set_config('transaction_timeout', ${`${remainingMilliseconds + TRANSACTION_GRACE_MILLISECONDS}ms`}, true)`,
           );
           if (options.lockKey) {
             await tx.execute(
@@ -532,9 +573,7 @@ export async function pruneExpiredReviewSnapshots(
     } catch (cause) {
       // A session ended at the transaction limit fails with a lost
       // connection rather than a timeout code, so the clock decides.
-      if (isTimeout(cause) || Date.now() >= deadline) {
-        throw new SweepDeadlineReached();
-      }
+      if (Date.now() >= deadline) throw new SweepDeadlineReached();
       throw cause;
     }
   };
@@ -546,62 +585,66 @@ export async function pruneExpiredReviewSnapshots(
   const deletionSteps =
     (snapshotId: string): SnapshotDeletionStep =>
     (work) =>
-      bounded(async (tx) => {
-        const [claim] = await tx
-          .execute<{ claimed: boolean }>(
-            sql`select pg_try_advisory_xact_lock(hashtext(${snapshotDeletionLockKey(snapshotId)})) as claimed`,
-          )
-          .then(({ rows }) => rows);
-        if (!claim?.claimed) throw new SnapshotBusy();
-        return work(tx);
-      });
+      bounded(
+        async (tx) => {
+          const [claim] = await tx
+            .execute<{ claimed: boolean }>(
+              sql`select pg_try_advisory_xact_lock(hashtext(${snapshotDeletionLockKey(snapshotId)})) as claimed`,
+            )
+            .then(({ rows }) => rows);
+          if (!claim?.claimed) throw new SnapshotBusy();
+          return work(tx);
+        },
+        { statementMilliseconds: deletionStatementMilliseconds },
+      );
 
   let deleted = 0;
   try {
-    const scopes = await sweepScopes(db, repositoryId);
+    const scopes = stalledLast(await sweepScopes(db, repositoryId), Date.now());
     const replanned = new Set<string>();
     for (let scope = scopes.shift(); scope; scope = scopes.shift()) {
       const current = scope;
-      const plan = await bounded((tx) => planNextDeletion(tx, current), {
-        repeatableRead: true,
-      });
-      if (!plan) continue;
-      if (!plan.retired) {
-        // Planning ran without the lock, so a reviewer may have signed off,
-        // commented or run AI on the snapshot since, or a newer snapshot may
-        // have arrived. Retire it only if nothing it was judged on changed.
-        const retired = await bounded(
-          async (tx) => {
-            // Lock the row before reading anything. A comment or wait that
-            // holds the snapshot published either committed before this
-            // lock, and the fingerprint sees it, or waits for retirement and
-            // is refused.
-            await tx
-              .select({ id: reviewSnapshots.id })
-              .from(reviewSnapshots)
-              .where(eq(reviewSnapshots.id, plan.snapshotId))
-              .for("update");
-            const fingerprint = await keepReasonsFingerprint(tx, {
-              pullRequestId: current.pullRequestId,
-              snapshotId: plan.snapshotId,
-            });
-            if (fingerprint !== plan.fingerprint) return false;
-            await retireSnapshot(tx, plan.snapshotId);
-            return true;
-          },
-          { lockKey: publicationLockKey(current) },
-        );
-        if (!retired) {
-          // A pull request under active review may change again; one more
-          // try per sweep is enough, and the next sweep picks it up.
-          if (!replanned.has(current.pullRequestId)) {
-            replanned.add(current.pullRequestId);
-            scopes.push(current);
-          }
-          continue;
-        }
-      }
       try {
+        const plan = await bounded((tx) => planNextDeletion(tx, current), {
+          repeatableRead: true,
+        });
+        if (!plan) continue;
+        if (!plan.retired) {
+          // Planning ran without the lock, so a reviewer may have signed off,
+          // commented or run AI on the snapshot since, or a newer snapshot
+          // may have arrived. Retire it only if nothing it was judged on
+          // changed.
+          const retired = await bounded(
+            async (tx) => {
+              // Lock the row before reading anything. A comment or wait that
+              // holds the snapshot published either committed before this
+              // lock, and the fingerprint sees it, or waits for retirement
+              // and is refused.
+              await tx
+                .select({ id: reviewSnapshots.id })
+                .from(reviewSnapshots)
+                .where(eq(reviewSnapshots.id, plan.snapshotId))
+                .for("update");
+              const fingerprint = await keepReasonsFingerprint(tx, {
+                pullRequestId: current.pullRequestId,
+                snapshotId: plan.snapshotId,
+              });
+              if (fingerprint !== plan.fingerprint) return false;
+              await retireSnapshot(tx, plan.snapshotId);
+              return true;
+            },
+            { lockKey: publicationLockKey(current) },
+          );
+          if (!retired) {
+            // A pull request under active review may change again; one more
+            // try per sweep is enough, and the next sweep picks it up.
+            if (!replanned.has(current.pullRequestId)) {
+              replanned.add(current.pullRequestId);
+              scopes.push(current);
+            }
+            continue;
+          }
+        }
         if (
           await deleteReviewSnapshot(
             deletionSteps(plan.snapshotId),
@@ -610,13 +653,28 @@ export async function pruneExpiredReviewSnapshots(
         ) {
           deleted += 1;
         }
+        stalledPullRequests.delete(current.pullRequestId);
+        if (plan.more) scopes.push(current);
       } catch (cause) {
         // Another sweep is deleting this snapshot; it finishes the pull
         // request's backlog too.
         if (cause instanceof SnapshotBusy) continue;
+        // A step that cannot finish within its limit even at its smallest
+        // batch leaves this pull request until a later sweep, and the rest
+        // take their turns now. Every step that finished has committed.
+        if (
+          cause instanceof SnapshotDeletionStalled ||
+          isStatementTimeout(cause)
+        ) {
+          stalledPullRequests.set(current.pullRequestId, Date.now());
+          console.warn(
+            `Snapshot retention skipped pull request ${current.pullRequestId} for now: a deletion step kept timing out`,
+            cause,
+          );
+          continue;
+        }
         throw cause;
       }
-      if (plan.more) scopes.push(current);
     }
   } catch (cause) {
     // The deadline stops the sweep between or inside steps; every step that
