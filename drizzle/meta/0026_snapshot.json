@@ -4262,6 +4262,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "syncMaintenanceDueAt": {
+          "name": "syncMaintenanceDueAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "sourceRetentionDays": {
           "name": "sourceRetentionDays",
           "type": "integer",
@@ -8097,6 +8103,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "followUpCount": {
+          "name": "followUpCount",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
         "attempt": {
           "name": "attempt",
           "type": "integer",
@@ -8224,6 +8236,22 @@
           ],
           "isUnique": false,
           "where": "\"open_review_duck_sync_run\".\"resultSnapshotId\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "sync_run_pending_follow_up_idx": {
+          "name": "sync_run_pending_follow_up_idx",
+          "columns": [
+            {
+              "expression": "repositoryId",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"open_review_duck_sync_run\".\"followUpRequestedAt\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}

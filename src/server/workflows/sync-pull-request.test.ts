@@ -94,7 +94,9 @@ describe("synchronization readiness", () => {
       42,
       expect.objectContaining({ deferRetention: true }),
     );
-    expect(mocks.settle).toHaveBeenCalledWith(expect.anything(), "sync");
+    expect(mocks.settle).toHaveBeenCalledWith(expect.anything(), "sync", {
+      maintain: "now",
+    });
   });
 
   it("does not announce readiness when source synchronization fails", async () => {
@@ -187,7 +189,9 @@ describe("coalesced follow-ups", () => {
       syncRuns,
       expect.objectContaining({ status: "completed" }),
     );
-    expect(mocks.settle).toHaveBeenCalledWith(expect.anything(), "sync");
+    expect(mocks.settle).toHaveBeenCalledWith(expect.anything(), "sync", {
+      maintain: "now",
+    });
   });
 
   it("surfaces a failed follow-up start so its durable step is retried", async () => {
@@ -207,6 +211,8 @@ describe("coalesced follow-ups", () => {
       syncRuns,
       expect.objectContaining({ status: "completed", snapshotCreated: false }),
     );
-    expect(mocks.settle).toHaveBeenCalledWith(expect.anything(), "sync");
+    expect(mocks.settle).toHaveBeenCalledWith(expect.anything(), "sync", {
+      maintain: "now",
+    });
   });
 });

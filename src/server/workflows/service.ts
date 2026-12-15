@@ -162,6 +162,11 @@ async function startDeferredTimer(kind: DeferredSyncKind, runId: string) {
   }
 }
 
+/** The waiting run a timer or recovery meant to start is no longer waiting. */
+class WaitingRunGoneError extends Error {
+  override name = "WaitingRunGoneError";
+}
+
 /**
  * Reports whether a request must start an active run itself rather than join
  * it: a waiting run whose timer evidently died, or a run whose starter died
@@ -187,7 +192,12 @@ function startIsOwedNow(
 /** Starts or joins the branch's run without waiting for the branch to settle. */
 function startRepositoryBranchSyncNow(
   db: Database,
-  input: { workspaceId: string; monitorId: string; force?: boolean },
+  input: {
+    workspaceId: string;
+    monitorId: string;
+    force?: boolean;
+    onlyRun?: string;
+  },
 ) {
   return establishReservedWorkflow({
     reserve: () =>
@@ -209,6 +219,9 @@ function startRepositoryBranchSyncNow(
           ),
           orderBy: [desc(repositoryBranchSyncRuns.createdAt)],
         });
+        if (input.onlyRun && active?.id !== input.onlyRun) {
+          throw new WaitingRunGoneError();
+        }
         if (active?.deferredUntil) {
           // Linking takes the workflow-start lock before it writes the run.
           await tx.execute(
@@ -331,6 +344,13 @@ interface PullRequestSyncRequest {
    * that arrives while it analyzes before it ends.
    */
   reviewer?: boolean;
+  /** How many automatic follow-ups in a row this request continues. */
+  followUpCount?: number;
+  /**
+   * Start only this run: a waiting run's timer must not start or join
+   * another one once its own was cancelled or ended.
+   */
+  onlyRun?: string;
 }
 
 /**
@@ -425,6 +445,7 @@ async function deferPullRequestSync(
           pullRequestNumber: input.pullRequestNumber,
           createdAt: now,
           deferredUntil: deferredStart({ openedAt: now, requestedAt }),
+          followUpCount: input.followUpCount ?? null,
         })
         .returning();
       if (!run) throw new Error("Could not create synchronization run");
@@ -438,6 +459,11 @@ async function deferPullRequestSync(
             requestedAt,
             current: run.deferredUntil,
           }),
+          ...(input.followUpCount
+            ? {
+                followUpCount: sql`greatest(coalesce(${syncRuns.followUpCount}, 0), ${input.followUpCount})`,
+              }
+            : {}),
         })
         .where(eq(syncRuns.id, run.id));
     } else if (run.status === "running" && run.reviewerRequestedAt) {
@@ -549,6 +575,9 @@ function startPullRequestSyncNow(db: Database, input: PullRequestSyncRequest) {
             ),
           });
         }
+        if (input.onlyRun && active?.id !== input.onlyRun) {
+          throw new WaitingRunGoneError();
+        }
         if (active?.deferredUntil) {
           await tx
             .update(syncRuns)
@@ -629,6 +658,7 @@ function startPullRequestSyncNow(db: Database, input: PullRequestSyncRequest) {
             pullRequestNumber: input.pullRequestNumber,
             verifySources: input.verifySources ?? false,
             reviewerRequestedAt: input.reviewer ? new Date() : null,
+            followUpCount: input.followUpCount ?? null,
             workflowStartToken: lease.startToken,
             workflowStartLeaseExpiresAt: lease.leaseExpiresAt,
           })
@@ -708,12 +738,20 @@ export async function startDeferredSyncIfDue(
         wakeAt: run.deferredUntil.getTime(),
       };
     }
-    const started = await startPullRequestSyncNow(db, {
-      workspaceId: run.workspaceId,
-      repositoryId: run.repositoryId,
-      pullRequestNumber: run.pullRequestNumber,
-    });
-    return { syncId: started.syncId, started: true };
+    try {
+      const started = await startPullRequestSyncNow(db, {
+        workspaceId: run.workspaceId,
+        repositoryId: run.repositoryId,
+        pullRequestNumber: run.pullRequestNumber,
+        onlyRun: run.id,
+      });
+      return { syncId: started.syncId, started: true };
+    } catch (cause) {
+      if (cause instanceof WaitingRunGoneError) {
+        return { syncId: run.id, started: false };
+      }
+      throw cause;
+    }
   }
   const run = await db.query.repositoryBranchSyncRuns.findFirst({
     where: eq(repositoryBranchSyncRuns.id, input.runId),
@@ -728,11 +766,19 @@ export async function startDeferredSyncIfDue(
       wakeAt: run.deferredUntil.getTime(),
     };
   }
-  const started = await startRepositoryBranchSyncNow(db, {
-    workspaceId: run.workspaceId,
-    monitorId: run.monitorId,
-  });
-  return { syncId: started.syncId, started: true };
+  try {
+    const started = await startRepositoryBranchSyncNow(db, {
+      workspaceId: run.workspaceId,
+      monitorId: run.monitorId,
+      onlyRun: run.id,
+    });
+    return { syncId: started.syncId, started: true };
+  } catch (cause) {
+    if (cause instanceof WaitingRunGoneError) {
+      return { syncId: run.id, started: false };
+    }
+    throw cause;
+  }
 }
 
 /**
@@ -766,12 +812,20 @@ export async function startPullRequestSyncFollowUp(
   const [first, ...rest] = requests;
   // A reviewer's run reads the newer head at once, so it never waits.
   const reviewer = Boolean(run.reviewerRequestedAt);
+  const followUpCount = (run.followUpCount ?? 0) + 1;
+  if (!reviewer && followUpCount > MAX_CONSECUTIVE_FOLLOW_UPS) {
+    // The pull request row keeps the head this run read, so the state check
+    // and intake see the newer head as a change and request it as usual.
+    await clearFollowUpRequest(db, run.id, run.followUpRequestedAt);
+    return undefined;
+  }
   const followUp = await startPullRequestSync(db, {
     workspaceId: run.workspaceId,
     repositoryId: run.repositoryId,
     pullRequestNumber: run.pullRequestNumber,
     defer: !reviewer,
     reviewer,
+    followUpCount,
     requestedAt: run.followUpRequestedAt,
     queue: first && {
       userId: first.userId,
@@ -794,16 +848,34 @@ export async function startPullRequestSyncFollowUp(
         target: [syncQueueRequests.syncRunId, syncQueueRequests.userId],
       });
   }
+  await clearFollowUpRequest(db, run.id, run.followUpRequestedAt);
+  return followUp;
+}
+
+/**
+ * How many automatic follow-ups may follow one another for a pull request.
+ *
+ * Each needs the pull request to have moved during the analysis before it,
+ * so a longer chain means it moves faster than it can be analyzed; it then
+ * waits for the state check and intake, which share the repository's slot.
+ */
+export const MAX_CONSECUTIVE_FOLLOW_UPS = 3;
+
+/** Clears a follow-up request unless a newer one replaced it meanwhile. */
+async function clearFollowUpRequest(
+  db: Database,
+  syncId: string,
+  requestedAt: Date,
+) {
   await db
     .update(syncRuns)
     .set({ followUpRequestedAt: null })
     .where(
       and(
-        eq(syncRuns.id, run.id),
-        eq(syncRuns.followUpRequestedAt, run.followUpRequestedAt),
+        eq(syncRuns.id, syncId),
+        eq(syncRuns.followUpRequestedAt, requestedAt),
       ),
     );
-  return followUp;
 }
 
 /**
@@ -816,14 +888,16 @@ export async function startPullRequestSyncFollowUp(
  */
 export async function reopenPendingFollowUps(
   db: Database,
-  repositoryId: string,
+  scope: { repositoryId?: string; deadline?: number } = {},
 ) {
   const pending = await db
     .select({ id: syncRuns.id })
     .from(syncRuns)
     .where(
       and(
-        eq(syncRuns.repositoryId, repositoryId),
+        scope.repositoryId
+          ? eq(syncRuns.repositoryId, scope.repositoryId)
+          : undefined,
         isNotNull(syncRuns.followUpRequestedAt),
         inArray(syncRuns.status, ["completed", "failed", "cancelled"]),
       ),
@@ -831,6 +905,7 @@ export async function reopenPendingFollowUps(
     .limit(PENDING_FOLLOW_UPS_PER_PASS);
   let opened = 0;
   for (const run of pending) {
+    if (scope.deadline !== undefined && Date.now() >= scope.deadline) break;
     if (await startPullRequestSyncFollowUp(db, run.id)) opened += 1;
   }
   return opened;
@@ -841,11 +916,22 @@ const PENDING_FOLLOW_UPS_PER_PASS = 10;
 /**
  * Settles a run that ended outside its workflow, keeping its ending's outcome
  * whatever settling does.
+ *
+ * Its follow-up is opened here, unless a reviewer cancelled it; repository
+ * maintenance is left due rather than run inside the request or job that
+ * ended it.
  */
-export async function settleQuietly(db: Database, syncId: string) {
+export async function settleQuietly(
+  db: Database,
+  syncId: string,
+  options: { cancelled?: boolean } = {},
+) {
   try {
     const { settleEndedPullRequestSync } = await import("./sync-settlement");
-    await settleEndedPullRequestSync(db, syncId);
+    await settleEndedPullRequestSync(db, syncId, {
+      maintain: "later",
+      followUp: !options.cancelled,
+    });
   } catch {
     // Intake reopens a follow-up the latest run still asks for, and the next
     // run to end maintains the repository.

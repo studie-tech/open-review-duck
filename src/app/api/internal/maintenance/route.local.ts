@@ -16,6 +16,8 @@ import {
   recoverAbandonedAiJobs,
   recoverAbandonedPullRequestSyncs,
 } from "~/server/workflows/recovery";
+import { reopenPendingFollowUps } from "~/server/workflows/service";
+import { maintainDueRepositories } from "~/server/workflows/sync-settlement";
 
 /** Performs authenticated local retention for the appliance maintenance loop. */
 export async function POST(request: Request) {
@@ -30,6 +32,8 @@ export async function POST(request: Request) {
         deadline,
       }),
     pullRequestSyncs: () => recoverAbandonedPullRequestSyncs(db),
+    pullRequestFollowUps: () => reopenPendingFollowUps(db, { deadline }),
+    repositorySyncMaintenance: () => maintainDueRepositories(db, { deadline }),
     aiRuns: () => recoverAbandonedAiJobs(db),
     snapshots: () => pruneExpiredReviewSnapshots(db, undefined, deadline),
     reviewStats: () => reconcileReviewStats(db, { deadline }),

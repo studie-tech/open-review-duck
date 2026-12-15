@@ -487,6 +487,10 @@ export const repositories = createTable(
     }),
     pullRequestStateLastCheckedAt: timestamp({ withTimezone: true }),
     pullRequestStateLastError: text(),
+    // Set when a synchronization ended outside its workflow while the
+    // repository's retention and intake were owed. The next run to end, the
+    // next intake pass or the maintenance job performs them.
+    syncMaintenanceDueAt: timestamp({ withTimezone: true }),
     sourceRetentionDays: integer().notNull().default(30),
     sourceRetentionSnapshots: integer().notNull().default(5),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
@@ -1304,6 +1308,9 @@ export const syncRuns = createTable(
     // When a reviewer last asked for this run. Such a run reads every push
     // that arrives while it analyzes before it ends, and never waits.
     reviewerRequestedAt: timestamp({ withTimezone: true }),
+    // How many automatic follow-ups in a row led to this run, so a pull
+    // request that keeps moving cannot chain analyses without end.
+    followUpCount: integer(),
     attempt: integer().notNull().default(0),
     metrics: jsonb().$type<{
       sourceReused: number;
@@ -1337,6 +1344,11 @@ export const syncRuns = createTable(
     index("sync_run_result_snapshot_idx")
       .on(t.resultSnapshotId)
       .where(sql`${t.resultSnapshotId} is not null`),
+    // Few runs ever hold a pending follow-up; intake and maintenance look
+    // them up without reading the run history.
+    index("sync_run_pending_follow_up_idx")
+      .on(t.repositoryId)
+      .where(sql`${t.followUpRequestedAt} is not null`),
   ],
 );
 

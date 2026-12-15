@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   assertCompleteChangedFileSet,
   reviewSnapshotCanBeReused,
+  revisionAfterAnalysis,
 } from "./revision";
 
 describe("reviewSnapshotCanBeReused", () => {
@@ -81,5 +82,49 @@ describe("assertCompleteChangedFileSet", () => {
         0,
       ),
     ).toThrow("refusing to prepare an incomplete review");
+  });
+});
+
+describe("revisionAfterAnalysis", () => {
+  const analyzed = { headSha: "head", baseSha: "base" };
+
+  it("asks for a follow-up only when new commits arrived", () => {
+    expect(
+      revisionAfterAnalysis(
+        analyzed,
+        { headSha: "newer", baseSha: "base" },
+        { followUps: true },
+      ),
+    ).toBe("follow-up");
+    expect(
+      revisionAfterAnalysis(
+        analyzed,
+        { headSha: "newer", baseSha: "moved" },
+        { followUps: true },
+      ),
+    ).toBe("follow-up");
+  });
+
+  it("leaves a moved target branch to the state check", () => {
+    expect(
+      revisionAfterAnalysis(
+        analyzed,
+        { headSha: "head", baseSha: "moved" },
+        { followUps: true },
+      ),
+    ).toBe("current");
+  });
+
+  it("retries any move when nothing can follow up", () => {
+    expect(
+      revisionAfterAnalysis(
+        analyzed,
+        { headSha: "head", baseSha: "moved" },
+        { followUps: false },
+      ),
+    ).toBe("retry");
+    expect(
+      revisionAfterAnalysis(analyzed, analyzed, { followUps: false }),
+    ).toBe("current");
   });
 });

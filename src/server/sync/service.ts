@@ -38,6 +38,7 @@ import { pruneExpiredReviewSnapshots } from "./retention";
 import {
   assertCompleteChangedFileSet,
   reviewSnapshotCanBeReused,
+  revisionAfterAnalysis,
 } from "./revision";
 
 type Database = typeof database;
@@ -47,8 +48,8 @@ const PULL_REQUEST_SOURCE_BUDGET_BYTES = 50_000_000;
 /**
  * A pull request that was merged or closed before its synchronization began.
  *
- * Its state is recorded, but nothing is analyzed: nobody reviews the head of
- * a pull request that has already ended.
+ * Its state is recorded, but nothing is analyzed unless a reviewer asked
+ * for it: nobody waits on the head of a pull request that has already ended.
  */
 export class PullRequestEndedError extends Error {
   override name = "PullRequestEndedError";
@@ -69,11 +70,16 @@ export async function syncPullRequest(
     deferRetention?: boolean;
     confirmLatest?: boolean;
     /**
-     * Called instead of failing when `confirmLatest` finds that the pull
-     * request moved during analysis, so the caller can analyze the newer head
+     * Called instead of failing when `confirmLatest` finds new commits on the
+     * pull request after analysis, so the caller can analyze the newer head
      * later rather than at once.
      */
     onNewerRevision?: () => Promise<void>;
+    /**
+     * Analyze even when the pull request has already been merged or closed,
+     * as for a reviewer who asked to see it.
+     */
+    analyzeEnded?: boolean;
     verifySources?: boolean;
     onMetrics?: (metrics: {
       sourceReused: number;
@@ -193,7 +199,10 @@ export async function syncPullRequest(
     }
   }
 
-  if (remote.state === "merged" || remote.state === "closed") {
+  if (
+    !options?.analyzeEnded &&
+    (remote.state === "merged" || remote.state === "closed")
+  ) {
     if (observedPullRequest) {
       await db
         .update(pullRequests)
@@ -529,16 +538,14 @@ export async function syncPullRequest(
   });
   if (options?.confirmLatest) {
     const latest = await provider.getPullRequest(repository.externalId, number);
-    if (
-      latest.headSha !== result.snapshot.headSha ||
-      latest.baseSha !== result.snapshot.baseSha
-    ) {
-      if (!options.onNewerRevision) {
-        throw new Error(
-          "New commits arrived during analysis; retrying the latest revision",
-        );
-      }
-      await options.onNewerRevision();
+    const moved = revisionAfterAnalysis(result.snapshot, latest, {
+      followUps: Boolean(options.onNewerRevision),
+    });
+    if (moved === "follow-up") await options.onNewerRevision?.();
+    if (moved === "retry") {
+      throw new Error(
+        "New commits arrived during analysis; retrying the latest revision",
+      );
     }
   }
   if (!options?.deferRetention) {

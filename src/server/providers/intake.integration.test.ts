@@ -12,7 +12,9 @@ import {
 } from "vitest";
 import {
   providerConnections,
+  pullRequests,
   repositories,
+  syncRuns,
   users,
   workspaces,
 } from "@/drizzle/schema";
@@ -21,13 +23,38 @@ import { db } from "~/server/db";
 
 const mocks = vi.hoisted(() => ({
   refreshRepositoryPullRequestStates: vi.fn(),
+  startPullRequestSync: vi.fn(),
+  openPullRequests: [] as {
+    number: number;
+    headSha: string;
+    baseSha: string;
+    state: string;
+  }[],
 }));
 
 vi.mock("./pull-request-state", () => ({
   refreshRepositoryPullRequestStates: mocks.refreshRepositoryPullRequestStates,
 }));
+vi.mock("./credentials", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  /** Answers a connection whose provider lists the configured pull requests. */
+  connectionAccess: () => ({
+    connection: async () => ({
+      provider: "github",
+      credentialKind: "github_app",
+      externalAccountId: "intake-account",
+    }),
+    provider: async () => ({
+      listOpenPullRequests: async () => mocks.openPullRequests,
+    }),
+  }),
+}));
+vi.mock("../workflows/service", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  startPullRequestSync: mocks.startPullRequestSync,
+}));
 
-import { reconcileWorkspaceIntake } from "./intake";
+import { reconcileRepositoryIntake, reconcileWorkspaceIntake } from "./intake";
 
 type Database = typeof database;
 
@@ -89,6 +116,8 @@ beforeAll(async () => {
 
 beforeEach(() => {
   mocks.refreshRepositoryPullRequestStates.mockReset();
+  mocks.startPullRequestSync.mockReset();
+  mocks.openPullRequests = [];
 });
 
 afterEach(async () => {
@@ -201,5 +230,88 @@ describe("workspace intake scheduling", () => {
         Array.from({ length: 15 }, (_value, index) => repositoryId(index)),
       ),
     );
+  });
+});
+
+describe("automatic intake after synchronizations end", () => {
+  /** Inserts an automatic-intake repository whose pull request #5 moved. */
+  async function insertMovedPullRequest(
+    latestStatus: "cancelled" | "completed",
+  ) {
+    await insertRepositories(1);
+    await db
+      .update(repositories)
+      .set({ reviewIntakeMode: "all", intakeOwnerId: fixture.userId })
+      .where(eq(repositories.id, repositoryId(0)));
+    await db.insert(pullRequests).values({
+      repositoryId: repositoryId(0),
+      externalId: `pull-${randomUUID()}`,
+      number: 5,
+      title: "Moved pull request",
+      authorLogin: "reviewduck",
+      sourceBranch: "feature",
+      targetBranch: "main",
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+      webUrl: "https://github.com/reviewduck/intake-0/pull/5",
+    });
+    await db.insert(syncRuns).values({
+      workspaceId: fixture.workspaceId,
+      repositoryId: repositoryId(0),
+      pullRequestNumber: 5,
+      status: latestStatus,
+      completedAt: new Date(),
+    });
+    mocks.openPullRequests = [
+      {
+        number: 5,
+        headSha: "c".repeat(40),
+        baseSha: "b".repeat(40),
+        state: "open",
+      },
+    ];
+  }
+
+  it("does not restart a pull request whose latest run a reviewer cancelled", async () => {
+    await insertMovedPullRequest("cancelled");
+    await reconcileRepositoryIntake(db, {
+      workspaceId: fixture.workspaceId,
+      repositoryId: repositoryId(0),
+      force: true,
+      retryFailed: false,
+    });
+    expect(mocks.startPullRequestSync).not.toHaveBeenCalled();
+
+    // Check now asks again.
+    await reconcileRepositoryIntake(db, {
+      workspaceId: fixture.workspaceId,
+      repositoryId: repositoryId(0),
+      force: true,
+    });
+    expect(mocks.startPullRequestSync).toHaveBeenCalledOnce();
+    expect(mocks.startPullRequestSync).toHaveBeenCalledWith(
+      db,
+      expect.not.objectContaining({ reviewer: true }),
+    );
+  });
+
+  it("catches up maintenance a run left due during a workspace pass", async () => {
+    await insertMovedPullRequest("completed");
+    await db
+      .update(repositories)
+      .set({ syncMaintenanceDueAt: new Date(Date.now() - 60_000) })
+      .where(eq(repositories.id, repositoryId(0)));
+    mocks.refreshRepositoryPullRequestStates.mockResolvedValue({
+      checked: true,
+      changed: 0,
+      queued: 0,
+    });
+    await reconcileWorkspaceIntake(db, fixture.workspaceId);
+    const repository = await db.query.repositories.findFirst({
+      where: eq(repositories.id, repositoryId(0)),
+    });
+    expect(repository?.syncMaintenanceDueAt).toBeNull();
+    // Forced intake ran inside maintenance and the pass did not list again.
+    expect(mocks.startPullRequestSync).toHaveBeenCalledOnce();
   });
 });

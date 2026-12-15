@@ -36,3 +36,25 @@ export function assertCompleteChangedFileSet(
     );
   }
 }
+
+/**
+ * Decides what a pull request that moved during its analysis still needs.
+ *
+ * With follow-ups, only new commits ask for another analysis: a target
+ * branch that moves faster than one analysis would otherwise keep every open
+ * pull request analyzing, and the state check reads a moved base like any
+ * other revision change. Without them, any move is retried at once.
+ */
+export function revisionAfterAnalysis(
+  analyzed: { headSha: string; baseSha: string },
+  latest: { headSha: string; baseSha: string },
+  options: { followUps: boolean },
+): "current" | "follow-up" | "retry" {
+  if (options.followUps) {
+    return latest.headSha === analyzed.headSha ? "current" : "follow-up";
+  }
+  return latest.headSha === analyzed.headSha &&
+    latest.baseSha === analyzed.baseSha
+    ? "current"
+    : "retry";
+}

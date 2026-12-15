@@ -1549,7 +1549,6 @@ export const providerRouter = createTRPCRouter({
           workspaceId: workspace.id,
           repositoryId: input.repositoryId,
           force: true,
-          reviewer: true,
         });
       } catch (cause) {
         const repository = await ctx.db.query.repositories.findFirst({

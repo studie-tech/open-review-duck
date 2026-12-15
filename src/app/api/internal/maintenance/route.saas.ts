@@ -18,6 +18,8 @@ import {
   recoverAbandonedAiJobs,
   recoverAbandonedPullRequestSyncs,
 } from "~/server/workflows/recovery";
+import { reopenPendingFollowUps } from "~/server/workflows/service";
+import { maintainDueRepositories } from "~/server/workflows/sync-settlement";
 
 /** Enforces source-retention and limiter cleanup independently of user traffic. */
 export async function POST(request: NextRequest) {
@@ -34,6 +36,8 @@ export async function POST(request: NextRequest) {
         deadline,
       }),
     pullRequestSyncs: () => recoverAbandonedPullRequestSyncs(db),
+    pullRequestFollowUps: () => reopenPendingFollowUps(db, { deadline }),
+    repositorySyncMaintenance: () => maintainDueRepositories(db, { deadline }),
     aiRuns: () => recoverAbandonedAiJobs(db),
     snapshots: () => pruneExpiredReviewSnapshots(db, undefined, deadline),
     reviewStats: () => reconcileReviewStats(db, { deadline }),
