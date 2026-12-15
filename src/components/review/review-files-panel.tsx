@@ -267,8 +267,13 @@ function FileReviewCheckbox({
   );
 }
 
-/** Renders one file and its non-lossy review/revision state. */
-function ReviewFileRow({
+/**
+ * Renders one file and its non-lossy review/revision state.
+ *
+ * A repository tree can hold thousands of rows, and opening or signing off a
+ * file changes two of them, so a row renders again only when its own props do.
+ */
+const ReviewFileRow = memo(function ReviewFileRow({
   file,
   selected,
   pending,
@@ -376,7 +381,7 @@ function ReviewFileRow({
       )}
     </li>
   );
-}
+});
 
 /** The path of a moved file relative to the folder its row folds into. */
 function pathWithinDirectory(path: string, directory: string | null) {

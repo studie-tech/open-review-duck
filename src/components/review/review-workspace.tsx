@@ -2072,6 +2072,10 @@ export function ReviewWorkspace({
     },
     [inspectReviewFile, selectUnit, units],
   );
+  const openReviewFileFromTree = useCallback(
+    (file: ReviewFileEntry) => selectReviewFile(file, { inspect: true }),
+    [selectReviewFile],
+  );
   const requestReviewFileAdvance = useReviewFileAdvance(
     reviewFiles,
     selectReviewFile,
@@ -6951,7 +6955,7 @@ export function ReviewWorkspace({
               search={pathSearch}
               selectedPath={completedBrowsing ? undefined : activeUnit.path}
               pendingFileIds={pendingReviewFileIds}
-              onSelect={(file) => selectReviewFile(file, { inspect: true })}
+              onSelect={openReviewFileFromTree}
               onToggle={toggleReviewFile}
               onToggleFolder={toggleReviewFolder}
               onResumeWaiting={resumeReviewFile}
