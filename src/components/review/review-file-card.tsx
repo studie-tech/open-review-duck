@@ -581,6 +581,7 @@ export function ReviewFileCardHeader({
  */
 export function ReviewFileUnitMarker({
   collapsed = false,
+  current = false,
   member,
   relatedRange,
   onToggleReview,
@@ -591,6 +592,8 @@ export function ReviewFileUnitMarker({
   sourceMode = "changes",
 }: {
   collapsed?: boolean;
+  /** Marks the unit the next keyboard sign-off records. */
+  current?: boolean;
   member: ReviewUnit;
   relatedRange?: { startLine: number; endLine: number };
   onToggleReview?: () => void;
@@ -697,6 +700,7 @@ export function ReviewFileUnitMarker({
               member.status === "signed_off"
                 ? "hover:border-coral/30 hover:bg-coral/[.07] hover:text-coral"
                 : "hover:border-lime/30 hover:bg-lime/[.07] hover:text-lime",
+              current && "border-lime/40 bg-lime/[.07] text-lime",
             )}
           >
             {reviewActionPending ? (

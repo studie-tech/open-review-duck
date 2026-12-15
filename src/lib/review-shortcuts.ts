@@ -78,8 +78,10 @@ export const cockpitShortcuts = {
  * Keyboard strokes for the repository reading path.
  *
  * Mirrors the pull-request workspace so muscle memory transfers between the
- * two review surfaces: arrows scroll or step, `s` commits a sign-off, `u`
- * takes it back, `n` resumes the queue, and `f` searches the path.
+ * two review surfaces: arrows scroll or step, `s` signs off the open file
+ * and `u` takes it back, `Enter` signs off the unit being read and `Mod+U`
+ * takes back the latest one, `n` resumes the queue, and `f` searches the
+ * path.
  */
 export const readerShortcuts = {
   scrollDown: [{ key: "ArrowDown" }],
@@ -95,6 +97,7 @@ export const readerShortcuts = {
   signOff: [{ key: "s" }],
   signOffHere: [{ key: "Enter" }],
   undoSignOff: [{ key: "u" }],
+  undoUnitSignOff: [{ key: "u", mod: true }],
   togglePreviousSource: [{ key: "p" }],
   search: [{ key: "f" }],
   togglePathPanel: [{ key: "b", mod: true }],

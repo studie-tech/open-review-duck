@@ -55,9 +55,13 @@ import {
   VerifiedPrivateSourceCache,
 } from "~/lib/private-source-client";
 import {
+  decodeReaderUnitStates,
   type ReaderFileUnit,
   readerFileEntry,
+  restoreReaderUnitState,
+  signOffReaderUnitState,
   signOffReaderUnitStates,
+  unreviewReaderUnitState,
   unreviewReaderUnitStates,
   withReaderUnitStates,
 } from "~/lib/reader-index";
@@ -281,8 +285,32 @@ function LoadedRepositoryReader({
   const [pendingFiles, setPendingFiles] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
-  const pendingFilesRef = useRef(pendingFiles);
-  pendingFilesRef.current = pendingFiles;
+  // Units being saved on their own, with the file each belongs to. A file
+  // with a unit in flight is busy for file-wide actions, and the reverse.
+  const [pendingUnits, setPendingUnits] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
+  );
+  const busyFiles = useMemo<ReadonlySet<string>>(
+    () =>
+      pendingUnits.size === 0
+        ? pendingFiles
+        : new Set([...pendingFiles, ...pendingUnits.values()]),
+    [pendingFiles, pendingUnits],
+  );
+  const pendingFilesRef = useRef(busyFiles);
+  pendingFilesRef.current = busyFiles;
+  const fileSavesRef = useRef(pendingFiles);
+  fileSavesRef.current = pendingFiles;
+  const pendingUnitsRef = useRef(pendingUnits);
+  pendingUnitsRef.current = pendingUnits;
+  const unitToggleRollbacks = useRef(
+    new Map<string, { fileId: string; position: number; state: string }>(),
+  );
+  // Units signed off one at a time, most recent last, so the undo stroke can
+  // take back the latest one wherever the reader has moved since.
+  const unitSignOffs = useRef<
+    { fileId: string; position: number; unit: ReaderUnit }[]
+  >([]);
   const indexRefreshingRef = useRef(indexRefreshing);
   indexRefreshingRef.current = indexRefreshing;
   // A save cancels an index refresh that would otherwise land over its
@@ -438,6 +466,18 @@ function LoadedRepositoryReader({
     [activeFileStates, activeHydrated],
   );
   const active = actionableReviewCardMember(activeFileUnits);
+  // Unit saves write one position of the file's states, so they wait until
+  // the open file's units and its states line up.
+  const unitActionsReady = Boolean(
+    activeHydrated && activeFileStates?.length === activeHydrated.units.length,
+  );
+  const unitPositions = useMemo(
+    () => new Map(activeFileUnits.map((unit, position) => [unit.id, position])),
+    [activeFileUnits],
+  );
+  const currentUnit = outstandingReviewFileUnits({
+    units: activeFileUnits,
+  })[0];
 
   const nextFile =
     activeFileIndex >= 0 ? reviewFiles[activeFileIndex + 1] : undefined;
@@ -537,6 +577,28 @@ function LoadedRepositoryReader({
     [indexInput, snapshotId],
   );
 
+  /**
+   * Starts one save. Cancelling when nothing is loading costs nothing, and a
+   * refresh that did not report itself yet could otherwise land over it.
+   */
+  const beginSave = useCallback(() => {
+    if (indexRefreshingRef.current) refreshCancelled.current = true;
+    void utilsRef.current.review.readerIndex.cancel(indexInput);
+    savesInFlight.current += 1;
+  }, [indexInput]);
+
+  /** Ends one save, refreshing the index once a cancelled refresh is due. */
+  const finishSave = useCallback(() => {
+    savesInFlight.current = Math.max(0, savesInFlight.current - 1);
+    if (savesInFlight.current === 0 && refreshCancelled.current) {
+      refreshCancelled.current = false;
+      // The refresh starts before the next render reports it, and a save
+      // made in between has to know there is one to cancel.
+      indexRefreshingRef.current = true;
+      void utilsRef.current.review.readerIndex.invalidate(indexInput);
+    }
+  }, [indexInput]);
+
   /** Releases one saved file without disturbing the others still in flight. */
   const resolvePendingFile = useCallback(
     (snapshotFileId: string) => {
@@ -546,16 +608,32 @@ function LoadedRepositoryReader({
         next.delete(snapshotFileId);
         return next;
       });
-      savesInFlight.current = Math.max(0, savesInFlight.current - 1);
-      if (savesInFlight.current === 0 && refreshCancelled.current) {
-        refreshCancelled.current = false;
-        // The refresh starts before the next render reports it, and a save
-        // made in between has to know there is one to cancel.
-        indexRefreshingRef.current = true;
-        void utilsRef.current.review.readerIndex.invalidate(indexInput);
-      }
+      finishSave();
     },
-    [indexInput],
+    [finishSave],
+  );
+
+  /** Releases one saved unit, putting its state back if the save failed. */
+  const resolvePendingUnit = useCallback(
+    (unitId: string, failed: boolean) => {
+      const rollback = unitToggleRollbacks.current.get(unitId);
+      unitToggleRollbacks.current.delete(unitId);
+      if (failed && rollback) {
+        setFileStates(rollback.fileId, (states) =>
+          restoreReaderUnitState(states, rollback.position, rollback.state),
+        );
+      }
+      const next = new Map(pendingUnitsRef.current);
+      next.delete(unitId);
+      pendingUnitsRef.current = next;
+      setPendingUnits((current) => {
+        const remaining = new Map(current);
+        remaining.delete(unitId);
+        return remaining;
+      });
+      finishSave();
+    },
+    [finishSave, setFileStates],
   );
 
   /** Puts a file's states back as they were before a save that failed. */
@@ -609,6 +687,26 @@ function LoadedRepositoryReader({
   });
   const signOffFileStart = signOffFile.mutate;
   const unreviewFileStart = unreviewFile.mutate;
+  const signOffUnit = api.review.signOff.useMutation({
+    onSuccess: (_result, { unitId }) => resolvePendingUnit(unitId, false),
+    onError: (error, { unitId }) => {
+      resolvePendingUnit(unitId, true);
+      readerToast.error("Could not sign off this unit", {
+        description: error.message,
+      });
+    },
+  });
+  const unreviewUnit = api.review.unreview.useMutation({
+    onSuccess: (_result, { unitId }) => resolvePendingUnit(unitId, false),
+    onError: (error, { unitId }) => {
+      resolvePendingUnit(unitId, true);
+      readerToast.error("Could not return this unit to review", {
+        description: error.message,
+      });
+    },
+  });
+  const signOffUnitStart = signOffUnit.mutate;
+  const unreviewUnitStart = unreviewUnit.mutate;
 
   /**
    * Applies or reverses the file-sized decision shown in both sidebar and footer.
@@ -622,17 +720,13 @@ function LoadedRepositoryReader({
       if (pendingFilesRef.current.has(file.id) || file.totalUnits === 0) {
         return;
       }
-      // Cancelling when nothing is loading costs nothing, and a refresh that
-      // did not report itself yet could otherwise land over this save.
-      if (indexRefreshingRef.current) refreshCancelled.current = true;
-      void utilsRef.current.review.readerIndex.cancel(indexInput);
-      savesInFlight.current += 1;
+      beginSave();
       fileToggleRollbacks.current.set(
         file.id,
         unitStatesRef.current.get(file.id) ?? "",
       );
-      const pending = new Set(pendingFilesRef.current).add(file.id);
-      pendingFilesRef.current = pending;
+      pendingFilesRef.current = new Set(pendingFilesRef.current).add(file.id);
+      fileSavesRef.current = new Set(fileSavesRef.current).add(file.id);
       setPendingFiles((current) => new Set(current).add(file.id));
       if (file.state === "reviewed") {
         setFileStates(file.id, unreviewReaderUnitStates);
@@ -645,7 +739,46 @@ function LoadedRepositoryReader({
         durationSeconds: 0,
       });
     },
-    [indexInput, setFileStates, signOffFileStart, unreviewFileStart],
+    [beginSave, setFileStates, signOffFileStart, unreviewFileStart],
+  );
+
+  /**
+   * Signs off one unit of the open file, or returns a signed one to review,
+   * so a reviewer can record part of a file. Units of the same file save
+   * side by side; only a file-wide save in flight holds them back.
+   */
+  const toggleReviewUnit = useCallback(
+    (fileId: string, position: number, unit: ReaderUnit) => {
+      if (pendingUnitsRef.current.has(unit.id)) return;
+      if (fileSavesRef.current.has(fileId) || unit.status === "waiting") {
+        return;
+      }
+      const states = unitStatesRef.current.get(fileId) ?? "";
+      const state = states.charAt(position);
+      if (!state) return;
+      beginSave();
+      unitToggleRollbacks.current.set(unit.id, { fileId, position, state });
+      const next = new Map(pendingUnitsRef.current).set(unit.id, fileId);
+      pendingUnitsRef.current = next;
+      pendingFilesRef.current = new Set(pendingFilesRef.current).add(fileId);
+      setPendingUnits((current) => new Map(current).set(unit.id, fileId));
+      if (unit.status === "signed_off") {
+        unitSignOffs.current = unitSignOffs.current.filter(
+          (entry) => entry.unit.id !== unit.id,
+        );
+        setFileStates(fileId, (current) =>
+          unreviewReaderUnitState(current, position),
+        );
+        unreviewUnitStart({ unitId: unit.id });
+        return;
+      }
+      setFileStates(fileId, (current) =>
+        signOffReaderUnitState(current, position),
+      );
+      unitSignOffs.current.push({ fileId, position, unit });
+      signOffUnitStart({ unitId: unit.id, durationSeconds: 0 });
+    },
+    [beginSave, setFileStates, signOffUnitStart, unreviewUnitStart],
   );
 
   /** Opens the next file with unread units, wrapping once past the end. */
@@ -842,9 +975,7 @@ function LoadedRepositoryReader({
 
   const outstandingInActiveFile =
     (activeFile?.totalUnits ?? 0) - (activeFile?.reviewedUnits ?? 0);
-  const activeFilePending = Boolean(
-    activeFile && pendingFiles.has(activeFile.id),
-  );
+  const activeFilePending = Boolean(activeFile && busyFiles.has(activeFile.id));
   const canSignOff = Boolean(
     activeFile &&
       activeFile.state !== "reviewed" &&
@@ -865,6 +996,50 @@ function LoadedRepositoryReader({
     if (!activeFile || !canUnreview) return;
     toggleReviewFile(activeFile);
   }, [activeFile, canUnreview, toggleReviewFile]);
+  const canSignOffUnit = Boolean(
+    activeFile && currentUnit && unitActionsReady && !activeFilePending,
+  );
+  /**
+   * Signs off the first unit of the open file still to read and, once that
+   * finishes the file, carries the reader to the next unread one.
+   */
+  const runSignOffUnit = useCallback(() => {
+    if (!activeFile || !currentUnit || !canSignOffUnit) return;
+    const position = unitPositions.get(currentUnit.id);
+    if (position === undefined) return;
+    const finishesFile =
+      outstandingReviewFileUnits({ units: activeFileUnits }).length === 1;
+    const next = finishesFile
+      ? nextUnreadFile(reviewFiles, activeFile.id)
+      : undefined;
+    toggleReviewUnit(activeFile.id, position, currentUnit);
+    if (next) selectFile(next);
+  }, [
+    activeFile,
+    activeFileUnits,
+    canSignOffUnit,
+    currentUnit,
+    reviewFiles,
+    selectFile,
+    toggleReviewUnit,
+    unitPositions,
+  ]);
+  /** Returns the unit signed off most recently in this reader to review. */
+  const runUndoUnit = useCallback(() => {
+    const latest = unitSignOffs.current.at(-1);
+    if (!latest) return;
+    const states = unitStatesRef.current.get(latest.fileId) ?? "";
+    if (
+      decodeReaderUnitStates(states)[latest.position]?.status !== "signed_off"
+    ) {
+      unitSignOffs.current.pop();
+      return;
+    }
+    toggleReviewUnit(latest.fileId, latest.position, {
+      ...latest.unit,
+      status: "signed_off",
+    });
+  }, [toggleReviewUnit]);
   const commands = useMemo<CommandCenterItem[]>(
     () => [
       {
@@ -989,9 +1164,29 @@ function LoadedRepositoryReader({
         group: "Reader actions",
         icon: <Check className="size-4" />,
         shortcut: readerShortcuts.signOff,
-        alternateShortcut: readerShortcuts.signOffHere,
         disabled: !canSignOff,
         onSelect: runSignOff,
+      },
+      {
+        id: "reader-sign-off-unit",
+        label: "Sign off unit",
+        description: currentUnit
+          ? `Record ${currentUnit.name} and read on`
+          : "Record the next unit in this file as read",
+        group: "Reader actions",
+        icon: <Check className="size-4" />,
+        shortcut: readerShortcuts.signOffHere,
+        disabled: !canSignOffUnit,
+        onSelect: runSignOffUnit,
+      },
+      {
+        id: "reader-undo-unit",
+        label: "Undo last unit sign-off",
+        description: "Return the unit you signed off last to review",
+        group: "Reader actions",
+        icon: <Undo2 className="size-4" />,
+        shortcut: readerShortcuts.undoUnitSignOff,
+        onSelect: runUndoUnit,
       },
       {
         id: "reader-mark-unread",
@@ -1010,8 +1205,10 @@ function LoadedRepositoryReader({
       availableAfter,
       availableBefore,
       canSignOff,
+      canSignOffUnit,
       canUnreview,
       contextAfter,
+      currentUnit,
       contextAvailable,
       contextBefore,
       contextVisible,
@@ -1021,6 +1218,8 @@ function LoadedRepositoryReader({
       revealContextBelow,
       resumeQueue,
       runSignOff,
+      runSignOffUnit,
+      runUndoUnit,
       runUnreview,
       scrollCode,
       showPrevious,
@@ -1182,7 +1381,7 @@ function LoadedRepositoryReader({
               files={reviewFiles}
               search={search}
               selectedPath={activeFile?.path}
-              pendingFileIds={pendingFiles}
+              pendingFileIds={busyFiles}
               treeLabel="Repository files"
               emptyLabel="No repository files match this view."
               onSelect={selectFile}
@@ -1318,15 +1517,30 @@ function LoadedRepositoryReader({
                       selectedRange={ruleSelection}
                       onSelectLine={selectRuleLine}
                       renderBeforeLine={(lineNumber) =>
-                        unitMarkersByLine
-                          .get(lineNumber)
-                          ?.map((member) => (
-                            <ReviewFileUnitMarker
-                              key={member.id}
-                              member={member}
-                              sourceMode="snapshot"
-                            />
-                          ))
+                        unitMarkersByLine.get(lineNumber)?.map((member) => (
+                          <ReviewFileUnitMarker
+                            key={member.id}
+                            member={member}
+                            current={member.id === currentUnit?.id}
+                            sourceMode="snapshot"
+                            onToggleReview={() => {
+                              const position = unitPositions.get(member.id);
+                              if (position !== undefined) {
+                                toggleReviewUnit(
+                                  activeFile.id,
+                                  position,
+                                  member,
+                                );
+                              }
+                            }}
+                            reviewActionDisabled={
+                              !unitActionsReady ||
+                              pendingFiles.has(activeFile.id) ||
+                              member.status === "waiting"
+                            }
+                            reviewActionPending={pendingUnits.has(member.id)}
+                          />
+                        ))
                       }
                       renderAfterLine={(lineNumber) => (
                         <>
@@ -1538,6 +1752,34 @@ function LoadedRepositoryReader({
                       className="hidden @3xl/footer:inline-flex"
                     />
                   </Button>
+                  {activeFile?.state !== "reviewed" &&
+                    activeFileUnits.length > 1 && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        aria-label="Sign off the unit being read"
+                        title={
+                          currentUnit
+                            ? `Sign off ${currentUnit.name} and read on`
+                            : undefined
+                        }
+                        className="shrink-0 @max-xl/footer:px-2.5"
+                        disabled={!canSignOffUnit}
+                        onClick={runSignOffUnit}
+                      >
+                        <Check className="size-4" />
+                        <span className="whitespace-nowrap @xl/footer:hidden">
+                          Unit
+                        </span>
+                        <span className="hidden whitespace-nowrap @xl/footer:inline">
+                          Sign off unit
+                        </span>
+                        <ShortcutHint
+                          shortcut={readerShortcuts.signOffHere}
+                          className="hidden @3xl/footer:inline-flex"
+                        />
+                      </Button>
+                    )}
                   {activeFile?.state === "reviewed" ? (
                     <Button
                       size="sm"
