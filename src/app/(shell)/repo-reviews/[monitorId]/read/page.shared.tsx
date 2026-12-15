@@ -27,7 +27,13 @@ export async function generateMetadata({
   };
 }
 
-/** Opens the complete repository reading path for one monitored branch. */
+/**
+ * Opens the complete repository reading path for one monitored branch.
+ *
+ * Only the branch is resolved here. The reader loads its file index from the
+ * browser, so the page arrives at once and a repository of any size never
+ * travels inside the document.
+ */
 export default async function RepositoryReadPage({
   params,
 }: RepositoryReadPageProps) {
@@ -38,8 +44,5 @@ export default async function RepositoryReadPage({
     if (isTrpcNotFoundError(cause)) notFound();
     throw cause;
   });
-  const data = await api.review.workspace({
-    pullRequestId: monitor.pullRequestId,
-  });
-  return <RepositoryReader initialData={data} monitor={monitor} />;
+  return <RepositoryReader monitor={monitor} />;
 }
