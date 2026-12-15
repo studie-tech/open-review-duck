@@ -23,6 +23,7 @@ import type { db as database } from "~/server/db";
 import { isLocalDeployment } from "~/server/deployment";
 import { assignPullRequestToQueue } from "~/server/review/queue";
 import { pullRequestsMissingSnapshotSources } from "~/server/storage/snapshot-sources";
+import { SYNC_QUIET_PERIOD_MS } from "~/server/sync/coalescing";
 import {
   reopenPendingFollowUps,
   startPullRequestSync,
@@ -45,6 +46,31 @@ const MAX_REPOSITORIES_PER_PASS = 10;
 // Repository passes are independent, so a few run together to keep the
 // workspace reconciliation short without flooding the provider.
 const REPOSITORY_PASS_CONCURRENCY = 3;
+
+/**
+ * Reports whether intake picking up a pull request continues the automatic
+ * runs just before it.
+ *
+ * A pull request whose last automatic run ended within the quiet period is
+ * still moving. Starting it at once would analyze it again without waiting,
+ * so the run waits and counts as the next follow-up in the chain.
+ */
+export function continuesAutomaticChain(
+  latest:
+    | {
+        completedAt: Date | null;
+        reviewerRequestedAt: Date | null;
+        followUpCount: number | null;
+      }
+    | undefined,
+  now: Date,
+) {
+  if (!latest?.completedAt || latest.reviewerRequestedAt) return undefined;
+  if (now.getTime() - latest.completedAt.getTime() >= SYNC_QUIET_PERIOD_MS) {
+    return undefined;
+  }
+  return { followUpCount: (latest.followUpCount ?? 0) + 1 };
+}
 
 /** Reconciles one repository's configured PR intake policy. */
 export async function reconcileRepositoryIntake(
@@ -176,6 +202,10 @@ async function reconcileIntakeForRepository(
           .selectDistinctOn([syncRuns.pullRequestNumber], {
             number: syncRuns.pullRequestNumber,
             status: syncRuns.status,
+            completedAt: syncRuns.completedAt,
+            reviewerRequestedAt: syncRuns.reviewerRequestedAt,
+            followUpRequestedAt: syncRuns.followUpRequestedAt,
+            followUpCount: syncRuns.followUpCount,
           })
           .from(syncRuns)
           .where(eq(syncRuns.repositoryId, repository.id))
@@ -201,8 +231,8 @@ async function reconcileIntakeForRepository(
       knownPullRequests.map((pullRequest) => [pullRequest.number, pullRequest]),
     );
     const activeNumbers = new Set(activeSyncs.map((sync) => sync.number));
-    const latestStatusByNumber = new Map(
-      latestSyncs.map((sync) => [sync.number, sync.status]),
+    const latestByNumber = new Map(
+      latestSyncs.map((sync) => [sync.number, sync]),
     );
     const queueStateByNumber = new Map(
       queueItems.map((item) => [item.number, item.state]),
@@ -245,7 +275,11 @@ async function reconcileIntakeForRepository(
       sourceRepairNumbers.has(candidate.number);
     const changedCandidates = candidates.filter(
       (candidate) =>
-        !activeNumbers.has(candidate.number) && differsFromKnown(candidate),
+        !activeNumbers.has(candidate.number) &&
+        // A follow-up its last run still owes opens through the pending
+        // follow-ups, waiting as long as its chain has earned.
+        !latestByNumber.get(candidate.number)?.followUpRequestedAt &&
+        differsFromKnown(candidate),
     );
     const retryFailed = shouldRetryFailedAutomaticSync(options);
     const eligible = retryFailed
@@ -256,7 +290,7 @@ async function reconcileIntakeForRepository(
             // A reviewer who cancelled a run does not want it restarted
             // behind their back; a new push or Check now asks again.
             !["failed", "cancelled"].includes(
-              latestStatusByNumber.get(candidate.number) ?? "",
+              latestByNumber.get(candidate.number)?.status ?? "",
             ),
         );
     // A run waiting for its pull request to settle analyzes nothing yet, so
@@ -267,11 +301,18 @@ async function reconcileIntakeForRepository(
     const toQueue = eligible.slice(0, automaticSyncSlots(analyzing.size));
 
     for (const candidate of toQueue) {
+      const continued = continuesAutomaticChain(
+        latestByNumber.get(candidate.number),
+        now,
+      );
       await startPullRequestSync(db, {
         workspaceId: repository.workspaceId,
         repositoryId: repository.id,
         pullRequestNumber: candidate.number,
         verifySources: sourceRepairNumbers.has(candidate.number),
+        ...(continued
+          ? { defer: true, followUpCount: continued.followUpCount }
+          : {}),
         queue: {
           userId: repository.intakeOwnerId,
           source: repository.reviewIntakeMode,

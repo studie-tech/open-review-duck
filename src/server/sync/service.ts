@@ -558,9 +558,10 @@ export async function syncPullRequest(
 export async function cleanupPullRequestSources(
   db: Database,
   repositoryId: string,
+  deadline?: number,
 ) {
   try {
-    await pruneExpiredReviewSnapshots(db, repositoryId);
+    await pruneExpiredReviewSnapshots(db, repositoryId, deadline);
   } catch (cause) {
     console.error("Source-retention cleanup will be retried", {
       name: cause instanceof Error ? cause.name : "UnknownError",

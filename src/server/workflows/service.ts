@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { getRun, start } from "workflow/api";
 import {
   aiJobs,
@@ -19,6 +19,8 @@ import {
   automaticSyncsWait,
   deferralOverdue,
   deferredStart,
+  FOLLOW_UPS_AT_QUIET_PERIOD,
+  followUpQuietMs,
 } from "~/server/sync/coalescing";
 import { aiJobWorkflow } from "./ai-job";
 import {
@@ -393,6 +395,9 @@ async function deferPullRequestSync(
   const now = new Date();
   const requestedAt =
     input.requestedAt && input.requestedAt < now ? input.requestedAt : now;
+  const quietMs = input.followUpCount
+    ? followUpQuietMs(input.followUpCount)
+    : undefined;
   const outcome = await db.transaction(async (tx) => {
     await tx.execute(
       sql`select pg_advisory_xact_lock(hashtext(${`sync-workflow:${input.repositoryId}:${input.pullRequestNumber}`}))`,
@@ -444,7 +449,7 @@ async function deferPullRequestSync(
           repositoryId: input.repositoryId,
           pullRequestNumber: input.pullRequestNumber,
           createdAt: now,
-          deferredUntil: deferredStart({ openedAt: now, requestedAt }),
+          deferredUntil: deferredStart({ openedAt: now, requestedAt, quietMs }),
           followUpCount: input.followUpCount ?? null,
         })
         .returning();
@@ -458,12 +463,8 @@ async function deferPullRequestSync(
             openedAt: run.createdAt,
             requestedAt,
             current: run.deferredUntil,
+            quietMs,
           }),
-          ...(input.followUpCount
-            ? {
-                followUpCount: sql`greatest(coalesce(${syncRuns.followUpCount}, 0), ${input.followUpCount})`,
-              }
-            : {}),
         })
         .where(eq(syncRuns.id, run.id));
     } else if (run.status === "running" && run.reviewerRequestedAt) {
@@ -484,6 +485,16 @@ async function deferPullRequestSync(
         .where(eq(syncRuns.id, run.id));
     }
     // A queued run that is starting reads the newest head when it begins.
+    // Whichever run a follow-up joins continues its chain, so the run after
+    // it waits as long as the chain has earned.
+    if (input.followUpCount && !created) {
+      await tx
+        .update(syncRuns)
+        .set({
+          followUpCount: sql`greatest(coalesce(${syncRuns.followUpCount}, 0), ${input.followUpCount})`,
+        })
+        .where(eq(syncRuns.id, run.id));
+    }
     if (input.queue) {
       await tx
         .insert(syncQueueRequests)
@@ -593,6 +604,11 @@ function startPullRequestSyncNow(db: Database, input: PullRequestSyncRequest) {
                 requestVersion: sql`${syncRuns.requestVersion} + 1`,
                 verifySources: sql`${syncRuns.verifySources} or ${input.verifySources ?? false}`,
                 ...(input.reviewer ? { reviewerRequestedAt: new Date() } : {}),
+                ...(input.followUpCount
+                  ? {
+                      followUpCount: sql`greatest(coalesce(${syncRuns.followUpCount}, 0), ${input.followUpCount})`,
+                    }
+                  : {}),
               })
               .where(eq(syncRuns.id, active.id));
             recordedActiveId = active.id;
@@ -810,15 +826,14 @@ export async function startPullRequestSyncFollowUp(
     ),
   });
   const [first, ...rest] = requests;
-  // A reviewer's run reads the newer head at once, so it never waits.
-  const reviewer = Boolean(run.reviewerRequestedAt);
   const followUpCount = (run.followUpCount ?? 0) + 1;
-  if (!reviewer && followUpCount > MAX_CONSECUTIVE_FOLLOW_UPS) {
-    // The pull request row keeps the head this run read, so the state check
-    // and intake see the newer head as a change and request it as usual.
-    await clearFollowUpRequest(db, run.id, run.followUpRequestedAt);
-    return undefined;
-  }
+  // A reviewer's run reads the newer head at once, unless the reviewer
+  // cancelled it or the pull request keeps moving faster than it can be
+  // analyzed; then the follow-up waits like any automatic one.
+  const reviewer =
+    Boolean(run.reviewerRequestedAt) &&
+    run.status !== "cancelled" &&
+    followUpCount <= FOLLOW_UPS_AT_QUIET_PERIOD;
   const followUp = await startPullRequestSync(db, {
     workspaceId: run.workspaceId,
     repositoryId: run.repositoryId,
@@ -851,15 +866,6 @@ export async function startPullRequestSyncFollowUp(
   await clearFollowUpRequest(db, run.id, run.followUpRequestedAt);
   return followUp;
 }
-
-/**
- * How many automatic follow-ups may follow one another for a pull request.
- *
- * Each needs the pull request to have moved during the analysis before it,
- * so a longer chain means it moves faster than it can be analyzed; it then
- * waits for the state check and intake, which share the repository's slot.
- */
-export const MAX_CONSECUTIVE_FOLLOW_UPS = 3;
 
 /** Clears a follow-up request unless a newer one replaced it meanwhile. */
 async function clearFollowUpRequest(
@@ -902,11 +908,17 @@ export async function reopenPendingFollowUps(
         inArray(syncRuns.status, ["completed", "failed", "cancelled"]),
       ),
     )
+    .orderBy(asc(syncRuns.followUpRequestedAt))
     .limit(PENDING_FOLLOW_UPS_PER_PASS);
   let opened = 0;
   for (const run of pending) {
     if (scope.deadline !== undefined && Date.now() >= scope.deadline) break;
-    if (await startPullRequestSyncFollowUp(db, run.id)) opened += 1;
+    try {
+      if (await startPullRequestSyncFollowUp(db, run.id)) opened += 1;
+    } catch {
+      // The request stays recorded; one that keeps failing must not hold
+      // back the others, and a later pass tries it again.
+    }
   }
   return opened;
 }
@@ -917,21 +929,13 @@ const PENDING_FOLLOW_UPS_PER_PASS = 10;
  * Settles a run that ended outside its workflow, keeping its ending's outcome
  * whatever settling does.
  *
- * Its follow-up is opened here, unless a reviewer cancelled it; repository
- * maintenance is left due rather than run inside the request or job that
- * ended it.
+ * Its follow-up is opened here; repository maintenance is left due rather
+ * than run inside the request or job that ended it.
  */
-export async function settleQuietly(
-  db: Database,
-  syncId: string,
-  options: { cancelled?: boolean } = {},
-) {
+export async function settleQuietly(db: Database, syncId: string) {
   try {
     const { settleEndedPullRequestSync } = await import("./sync-settlement");
-    await settleEndedPullRequestSync(db, syncId, {
-      maintain: "later",
-      followUp: !options.cancelled,
-    });
+    await settleEndedPullRequestSync(db, syncId, { maintain: "later" });
   } catch {
     // Intake reopens a follow-up the latest run still asks for, and the next
     // run to end maintains the repository.

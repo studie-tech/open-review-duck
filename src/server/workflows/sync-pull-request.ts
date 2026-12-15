@@ -205,10 +205,11 @@ async function analyzeLatestRevision(
     requestVersion = latest?.requestVersion ?? requestVersion;
     verifySources = latest?.verifySources ?? verifySources;
     reviewer = reviewer || Boolean(latest?.reviewerRequestedAt);
-    if (pass === 3)
-      throw new Error(
-        "New updates arrived during synchronization; retrying the latest revision",
-      );
+    if (pass === 3) {
+      // A pull request still moving after every pass publishes what it read
+      // and hands the rest to a follow-up, instead of failing and retrying.
+      await recordUnreadRequests(sync.id, read.version);
+    }
   }
   if (!result) throw new Error("Synchronization produced no result");
   await db

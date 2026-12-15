@@ -233,45 +233,47 @@ describe("workspace intake scheduling", () => {
   });
 });
 
-describe("automatic intake after synchronizations end", () => {
-  /** Inserts an automatic-intake repository whose pull request #5 moved. */
-  async function insertMovedPullRequest(
-    latestStatus: "cancelled" | "completed",
-  ) {
-    await insertRepositories(1);
-    await db
-      .update(repositories)
-      .set({ reviewIntakeMode: "all", intakeOwnerId: fixture.userId })
-      .where(eq(repositories.id, repositoryId(0)));
-    await db.insert(pullRequests).values({
-      repositoryId: repositoryId(0),
-      externalId: `pull-${randomUUID()}`,
+/** Inserts an automatic-intake repository whose pull request #5 moved. */
+async function insertMovedPullRequest(
+  latestStatus: "cancelled" | "completed",
+  latest: Partial<typeof syncRuns.$inferInsert> = {},
+) {
+  await insertRepositories(1);
+  await db
+    .update(repositories)
+    .set({ reviewIntakeMode: "all", intakeOwnerId: fixture.userId })
+    .where(eq(repositories.id, repositoryId(0)));
+  await db.insert(pullRequests).values({
+    repositoryId: repositoryId(0),
+    externalId: `pull-${randomUUID()}`,
+    number: 5,
+    title: "Moved pull request",
+    authorLogin: "reviewduck",
+    sourceBranch: "feature",
+    targetBranch: "main",
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+    webUrl: "https://github.com/reviewduck/intake-0/pull/5",
+  });
+  await db.insert(syncRuns).values({
+    workspaceId: fixture.workspaceId,
+    repositoryId: repositoryId(0),
+    pullRequestNumber: 5,
+    status: latestStatus,
+    completedAt: new Date(Date.now() - 60 * 60_000),
+    ...latest,
+  });
+  mocks.openPullRequests = [
+    {
       number: 5,
-      title: "Moved pull request",
-      authorLogin: "reviewduck",
-      sourceBranch: "feature",
-      targetBranch: "main",
-      headSha: "a".repeat(40),
+      headSha: "c".repeat(40),
       baseSha: "b".repeat(40),
-      webUrl: "https://github.com/reviewduck/intake-0/pull/5",
-    });
-    await db.insert(syncRuns).values({
-      workspaceId: fixture.workspaceId,
-      repositoryId: repositoryId(0),
-      pullRequestNumber: 5,
-      status: latestStatus,
-      completedAt: new Date(),
-    });
-    mocks.openPullRequests = [
-      {
-        number: 5,
-        headSha: "c".repeat(40),
-        baseSha: "b".repeat(40),
-        state: "open",
-      },
-    ];
-  }
+      state: "open",
+    },
+  ];
+}
 
+describe("automatic intake after synchronizations end", () => {
   it("does not restart a pull request whose latest run a reviewer cancelled", async () => {
     await insertMovedPullRequest("cancelled");
     await reconcileRepositoryIntake(db, {
@@ -313,5 +315,49 @@ describe("automatic intake after synchronizations end", () => {
     expect(repository?.syncMaintenanceDueAt).toBeNull();
     // Forced intake ran inside maintenance and the pass did not list again.
     expect(mocks.startPullRequestSync).toHaveBeenCalledOnce();
+  });
+});
+
+describe("intake of a pull request that keeps moving", () => {
+  /** Runs a forced intake pass over the fixture repository. */
+  function forcedIntake() {
+    return reconcileRepositoryIntake(db, {
+      workspaceId: fixture.workspaceId,
+      repositoryId: repositoryId(0),
+      force: true,
+      retryFailed: false,
+    });
+  }
+
+  it("waits and continues the chain after an automatic run that just ended", async () => {
+    await insertMovedPullRequest("completed", {
+      completedAt: new Date(Date.now() - 10_000),
+      followUpCount: 2,
+    });
+    await forcedIntake();
+    expect(mocks.startPullRequestSync).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({ defer: true, followUpCount: 3 }),
+    );
+  });
+
+  it("starts at once after a run long ago or one a reviewer asked for", async () => {
+    await insertMovedPullRequest("completed", {
+      completedAt: new Date(Date.now() - 10_000),
+      reviewerRequestedAt: new Date(Date.now() - 60_000),
+    });
+    await forcedIntake();
+    expect(mocks.startPullRequestSync).toHaveBeenCalledWith(
+      db,
+      expect.not.objectContaining({ defer: true }),
+    );
+  });
+
+  it("leaves a follow-up the last run still owes to the pending follow-ups", async () => {
+    await insertMovedPullRequest("completed", {
+      followUpRequestedAt: new Date(Date.now() - 10_000),
+    });
+    await forcedIntake();
+    expect(mocks.startPullRequestSync).not.toHaveBeenCalled();
   });
 });

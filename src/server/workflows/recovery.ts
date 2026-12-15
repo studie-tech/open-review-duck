@@ -409,6 +409,8 @@ export async function recoverAbandonedPullRequestSyncs(
   options: {
     now?: Date;
     liveness?: (providerRunId: string) => Promise<WorkflowLiveness>;
+    /** Stops examining candidates once this time has passed. */
+    deadline?: number;
   } = {},
 ) {
   const now = options.now ?? new Date();
@@ -449,6 +451,9 @@ export async function recoverAbandonedPullRequestSyncs(
 
   let recovered = 0;
   for await (const { run, providerRunId, attemptStartedAt } of candidates) {
+    if (options.deadline !== undefined && Date.now() >= options.deadline) {
+      break;
+    }
     if (await startOverdueWaitingRun(db, "sync_pull_request", run, now)) {
       continue;
     }

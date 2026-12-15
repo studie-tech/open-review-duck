@@ -35,7 +35,8 @@ export async function POST(request: NextRequest) {
         staleBefore: new Date(Date.now() - REPOSITORY_RECONCILE_INTERVAL_MS),
         deadline,
       }),
-    pullRequestSyncs: () => recoverAbandonedPullRequestSyncs(db),
+    pullRequestSyncs: () =>
+      recoverAbandonedPullRequestSyncs(db, {}, { deadline }),
     pullRequestFollowUps: () => reopenPendingFollowUps(db, { deadline }),
     repositorySyncMaintenance: () => maintainDueRepositories(db, { deadline }),
     aiRuns: () => recoverAbandonedAiJobs(db),
