@@ -18,6 +18,7 @@ import {
 } from "./coverage";
 import { type FindingSeverity, orderFindings } from "./findings";
 import { sanitizeReason } from "./redaction";
+import { deepReviewTreeLockKey } from "./tree-lock";
 
 type Database = typeof database;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -278,10 +279,7 @@ function deepReviewSummary(input: {
   }
 }
 
-/** Names the advisory lock every closer of one review tree contends for. */
-export function deepReviewTreeLockKey(parentJobId: string) {
-  return `deep-review:cancel:${parentJobId}`;
-}
+export { deepReviewTreeLockKey } from "./tree-lock";
 
 /**
  * Closes one deep-review run: sweeps coverage, settles the tree, and accepts.
