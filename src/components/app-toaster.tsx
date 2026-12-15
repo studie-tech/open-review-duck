@@ -72,6 +72,8 @@ export function AppToaster() {
     <Toaster
       richColors
       position="bottom-right"
+      // Long enough to read a description and reach an action button.
+      duration={6_000}
       toastOptions={{
         style: {
           background: "var(--app-surface)",

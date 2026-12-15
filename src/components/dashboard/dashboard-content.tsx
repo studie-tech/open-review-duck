@@ -345,6 +345,7 @@ export function PullRequestsContent({
       toast.success("Removed from your review queue", {
         description:
           "It stays under Removed and can be restored at any time. Automatic intake may bring it back after a new revision.",
+        duration: 12_000,
         action: {
           label: "Undo",
           onClick: () =>
