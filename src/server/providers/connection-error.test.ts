@@ -37,6 +37,30 @@ describe("providerConnectionErrorMessage", () => {
     );
   });
 
+  it("names a repository GitHub no longer returns", () => {
+    expect(
+      providerConnectionErrorMessage(
+        "github",
+        new ProviderError("github", "404 Not Found", 404),
+        { repository: { owner: "MathiasGruber", name: "apotek-software" } },
+      ),
+    ).toBe(
+      "GitHub could not find MathiasGruber/apotek-software. It may have been renamed, transferred or deleted, removed from the GitHub App installation's selected repositories, or the token can no longer see it.",
+    );
+  });
+
+  it("names a repository Azure DevOps no longer returns", () => {
+    expect(
+      providerConnectionErrorMessage(
+        "azure_devops",
+        new ProviderError("azure_devops", "404 Not Found", 404),
+        { repository: { owner: "DSAIE", name: "hub-app" } },
+      ),
+    ).toBe(
+      "Azure DevOps could not find DSAIE/hub-app. It may have been renamed, transferred or deleted, or the token can no longer see it.",
+    );
+  });
+
   it("explains GitHub Enterprise URL failures", () => {
     expect(
       providerConnectionErrorMessage(

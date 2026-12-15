@@ -303,7 +303,9 @@ async function reconcileIntakeForRepository(
       skipped: false,
     };
   } catch (cause) {
-    const message = providerConnectionErrorMessage(connection.provider, cause);
+    const message = providerConnectionErrorMessage(connection.provider, cause, {
+      repository,
+    });
     await db
       .update(repositories)
       .set({ intakeLastError: message.slice(0, 1_000) })
