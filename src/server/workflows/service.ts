@@ -13,7 +13,16 @@ import {
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import type { ReviewQueueSource } from "~/server/review/queue";
+import {
+  automaticSyncsWait,
+  deferralOverdue,
+  deferredStart,
+} from "~/server/sync/coalescing";
 import { aiJobWorkflow } from "./ai-job";
+import {
+  type DeferredSyncKind,
+  deferredSyncStartWorkflow,
+} from "./deferred-sync-start";
 import { pullRequestReviewWorkflow } from "./pull-request-review";
 import {
   recoverAbandonedPullRequestSyncs,
@@ -30,16 +39,134 @@ import { syncPullRequestWorkflow } from "./sync-pull-request";
 
 type Database = typeof database;
 
-/** Starts one idempotent durable synchronization of a monitored branch. */
+/** The answer to a synchronization request that a waiting run absorbed. */
+interface DeferredSyncResult {
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  syncId: string;
+  workflowRunId: null;
+}
+
+/**
+ * Starts one idempotent durable synchronization of a monitored branch.
+ *
+ * A deferred request comes from a background check nobody is watching: it
+ * waits until the branch has stopped moving and joins a run that is already
+ * waiting. Any other request starts the run at once, including one that is
+ * waiting. A branch has at most one queued or running run at any time.
+ */
 export async function startRepositoryBranchSync(
   db: Database,
-  input: { workspaceId: string; monitorId: string; force?: boolean },
+  input: {
+    workspaceId: string;
+    monitorId: string;
+    force?: boolean;
+    defer?: boolean;
+  },
 ) {
   // A run whose workflow died would otherwise be rejoined forever.
   await recoverAbandonedRepositorySyncs(db, {
     workspaceId: input.workspaceId,
     monitorId: input.monitorId,
   });
+  if (input.defer && !input.force && automaticSyncsWait()) {
+    const deferred = await deferRepositoryBranchSync(db, input);
+    if (deferred) return deferred;
+  }
+  return startRepositoryBranchSyncNow(db, input);
+}
+
+/**
+ * Records a background check on the branch's waiting run, or opens one.
+ *
+ * Returns nothing when the check must start a run now instead: the waiting
+ * run outlived the timer meant to start it, or no timer could be started.
+ */
+async function deferRepositoryBranchSync(
+  db: Database,
+  input: { workspaceId: string; monitorId: string },
+): Promise<DeferredSyncResult | undefined> {
+  const now = new Date();
+  const outcome = await db.transaction(async (tx) => {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtext(${`repository-sync-workflow:${input.monitorId}`}))`,
+    );
+    const monitor = await tx.query.repositoryBranchMonitors.findFirst({
+      where: and(
+        eq(repositoryBranchMonitors.id, input.monitorId),
+        eq(repositoryBranchMonitors.workspaceId, input.workspaceId),
+      ),
+      columns: { id: true },
+    });
+    if (!monitor) throw new Error("Repository monitor not found");
+    const active = await tx.query.repositoryBranchSyncRuns.findFirst({
+      where: and(
+        eq(repositoryBranchSyncRuns.monitorId, input.monitorId),
+        inArray(repositoryBranchSyncRuns.status, ["queued", "running"]),
+      ),
+      orderBy: [desc(repositoryBranchSyncRuns.createdAt)],
+    });
+    if (active?.deferredUntil && deferralOverdue(active.deferredUntil, now)) {
+      return undefined;
+    }
+    if (active?.deferredUntil) {
+      await tx
+        .update(repositoryBranchSyncRuns)
+        .set({
+          deferredUntil: deferredStart({
+            openedAt: active.createdAt,
+            requestedAt: now,
+            current: active.deferredUntil,
+          }),
+        })
+        .where(eq(repositoryBranchSyncRuns.id, active.id));
+    }
+    // A run already capturing the branch is joined: the next check after it
+    // publishes finds any newer head and opens the run that reads it.
+    if (active) {
+      return {
+        created: false,
+        result: { status: active.status, syncId: active.id },
+      };
+    }
+    const [run] = await tx
+      .insert(repositoryBranchSyncRuns)
+      .values({
+        workspaceId: input.workspaceId,
+        monitorId: input.monitorId,
+        createdAt: now,
+        deferredUntil: deferredStart({ openedAt: now, requestedAt: now }),
+      })
+      .returning();
+    if (!run)
+      throw new Error("Could not create repository synchronization run");
+    return { created: true, result: { status: run.status, syncId: run.id } };
+  });
+  if (!outcome) return undefined;
+  if (
+    outcome.created &&
+    !(await startDeferredTimer("sync_repository_branch", outcome.result.syncId))
+  ) {
+    return undefined;
+  }
+  return { ...outcome.result, workflowRunId: null };
+}
+
+/** Starts the durable timer that starts a waiting run, reporting success. */
+async function startDeferredTimer(kind: DeferredSyncKind, runId: string) {
+  try {
+    await start(deferredSyncStartWorkflow, [kind, runId]);
+    return true;
+  } catch {
+    // The caller starts the run itself instead of leaving it waiting.
+    return false;
+  }
+}
+
+/** Starts or joins the branch's run without waiting for the branch to settle. */
+function startRepositoryBranchSyncNow(
+  db: Database,
+  input: { workspaceId: string; monitorId: string; force?: boolean },
+) {
   return establishReservedWorkflow({
     reserve: () =>
       db.transaction(async (tx) => {
@@ -60,6 +187,16 @@ export async function startRepositoryBranchSync(
           ),
           orderBy: [desc(repositoryBranchSyncRuns.createdAt)],
         });
+        if (active?.deferredUntil) {
+          // Linking takes the workflow-start lock before it writes the run.
+          await tx.execute(
+            sql`select pg_advisory_xact_lock(hashtext(${workflowStartLockKey("sync_repository_branch", active.id)}))`,
+          );
+          await tx
+            .update(repositoryBranchSyncRuns)
+            .set({ deferredUntil: null })
+            .where(eq(repositoryBranchSyncRuns.id, active.id));
+        }
         if (active) {
           return reserveWorkflowStart({
             lock: () =>
@@ -150,28 +287,172 @@ export async function startRepositoryBranchSync(
   });
 }
 
-/** Starts an idempotent durable pull-request synchronization. */
+interface PullRequestSyncRequest {
+  workspaceId: string;
+  repositoryId: string;
+  pullRequestNumber: number;
+  verifySources?: boolean;
+  queue?: {
+    userId: string;
+    source: ReviewQueueSource;
+    explicit: boolean;
+  };
+  /**
+   * Waits until the pull request has stopped moving. Set for requests nobody
+   * is waiting on: provider webhooks and background revision checks.
+   */
+  defer?: boolean;
+  /** When the change behind a deferred request happened, if before now. */
+  requestedAt?: Date;
+}
+
+/**
+ * Starts an idempotent durable pull-request synchronization.
+ *
+ * A pull request has at most one queued or running run. A deferred request
+ * opens a run that waits until no request has arrived for the quiet period,
+ * pushes a waiting run's start back, or asks a running analysis for one
+ * follow-up run once it ends. Any other request starts the run at once,
+ * including one that is waiting, so a reviewer never waits for the quiet
+ * period.
+ */
 export async function startPullRequestSync(
   db: Database,
-  input: {
-    workspaceId: string;
-    repositoryId: string;
-    pullRequestNumber: number;
-    verifySources?: boolean;
-    queue?: {
-      userId: string;
-      source: ReviewQueueSource;
-      explicit: boolean;
-    };
-  },
+  input: PullRequestSyncRequest,
 ) {
-  let recordedActiveId: string | undefined;
   // A run whose workflow died would otherwise absorb every later request.
   await recoverAbandonedPullRequestSyncs(db, {
     workspaceId: input.workspaceId,
     repositoryId: input.repositoryId,
     pullRequestNumber: input.pullRequestNumber,
   });
+  if (input.defer && !input.verifySources && automaticSyncsWait()) {
+    const deferred = await deferPullRequestSync(db, input);
+    if (deferred) return deferred;
+  }
+  return startPullRequestSyncNow(db, input);
+}
+
+/**
+ * Records a deferred request on the pull request's run, or opens one.
+ *
+ * Returns nothing when the request must start a run now instead: the waiting
+ * run outlived the timer meant to start it, or no timer could be started.
+ */
+async function deferPullRequestSync(
+  db: Database,
+  input: PullRequestSyncRequest,
+): Promise<DeferredSyncResult | undefined> {
+  const now = new Date();
+  const requestedAt =
+    input.requestedAt && input.requestedAt < now ? input.requestedAt : now;
+  const outcome = await db.transaction(async (tx) => {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtext(${`sync-workflow:${input.repositoryId}:${input.pullRequestNumber}`}))`,
+    );
+    const repository = await tx.query.repositories.findFirst({
+      where: and(
+        eq(repositories.id, input.repositoryId),
+        eq(repositories.workspaceId, input.workspaceId),
+      ),
+      columns: { id: true },
+    });
+    if (!repository) throw new Error("Repository not found");
+    let active = await tx.query.syncRuns.findFirst({
+      where: and(
+        eq(syncRuns.repositoryId, input.repositoryId),
+        eq(syncRuns.pullRequestNumber, input.pullRequestNumber),
+        inArray(syncRuns.status, ["queued", "running"]),
+      ),
+      orderBy: [desc(syncRuns.createdAt)],
+    });
+    if (active) {
+      // The same lock order as a reservation: start lock, then the row.
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${workflowStartLockKey("sync_pull_request", active.id)}))`,
+      );
+      await tx.execute(
+        sql`select id from ${syncRuns} where id = ${active.id} for update`,
+      );
+      active = await tx.query.syncRuns.findFirst({
+        where: and(
+          eq(syncRuns.id, active.id),
+          inArray(syncRuns.status, ["queued", "running"]),
+        ),
+      });
+    }
+    if (active?.deferredUntil && deferralOverdue(active.deferredUntil, now)) {
+      return undefined;
+    }
+    let run = active;
+    let created = false;
+    if (!run) {
+      [run] = await tx
+        .insert(syncRuns)
+        .values({
+          workspaceId: input.workspaceId,
+          repositoryId: input.repositoryId,
+          pullRequestNumber: input.pullRequestNumber,
+          createdAt: now,
+          deferredUntil: deferredStart({ openedAt: now, requestedAt }),
+        })
+        .returning();
+      if (!run) throw new Error("Could not create synchronization run");
+      created = true;
+    } else if (run.deferredUntil) {
+      await tx
+        .update(syncRuns)
+        .set({
+          deferredUntil: deferredStart({
+            openedAt: run.createdAt,
+            requestedAt,
+            current: run.deferredUntil,
+          }),
+        })
+        .where(eq(syncRuns.id, run.id));
+    } else if (run.status === "running") {
+      // The analysis may already have read an older head. The run asks for
+      // one follow-up when it ends rather than analyzing again at once.
+      await tx
+        .update(syncRuns)
+        .set({
+          followUpRequestedAt: sql`greatest(${syncRuns.followUpRequestedAt}, ${requestedAt.toISOString()}::timestamptz)`,
+        })
+        .where(eq(syncRuns.id, run.id));
+    }
+    // A queued run that is starting reads the newest head when it begins.
+    if (input.queue) {
+      await tx
+        .insert(syncQueueRequests)
+        .values({
+          syncRunId: run.id,
+          userId: input.queue.userId,
+          source: input.queue.source,
+          explicit: input.queue.explicit,
+        })
+        .onConflictDoUpdate({
+          target: [syncQueueRequests.syncRunId, syncQueueRequests.userId],
+          set: {
+            source: input.queue.source,
+            explicit: sql`${syncQueueRequests.explicit} or ${input.queue.explicit}`,
+          },
+        });
+    }
+    return { created, result: { status: run.status, syncId: run.id } };
+  });
+  if (!outcome) return undefined;
+  if (
+    outcome.created &&
+    !(await startDeferredTimer("sync_pull_request", outcome.result.syncId))
+  ) {
+    return undefined;
+  }
+  return { ...outcome.result, workflowRunId: null };
+}
+
+/** Starts or joins the pull request's run without waiting for it to settle. */
+function startPullRequestSyncNow(db: Database, input: PullRequestSyncRequest) {
+  let recordedActiveId: string | undefined;
   return establishReservedWorkflow({
     reserve: () =>
       db.transaction(async (tx) => {
@@ -211,6 +492,12 @@ export async function startPullRequestSync(
               inArray(syncRuns.status, ["queued", "running"]),
             ),
           });
+        }
+        if (active?.deferredUntil) {
+          await tx
+            .update(syncRuns)
+            .set({ deferredUntil: null })
+            .where(eq(syncRuns.id, active.id));
         }
         if (active) {
           // Record each caller once, even if reservation polling repeats.
@@ -334,6 +621,126 @@ export async function startPullRequestSync(
     },
     result: (claim, workflowRunId) => ({ ...claim, workflowRunId }),
   });
+}
+
+/**
+ * Starts a waiting run once its start time has passed.
+ *
+ * Reports when to look again while the run is still waiting. A run no longer
+ * waiting was started by a request that would not wait, or has ended.
+ */
+export async function startDeferredSyncIfDue(
+  db: Database,
+  input: { kind: DeferredSyncKind; runId: string; regardless?: boolean },
+): Promise<{ syncId: string; started: boolean; wakeAt?: number }> {
+  const now = new Date();
+  if (input.kind === "sync_pull_request") {
+    const run = await db.query.syncRuns.findFirst({
+      where: eq(syncRuns.id, input.runId),
+    });
+    if (!run?.deferredUntil || run.status !== "queued") {
+      return { syncId: input.runId, started: false };
+    }
+    if (!input.regardless && run.deferredUntil > now) {
+      return {
+        syncId: run.id,
+        started: false,
+        wakeAt: run.deferredUntil.getTime(),
+      };
+    }
+    const started = await startPullRequestSyncNow(db, {
+      workspaceId: run.workspaceId,
+      repositoryId: run.repositoryId,
+      pullRequestNumber: run.pullRequestNumber,
+    });
+    return { syncId: started.syncId, started: true };
+  }
+  const run = await db.query.repositoryBranchSyncRuns.findFirst({
+    where: eq(repositoryBranchSyncRuns.id, input.runId),
+  });
+  if (!run?.deferredUntil || run.status !== "queued") {
+    return { syncId: input.runId, started: false };
+  }
+  if (!input.regardless && run.deferredUntil > now) {
+    return {
+      syncId: run.id,
+      started: false,
+      wakeAt: run.deferredUntil.getTime(),
+    };
+  }
+  const started = await startRepositoryBranchSyncNow(db, {
+    workspaceId: run.workspaceId,
+    monitorId: run.monitorId,
+  });
+  return { syncId: started.syncId, started: true };
+}
+
+/**
+ * Opens the one follow-up run that pushes during an ended run asked for.
+ *
+ * The follow-up waits for a full quiet period after the last of those pushes
+ * and carries the automatic queue requests the ended run received, so the
+ * reviewers' queues move to the head it reads. Calling it again for the same
+ * run opens nothing more.
+ */
+export async function startPullRequestSyncFollowUp(
+  db: Database,
+  syncId: string,
+) {
+  const run = await db.query.syncRuns.findFirst({
+    where: eq(syncRuns.id, syncId),
+  });
+  if (
+    !run?.followUpRequestedAt ||
+    run.status === "queued" ||
+    run.status === "running"
+  ) {
+    return undefined;
+  }
+  const requests = await db.query.syncQueueRequests.findMany({
+    where: and(
+      eq(syncQueueRequests.syncRunId, run.id),
+      eq(syncQueueRequests.explicit, false),
+    ),
+  });
+  const [first, ...rest] = requests;
+  const followUp = await startPullRequestSync(db, {
+    workspaceId: run.workspaceId,
+    repositoryId: run.repositoryId,
+    pullRequestNumber: run.pullRequestNumber,
+    defer: true,
+    requestedAt: run.followUpRequestedAt,
+    queue: first && {
+      userId: first.userId,
+      source: first.source,
+      explicit: false,
+    },
+  });
+  if (rest.length > 0) {
+    await db
+      .insert(syncQueueRequests)
+      .values(
+        rest.map((request) => ({
+          syncRunId: followUp.syncId,
+          userId: request.userId,
+          source: request.source,
+          explicit: false,
+        })),
+      )
+      .onConflictDoNothing({
+        target: [syncQueueRequests.syncRunId, syncQueueRequests.userId],
+      });
+  }
+  await db
+    .update(syncRuns)
+    .set({ followUpRequestedAt: null })
+    .where(
+      and(
+        eq(syncRuns.id, run.id),
+        eq(syncRuns.followUpRequestedAt, run.followUpRequestedAt),
+      ),
+    );
+  return followUp;
 }
 
 /** Starts one AI workflow exactly once and links its durable run to the job. */

@@ -1249,6 +1249,9 @@ export const repositoryBranchSyncRuns = createTable(
     status: workflowRunStatusEnum().notNull().default("queued"),
     progress: integer().notNull().default(0),
     force: boolean().notNull().default(false),
+    // An automatic check waits until the branch stops moving: the run starts
+    // once this passes, or at once when someone checks the branch by hand.
+    deferredUntil: timestamp({ withTimezone: true }),
     error: text(),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
     startedAt: timestamp({ withTimezone: true }),
@@ -1292,6 +1295,12 @@ export const syncRuns = createTable(
     snapshotCreated: boolean(),
     verifySources: boolean().notNull().default(false),
     requestVersion: integer().notNull().default(1),
+    // An automatic request waits until the pull request stops moving: the
+    // run starts once this passes, or at once when a reviewer asks for it.
+    deferredUntil: timestamp({ withTimezone: true }),
+    // A push that arrived while this run was analyzing. Once the run ends, a
+    // follow-up run waits for the pushes to settle and reads the newest head.
+    followUpRequestedAt: timestamp({ withTimezone: true }),
     attempt: integer().notNull().default(0),
     metrics: jsonb().$type<{
       sourceReused: number;

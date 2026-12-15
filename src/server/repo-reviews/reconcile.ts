@@ -125,6 +125,7 @@ export async function reconcileRepositoryBranchMonitors(
       await startRepositoryBranchSync(db, {
         workspaceId: scope.monitor.workspaceId,
         monitorId: scope.monitor.id,
+        defer: true,
       });
       return "queued" as const;
     } catch (cause) {

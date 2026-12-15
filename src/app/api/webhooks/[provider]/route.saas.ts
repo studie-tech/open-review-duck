@@ -475,10 +475,14 @@ export async function POST(
         }
       }
       if (!shouldSynchronize) return undefined;
+      // Pushes tend to come in bursts, and nobody is waiting on a webhook:
+      // the analysis waits until the pull request stops moving and then
+      // reads only its newest head.
       return startPullRequestSync(db, {
         workspaceId: repository.workspaceId,
         repositoryId: repository.id,
         pullRequestNumber: target.pullRequestNumber,
+        defer: true,
         queue:
           repository.reviewIntakeMode !== "manual" && repository.intakeOwnerId
             ? {

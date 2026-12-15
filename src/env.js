@@ -55,6 +55,24 @@ export const env = createEnv({
     SENTRY_ENVIRONMENT: z.string().min(1).optional(),
     SOURCE_RETENTION_DAYS: z.coerce.number().int().min(1).default(30),
     SOURCE_RETENTION_SNAPSHOTS: z.coerce.number().int().min(1).default(5),
+    // An automatic synchronization (a provider webhook or a background check)
+    // waits until its pull request or branch has not moved for this long, so
+    // a burst of pushes is analyzed once, at its newest head. A reviewer who
+    // opens or refreshes the pull request never waits. Zero analyzes at once.
+    SYNC_QUIET_PERIOD_SECONDS: z.coerce
+      .number()
+      .int()
+      .min(0)
+      .max(3_600)
+      .default(180),
+    // The longest an automatic synchronization waits in total, so a branch
+    // that never settles is still analyzed this often.
+    SYNC_MAX_DEFERRAL_SECONDS: z.coerce
+      .number()
+      .int()
+      .min(0)
+      .max(86_400)
+      .default(900),
     MANAGED_AI_DAILY_REQUEST_LIMIT: z.coerce
       .number()
       .int()
@@ -214,6 +232,8 @@ export const env = createEnv({
     SENTRY_ENVIRONMENT: process.env.SENTRY_ENVIRONMENT,
     SOURCE_RETENTION_DAYS: process.env.SOURCE_RETENTION_DAYS,
     SOURCE_RETENTION_SNAPSHOTS: process.env.SOURCE_RETENTION_SNAPSHOTS,
+    SYNC_QUIET_PERIOD_SECONDS: process.env.SYNC_QUIET_PERIOD_SECONDS,
+    SYNC_MAX_DEFERRAL_SECONDS: process.env.SYNC_MAX_DEFERRAL_SECONDS,
     MANAGED_AI_DAILY_REQUEST_LIMIT: process.env.MANAGED_AI_DAILY_REQUEST_LIMIT,
     MANAGED_AI_USER_DAILY_REQUEST_LIMIT:
       process.env.MANAGED_AI_USER_DAILY_REQUEST_LIMIT,

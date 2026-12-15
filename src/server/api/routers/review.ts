@@ -2992,6 +2992,9 @@ export const reviewRouter = createTRPCRouter({
         and(
           eq(workspaceMembers.userId, ctx.auth.userId),
           inArray(syncRuns.status, ["queued", "running"]),
+          // A run waiting for pushes to settle is not preparing anything yet,
+          // and preparing the pull request by hand starts it at once.
+          isNull(syncRuns.deferredUntil),
           // A terminal webhook can race a sync that was already starting. The
           // completed PR belongs in history, never back in review preparation.
           or(
