@@ -603,6 +603,22 @@ describe("ai.cancel", () => {
     ]);
   });
 
+  it("leaves a run that already finished as it ended", async () => {
+    const { db } = createFakeDb({
+      aiJob: {
+        id: "5d4c3b2a-1908-4f7e-9d6c-5b4a39281706",
+        kind: "review",
+        status: "completed",
+        workflowRunId: null,
+      },
+    });
+    await expect(
+      caller(db).cancel({ jobId: "5d4c3b2a-1908-4f7e-9d6c-5b4a39281706" }),
+    ).resolves.toEqual({ status: "completed" });
+    expect(mocks.order).toEqual([]);
+    expect(mocks.cancelDeepReviewTree).not.toHaveBeenCalled();
+  });
+
   it("leaves an explanation cancel on the single-job path", async () => {
     const { db } = createFakeDb({
       aiJob: {
