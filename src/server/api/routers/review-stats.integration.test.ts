@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   providerConnections,
   pullRequests,
   repositories,
+  reviewEvents,
   reviewSnapshots,
   reviewUnits,
   signOffs,
@@ -15,6 +15,11 @@ import {
 } from "@/drizzle/schema";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
+import {
+  recomputeReviewStats,
+  reconcileReviewStats,
+  reviewExperience,
+} from "~/server/review/experience";
 import { reviewRouter } from "./review";
 
 const dayMs = 86_400_000;
@@ -128,14 +133,15 @@ async function statsOf(userId: string) {
 }
 
 beforeAll(async () => {
-  await db
-    .insert(users)
-    .values([
-      { id: fixture.ownerId },
-      { id: fixture.memberId },
-      { id: fixture.soloId },
-      { id: fixture.batchId },
-    ]);
+  await db.insert(users).values([
+    { id: fixture.ownerId, experiencePoints: lifetimeExperience },
+    { id: fixture.memberId, experiencePoints: lifetimeExperience },
+    {
+      id: fixture.soloId,
+      experiencePoints: signedUnits.previous.experience,
+    },
+    { id: fixture.batchId, experiencePoints: lifetimeExperience },
+  ]);
   await db.insert(workspaces).values({
     id: fixture.workspaceId,
     ownerId: fixture.ownerId,
@@ -231,6 +237,30 @@ beforeAll(async () => {
       signedOffAt: new Date(today - entry.daysAgo * dayMs),
     })),
   ]);
+  // The review events those sign-offs recorded, one per distinct review.
+  const reviewed = Object.values(signedUnits).filter(
+    ({ experience }) => experience > 0,
+  );
+  await db.insert(reviewEvents).values([
+    ...[fixture.ownerId, fixture.memberId, fixture.batchId].flatMap((userId) =>
+      reviewed.map((entry) => ({
+        userId,
+        semanticHash: entry.semanticHash,
+        signedOffAt: new Date(today - entry.daysAgo * dayMs),
+        durationSeconds: entry.durationSeconds,
+        complexity: entry.complexity,
+        experience: entry.experience,
+      })),
+    ),
+    {
+      userId: fixture.soloId,
+      semanticHash: signedUnits.previous.semanticHash,
+      signedOffAt: new Date(today - signedUnits.previous.daysAgo * dayMs),
+      durationSeconds: signedUnits.previous.durationSeconds,
+      complexity: signedUnits.previous.complexity,
+      experience: signedUnits.previous.experience,
+    },
+  ]);
 });
 
 afterAll(async () => {
@@ -240,7 +270,7 @@ afterAll(async () => {
   await db.delete(users).where(eq(users.id, fixture.batchId));
 });
 
-describe("review achievement recomputation", () => {
+describe("review achievement updates", () => {
   it("persists batch undo when PostgreSQL sign-offs have microsecond timestamps", async () => {
     const userId = `integration-${randomUUID()}`;
     await db.insert(users).values({ id: userId });
@@ -267,6 +297,12 @@ describe("review achievement recomputation", () => {
           signedOffAt: sql`date_trunc('second', now()) + interval '123456 microseconds'`,
         })
         .where(eq(signOffs.userId, userId));
+      await db
+        .update(reviewEvents)
+        .set({
+          signedOffAt: sql`date_trunc('second', now()) + interval '123456 microseconds'`,
+        })
+        .where(eq(reviewEvents.userId, userId));
       expect(
         await caller.unreviewBatch({
           undos: unitIds.map((unitId) => ({ unitId })),
@@ -357,69 +393,311 @@ describe("review achievement recomputation", () => {
       lastReviewDate: new Date(today - 2 * dayMs),
     });
   });
+});
 
-  it("commits the sign-off before the statistics recomputation waits for its turn", async () => {
-    const userId = `integration-${randomUUID()}`;
-    await db.insert(users).values({ id: userId });
-    let releaseStats!: () => void;
-    const statsReleased = new Promise<void>((resolve) => {
-      releaseStats = resolve;
-    });
-    let statsHeld!: () => void;
-    const holdingStats = new Promise<void>((resolve) => {
-      statsHeld = resolve;
-    });
-    const statsHolder = db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtext(${`review-stats:${userId}`}))`,
-      );
-      statsHeld();
-      await statsReleased;
-    });
+/** Adds a workspace member with a review caller of their own. */
+async function reviewer() {
+  const userId = `integration-${randomUUID()}`;
+  await db.insert(users).values({ id: userId });
+  await db.insert(workspaceMembers).values({
+    workspaceId: fixture.workspaceId,
+    userId,
+    role: "member",
+  });
+  return {
+    userId,
+    caller: createCaller({
+      db,
+      auth: { userId, has: () => true },
+      headers: new Headers(),
+    }),
+  };
+}
+
+/** Adds a pull request whose only snapshot is current, one unit per entry. */
+async function pullRequestWith(
+  entries: Array<{ semanticHash: string; complexity: number }>,
+) {
+  const pullRequestId = randomUUID();
+  const snapshotId = randomUUID();
+  const number = 1_000 + Math.floor(Math.random() * 1_000_000);
+  await db.insert(pullRequests).values({
+    id: pullRequestId,
+    repositoryId: fixture.repositoryId,
+    externalId: `pull-request-${randomUUID()}`,
+    number,
+    title: "Review event pull request",
+    authorLogin: "reviewduck",
+    sourceBranch: "feature",
+    targetBranch: "main",
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+    webUrl: `https://github.com/reviewduck/review-stats/pull/${number}`,
+  });
+  await db.insert(reviewSnapshots).values({
+    id: snapshotId,
+    pullRequestId,
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+    version: 1,
+  });
+  const unitIds = entries.map(() => randomUUID());
+  await db.insert(reviewUnits).values(
+    entries.map((entry, index) => ({
+      ...unit(
+        { ...signedUnits.latest, ...entry, id: unitIds[index] ?? randomUUID() },
+        index,
+      ),
+      snapshotId,
+    })),
+  );
+  return { pullRequestId, snapshotId, unitIds };
+}
+
+/** Reads a reviewer's review events, oldest first. */
+async function eventsOf(userId: string) {
+  return db
+    .select({
+      experience: reviewEvents.experience,
+      invalidatedAt: reviewEvents.invalidatedAt,
+    })
+    .from(reviewEvents)
+    .where(eq(reviewEvents.userId, userId))
+    .orderBy(reviewEvents.signedOffAt);
+}
+
+describe("review events", () => {
+  it("credits a sign-off inside its own transaction", async () => {
+    const { userId, caller } = await reviewer();
+    const { pullRequestId, unitIds } = await pullRequestWith([
+      { semanticHash: "e".repeat(64), complexity: 3 },
+    ]);
     try {
-      await db.insert(workspaceMembers).values({
-        workspaceId: fixture.workspaceId,
-        userId,
-        role: "member",
+      await caller.signOff({
+        unitId: unitIds[0] as string,
+        durationSeconds: 120,
       });
-      await holdingStats;
-      const signedOff = createCaller({
-        db,
-        auth: { userId, has: () => true },
-        headers: new Headers(),
-      }).signOff({ unitId: signedUnits.latest.id, durationSeconds: 900 });
-      /** Counts the reviewer's committed, still-standing sign-offs. */
-      const committed = async () =>
-        (
-          await db
-            .select({ id: signOffs.id })
-            .from(signOffs)
-            .where(
-              and(eq(signOffs.userId, userId), isNull(signOffs.invalidatedAt)),
-            )
-        ).length;
-      for (let attempt = 0; attempt < 100 && (await committed()) === 0; ) {
-        attempt++;
-        await delay(20);
-      }
-      expect(await committed()).toBe(1);
-      expect(await statsOf(userId)).toMatchObject({ experiencePoints: 0 });
-
-      releaseStats();
-      await statsHolder;
-      await expect(signedOff).resolves.toMatchObject({
-        unitId: signedUnits.latest.id,
-      });
-      expect(await statsOf(userId)).toEqual({
-        experiencePoints: signedUnits.latest.experience,
+      const credited = await statsOf(userId);
+      expect(credited).toEqual({
+        experiencePoints: reviewExperience(3, 120),
         currentStreak: 1,
         longestStreak: 1,
         lastReviewDate: expect.any(Date),
       });
+      expect(await eventsOf(userId)).toEqual([
+        { experience: reviewExperience(3, 120), invalidatedAt: null },
+      ]);
+
+      await recomputeReviewStats(db, userId);
+      expect(await statsOf(userId)).toEqual(credited);
     } finally {
-      releaseStats();
-      await statsHolder;
       await db.delete(users).where(eq(users.id, userId));
+      await db.delete(pullRequests).where(eq(pullRequests.id, pullRequestId));
+    }
+  });
+
+  it("keeps lifetime totals when retention prunes the snapshot", async () => {
+    const { userId, caller } = await reviewer();
+    const { pullRequestId, snapshotId, unitIds } = await pullRequestWith([
+      { semanticHash: "e".repeat(64), complexity: 4 },
+      { semanticHash: "f".repeat(64), complexity: 1 },
+    ]);
+    try {
+      await caller.signOffBatch({
+        signOffs: unitIds.map((unitId) => ({ unitId, durationSeconds: 90 })),
+      });
+      const before = await caller.gamification();
+      expect(before).toMatchObject({
+        totalSignOffs: 2,
+        reviewSeconds: 180,
+        reviewDays: 1,
+        experiencePoints: reviewExperience(4, 90) + reviewExperience(1, 90),
+      });
+
+      await db
+        .delete(reviewSnapshots)
+        .where(eq(reviewSnapshots.id, snapshotId));
+      expect(
+        await db.select().from(signOffs).where(eq(signOffs.userId, userId)),
+      ).toEqual([]);
+
+      expect(await caller.gamification()).toEqual(before);
+      await recomputeReviewStats(db, userId);
+      expect(await caller.gamification()).toEqual(before);
+    } finally {
+      await db.delete(users).where(eq(users.id, userId));
+      await db.delete(pullRequests).where(eq(pullRequests.id, pullRequestId));
+    }
+  });
+
+  it("takes back a carried review after its first snapshot was pruned", async () => {
+    const { userId, caller } = await reviewer();
+    const first = await pullRequestWith([
+      { semanticHash: "e".repeat(64), complexity: 2 },
+    ]);
+    try {
+      await caller.signOff({
+        unitId: first.unitIds[0] as string,
+        durationSeconds: 60,
+      });
+      const successorSnapshotId = randomUUID();
+      const successorUnitId = randomUUID();
+      await db.insert(reviewSnapshots).values({
+        id: successorSnapshotId,
+        pullRequestId: first.pullRequestId,
+        headSha: "c".repeat(40),
+        baseSha: "b".repeat(40),
+        version: 2,
+      });
+      await db.insert(reviewUnits).values({
+        ...unit(
+          {
+            ...signedUnits.latest,
+            id: successorUnitId,
+            semanticHash: "e".repeat(64),
+            complexity: 2,
+          },
+          0,
+        ),
+        snapshotId: successorSnapshotId,
+      });
+      // A sync carries the sign-off onto the unchanged successor unit.
+      await db.execute(sql`
+        insert into ${signOffs} ("unitId", "userId", "semanticHash", "durationSeconds", "signedOffAt")
+        select ${successorUnitId}, "userId", "semanticHash", "durationSeconds", "signedOffAt"
+        from ${signOffs}
+        where "userId" = ${userId} and "unitId" = ${first.unitIds[0]}
+      `);
+      await db
+        .update(pullRequests)
+        .set({ headSha: "c".repeat(40) })
+        .where(eq(pullRequests.id, first.pullRequestId));
+      await db
+        .delete(reviewSnapshots)
+        .where(eq(reviewSnapshots.id, first.snapshotId));
+
+      await expect(
+        caller.unreview({ unitId: successorUnitId }),
+      ).resolves.toEqual({ unreviewed: true });
+      expect(await statsOf(userId)).toEqual({
+        experiencePoints: 0,
+        currentStreak: 0,
+        longestStreak: 0,
+        lastReviewDate: null,
+      });
+      expect(await caller.gamification()).toMatchObject({
+        totalSignOffs: 0,
+        reviewSeconds: 0,
+        reviewDays: 0,
+      });
+    } finally {
+      await db.delete(users).where(eq(users.id, userId));
+      await db
+        .delete(pullRequests)
+        .where(eq(pullRequests.id, first.pullRequestId));
+    }
+  });
+
+  it("keeps a review while another active sign-off still carries it", async () => {
+    const { userId, caller } = await reviewer();
+    const { pullRequestId, unitIds } = await pullRequestWith([
+      { semanticHash: "e".repeat(64), complexity: 2 },
+      { semanticHash: "e".repeat(64), complexity: 5 },
+    ]);
+    const [firstId, secondId] = unitIds as [string, string];
+    try {
+      await caller.signOffBatch({
+        signOffs: unitIds.map((unitId) => ({ unitId, durationSeconds: 60 })),
+      });
+      expect(await eventsOf(userId)).toEqual([
+        { experience: reviewExperience(5, 60), invalidatedAt: null },
+      ]);
+
+      await caller.unreview({ unitId: firstId });
+      expect(await statsOf(userId)).toMatchObject({
+        experiencePoints: reviewExperience(5, 60),
+      });
+
+      await caller.unreview({ unitId: secondId });
+      expect(await statsOf(userId)).toMatchObject({ experiencePoints: 0 });
+      expect(await eventsOf(userId)).toEqual([
+        {
+          experience: reviewExperience(5, 60),
+          invalidatedAt: expect.any(Date),
+        },
+      ]);
+    } finally {
+      await db.delete(users).where(eq(users.id, userId));
+      await db.delete(pullRequests).where(eq(pullRequests.id, pullRequestId));
+    }
+  });
+
+  it("counts every sign-off two tabs save at once", async () => {
+    const { userId, caller } = await reviewer();
+    const pulls = await Promise.all(
+      [3, 7].map((complexity) =>
+        pullRequestWith([
+          { semanticHash: "e".repeat(64), complexity },
+          { semanticHash: "f".repeat(64), complexity: complexity + 1 },
+        ]),
+      ),
+    );
+    try {
+      await Promise.all([
+        ...pulls.flatMap(({ unitIds }) =>
+          unitIds.map((unitId) =>
+            caller.signOff({ unitId, durationSeconds: 300 }),
+          ),
+        ),
+        recomputeReviewStats(db, userId),
+        recomputeReviewStats(db, userId),
+      ]);
+      const expected = [3, 4, 7, 8].reduce(
+        (total, complexity) => total + reviewExperience(complexity, 300),
+        0,
+      );
+      const stats = await statsOf(userId);
+      expect(stats).toMatchObject({
+        experiencePoints: expected,
+        currentStreak: 1,
+        longestStreak: 1,
+      });
+      expect(await eventsOf(userId)).toHaveLength(4);
+
+      await recomputeReviewStats(db, userId);
+      expect(await statsOf(userId)).toEqual(stats);
+    } finally {
+      await db.delete(users).where(eq(users.id, userId));
+      for (const { pullRequestId } of pulls) {
+        await db.delete(pullRequests).where(eq(pullRequests.id, pullRequestId));
+      }
+    }
+  });
+
+  it("restores drifted totals in the daily reconciliation", async () => {
+    const { userId, caller } = await reviewer();
+    const { pullRequestId, unitIds } = await pullRequestWith([
+      { semanticHash: "e".repeat(64), complexity: 1 },
+    ]);
+    try {
+      await caller.signOff({
+        unitId: unitIds[0] as string,
+        durationSeconds: 30,
+      });
+      const credited = await statsOf(userId);
+      await db
+        .update(users)
+        .set({ experiencePoints: 999, currentStreak: 9, longestStreak: 9 })
+        .where(eq(users.id, userId));
+
+      const outcome = await reconcileReviewStats(db, {
+        deadline: Date.now() + 60_000,
+      });
+      expect(outcome.failed).toBe(0);
+      expect(await statsOf(userId)).toEqual(credited);
+    } finally {
+      await db.delete(users).where(eq(users.id, userId));
+      await db.delete(pullRequests).where(eq(pullRequests.id, pullRequestId));
     }
   });
 });

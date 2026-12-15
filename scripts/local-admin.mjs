@@ -124,6 +124,7 @@ try {
       "review_session",
       "review_wait",
       "sign_off",
+      "review_event",
       "ai_job",
     ];
     const exported = {};

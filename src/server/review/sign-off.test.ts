@@ -1,5 +1,6 @@
 import { drizzle } from "drizzle-orm/pg-proxy";
 import { describe, expect, it } from "vitest";
+import { reviewStatsTransaction } from "./experience";
 import { persistSignOffs } from "./sign-off";
 
 type Transaction = Parameters<typeof persistSignOffs>[0];
@@ -59,7 +60,7 @@ async function signOffFixture(options: {
     ) {
       return { rows: options.waiting ? [["new-unit"]] : [] };
     }
-    if (sql.startsWith("insert")) {
+    if (sql.startsWith('insert into "open_review_duck_sign_off"')) {
       // The generated insert supplies defaults for id and signedOffAt.
       written.push(params);
       return {
@@ -79,9 +80,12 @@ async function signOffFixture(options: {
     }
     return { rows: [] };
   });
-  const outcomes = await persistSignOffs(tx as unknown as Transaction, "user", [
-    { unitId: "old-unit", durationSeconds: 5 },
-  ]);
+  const db = { transaction: (work: (scope: typeof tx) => unknown) => work(tx) };
+  const outcomes = await reviewStatsTransaction(db as never, "user", (scope) =>
+    persistSignOffs(scope as unknown as Transaction, "user", [
+      { unitId: "old-unit", durationSeconds: 5 },
+    ]),
+  );
   return { outcome: outcomes.get("old-unit"), queries, written };
 }
 

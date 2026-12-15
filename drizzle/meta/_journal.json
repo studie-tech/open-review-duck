@@ -162,6 +162,13 @@
       "when": 1797342868438,
       "tag": "0022_unsettled_job_usage_index",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1797342962986,
+      "tag": "0023_lifetime_review_events",
+      "breakpoints": true
     }
   ]
 }

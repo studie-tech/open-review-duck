@@ -7,6 +7,7 @@ import {
   REPOSITORY_RECONCILE_INTERVAL_MS,
   reconcileRepositoryBranchMonitors,
 } from "~/server/repo-reviews/reconcile";
+import { reconcileReviewStats } from "~/server/review/experience";
 import { hasBearerToken } from "~/server/security/bearer-token";
 import { pruneExpiredRateLimits } from "~/server/security/rate-limit";
 import { pruneAllOrphanSourceBlobs } from "~/server/storage/source-blobs";
@@ -31,6 +32,7 @@ export async function POST(request: Request) {
     pullRequestSyncs: () => recoverAbandonedPullRequestSyncs(db),
     aiRuns: () => recoverAbandonedAiJobs(db),
     snapshots: () => pruneExpiredReviewSnapshots(db, undefined, deadline),
+    reviewStats: () => reconcileReviewStats(db, { deadline }),
     rateLimits: () => pruneExpiredRateLimits(db),
     streamLeases: () => pruneExpiredAiStreamLeases(db),
     sourceObjects: () => pruneAllOrphanSourceBlobs(db),
