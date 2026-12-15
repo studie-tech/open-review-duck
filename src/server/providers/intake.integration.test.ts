@@ -24,6 +24,7 @@ import { db } from "~/server/db";
 const mocks = vi.hoisted(() => ({
   refreshRepositoryPullRequestStates: vi.fn(),
   startPullRequestSync: vi.fn(),
+  startPullRequestSyncFollowUp: vi.fn(),
   openPullRequests: [] as {
     number: number;
     headSha: string;
@@ -52,6 +53,7 @@ vi.mock("./credentials", async (importOriginal) => ({
 vi.mock("../workflows/service", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   startPullRequestSync: mocks.startPullRequestSync,
+  startPullRequestSyncFollowUp: mocks.startPullRequestSyncFollowUp,
 }));
 
 import { reconcileRepositoryIntake, reconcileWorkspaceIntake } from "./intake";
@@ -117,6 +119,7 @@ beforeAll(async () => {
 beforeEach(() => {
   mocks.refreshRepositoryPullRequestStates.mockReset();
   mocks.startPullRequestSync.mockReset();
+  mocks.startPullRequestSyncFollowUp.mockReset();
   mocks.openPullRequests = [];
 });
 
@@ -359,5 +362,49 @@ describe("intake of a pull request that keeps moving", () => {
     });
     await forcedIntake();
     expect(mocks.startPullRequestSync).not.toHaveBeenCalled();
+  });
+});
+
+describe("checking a repository by hand", () => {
+  /** Runs intake the way the repository settings' Check now does. */
+  function checkNow() {
+    return reconcileRepositoryIntake(db, {
+      workspaceId: fixture.workspaceId,
+      repositoryId: repositoryId(0),
+      force: true,
+      checkNow: true,
+    });
+  }
+
+  it("starts a pull request at once after an automatic run that just ended", async () => {
+    await insertMovedPullRequest("completed", {
+      completedAt: new Date(Date.now() - 10_000),
+      followUpCount: 2,
+    });
+    await checkNow();
+    expect(mocks.startPullRequestSync).toHaveBeenCalledOnce();
+    expect(mocks.startPullRequestSync).toHaveBeenCalledWith(
+      db,
+      expect.not.objectContaining({ defer: true }),
+    );
+  });
+
+  it("opens a follow-up the last run owes at once", async () => {
+    await insertMovedPullRequest("completed", {
+      followUpRequestedAt: new Date(Date.now() - 10_000),
+    });
+    const latest = await db.query.syncRuns.findFirst({
+      where: eq(syncRuns.repositoryId, repositoryId(0)),
+    });
+    await checkNow();
+    expect(mocks.startPullRequestSyncFollowUp).toHaveBeenCalledWith(
+      db,
+      latest?.id,
+      { immediate: true },
+    );
+    expect(mocks.startPullRequestSync).toHaveBeenCalledWith(
+      db,
+      expect.not.objectContaining({ defer: true }),
+    );
   });
 });

@@ -697,14 +697,17 @@ describe("follow-ups requested during an analysis", () => {
 describe("follow-up chains and failed analyses", () => {
   it("never drops a follow-up and backs off once the chain is long", async () => {
     /** Opens the follow-up of an ended run at a given place in its chain. */
-    async function followUpAfter(followUpCount: number) {
+    async function followUpAfter(
+      followUpCount: number,
+      pushedAt = seconds(-30),
+    ) {
       await db
         .delete(syncRuns)
         .where(eq(syncRuns.repositoryId, fixture.repositoryId));
       const parent = await insertRun({
         status: "completed",
         completedAt: T0,
-        followUpRequestedAt: seconds(-30),
+        followUpRequestedAt: pushedAt,
         followUpCount,
       });
       const followUp = await startPullRequestSyncFollowUp(db, parent.id);
@@ -722,13 +725,39 @@ describe("follow-up chains and failed analyses", () => {
       followUpAfter(FOLLOW_UPS_AT_QUIET_PERIOD),
     ).resolves.toMatchObject({
       followUpCount: FOLLOW_UPS_AT_QUIET_PERIOD + 1,
-      deferredUntil: new Date(from + 2 * SYNC_QUIET_PERIOD_MS),
+      deferredUntil: new Date(T0.getTime() + 2 * SYNC_QUIET_PERIOD_MS),
+    });
+    // The backed-off wait counts from when the run before it ended, however
+    // early in that run's long analysis the push came.
+    await expect(
+      followUpAfter(FOLLOW_UPS_AT_QUIET_PERIOD, seconds(-20 * 60)),
+    ).resolves.toMatchObject({
+      deferredUntil: new Date(T0.getTime() + 2 * SYNC_QUIET_PERIOD_MS),
     });
     await expect(followUpAfter(20)).resolves.toMatchObject({
       followUpCount: 21,
-      deferredUntil: new Date(from + SYNC_MAX_DEFERRAL_MS),
+      deferredUntil: new Date(T0.getTime() + SYNC_MAX_DEFERRAL_MS),
     });
     expect(starts().analyses).toBe(0);
+  });
+
+  it("opens a follow-up at once when someone checks by hand", async () => {
+    const parent = await insertRun({
+      status: "completed",
+      completedAt: T0,
+      followUpRequestedAt: seconds(-30),
+      followUpCount: FOLLOW_UPS_AT_QUIET_PERIOD + 2,
+    });
+    const followUp = await startPullRequestSyncFollowUp(db, parent.id, {
+      immediate: true,
+    });
+    expect(followUp?.workflowRunId).toBe(`wrun_${followUp?.syncId}`);
+    expect(await run(followUp?.syncId ?? "")).toMatchObject({
+      deferredUntil: null,
+      reviewerRequestedAt: null,
+    });
+    expect((await run(parent.id))?.followUpRequestedAt).toBeNull();
+    expect(starts()).toEqual({ timers: 0, analyses: 1, captures: 0 });
   });
 
   it("lets a reviewer's follow-up wait once the chain is long", async () => {

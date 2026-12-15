@@ -395,9 +395,12 @@ async function deferPullRequestSync(
   const now = new Date();
   const requestedAt =
     input.requestedAt && input.requestedAt < now ? input.requestedAt : now;
-  const quietMs = input.followUpCount
-    ? followUpQuietMs(input.followUpCount)
-    : undefined;
+  // A long chain waits its backed-off time from now, when the follow-up
+  // opens, as well as the quiet period after the push.
+  const notBefore =
+    input.followUpCount && input.followUpCount > FOLLOW_UPS_AT_QUIET_PERIOD
+      ? new Date(now.getTime() + followUpQuietMs(input.followUpCount))
+      : undefined;
   const outcome = await db.transaction(async (tx) => {
     await tx.execute(
       sql`select pg_advisory_xact_lock(hashtext(${`sync-workflow:${input.repositoryId}:${input.pullRequestNumber}`}))`,
@@ -449,7 +452,11 @@ async function deferPullRequestSync(
           repositoryId: input.repositoryId,
           pullRequestNumber: input.pullRequestNumber,
           createdAt: now,
-          deferredUntil: deferredStart({ openedAt: now, requestedAt, quietMs }),
+          deferredUntil: deferredStart({
+            openedAt: now,
+            requestedAt,
+            notBefore,
+          }),
           followUpCount: input.followUpCount ?? null,
         })
         .returning();
@@ -463,7 +470,7 @@ async function deferPullRequestSync(
             openedAt: run.createdAt,
             requestedAt,
             current: run.deferredUntil,
-            quietMs,
+            notBefore,
           }),
         })
         .where(eq(syncRuns.id, run.id));
@@ -803,11 +810,13 @@ export async function startDeferredSyncIfDue(
  * The follow-up waits for a full quiet period after the last of those pushes
  * and carries the automatic queue requests the ended run received, so the
  * reviewers' queues move to the head it reads. Calling it again for the same
- * run opens nothing more.
+ * run opens nothing more. `immediate` starts it at once, for a check someone
+ * asked for by hand.
  */
 export async function startPullRequestSyncFollowUp(
   db: Database,
   syncId: string,
+  options: { immediate?: boolean } = {},
 ) {
   const run = await db.query.syncRuns.findFirst({
     where: eq(syncRuns.id, syncId),
@@ -838,7 +847,7 @@ export async function startPullRequestSyncFollowUp(
     workspaceId: run.workspaceId,
     repositoryId: run.repositoryId,
     pullRequestNumber: run.pullRequestNumber,
-    defer: !reviewer,
+    defer: !reviewer && !options.immediate,
     reviewer,
     followUpCount,
     requestedAt: run.followUpRequestedAt,
