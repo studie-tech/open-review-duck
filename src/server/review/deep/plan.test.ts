@@ -192,10 +192,29 @@ function createFakeDatabase(files: FixtureFile[], parent: Row = {}) {
       };
     },
   });
+  /** Reads the parent row the seal locks before it writes anything. */
+  const select = () => ({
+    from: () => ({
+      where: () => ({
+        for: async () => {
+          const parent = rowsOf(aiJobs)[0];
+          return parent
+            ? [
+                {
+                  status: parent.status,
+                  cancelledAt: parent.cancelledAt ?? null,
+                },
+              ]
+            : [];
+        },
+      }),
+    }),
+  });
   const fake = {
     query,
     insert,
     update,
+    select,
     /** Records the advisory lock the plan takes before anything else. */
     execute: async () => {
       operations.push("execute");
@@ -476,6 +495,28 @@ describe("sealReviewPlan", () => {
       deepReviewTerminalState: "skipped",
       status: "running",
     });
+  });
+
+  it("seals nothing for a run stopped while its plan was being built", async () => {
+    const fake = createFakeDatabase(
+      [{ path: "src/a.ts" }, { path: "src/b.ts" }],
+      {
+        status: "cancelled",
+        cancelledAt: new Date("2026-12-15T10:00:00Z"),
+      },
+    );
+
+    const plan = await sealReviewPlan(fake.db, PARENT_ID);
+
+    expect(plan).toMatchObject({
+      terminalState: "skipped",
+      itemCount: 0,
+      selectedCount: 0,
+      surveyJobId: null,
+    });
+    expect(fake.jobs()).toHaveLength(1);
+    expect(fake.items()).toHaveLength(0);
+    expect(fake.parent()).toMatchObject({ status: "cancelled" });
   });
 
   it("recognises a replayed skip that left no item rows", async () => {
