@@ -326,11 +326,14 @@ describe("managed AI quota", () => {
 
     it("counts a running review's children against the monthly ceiling", async () => {
       await resetDailyUsage();
+      // Earlier tests leave queued explanations behind; they spend nothing.
+      const { activeJobs: idle } = await monthlyUsage();
       const parentId = await insertRunningReview([60_000, 40_000]);
       try {
         await expect(monthlyUsage()).resolves.toEqual({
           settledTokens: 0,
           runningTokens: 100_000,
+          activeJobs: idle + 1,
         });
         await expect(createAiJob(db, explainInput())).rejects.toThrow(
           "Monthly AI token limit reached",
@@ -342,6 +345,7 @@ describe("managed AI quota", () => {
 
     it("counts a review once, before and after it settles", async () => {
       await resetDailyUsage();
+      const { activeJobs: idle } = await monthlyUsage();
       const parentId = await insertRunningReview([30_000, 20_000]);
       try {
         // Rolling the children up leaves the same tokens on the parent.
@@ -352,6 +356,7 @@ describe("managed AI quota", () => {
         await expect(monthlyUsage()).resolves.toEqual({
           settledTokens: 0,
           runningTokens: 50_000,
+          activeJobs: idle + 1,
         });
 
         await settleAiJobQuota(db, parentId, {
@@ -364,6 +369,7 @@ describe("managed AI quota", () => {
         await expect(monthlyUsage()).resolves.toEqual({
           settledTokens: 50_000,
           runningTokens: 0,
+          activeJobs: idle,
         });
       } finally {
         await db.delete(aiJobs).where(eq(aiJobs.id, parentId));

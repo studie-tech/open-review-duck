@@ -3,6 +3,7 @@
 import {
   ArrowUpRight,
   Boxes,
+  FolderSearch,
   MessageSquareText,
   ScanSearch,
 } from "lucide-react";
@@ -100,6 +101,11 @@ const tokenUses = [
     title: "Grouping",
     body: "Changed code arranged into concepts to review together.",
   },
+  {
+    icon: FolderSearch,
+    title: "Repository audits and compliance checks",
+    body: "One agent per file across a whole branch, so these are by far the largest use. Each one shows its estimated cost before it starts, and you can stop it at any time.",
+  },
 ];
 
 /** Renders SaaS AI preferences, monthly usage, and Clerk subscription controls. */
@@ -126,7 +132,7 @@ export function SaasAiSettings({
   const planUsage = api.ai.planUsage.useQuery(undefined, {
     ...hydratedQueryOptions(initialPlanUsage, fetchedAt),
     refetchInterval: (query) =>
-      (query.state.data?.runningTokens ?? 0) > 0 ? 15_000 : false,
+      (query.state.data?.activeJobs ?? 0) > 0 ? 15_000 : false,
   });
   const usage = planUsage.data ?? initialPlanUsage;
   const currentPlan = planDetails[usage.tier];

@@ -68,11 +68,12 @@ export async function managedAiPlanUsage(
   input: { userId: string; tier: ManagedAiPlanTier; now?: Date },
 ) {
   const { startsAt, resetsAt } = managedAiMonthWindow(input.now);
-  const { settledTokens, runningTokens } = await readMonthlyTokenUsage(db, {
-    userId: input.userId,
-    startsAt,
-    resetsAt,
-  });
+  const { settledTokens, runningTokens, activeJobs } =
+    await readMonthlyTokenUsage(db, {
+      userId: input.userId,
+      startsAt,
+      resetsAt,
+    });
   const usedTokens = settledTokens + runningTokens;
   const limitTokens = managedAiMonthlyTokenLimit(input.tier);
   return {
@@ -81,6 +82,7 @@ export async function managedAiPlanUsage(
     usedTokens,
     settledTokens,
     runningTokens,
+    activeJobs,
     limitTokens,
     remainingTokens: Math.max(0, limitTokens - usedTokens),
     resetsAt,

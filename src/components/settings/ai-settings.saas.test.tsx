@@ -46,6 +46,7 @@ const freeUsage: PlanUsage = {
   usedTokens: 12_500,
   settledTokens: 12_500,
   runningTokens: 0,
+  activeJobs: 0,
   limitTokens: 100_000,
   remainingTokens: 87_500,
   resetsAt: new Date("2026-09-01T00:00:00Z"),
@@ -215,6 +216,16 @@ describe("SaasAiSettings", () => {
     expect(
       screen.queryByText(/tokens from work still running/),
     ).not.toBeInTheDocument();
+  });
+
+  it("names repository audits as the largest use of tokens", () => {
+    renderSaasSettings();
+    expect(
+      screen.getByText("Repository audits and compliance checks"),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/One agent per file across a whole branch/),
+    ).toHaveTextContent("so these are by far the largest use");
   });
 
   it("saves the automatic publish preference", async () => {

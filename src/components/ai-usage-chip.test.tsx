@@ -3,6 +3,7 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { api } from "~/trpc/react";
 import { AiUsageChip } from "./ai-usage-chip";
 
 const queryState = vi.hoisted(() => ({
@@ -81,6 +82,30 @@ describe("AiUsageChip", () => {
       }),
     ).toBeInTheDocument();
     expect(container.querySelector("[data-ai-running]")).not.toBeNull();
+  });
+
+  it("polls while a run is live, even before it has spent anything", () => {
+    queryState.planUsage = {
+      usedTokens: 0,
+      limitTokens: 100_000,
+      remainingTokens: 100_000,
+      resetsAt: new Date("2027-01-01T00:00:00Z"),
+    };
+    render(<AiUsageChip deploymentMode="saas" />);
+
+    const options = vi
+      .mocked(api.ai.planUsage.useQuery)
+      .mock.calls.at(-1)?.[1] as unknown as {
+      refetchInterval: (query: {
+        state: { data?: { activeJobs: number } };
+      }) => number | false;
+    };
+    expect(
+      options.refetchInterval({ state: { data: { activeJobs: 1 } } }),
+    ).toBe(15_000);
+    expect(
+      options.refetchInterval({ state: { data: { activeJobs: 0 } } }),
+    ).toBe(false);
   });
 
   const statusCases = [

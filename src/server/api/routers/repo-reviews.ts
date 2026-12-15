@@ -31,6 +31,7 @@ import {
 import { estimateRepositoryReviewRun } from "~/server/repo-reviews/run-estimate";
 import { splitStoppedCoverage } from "~/server/repo-reviews/stopped-coverage";
 import { deepReviewRunPayload } from "~/server/review/deep/payload";
+import { DEEP_REVIEW_SURVEY_ITEM_PATH } from "~/server/review/deep/survey";
 import {
   snapshotFileCounts,
   snapshotReviewProgress,
@@ -805,6 +806,8 @@ export const repoReviewsRouter = createTRPCRouter({
           createdAt: aiJobs.createdAt,
           completedAt: aiJobs.completedAt,
           error: aiJobs.error,
+          // Files are counted without the cross-file survey, which has an
+          // item of its own but is not a file the launch estimate counted.
           // The parent holds the run's tokens only once it settles; until
           // then they sit on its children, so a live run reads them there.
           tokensUsed: sql<string>`greatest(
@@ -819,12 +822,14 @@ export const repoReviewsRouter = createTRPCRouter({
             select count(*) from ${items}
             where ${items}."parentJobId" = ${run}."id"
               and ${items}."childJobId" is not null
+              and ${items}."path" <> ${DEEP_REVIEW_SURVEY_ITEM_PATH}
               and ${items}."state" in ('completed', 'reused')
           )`,
           filesPlanned: sql<string>`(
             select count(*) from ${items}
             where ${items}."parentJobId" = ${run}."id"
               and ${items}."childJobId" is not null
+              and ${items}."path" <> ${DEEP_REVIEW_SURVEY_ITEM_PATH}
           )`,
         })
         .from(aiJobs)
