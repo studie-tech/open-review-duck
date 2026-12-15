@@ -104,8 +104,8 @@ import {
 } from "~/server/review/dashboard";
 import { deepReviewRunPayload } from "~/server/review/deep/payload";
 import {
-  markReviewStatsStale,
-  refreshReviewStats,
+  lifetimeReviewTotals,
+  recordSignOffChanges,
   reviewExperience,
   reviewStatsTransaction,
 } from "~/server/review/experience";
@@ -1473,52 +1473,55 @@ export const reviewRouter = createTRPCRouter({
         .limit(1);
       if (!current) throw new TRPCError({ code: "NOT_FOUND" });
 
-      const invalidated = await ctx.db.transaction(async (tx) => {
-        await tx.execute(
-          sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${input.pullRequestId}:${ctx.auth.userId}`}))`,
-        );
-        const activeSignOffs = await tx
-          .select({ id: signOffs.id })
-          .from(signOffs)
-          .innerJoin(reviewUnits, eq(signOffs.unitId, reviewUnits.id))
-          .innerJoin(
-            reviewSnapshots,
-            eq(reviewUnits.snapshotId, reviewSnapshots.id),
-          )
-          .where(
-            and(
-              eq(reviewSnapshots.pullRequestId, input.pullRequestId),
-              eq(signOffs.userId, ctx.auth.userId),
-              isNull(signOffs.invalidatedAt),
-            ),
+      const invalidated = await reviewStatsTransaction(
+        ctx.db,
+        ctx.auth.userId,
+        async (tx) => {
+          await tx.execute(
+            sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${input.pullRequestId}:${ctx.auth.userId}`}))`,
           );
-        if (activeSignOffs.length > 0) {
-          await tx
+          const withdrawn = await tx
             .update(signOffs)
             .set({ invalidatedAt: new Date() })
             .where(
-              inArray(
-                signOffs.id,
-                activeSignOffs.map(({ id }) => id),
+              and(
+                eq(signOffs.userId, ctx.auth.userId),
+                isNull(signOffs.invalidatedAt),
+                inArray(
+                  signOffs.unitId,
+                  tx
+                    .select({ id: reviewUnits.id })
+                    .from(reviewUnits)
+                    .innerJoin(
+                      reviewSnapshots,
+                      eq(reviewUnits.snapshotId, reviewSnapshots.id),
+                    )
+                    .where(
+                      eq(reviewSnapshots.pullRequestId, input.pullRequestId),
+                    ),
+                ),
+              ),
+            )
+            .returning({ id: signOffs.id });
+          recordSignOffChanges(tx, {
+            removed: withdrawn.map(({ id }) => id),
+          });
+          await tx
+            .update(reviewSessions)
+            .set({
+              reviewedUnits: 0,
+              experienceAwarded: 0,
+            })
+            .where(
+              and(
+                eq(reviewSessions.pullRequestId, input.pullRequestId),
+                eq(reviewSessions.userId, ctx.auth.userId),
+                isNull(reviewSessions.completedAt),
               ),
             );
-        }
-        await tx
-          .update(reviewSessions)
-          .set({
-            reviewedUnits: 0,
-            experienceAwarded: 0,
-          })
-          .where(
-            and(
-              eq(reviewSessions.pullRequestId, input.pullRequestId),
-              eq(reviewSessions.userId, ctx.auth.userId),
-              isNull(reviewSessions.completedAt),
-            ),
-          );
-        return activeSignOffs.length;
-      });
-      if (invalidated > 0) await refreshReviewStats(ctx.db, ctx.auth.userId);
+          return withdrawn.length;
+        },
+      );
 
       return {
         invalidated,
@@ -3597,15 +3600,20 @@ export const reviewRouter = createTRPCRouter({
             ),
           );
         if (active.length === 0) return { unreviewed: false, unitIds: [] };
-        await tx
+        const withdrawn = await tx
           .update(signOffs)
           .set({ invalidatedAt: new Date() })
           .where(
-            inArray(
-              signOffs.id,
-              active.map(({ id }) => id),
+            and(
+              inArray(
+                signOffs.id,
+                active.map(({ id }) => id),
+              ),
+              isNull(signOffs.invalidatedAt),
             ),
-          );
+          )
+          .returning({ id: signOffs.id });
+        recordSignOffChanges(tx, { removed: withdrawn.map(({ id }) => id) });
         if (input.sessionId) {
           const session = await tx.query.reviewSessions.findFirst({
             where: and(
@@ -3634,7 +3642,6 @@ export const reviewRouter = createTRPCRouter({
               .where(eq(reviewSessions.id, session.id));
           }
         }
-        markReviewStatsStale(tx);
         return {
           unreviewed: true,
           unitIds: active.map(({ unitId }) => unitId),
@@ -3816,7 +3823,7 @@ export const reviewRouter = createTRPCRouter({
               ),
             ),
           );
-        await tx
+        const withdrawn = await tx
           .update(signOffs)
           .set({ invalidatedAt: new Date() })
           .where(
@@ -3828,7 +3835,9 @@ export const reviewRouter = createTRPCRouter({
                 lineage.map(({ id }) => id),
               ),
             ),
-          );
+          )
+          .returning({ id: signOffs.id });
+        recordSignOffChanges(tx, { removed: withdrawn.map(({ id }) => id) });
         if (input.sessionId) {
           const session = await tx.query.reviewSessions.findFirst({
             where: and(
@@ -3857,7 +3866,6 @@ export const reviewRouter = createTRPCRouter({
               .where(eq(reviewSessions.id, session.id));
           }
         }
-        markReviewStatsStale(tx);
         return {
           snapshotFileId: file.id,
           unreviewedUnitIds: active.map(({ unitId }) => unitId),
@@ -3987,33 +3995,11 @@ export const reviewRouter = createTRPCRouter({
     ),
 
   gamification: protectedProcedure.query(async ({ ctx }) => {
-    // A reviewer signs the same semantic hash off once per revision, so the
-    // distinct triple is the unit of review activity the totals count.
-    const reviewEvents = ctx.db
-      .selectDistinct({
-        semanticHash: signOffs.semanticHash,
-        signedOffAt: signOffs.signedOffAt,
-        durationSeconds: signOffs.durationSeconds,
-      })
-      .from(signOffs)
-      .where(
-        and(
-          eq(signOffs.userId, ctx.auth.userId),
-          isNull(signOffs.invalidatedAt),
-        ),
-      )
-      .as("review_events");
-    const [user, [totals]] = await Promise.all([
+    const [user, totals] = await Promise.all([
       ctx.db.query.users.findFirst({
         where: eq(users.id, ctx.auth.userId),
       }),
-      ctx.db
-        .select({
-          signOffCount: sql<number>`count(*)`,
-          reviewSeconds: sql<number>`coalesce(sum(${reviewEvents.durationSeconds}), 0)`,
-          reviewDays: sql<number>`count(distinct date_trunc('day', ${reviewEvents.signedOffAt} at time zone 'utc'))`,
-        })
-        .from(reviewEvents),
+      lifetimeReviewTotals(ctx.db, ctx.auth.userId),
     ]);
     return {
       currentStreak: activeReviewStreak(
@@ -4022,9 +4008,9 @@ export const reviewRouter = createTRPCRouter({
       ),
       longestStreak: user?.longestStreak ?? 0,
       experiencePoints: user?.experiencePoints ?? 0,
-      totalSignOffs: Number(totals?.signOffCount ?? 0),
-      reviewSeconds: Number(totals?.reviewSeconds ?? 0),
-      reviewDays: Number(totals?.reviewDays ?? 0),
+      totalSignOffs: totals.reviews,
+      reviewSeconds: totals.reviewSeconds,
+      reviewDays: totals.reviewDays,
     };
   }),
 });

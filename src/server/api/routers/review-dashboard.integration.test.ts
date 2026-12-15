@@ -5,6 +5,7 @@ import {
   providerConnections,
   pullRequests,
   repositories,
+  reviewEvents,
   reviewQueueItems,
   reviewSnapshots,
   reviewUnits,
@@ -174,6 +175,41 @@ beforeAll(async () => {
       signedOffAt: new Date("2026-03-03T00:00:00.000Z"),
     },
   ]);
+  await db.insert(reviewEvents).values([
+    {
+      userId: fixture.userId,
+      semanticHash: "d".repeat(64),
+      signedOffAt: new Date("2026-03-01T00:00:00.000Z"),
+      durationSeconds: 45,
+      complexity: 1,
+      experience: 10,
+    },
+    {
+      userId: fixture.userId,
+      semanticHash: "d".repeat(64),
+      signedOffAt: new Date("2026-03-03T00:00:00.000Z"),
+      durationSeconds: 30,
+      complexity: 1,
+      experience: 9,
+    },
+    {
+      userId: fixture.userId,
+      semanticHash: "d".repeat(64),
+      signedOffAt: new Date("2026-03-03T00:00:00.000Z"),
+      durationSeconds: 90,
+      complexity: 1,
+      experience: 11,
+      invalidatedAt: new Date("2026-03-04T00:00:00.000Z"),
+    },
+    {
+      userId: fixture.otherUserId,
+      semanticHash: "d".repeat(64),
+      signedOffAt: new Date("2026-03-03T00:00:00.000Z"),
+      durationSeconds: 120,
+      complexity: 1,
+      experience: 12,
+    },
+  ]);
 });
 
 afterAll(async () => {
@@ -245,7 +281,7 @@ describe("next review", () => {
 });
 
 describe("achievement totals", () => {
-  it("totals the reviewer's own distinct active sign-offs", async () => {
+  it("totals the reviewer's own active review events", async () => {
     const stats = await createCaller({
       db,
       auth: { userId: fixture.userId, has: () => true },

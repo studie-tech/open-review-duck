@@ -204,8 +204,8 @@ export const users = createTable("user", {
   longestStreak: integer().notNull().default(0),
   experiencePoints: integer().notNull().default(0),
   lastReviewDate: timestamp({ withTimezone: true }),
-  // When the statistics above last read the sign-off history: every sign-off
-  // committed before this instant is counted in them.
+  // When the statistics above were last recomputed from the review events;
+  // the daily reconciliation visits the oldest first.
   reviewStatsComputedAt: timestamp({ withTimezone: true }),
   createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp({ withTimezone: true })
@@ -1040,6 +1040,43 @@ export const signOffs = createTable(
   (t) => [
     index("sign_off_unit_user_idx").on(t.unitId, t.userId),
     index("sign_off_user_date_idx").on(t.userId, t.signedOffAt),
+  ],
+);
+
+/**
+ * One review a reviewer completed, independent of the units it was saved on.
+ *
+ * Sign-off rows are copied onto every later snapshot and deleted with pruned
+ * ones; a review event is written once when the reviewer signs off and is
+ * only invalidated when they take that review back, so lifetime statistics
+ * survive snapshot retention.
+ */
+export const reviewEvents = createTable(
+  "review_event",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    userId: text()
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    semanticHash: varchar({ length: 64 }).notNull(),
+    signedOffAt: timestamp({ withTimezone: true }).notNull(),
+    durationSeconds: integer().notNull(),
+    complexity: integer().notNull(),
+    experience: integer().notNull(),
+    invalidatedAt: timestamp({ withTimezone: true }),
+  },
+  (t) => [
+    uniqueIndex("review_event_key_idx").on(
+      t.userId,
+      t.signedOffAt,
+      t.semanticHash,
+      t.durationSeconds,
+    ),
+    // Lifetime totals and the review-day walk read only a reviewer's active
+    // events, so they are answered from this index alone.
+    index("review_event_active_idx")
+      .on(t.userId, t.signedOffAt, t.durationSeconds, t.experience)
+      .where(sql`${t.invalidatedAt} is null`),
   ],
 );
 

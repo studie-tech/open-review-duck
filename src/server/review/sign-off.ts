@@ -24,7 +24,11 @@ import { providerForConnection } from "~/server/providers/credentials";
 import { providerSyncErrorMessage } from "~/server/sync/error";
 import type { SignOffInput, UnreviewInput } from "~/validators/review";
 import { reviewCompletionCounts } from "./completion";
-import { markReviewStatsStale, reviewExperience } from "./experience";
+import {
+  recordSignOffChanges,
+  reviewExperience,
+  reviewStatsTransaction,
+} from "./experience";
 import {
   assignProviderThreadsToUnits,
   providerActivityForUnit,
@@ -610,7 +614,7 @@ export async function persistSignOffs(
   }
   const insertedByUnit = new Map<string, (typeof activeSignOffs)[number]>();
   if (pendingInserts.length > 0) {
-    await tx
+    const replaced = await tx
       .update(signOffs)
       .set({ invalidatedAt: new Date() })
       .where(
@@ -622,7 +626,8 @@ export async function persistSignOffs(
           eq(signOffs.userId, userId),
           isNull(signOffs.invalidatedAt),
         ),
-      );
+      )
+      .returning({ id: signOffs.id });
     const written = await tx
       .insert(signOffs)
       .values(
@@ -636,6 +641,10 @@ export async function persistSignOffs(
       )
       .returning();
     for (const signOff of written) insertedByUnit.set(signOff.unitId, signOff);
+    recordSignOffChanges(tx, {
+      added: written.map(({ id }) => id),
+      removed: replaced.map(({ id }) => id),
+    });
   }
 
   for (const entry of resolved) {
@@ -680,7 +689,6 @@ export async function finalizeSignOffs(
 ) {
   const added = writes.filter((write) => write.added);
   if (added.length === 0) return;
-  markReviewStatsStale(tx);
 
   const sessionGroups = new Map<string, PersistedSignOff[]>();
   for (const write of added) {
@@ -886,7 +894,7 @@ export async function persistUnreviews(
     const key = revisionKey(unit.pullRequestId, unit.stableKey);
     lineageIds.set(key, [...(lineageIds.get(key) ?? []), unit.id]);
   }
-  await tx
+  const invalidated = await tx
     .update(signOffs)
     .set({ invalidatedAt: new Date() })
     .where(
@@ -916,7 +924,9 @@ export async function persistUnreviews(
           ),
         ),
       ),
-    );
+    )
+    .returning({ id: signOffs.id });
+  recordSignOffChanges(tx, { removed: invalidated.map(({ id }) => id) });
   return outcomes;
 }
 
@@ -962,7 +972,6 @@ export async function finalizeUnreviews(
       })
       .where(eq(reviewSessions.id, session.id));
   }
-  markReviewStatsStale(tx);
 }
 
 /**
@@ -1100,7 +1109,7 @@ export async function beginReviewWaits(
     });
   }
 
-  return db.transaction(async (tx) => {
+  return reviewStatsTransaction(db, userId, async (tx) => {
     // Sorted, because two reviewers pausing overlapping sets would otherwise
     // take the same per-unit locks in opposite orders and deadlock.
     for (const unitId of [...unitIds].sort()) {
@@ -1108,7 +1117,7 @@ export async function beginReviewWaits(
         sql`select pg_advisory_xact_lock(hashtext(${`${unitId}:${userId}:wait`}))`,
       );
     }
-    await tx
+    const withdrawn = await tx
       .update(signOffs)
       .set({ invalidatedAt: new Date() })
       .where(
@@ -1120,7 +1129,9 @@ export async function beginReviewWaits(
           eq(signOffs.userId, userId),
           isNull(signOffs.invalidatedAt),
         ),
-      );
+      )
+      .returning({ id: signOffs.id });
+    recordSignOffChanges(tx, { removed: withdrawn.map(({ id }) => id) });
     const waitingSince = new Date();
     const written: (typeof reviewWaits.$inferSelect)[] = [];
     for (const { unit, activity } of waited) {
