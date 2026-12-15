@@ -7,7 +7,11 @@ const mocks = vi.hoisted(() => ({
   update: vi.fn(),
   requestVersion: 1,
   status: "running",
+  snapshotCreated: true,
+  otherInFlight: undefined as { id: string } | undefined,
   completed: vi.fn().mockReturnValue([{}]),
+  followUp: vi.fn(),
+  intake: vi.fn(),
 }));
 vi.mock("workflow", () => ({
   /** Supplies workflow identity without starting the durable runtime. */
@@ -17,15 +21,20 @@ vi.mock("~/server/db", () => ({
   db: {
     query: {
       syncRuns: {
-        findFirst: async () => ({
-          id: "sync",
-          requestVersion: mocks.requestVersion,
-          status: mocks.status,
-          resultSnapshotId: "snapshot",
-          snapshotCreated: true,
-          repositoryId: "repo",
-          pullRequestNumber: 42,
-        }),
+        /** Answers the run itself, or the repository's other run in flight. */
+        findFirst: async (query: { columns?: unknown }) =>
+          query.columns
+            ? mocks.otherInFlight
+            : {
+                id: "sync",
+                requestVersion: mocks.requestVersion,
+                status: mocks.status,
+                resultSnapshotId: "snapshot",
+                snapshotCreated: mocks.snapshotCreated,
+                repositoryId: "repo",
+                workspaceId: "workspace",
+                pullRequestNumber: 42,
+              },
       },
       syncQueueRequests: { findMany: async () => [] },
     },
@@ -49,7 +58,10 @@ vi.mock("~/server/sync/service", () => ({
 }));
 vi.mock("~/server/review/queue", () => ({ assignPullRequestToQueue: vi.fn() }));
 vi.mock("~/server/providers/intake", () => ({
-  reconcileRepositoryIntake: vi.fn(),
+  reconcileRepositoryIntake: mocks.intake,
+}));
+vi.mock("./service", () => ({
+  startPullRequestSyncFollowUp: mocks.followUp,
 }));
 
 import { syncPullRequestWorkflow } from "./sync-pull-request";
@@ -58,6 +70,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.requestVersion = 1;
   mocks.status = "running";
+  mocks.snapshotCreated = true;
+  mocks.otherInFlight = undefined;
   mocks.completed.mockReturnValue([{}]);
   mocks.cleanup.mockResolvedValue(undefined);
   mocks.sync.mockResolvedValue({
@@ -146,5 +160,54 @@ describe("synchronization ownership", () => {
       syncRuns,
       expect.objectContaining({ resultSnapshotId: "snapshot" }),
     );
+  });
+});
+
+describe("coalesced follow-ups", () => {
+  it("asks for one follow-up instead of reanalyzing a head that moved during analysis", async () => {
+    mocks.sync.mockImplementationOnce(
+      async (
+        _db: unknown,
+        _repositoryId: string,
+        _number: number,
+        options: { onNewerRevision: () => Promise<void> },
+      ) => {
+        await options.onNewerRevision();
+        return {
+          pullRequest: { id: "pr", headSha: "head" },
+          snapshot: { id: "snapshot" },
+          snapshotCreated: true,
+          unitCount: 12,
+        };
+      },
+    );
+    await expect(syncPullRequestWorkflow("sync")).resolves.toMatchObject({
+      snapshotId: "snapshot",
+    });
+    expect(mocks.sync).toHaveBeenCalledOnce();
+    expect(mocks.update).toHaveBeenCalledWith(
+      syncRuns,
+      expect.objectContaining({ followUpRequestedAt: expect.any(Date) }),
+    );
+    expect(mocks.update).toHaveBeenCalledWith(
+      syncRuns,
+      expect.objectContaining({ status: "completed" }),
+    );
+    expect(mocks.followUp).toHaveBeenCalledWith(expect.anything(), "sync");
+  });
+
+  it("leaves repository-wide maintenance to the last run in flight", async () => {
+    mocks.otherInFlight = { id: "other" };
+    await syncPullRequestWorkflow("sync");
+    expect(mocks.followUp).toHaveBeenCalledWith(expect.anything(), "sync");
+    expect(mocks.cleanup).not.toHaveBeenCalled();
+    expect(mocks.intake).not.toHaveBeenCalled();
+  });
+
+  it("retires no snapshots after a run that published none", async () => {
+    mocks.snapshotCreated = false;
+    await syncPullRequestWorkflow("sync");
+    expect(mocks.cleanup).not.toHaveBeenCalled();
+    expect(mocks.intake).toHaveBeenCalledOnce();
   });
 });

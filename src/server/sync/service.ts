@@ -53,6 +53,12 @@ export async function syncPullRequest(
     onProgress?: (progress: number) => Promise<void>;
     deferRetention?: boolean;
     confirmLatest?: boolean;
+    /**
+     * Called instead of failing when `confirmLatest` finds that the pull
+     * request moved during analysis, so the caller can analyze the newer head
+     * later rather than at once.
+     */
+    onNewerRevision?: () => Promise<void>;
     verifySources?: boolean;
     onMetrics?: (metrics: {
       sourceReused: number;
@@ -502,9 +508,12 @@ export async function syncPullRequest(
       latest.headSha !== result.snapshot.headSha ||
       latest.baseSha !== result.snapshot.baseSha
     ) {
-      throw new Error(
-        "New commits arrived during analysis; retrying the latest revision",
-      );
+      if (!options.onNewerRevision) {
+        throw new Error(
+          "New commits arrived during analysis; retrying the latest revision",
+        );
+      }
+      await options.onNewerRevision();
     }
   }
   if (!options?.deferRetention) {

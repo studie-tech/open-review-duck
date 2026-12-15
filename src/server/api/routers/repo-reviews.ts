@@ -122,6 +122,9 @@ function activeMonitorSyncs(db: Database, monitorIds: string[]) {
       and(
         inArray(repositoryBranchSyncRuns.monitorId, monitorIds),
         inArray(repositoryBranchSyncRuns.status, ["queued", "running"]),
+        // A run waiting for the branch to settle is not checking anything
+        // yet, and checking the branch by hand starts it at once.
+        isNull(repositoryBranchSyncRuns.deferredUntil),
       ),
     )
     .orderBy(

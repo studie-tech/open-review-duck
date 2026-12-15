@@ -193,6 +193,7 @@ export async function refreshRepositoryPullRequestStates(
           workspaceId: repository.workspaceId,
           repositoryId: repository.id,
           pullRequestNumber,
+          defer: true,
           queue:
             repository.reviewIntakeMode !== "manual" && repository.intakeOwnerId
               ? {

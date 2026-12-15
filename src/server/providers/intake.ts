@@ -157,7 +157,10 @@ async function reconcileIntakeForRepository(
           .from(pullRequests)
           .where(eq(pullRequests.repositoryId, repository.id)),
         db
-          .select({ number: syncRuns.pullRequestNumber })
+          .select({
+            number: syncRuns.pullRequestNumber,
+            deferredUntil: syncRuns.deferredUntil,
+          })
           .from(syncRuns)
           .where(
             and(
@@ -248,7 +251,12 @@ async function reconcileIntakeForRepository(
             sourceRepairNumbers.has(candidate.number) ||
             latestStatusByNumber.get(candidate.number) !== "failed",
         );
-    const toQueue = eligible.slice(0, automaticSyncSlots(activeNumbers.size));
+    // A run waiting for its pull request to settle analyzes nothing yet, so
+    // it does not hold the repository's automatic analysis slot.
+    const analyzing = new Set(
+      activeSyncs.flatMap((sync) => (sync.deferredUntil ? [] : [sync.number])),
+    );
+    const toQueue = eligible.slice(0, automaticSyncSlots(analyzing.size));
 
     for (const candidate of toQueue) {
       await startPullRequestSync(db, {

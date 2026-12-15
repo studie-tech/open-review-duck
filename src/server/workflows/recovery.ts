@@ -121,6 +121,24 @@ function latestActivity(...instants: (Date | null | undefined)[]) {
   );
 }
 
+/**
+ * Returns until when nothing but a live starter may start an unlinked run.
+ *
+ * A run waiting for its subject to settle has neither a workflow nor a lease:
+ * a durable timer starts it when the wait ends. It is held until then and for
+ * the usual grace after, which covers the timer starting it late.
+ */
+export function startHeldUntil(run: {
+  workflowStartLeaseExpiresAt: Date | null;
+  deferredUntil: Date | null;
+}) {
+  if (!run.deferredUntil) return run.workflowStartLeaseExpiresAt;
+  const deferred = run.deferredUntil.getTime() + WORKFLOW_RECOVERY_GRACE_MS;
+  return new Date(
+    Math.max(deferred, run.workflowStartLeaseExpiresAt?.getTime() ?? 0),
+  );
+}
+
 export const ABANDONED_REPOSITORY_SYNC_MESSAGE =
   "Repository synchronization stopped before it finished, usually because the repository took longer than one run allows. Check again to retry.";
 export const ABANDONED_PULL_REQUEST_SYNC_MESSAGE =
@@ -319,7 +337,7 @@ export async function recoverAbandonedRepositorySyncs(
     const abandoned = await runIsAbandoned(
       {
         providerRunId,
-        workflowStartLeaseExpiresAt: run.workflowStartLeaseExpiresAt,
+        workflowStartLeaseExpiresAt: startHeldUntil(run),
         lastActivityAt,
       },
       { now, maxSilenceMs: SYNC_RUN_MAX_SILENCE_MS, ...options },
@@ -420,7 +438,7 @@ export async function recoverAbandonedPullRequestSyncs(
     const abandoned = await runIsAbandoned(
       {
         providerRunId,
-        workflowStartLeaseExpiresAt: run.workflowStartLeaseExpiresAt,
+        workflowStartLeaseExpiresAt: startHeldUntil(run),
         // The run keeps its first start time across attempts; the workflow
         // mirror records when the latest attempt began.
         lastActivityAt: latestActivity(

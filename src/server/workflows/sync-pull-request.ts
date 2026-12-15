@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { getWorkflowMetadata } from "workflow";
 import { syncQueueRequests, syncRuns, workflowRuns } from "@/drizzle/schema";
 import { SYNC_PROGRESS } from "~/lib/sync-progress";
@@ -84,7 +84,11 @@ async function recordTerminalSynchronizationFailure(
   const sync = await db.query.syncRuns.findFirst({
     where: eq(syncRuns.id, syncId),
   });
-  if (sync) await continueAutomaticIntake(sync);
+  if (!sync) return;
+  await startRequestedFollowUp(syncId);
+  if (!(await otherRepositorySyncInFlight(sync))) {
+    await continueAutomaticIntake(sync);
+  }
 }
 
 /** Runs one coarse, idempotent synchronization step from persisted identity. */
@@ -147,6 +151,11 @@ async function executeSynchronization(
   // Bounded draining coalesces pushes; completed source and extraction are
   // private durable checkpoints, so another pass fetches only cache misses.
   for (let pass = 0; pass < 4; pass++) {
+    // This pass reads the newest head, which covers every push before it.
+    await db
+      .update(syncRuns)
+      .set({ followUpRequestedAt: null })
+      .where(eq(syncRuns.id, sync.id));
     result = await syncPullRequest(
       db,
       sync.repositoryId,
@@ -154,6 +163,17 @@ async function executeSynchronization(
       {
         deferRetention: true,
         confirmLatest: true,
+        onNewerRevision: async () => {
+          await db
+            .update(syncRuns)
+            .set({ followUpRequestedAt: new Date() })
+            .where(
+              and(
+                eq(syncRuns.id, sync.id),
+                isNull(syncRuns.followUpRequestedAt),
+              ),
+            );
+        },
         verifySources,
         onMetrics: async (metrics) => {
           await db
@@ -229,15 +249,59 @@ async function executeSynchronization(
   };
 }
 
-/** Runs maintenance separately so its retries never replay source publication. */
+/**
+ * Runs maintenance separately so its retries never replay source publication.
+ *
+ * Retention and intake both walk the whole repository, so while another of
+ * its runs is still in flight they are left to whichever finishes last: that
+ * one sees every run before it settled. A run that published nothing new has
+ * nothing new to retire.
+ */
 async function finishSynchronizationMaintenance(syncId: string) {
   "use step";
   const sync = await db.query.syncRuns.findFirst({
     where: eq(syncRuns.id, syncId),
   });
   if (!sync) return;
-  await cleanupPullRequestSources(db, sync.repositoryId);
+  await startRequestedFollowUp(syncId);
+  if (await otherRepositorySyncInFlight(sync)) return;
+  if (sync.snapshotCreated) {
+    await cleanupPullRequestSources(db, sync.repositoryId);
+  }
   await continueAutomaticIntake(sync);
+}
+
+/**
+ * Reports whether another run of the repository is starting or analyzing.
+ *
+ * A run still waiting for its pull request to settle does not count: it may
+ * wait for many minutes and would otherwise hold maintenance back.
+ */
+async function otherRepositorySyncInFlight(sync: {
+  id: string;
+  repositoryId: string;
+}) {
+  const other = await db.query.syncRuns.findFirst({
+    columns: { id: true },
+    where: and(
+      eq(syncRuns.repositoryId, sync.repositoryId),
+      ne(syncRuns.id, sync.id),
+      inArray(syncRuns.status, ["queued", "running"]),
+      isNull(syncRuns.deferredUntil),
+    ),
+  });
+  return Boolean(other);
+}
+
+/** Opens the follow-up run that pushes during this run asked for. */
+async function startRequestedFollowUp(syncId: string) {
+  try {
+    const { startPullRequestSyncFollowUp } = await import("./service");
+    await startPullRequestSyncFollowUp(db, syncId);
+  } catch {
+    // The pushes stay visible to the next background revision check, which
+    // opens the run that reads them.
+  }
 }
 
 /** Starts the next eligible automatic review without retrying the failed head of a backlog. */

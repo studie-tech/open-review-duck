@@ -183,6 +183,13 @@
       "when": 1797356699972,
       "tag": "0025_review_deletion_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1797357537212,
+      "tag": "0026_coalesced_synchronizations",
+      "breakpoints": true
     }
   ]
 }
