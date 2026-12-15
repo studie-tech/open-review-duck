@@ -1,4 +1,8 @@
-import { classifyReviewItemError, isRateLimitError } from "./coverage";
+import {
+  classifyReviewItemError,
+  isRateLimitError,
+  type ReviewFailureClass,
+} from "./coverage";
 
 /** Attempts one turn gets when the transport, not the model, failed. */
 export const TRANSPORT_ATTEMPTS = 3;
@@ -11,10 +15,39 @@ export const RETRY_WAIT_BUDGET_MS = 150_000;
 
 const MAX_HEADER_DEPTH = 6;
 
+/** Why the run a retrying call belongs to will not take another turn. */
+export interface RunHalt {
+  failureClass: ReviewFailureClass;
+  reason: string;
+}
+
+/**
+ * Thrown instead of retrying once the run the call belongs to has stopped.
+ *
+ * It carries the run's own stop, so the file is closed as that stop rather
+ * than as the provider error that happened to precede it.
+ */
+export class RunHaltedError extends Error {
+  readonly failureClass: ReviewFailureClass;
+
+  /** Wraps the stop the run gate reported. */
+  constructor(halt: RunHalt, options?: { cause?: unknown }) {
+    super(halt.reason, options);
+    this.name = "RunHaltedError";
+    this.failureClass = halt.failureClass;
+  }
+}
+
 interface RetryOptions {
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
   now?: () => number;
+  /**
+   * Reports whether the run was stopped or reached a run-wide limit. Read
+   * before every wait and before every retry, so a call backing off does not
+   * outlive a Stop by another model request.
+   */
+  halted?: () => Promise<RunHalt | null>;
 }
 
 /**
@@ -50,10 +83,18 @@ export async function withTransientRetry<T>(
         now: options.now,
       });
       if (waited + delay > RETRY_WAIT_BUDGET_MS) throw cause;
+      await throwIfHalted(options, cause);
       waited += delay;
       await sleep(delay);
+      await throwIfHalted(options, cause);
     }
   }
+}
+
+/** Ends the retries with the run's own stop when the run gate reports one. */
+async function throwIfHalted(options: RetryOptions, cause: unknown) {
+  const halt = await options.halted?.();
+  if (halt) throw new RunHaltedError(halt, { cause });
 }
 
 /** How long to wait before the next attempt of a failed provider call. */
