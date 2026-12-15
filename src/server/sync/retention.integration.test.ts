@@ -1223,6 +1223,44 @@ describe("concurrent retention", () => {
     expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 4]);
   });
 
+  it("deletes a snapshot that became unnecessary while it deleted another", async () => {
+    // alpha is signed on v1 and v2 and changes on v3, so v2 holds the
+    // sign-off the reader needs and only v1 can go when the sweep plans.
+    const { repositoryId, pullRequestId, snapshots } =
+      await seedLockedPullRequest(209, (version) => [
+        version <= 2
+          ? { key: "alpha", semanticHash: "a1", signedOff: true }
+          : {
+              key: "alpha",
+              semanticHash: `a${version}`,
+              requiresReReview: true,
+            },
+      ]);
+    const signedOnV2 = snapshots[1]?.idByKey.get("alpha") as string;
+    const transaction = db.transaction.bind(db);
+    let calls = 0;
+    vi.spyOn(db, "transaction").mockImplementation((async (
+      ...args: Parameters<typeof db.transaction>
+    ) => {
+      calls += 1;
+      // After v1 is planned and retired, its first deletion step runs. The
+      // v2 sign-off is withdrawn before it, so v2 is no longer needed.
+      if (calls === 3) {
+        await db
+          .update(signOffs)
+          .set({ invalidatedAt: new Date() })
+          .where(eq(signOffs.unitId, signedOnV2));
+      }
+      return transaction(...args);
+    }) as typeof db.transaction);
+
+    expect(await pruneExpiredReviewSnapshots(db, repositoryId)).toEqual({
+      deleted: 2,
+      more: false,
+    });
+    expect(await survivingVersions(pullRequestId)).toEqual([3, 4]);
+  });
+
   it("leaves a snapshot to the sweep already deleting it", async () => {
     const { repositoryId, pullRequestId, snapshots } =
       await seedLockedPullRequest(207, () => [

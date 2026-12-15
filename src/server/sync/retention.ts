@@ -176,19 +176,16 @@ export async function nextPrunableSnapshot(
   const order = retentionOrder(snapshots, limits);
   const oldest = order?.older.at(-1);
   if (!order || !oldest) return undefined;
-  const more = order.older.length > 1;
   const expired = order.older.findLast(
     ({ createdAt }) => createdAt < order.cutoff,
   );
-  if (expired) return { snapshotId: expired.id, more };
+  if (expired) return expired.id;
   const wanted = wantedSnapshots(order, holdsHistory);
-  if (!(await wanted(order.older.length - 1))) {
-    return { snapshotId: oldest.id, more };
-  }
+  if (!(await wanted(order.older.length - 1))) return oldest.id;
   let room = order.room;
   for (const [index, snapshot] of order.older.entries()) {
-    if (room === 0) return { snapshotId: oldest.id, more };
-    if (!(await wanted(index))) return { snapshotId: snapshot.id, more };
+    if (room === 0) return oldest.id;
+    if (!(await wanted(index))) return snapshot.id;
     room -= 1;
   }
   return undefined;
@@ -424,8 +421,6 @@ interface PlannedDeletion {
   snapshotId: string;
   /** Set when an earlier sweep retired the snapshot already. */
   retired: boolean;
-  /** Whether the pull request may have more snapshots to delete after this one. */
-  more: boolean;
 }
 
 /**
@@ -441,13 +436,13 @@ async function planNextDeletion(
 ): Promise<PlannedDeletion | undefined> {
   const snapshots = await pullRequestSnapshots(tx, scope.pullRequestId);
   const retired = snapshots.find(isRetired);
-  if (retired) return { snapshotId: retired.id, retired: true, more: true };
-  const next = await nextPrunableSnapshot(
+  if (retired) return { snapshotId: retired.id, retired: true };
+  const snapshotId = await nextPrunableSnapshot(
     snapshots,
     scope,
     reviewHistoryCheck(tx, scope.pullRequestId),
   );
-  return next && { ...next, retired: false };
+  return snapshotId === undefined ? undefined : { snapshotId, retired: false };
 }
 
 /**
@@ -663,7 +658,10 @@ export async function pruneExpiredReviewSnapshots(
           deleted += 1;
         }
         stalledPullRequests.delete(current.pullRequestId);
-        if (plan.more) scopes.push(current);
+        // Planning read the pull request without the lock, and more
+        // snapshots may have become unnecessary since, so the pull request
+        // takes another turn until planning finds nothing left.
+        scopes.push(current);
       } catch (cause) {
         // Another sweep is deleting this snapshot; it finishes the pull
         // request's backlog too.
@@ -688,7 +686,9 @@ export async function pruneExpiredReviewSnapshots(
     }
   } catch (cause) {
     // The deadline stops the sweep between or inside steps; every step that
-    // finished has committed, and the next sweep resumes from there.
+    // finished has committed, and the next sweep resumes from there. The
+    // pull request it stopped in, and any still queued, may have more to
+    // delete.
     if (cause instanceof SweepDeadlineReached) return { deleted, more: true };
     throw cause;
   }

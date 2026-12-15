@@ -82,7 +82,7 @@ describe("retention decisions", () => {
     expect(await prunable(revisions(5), limits)).toEqual(["v1", "v2", "v3"]);
     expect(
       await nextPrunableSnapshot(revisions(5), limits, holding(limits.needed)),
-    ).toEqual({ snapshotId: "v1", more: true });
+    ).toBe("v1");
   });
 
   it("keeps older snapshots that hold review history no newer one repeats", async () => {
@@ -186,7 +186,7 @@ describe("retention decisions", () => {
         { retentionDays: 365, retentionSnapshots: 5, now },
         check,
       ),
-    ).toEqual({ snapshotId: "v1", more: true });
+    ).toBe("v1");
     expect(check).toHaveBeenCalledOnce();
     expect(
       await isSnapshotPrunable(
@@ -208,7 +208,7 @@ describe("retention decisions", () => {
         { retentionDays: 365, retentionSnapshots: 5, now },
         check,
       ),
-    ).toEqual({ snapshotId: "v1", more: true });
+    ).toBe("v1");
     // The oldest, then the three candidates the count limit keeps after
     // the previous snapshot.
     expect(check).toHaveBeenCalledTimes(4);
@@ -243,7 +243,7 @@ describe("retention decisions", () => {
         holding(limits.needed),
       );
       if (expected.length === 0) expect(next).toBeUndefined();
-      else expect(expected).toContain(next?.snapshotId);
+      else expect(expected).toContain(next);
     }
   });
 });
