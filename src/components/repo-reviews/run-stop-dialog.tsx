@@ -70,13 +70,16 @@ export function RunStopDialog({
     onError: (error) => {
       onClose();
       toast.error(`Could not stop the ${name}`, {
-        description: error.message,
+        description: `${error.message.replace(/\.?$/, ".")} You can try again from its report or from History.`,
       });
     },
   });
+  // A stop that was recorded but did not close the run is finished by asking
+  // again; the server reports which of the two this run is.
+  const finishing = Boolean(live?.stopPending);
   return (
     <ConfirmationDialog
-      title={`Stop this ${name}?`}
+      title={finishing ? `Finish stopping this ${name}?` : `Stop this ${name}?`}
       icon={<Square className="size-4 fill-current text-coral" />}
       confirmLabel={`Stop ${name.split(" ")[1]}`}
       confirmVariant="danger"
@@ -86,6 +89,12 @@ export function RunStopDialog({
       onConfirm={() => cancel.mutate({ jobId: run.id })}
       description={
         <div className="space-y-2">
+          {finishing && (
+            <p>
+              The stop was recorded, but files it had not reached are still open
+              and its tokens are not settled. Trying again closes them.
+            </p>
+          )}
           <p>
             {live
               ? `So far it has reviewed ${live.filesReviewed.toLocaleString("en-US")} of ${live.filesPlanned.toLocaleString("en-US")} files and used ${formatTokenCount(live.tokensUsed)} tokens.`

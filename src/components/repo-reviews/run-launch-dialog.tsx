@@ -126,6 +126,10 @@ export function RunEstimateDetails({
 function EstimateBody({ estimate }: { estimate: Estimate }) {
   const { files, tokens, duration, allowance, planUsage } = estimate;
   const timeLimited = duration.filesWithinLimit < files.selected;
+  // Every file can fit while the cross-file survey, which follows them, does
+  // not.
+  const surveyLimited =
+    !timeLimited && duration.expectedSeconds > duration.limitSeconds;
   const waivedReasons = estimate.waivedByReason
     .map(({ reason, count }) => `${count} ${reason.replaceAll("_", " ")}`)
     .join(", ");
@@ -172,6 +176,16 @@ function EstimateBody({ estimate }: { estimate: Estimate }) {
             {files.selected.toLocaleString("en-US")} files fit (≈{" "}
             {formatTokenCount(duration.tokensWithinLimit)} tokens); the rest are
             recorded as not reviewed.
+          </span>
+        </p>
+      )}
+      {surveyLimited && (
+        <p className="flex gap-2 rounded-xl border border-amber-400/25 bg-amber-400/8 px-3 py-2 text-xs leading-5 text-amber-800 dark:text-amber-100">
+          <Clock3 className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+          <span>
+            Runs stop after {formatRunDuration(duration.limitSeconds)}. Every
+            file should fit, but the cross-file survey that follows them may not
+            finish, so findings that span several files can be missing.
           </span>
         </p>
       )}
