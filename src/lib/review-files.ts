@@ -299,19 +299,41 @@ export function firstReviewFileUnitIndex(units: readonly { path: string }[]) {
   return first ? units.indexOf(first) : 0;
 }
 
-/** Opens folders with any file that has not been fully reviewed on first load. */
+/**
+ * How many rows the first outline of the file tree shows at most. A whole
+ * repository can hold thousands of files, and drawing every one of them
+ * delays the code the reviewer opened the page to read.
+ */
+export const INITIAL_REVIEW_FILE_TREE_ROWS = 600;
+
+/**
+ * Opens folders with any file that has not been fully reviewed on first load,
+ * level by level, while the outline stays within the row budget. A folder
+ * whose rows would not fit stays closed, and the folders around it still open.
+ */
 export function initialReviewFileTreeDirectoryPaths(
   nodes: readonly ReviewFileTreeNode[],
+  rowBudget = INITIAL_REVIEW_FILE_TREE_ROWS,
 ): string[] {
-  return nodes.flatMap((node) => {
-    if (node.kind !== "directory") return [];
-    const fullyReviewed = flattenReviewFileTree(node.children).every(
-      (file) => file.state === "reviewed",
-    );
-    return fullyReviewed
-      ? []
-      : [node.path, ...initialReviewFileTreeDirectoryPaths(node.children)];
-  });
+  const open: string[] = [];
+  let rows = nodes.length;
+  let level = nodes;
+  while (level.length > 0) {
+    const next: ReviewFileTreeNode[] = [];
+    for (const node of level) {
+      if (node.kind !== "directory") continue;
+      if (rows + node.children.length > rowBudget) continue;
+      const fullyReviewed = flattenReviewFileTree(node.children).every(
+        (file) => file.state === "reviewed",
+      );
+      if (fullyReviewed) continue;
+      open.push(node.path);
+      rows += node.children.length;
+      next.push(...node.children);
+    }
+    level = next;
+  }
+  return open;
 }
 
 /** How many file cards sit on each side of the selected file in Files mode. */

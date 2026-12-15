@@ -552,6 +552,41 @@ describe("moved files", () => {
     );
   });
 
+  it("opens the first outline level by level within its row budget", () => {
+    const paths = [
+      ...Array.from({ length: 3 }, (_, index) => `small/file${index}.ts`),
+      ...Array.from({ length: 8 }, (_, index) => `large/file${index}.ts`),
+      "large/nested/deep.ts",
+      "done/reviewed.ts",
+    ];
+    const entries = reviewFileEntries(
+      paths.map((path) => ({
+        id: path,
+        path,
+        previousPath: null,
+        changeType: "modified",
+        additions: 1,
+        deletions: 0,
+        isBinary: false,
+        skipReason: null,
+      })),
+      paths.map((path) => ({
+        id: `${path}#unit`,
+        path,
+        status: path.startsWith("done/") ? "signed_off" : "pending",
+        revisionState: "initial",
+      })),
+    );
+    const tree = buildReviewFileTree(entries);
+
+    expect(new Set(initialReviewFileTreeDirectoryPaths(tree))).toEqual(
+      new Set(["large", "large/nested", "small"]),
+    );
+    // The three top-level rows and small's three files fit; large's nine
+    // children would not, so it stays closed while small opens.
+    expect(initialReviewFileTreeDirectoryPaths(tree, 6)).toEqual(["small"]);
+  });
+
   it("leaves the moves row closed but reachable by keyboard", () => {
     const tree = buildReviewFileTree(reviewFileEntries(shellMove, shellUnits));
     const movesPath = reviewFileTreeMovesPath("app/src/app/[shell]");
