@@ -1,16 +1,4 @@
-import {
-  and,
-  desc,
-  eq,
-  gt,
-  inArray,
-  isNull,
-  not,
-  notExists,
-  or,
-  sql,
-} from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
+import { and, desc, eq, getTableName, gt, or, sql } from "drizzle-orm";
 import {
   aiJobs,
   pullRequests,
@@ -59,152 +47,277 @@ function isRetired(snapshot: RetentionSnapshot) {
 }
 
 /**
- * Splits a pull request's snapshots into the newest, its predecessor, and the
- * older ones whose fate depends on the review history they hold.
- *
- * Only snapshots inside the age limit, and only while the count limit leaves
- * room beyond the newest two, can be kept for their history, so only those
- * are worth asking the database about.
+ * A pull request's published snapshots as retention weighs them: the newest,
+ * which is always kept, and the older ones, newest first, so the previous
+ * snapshot comes first.
  */
-export function snapshotsKeptForHistory(
+interface RetentionOrder {
+  newest: RetentionSnapshot;
+  older: RetentionSnapshot[];
+  /** The oldest creation time the age limit still keeps. */
+  cutoff: Date;
+  /** How many older snapshots the count limit leaves room for. */
+  room: number;
+  /**
+   * Whether older snapshots beyond the previous one can be kept for the
+   * review history they hold: only while the count limit leaves room beyond
+   * the newest two.
+   */
+  keepsHistory: boolean;
+}
+
+/** Orders a pull request's published snapshots for a retention decision. */
+function retentionOrder(
   snapshots: readonly RetentionSnapshot[],
   limits: RetentionLimits,
-) {
-  const cutoff = ageCutoff(limits);
-  const [, previous, ...older] = snapshots
+): RetentionOrder | undefined {
+  const [newest, ...older] = snapshots
     .filter((snapshot) => !isRetired(snapshot))
     .sort((left, right) => right.version - left.version);
+  if (!newest) return undefined;
   return {
-    previous,
-    candidates:
-      limits.retentionSnapshots > 2
-        ? older.filter(({ createdAt }) => createdAt >= cutoff)
-        : [],
+    newest,
+    older,
+    cutoff: new Date(
+      (limits.now ?? new Date()).getTime() - limits.retentionDays * 86_400_000,
+    ),
+    room: Math.max(0, limits.retentionSnapshots - 1),
+    keepsHistory: limits.retentionSnapshots > 2,
   };
 }
 
-/** The oldest creation time the age limit still keeps. */
-function ageCutoff(limits: RetentionLimits) {
-  return new Date(
-    (limits.now ?? new Date()).getTime() - limits.retentionDays * 86_400_000,
-  );
+/**
+ * Reports whether a snapshot holds review history that would be lost with
+ * it, given the snapshots newer than it that could keep that history too.
+ */
+export type ReviewHistoryCheck = (
+  snapshot: RetentionSnapshot,
+  context: { newest: RetentionSnapshot; newer: RetentionSnapshot[] },
+) => Promise<boolean>;
+
+/**
+ * Answers whether each older snapshot is wanted: the previous snapshot while
+ * it is inside the age limit, and an older one inside it that holds review
+ * history. Each snapshot is asked about at most once.
+ */
+function wantedSnapshots(
+  order: RetentionOrder,
+  holdsHistory: ReviewHistoryCheck,
+) {
+  const answers = new Map<string, Promise<boolean>>();
+  /** Reports whether the age limit still keeps a snapshot. */
+  const inAge = (snapshot: RetentionSnapshot) =>
+    snapshot.createdAt >= order.cutoff;
+  return (index: number) => {
+    const snapshot = order.older[index];
+    if (!snapshot || !inAge(snapshot)) return Promise.resolve(false);
+    if (index === 0) return Promise.resolve(true);
+    if (!order.keepsHistory) return Promise.resolve(false);
+    let answer = answers.get(snapshot.id);
+    if (!answer) {
+      answer = holdsHistory(snapshot, {
+        newest: order.newest,
+        newer: order.older.slice(0, index).filter(inAge),
+      });
+      answers.set(snapshot.id, answer);
+    }
+    return answer;
+  };
 }
 
 /**
- * Chooses the snapshots of one pull request retention deletes, oldest first,
- * with any a previous sweep left half-deleted ahead of them.
+ * Decides whether retention deletes one published snapshot of a pull
+ * request.
  *
  * The newest snapshot is always kept: it is what reviewers read. Older ones
  * are kept only while something still reads them:
  * - the previous snapshot, which marks units new or updated since it;
- * - snapshots in `needed`, which hold review history no newer snapshot
- *   repeats (see {@link snapshotsHoldingReviewHistory}).
+ * - snapshots that hold review history no newer snapshot repeats (see
+ *   {@link snapshotHoldsReviewHistory}).
  *
  * The repository's age and count limits stay upper bounds: nothing older than
  * the age limit survives except the newest, and when more snapshots are
- * needed than the count allows, the most recent of them are kept.
+ * wanted than the count allows, the most recent of them are kept. A snapshot
+ * that is not wanted is deleted without asking about any other, so the usual
+ * decision reads one snapshot's review state.
  */
-export function prunableSnapshotIds(
+export async function isSnapshotPrunable(
   snapshots: readonly RetentionSnapshot[],
-  limits: RetentionLimits & { needed: ReadonlySet<string> },
+  limits: RetentionLimits,
+  holdsHistory: ReviewHistoryCheck,
+  snapshotId: string,
 ) {
-  const cutoff = ageCutoff(limits);
-  const published = snapshots
-    .filter((snapshot) => !isRetired(snapshot))
-    .sort((left, right) => right.version - left.version);
-  let room = Math.max(0, limits.retentionSnapshots - 1);
-  const prunable: string[] = [];
-  for (const [index, snapshot] of published.slice(1).entries()) {
-    const wanted =
-      snapshot.createdAt >= cutoff &&
-      (index === 0 || limits.needed.has(snapshot.id));
-    if (wanted && room > 0) room -= 1;
-    else prunable.push(snapshot.id);
+  const order = retentionOrder(snapshots, limits);
+  const index = order?.older.findIndex(({ id }) => id === snapshotId) ?? -1;
+  if (!order || index < 0) return false;
+  const wanted = wantedSnapshots(order, holdsHistory);
+  if (!(await wanted(index))) return true;
+  let room = order.room;
+  for (let newer = 0; newer < index && room > 0; newer++) {
+    if (await wanted(newer)) room -= 1;
   }
-  return [
-    ...snapshots.filter(isRetired).map(({ id }) => id),
-    ...prunable.reverse(),
-  ];
+  return room === 0;
 }
 
 /**
- * Finds which candidate snapshots hold review history that would be lost
- * with them.
+ * Finds a published snapshot of a pull request that retention deletes, as
+ * {@link isSnapshotPrunable} decides, preferring the oldest.
+ *
+ * Snapshots past the age limit come first, then the oldest snapshot if it is
+ * not wanted. Otherwise the older snapshots are weighed newest first, the way
+ * the count limit fills, until one is not wanted or the limit is full, which
+ * asks about at most as many snapshots as the count limit keeps.
+ */
+export async function nextPrunableSnapshot(
+  snapshots: readonly RetentionSnapshot[],
+  limits: RetentionLimits,
+  holdsHistory: ReviewHistoryCheck,
+) {
+  const order = retentionOrder(snapshots, limits);
+  const oldest = order?.older.at(-1);
+  if (!order || !oldest) return undefined;
+  const more = order.older.length > 1;
+  const expired = order.older.findLast(
+    ({ createdAt }) => createdAt < order.cutoff,
+  );
+  if (expired) return { snapshotId: expired.id, more };
+  const wanted = wantedSnapshots(order, holdsHistory);
+  if (!(await wanted(order.older.length - 1))) {
+    return { snapshotId: oldest.id, more };
+  }
+  let room = order.room;
+  for (const [index, snapshot] of order.older.entries()) {
+    if (room === 0) return { snapshotId: oldest.id, more };
+    if (!(await wanted(index))) return { snapshotId: snapshot.id, more };
+    room -= 1;
+  }
+  return undefined;
+}
+
+/** A list of ids as one uuid array parameter of a statement. */
+function uuidArray(ids: readonly string[]) {
+  return sql`${`{${ids.join(",")}}`}::uuid[]`;
+}
+
+/**
+ * Reports whether a snapshot holds review history that would be lost with
+ * it.
  *
  * - **Re-review detection.** A unit that changed in a revision is marked
  *   "changed since your sign-off" when the reviewer holds an active sign-off
  *   on the same stable key in any earlier snapshot (`priorSignOffOfUnit`).
- *   That only needs one such snapshot per reviewer and stable key, so the
- *   most recent one before the newest is kept. Nothing older is needed when
- *   the newest snapshot carries that sign-off forward unchanged: it becomes
- *   that snapshot itself once a newer revision arrives.
+ *   That only needs one such snapshot per reviewer and stable key, so only
+ *   the most recent one before the newest is kept. Nothing older is needed
+ *   when the newest snapshot carries that sign-off forward unchanged: it
+ *   becomes that snapshot itself once a newer revision arrives.
  * - **Published comments.** The comment ledger finds who wrote a provider
  *   comment through the unit it was recorded on, in any revision.
  * - **AI runs.** Review runs, repository reports and question threads are
  *   listed across revisions and belong to the snapshot they ran on.
+ *
+ * Every statement starts from this snapshot's units and reaches sign-offs,
+ * comments and newer units through their indexes, so the cost follows one
+ * snapshot's units and its sign-offs that the newest does not carry, however
+ * many revisions the pull request has.
  */
-async function snapshotsHoldingReviewHistory(
+async function snapshotHoldsReviewHistory(
   tx: Transaction,
   scope: {
     pullRequestId: string;
+    snapshotId: string;
     newestId: string;
-    scannedIds: string[];
-    candidateIds: string[];
+    newerIds: string[];
   },
 ) {
-  const newestUnits = alias(reviewUnits, "newest_unit");
-  const newestSignOffs = alias(signOffs, "newest_sign_off");
-  const carriedIntoNewest = tx
-    .select({ id: newestSignOffs.id })
-    .from(newestUnits)
-    .innerJoin(newestSignOffs, eq(newestSignOffs.unitId, newestUnits.id))
-    .where(
-      and(
-        eq(newestUnits.snapshotId, scope.newestId),
-        eq(newestUnits.stableKey, reviewUnits.stableKey),
-        not(newestUnits.requiresReReview),
-        eq(newestSignOffs.userId, signOffs.userId),
-        isNull(newestSignOffs.invalidatedAt),
-      ),
-    );
+  const unitTable = sql.identifier(getTableName(reviewUnits));
+  const signOffTable = sql.identifier(getTableName(signOffs));
+  const commentTable = sql.identifier(getTableName(reviewComments));
+  const jobTable = sql.identifier(getTableName(aiJobs));
   // One transaction runs one statement at a time, so these run in turn.
-  const signedOff = await tx
-    .selectDistinctOn([signOffs.userId, reviewUnits.stableKey], {
-      snapshotId: reviewUnits.snapshotId,
-    })
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewSnapshots.id, reviewUnits.snapshotId))
-    .innerJoin(signOffs, eq(signOffs.unitId, reviewUnits.id))
-    .where(
-      and(
-        inArray(reviewUnits.snapshotId, scope.scannedIds),
-        isNull(signOffs.invalidatedAt),
-        notExists(carriedIntoNewest),
-      ),
+  const {
+    rows: [ran],
+  } = await tx.execute<{ held: boolean }>(sql`
+    select exists (
+      select 1 from ${jobTable}
+      where "snapshotId" = ${scope.snapshotId}
+        and "pullRequestId" = ${scope.pullRequestId}
+        and "parentJobId" is null
+    ) as held`);
+  if (ran?.held) return true;
+  const {
+    rows: [commented],
+  } = await tx.execute<{ held: boolean }>(sql`
+    select exists (
+      select 1 from ${commentTable}
+      where "unitId" = any(array(
+        select id from ${unitTable} where "snapshotId" = ${scope.snapshotId}
+      ))
+    ) as held`);
+  if (commented?.held) return true;
+  const {
+    rows: [signedOff],
+  } = await tx.execute<{ held: boolean }>(sql`
+    with own as materialized (
+      select unit."stableKey" as key, sign_off."userId" as user_id
+      from ${signOffTable} sign_off
+      join ${unitTable} unit on unit.id = sign_off."unitId"
+      where sign_off."unitId" = any(array(
+        select id from ${unitTable} where "snapshotId" = ${scope.snapshotId}
+      ))
+        and sign_off."invalidatedAt" is null
+    ), carried as materialized (
+      select unit."stableKey" as key, sign_off."userId" as user_id
+      from ${signOffTable} sign_off
+      join ${unitTable} unit on unit.id = sign_off."unitId"
+      where sign_off."unitId" = any(array(
+        select id from ${unitTable}
+        where "snapshotId" = ${scope.newestId} and not "requiresReReview"
+      ))
+        and sign_off."invalidatedAt" is null
+    ), uncarried as materialized (
+      select key, user_id from own
+      except
+      select key, user_id from carried
     )
-    .orderBy(
-      signOffs.userId,
-      reviewUnits.stableKey,
-      desc(reviewSnapshots.version),
-    );
-  const commented = await tx
-    .selectDistinct({ snapshotId: reviewUnits.snapshotId })
-    .from(reviewComments)
-    .innerJoin(reviewUnits, eq(reviewUnits.id, reviewComments.unitId))
-    .where(inArray(reviewUnits.snapshotId, scope.candidateIds));
-  const ran = await tx
-    .selectDistinct({ snapshotId: aiJobs.snapshotId })
-    .from(aiJobs)
-    .where(
-      and(
-        eq(aiJobs.pullRequestId, scope.pullRequestId),
-        inArray(aiJobs.snapshotId, scope.candidateIds),
-        isNull(aiJobs.parentJobId),
-      ),
-    );
-  return new Set(
-    [...signedOff, ...commented, ...ran].map(({ snapshotId }) => snapshotId),
-  );
+    select exists (
+      select 1 from uncarried pair
+      where not exists (
+        select 1 from ${unitTable} newer
+        join ${signOffTable} newer_sign_off
+          on newer_sign_off."unitId" = newer.id
+        where newer."snapshotId" = any(${uuidArray(scope.newerIds)})
+          and newer."stableKey" = pair.key
+          and newer_sign_off."userId" = pair.user_id
+          and newer_sign_off."invalidatedAt" is null
+      )
+    ) as held`);
+  return signedOff?.held ?? false;
+}
+
+/** Asks the database which snapshots of a pull request hold review history. */
+function reviewHistoryCheck(
+  tx: Transaction,
+  pullRequestId: string,
+): ReviewHistoryCheck {
+  return (snapshot, { newest, newer }) =>
+    snapshotHoldsReviewHistory(tx, {
+      pullRequestId,
+      snapshotId: snapshot.id,
+      newestId: newest.id,
+      newerIds: newer.map(({ id }) => id),
+    });
+}
+
+/** Reads the snapshots of one pull request, retired ones included. */
+function pullRequestSnapshots(tx: Transaction, pullRequestId: string) {
+  return tx
+    .select({
+      id: reviewSnapshots.id,
+      version: reviewSnapshots.version,
+      createdAt: reviewSnapshots.createdAt,
+    })
+    .from(reviewSnapshots)
+    .where(eq(reviewSnapshots.pullRequestId, pullRequestId));
 }
 
 /** Raised when a sweep's deadline stops its work. */
@@ -306,152 +419,35 @@ function publicationLockKey(scope: RetentionScope) {
     : `${scope.repositoryId}:${scope.pullRequestNumber}`;
 }
 
-/**
- * Summarizes what the decision to delete a snapshot depends on, so a sweep
- * deletes it only if none of it changed since the decision.
- *
- * Whether a snapshot is needed depends on the whole pull request: a newer
- * sign-off withdrawn can leave an older snapshot holding the only one, and a
- * comment or AI run on another snapshot can change which snapshots the count
- * limit leaves room for. So besides the snapshot's own active sign-offs this
- * covers the newest snapshot, the pull request's active sign-off count and
- * latest withdrawal, and its comments and AI runs.
- */
-async function keepReasonsFingerprint(
-  tx: Transaction,
-  scope: { pullRequestId: string; snapshotId: string },
-) {
-  const snapshotUnits = tx
-    .select({ id: reviewUnits.id })
-    .from(reviewUnits)
-    .where(eq(reviewUnits.snapshotId, scope.snapshotId));
-  const pullRequestUnits = tx
-    .select({ id: reviewUnits.id })
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewSnapshots.id, reviewUnits.snapshotId))
-    .where(
-      and(
-        eq(reviewSnapshots.pullRequestId, scope.pullRequestId),
-        gt(reviewSnapshots.version, 0),
-      ),
-    );
-  const [newest] = await tx
-    .select({ id: reviewSnapshots.id })
-    .from(reviewSnapshots)
-    .where(
-      and(
-        eq(reviewSnapshots.pullRequestId, scope.pullRequestId),
-        gt(reviewSnapshots.version, 0),
-      ),
-    )
-    .orderBy(desc(reviewSnapshots.version))
-    .limit(1);
-  const [own] = await tx
-    .select({
-      ids: sql<string>`md5(coalesce(string_agg(${signOffs.id}::text, ',' order by ${signOffs.id}), ''))`,
-    })
-    .from(signOffs)
-    .where(
-      and(
-        inArray(signOffs.unitId, snapshotUnits),
-        isNull(signOffs.invalidatedAt),
-      ),
-    );
-  const [signedOff] = await tx
-    .select({
-      active: sql<number>`count(*) filter (where ${signOffs.invalidatedAt} is null)::int`,
-      lastWithdrawn: sql<string | null>`max(${signOffs.invalidatedAt})::text`,
-    })
-    .from(signOffs)
-    .where(inArray(signOffs.unitId, pullRequestUnits));
-  const [commented] = await tx
-    .select({ count: sql<number>`count(*)::int` })
-    .from(reviewComments)
-    .where(inArray(reviewComments.unitId, pullRequestUnits));
-  const [ran] = await tx
-    .select({ count: sql<number>`count(*)::int` })
-    .from(aiJobs)
-    .where(
-      and(
-        eq(aiJobs.pullRequestId, scope.pullRequestId),
-        isNull(aiJobs.parentJobId),
-      ),
-    );
-  return [
-    newest?.id,
-    own?.ids,
-    signedOff?.active,
-    signedOff?.lastWithdrawn,
-    commented?.count,
-    ran?.count,
-  ].join("|");
-}
-
 /** The next snapshot one pull request's retention would delete, if any. */
 interface PlannedDeletion {
   snapshotId: string;
   /** Set when an earlier sweep retired the snapshot already. */
   retired: boolean;
-  /** What made the snapshot unnecessary, to check again before retiring it. */
-  fingerprint?: string;
-  /** Whether the pull request has more snapshots to delete after this one. */
+  /** Whether the pull request may have more snapshots to delete after this one. */
   more: boolean;
 }
 
 /**
- * Chooses the next snapshot one pull request's retention deletes.
+ * Chooses the next snapshot one pull request's retention deletes: one an
+ * earlier sweep left half-deleted, or one {@link nextPrunableSnapshot} finds.
  *
- * It runs in a repeatable-read transaction without the publication lock, so
- * the fingerprint describes exactly the review state the decision saw.
+ * It runs without the publication lock; the sweep decides again under the
+ * lock before it retires the snapshot.
  */
 async function planNextDeletion(
   tx: Transaction,
   scope: RetentionScope,
 ): Promise<PlannedDeletion | undefined> {
-  const snapshots = await tx
-    .select({
-      id: reviewSnapshots.id,
-      version: reviewSnapshots.version,
-      createdAt: reviewSnapshots.createdAt,
-    })
-    .from(reviewSnapshots)
-    .where(eq(reviewSnapshots.pullRequestId, scope.pullRequestId));
-  const retired = snapshots.filter(isRetired);
-  const [first] = retired;
-  if (first) {
-    return { snapshotId: first.id, retired: true, more: true };
-  }
-  const newest = snapshots.reduce<RetentionSnapshot | undefined>(
-    (latest, snapshot) =>
-      !latest || snapshot.version > latest.version ? snapshot : latest,
-    undefined,
+  const snapshots = await pullRequestSnapshots(tx, scope.pullRequestId);
+  const retired = snapshots.find(isRetired);
+  if (retired) return { snapshotId: retired.id, retired: true, more: true };
+  const next = await nextPrunableSnapshot(
+    snapshots,
+    scope,
+    reviewHistoryCheck(tx, scope.pullRequestId),
   );
-  const { previous, candidates } = snapshotsKeptForHistory(snapshots, scope);
-  const needed =
-    newest && candidates.length > 0
-      ? await snapshotsHoldingReviewHistory(tx, {
-          pullRequestId: scope.pullRequestId,
-          newestId: newest.id,
-          scannedIds: [previous, ...candidates].flatMap((snapshot) =>
-            snapshot ? [snapshot.id] : [],
-          ),
-          candidateIds: candidates.map(({ id }) => id),
-        })
-      : new Set<string>();
-  const [snapshotId, ...rest] = prunableSnapshotIds(snapshots, {
-    ...scope,
-    needed,
-  });
-  if (!snapshotId) return undefined;
-  return {
-    snapshotId,
-    retired: false,
-    fingerprint: await keepReasonsFingerprint(tx, {
-      pullRequestId: scope.pullRequestId,
-      snapshotId,
-    }),
-    more: rest.length > 0,
-  };
+  return next && { ...next, retired: false };
 }
 
 /**
@@ -624,24 +620,25 @@ export async function pruneExpiredReviewSnapshots(
         if (!plan.retired) {
           // Planning ran without the lock, so a reviewer may have signed off,
           // commented or run AI on the snapshot since, or a newer snapshot
-          // may have arrived. Retire it only if nothing it was judged on
-          // changed.
+          // may have arrived. Retire it only if it is still not needed.
           const retired = await bounded(
             async (tx) => {
               // Lock the row before reading anything. A comment or wait that
               // holds the snapshot published either committed before this
-              // lock, and the fingerprint sees it, or waits for retirement
-              // and is refused.
+              // lock, and the decision sees it, or waits for retirement and
+              // is refused.
               await tx
                 .select({ id: reviewSnapshots.id })
                 .from(reviewSnapshots)
                 .where(eq(reviewSnapshots.id, plan.snapshotId))
                 .for("update");
-              const fingerprint = await keepReasonsFingerprint(tx, {
-                pullRequestId: current.pullRequestId,
-                snapshotId: plan.snapshotId,
-              });
-              if (fingerprint !== plan.fingerprint) return false;
+              const prunable = await isSnapshotPrunable(
+                await pullRequestSnapshots(tx, current.pullRequestId),
+                current,
+                reviewHistoryCheck(tx, current.pullRequestId),
+                plan.snapshotId,
+              );
+              if (!prunable) return false;
               await retireSnapshot(tx, plan.snapshotId);
               return true;
             },
