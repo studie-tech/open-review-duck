@@ -1,3 +1,5 @@
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("~/env", () => ({
@@ -120,6 +122,8 @@ async function fakeRow(
 /** Builds the smallest database double the dedupe path exercises. */
 function createFakeDb(rows: FakeFindingRow[], options: FakeDbOptions = {}) {
   const updates: RecordedUpdate[] = [];
+  /** Every statement and finding update in the order the code issued them. */
+  const sequence: string[] = [];
   let checkpoint:
     | {
         id: string;
@@ -179,6 +183,7 @@ function createFakeDb(rows: FakeFindingRow[], options: FakeDbOptions = {}) {
                 }
               }
               updates.push({ table: recordedTable, values });
+              sequence.push(`update ${recordedTable}`);
               return [];
             },
           };
@@ -202,7 +207,10 @@ function createFakeDb(rows: FakeFindingRow[], options: FakeDbOptions = {}) {
         },
       };
     },
-    execute: async () => [],
+    execute: async (statement: SQL) => {
+      sequence.push(new PgDialect().sqlToQuery(statement).sql);
+      return [];
+    },
     /** Nests as a savepoint would: same tables, no rollback of its own. */
     transaction: async <T>(
       operation: (tx: Record<string, unknown>) => Promise<T>,
@@ -224,7 +232,7 @@ function createFakeDb(rows: FakeFindingRow[], options: FakeDbOptions = {}) {
       }
     },
   };
-  return { db: db as never, updates };
+  return { db: db as never, updates, sequence };
 }
 
 const job = {
@@ -466,6 +474,34 @@ describe("runDeepReviewDedupe", () => {
     const merges = updates.filter((update) => update.values.state === "merged");
     expect(merges).toHaveLength(1);
     expect(merges[0]?.values.mergedIntoId).toBe("a");
+  });
+
+  it("waits for the review tree before touching any finding", async () => {
+    const rows = await Promise.all(
+      ["a", "b", "c", "d"].map((id, index) =>
+        fakeRow(id, { title: `Finding ${id}`, startLine: 10 + index }),
+      ),
+    );
+    mocks.generateText.mockResolvedValue(
+      modelResponse(
+        JSON.stringify({
+          groups: [
+            { canonicalId: "a", memberIds: ["a", "b"] },
+            { canonicalId: "c", memberIds: ["c"] },
+            { canonicalId: "d", memberIds: ["d"] },
+          ],
+        }),
+      ),
+    );
+    const { db, sequence } = createFakeDb(rows);
+    await runDeepReviewDedupe(db, { parentJobId, job });
+
+    const treeLock = sequence.findIndex((statement) =>
+      statement.includes("pg_advisory_xact_lock_shared"),
+    );
+    const firstFindingUpdate = sequence.indexOf("update aiReviewFindings");
+    expect(treeLock).toBeGreaterThan(-1);
+    expect(firstFindingUpdate).toBeGreaterThan(treeLock);
   });
 
   it("merges the clustered groups the model proposes", async () => {

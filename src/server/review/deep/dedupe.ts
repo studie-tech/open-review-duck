@@ -29,6 +29,7 @@ import {
   type DedupePromptFinding,
   dedupeUserPrompt,
 } from "./review-prompts";
+import { deepReviewTreeLockKey } from "./tree-lock";
 
 type Database = typeof database;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -726,6 +727,13 @@ async function persistDedupeGroups(
   await db.transaction(async (tx) => {
     await tx.execute(
       sql`select pg_advisory_xact_lock(hashtext(${`deep-review:dedupe:${input.parentJobId}`}))`,
+    );
+    // Taken before any finding is touched: finalize holds the tree lock
+    // exclusively while it orders findings, so waiting for it after updating
+    // them would close a lock cycle. Recording the usage below takes the same
+    // lock shared again, which the transaction already holds.
+    await tx.execute(
+      sql`select pg_advisory_xact_lock_shared(hashtext(${deepReviewTreeLockKey(input.parentJobId)}))`,
     );
     const checkpoint = await loadDedupeCheckpoint(tx, input);
     if (!checkpoint) {
