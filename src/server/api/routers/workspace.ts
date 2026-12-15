@@ -1,14 +1,21 @@
-import { and, eq, gte } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, ne } from "drizzle-orm";
 import {
   localAiConfigurations,
   providerConnections,
+  pullRequests,
+  repositories,
+  repositoryBranchMonitors,
   signOffs,
   users,
+  workspaceMembers,
 } from "@/drizzle/schema";
 import { activeReviewStreak } from "~/lib/review-streak";
 import { isLocalDeployment } from "~/server/deployment";
 import { ensurePersonalWorkspace } from "~/server/workspaces/service";
 import { createTRPCRouter, protectedProcedure } from "../trpc";
+
+/** Most open pull requests quick actions can jump to. */
+const JUMP_PULL_REQUEST_LIMIT = 500;
 
 export const workspaceRouter = createTRPCRouter({
   current: protectedProcedure.query(({ ctx }) =>
@@ -59,5 +66,62 @@ export const workspaceRouter = createTRPCRouter({
       ),
       localMode: local,
     };
+  }),
+
+  /** Lists the repositories and open pull requests quick actions can open. */
+  jumpTargets: protectedProcedure.query(async ({ ctx }) => {
+    const [monitors, openPullRequests] = await Promise.all([
+      ctx.db
+        .select({
+          id: repositoryBranchMonitors.id,
+          branch: repositoryBranchMonitors.branch,
+          owner: repositories.owner,
+          name: repositories.name,
+        })
+        .from(repositoryBranchMonitors)
+        .innerJoin(
+          repositories,
+          eq(repositoryBranchMonitors.repositoryId, repositories.id),
+        )
+        .innerJoin(
+          workspaceMembers,
+          and(
+            eq(
+              workspaceMembers.workspaceId,
+              repositoryBranchMonitors.workspaceId,
+            ),
+            eq(workspaceMembers.userId, ctx.auth.userId),
+          ),
+        )
+        .orderBy(repositories.owner, repositories.name),
+      ctx.db
+        .select({
+          id: pullRequests.id,
+          number: pullRequests.number,
+          title: pullRequests.title,
+          state: pullRequests.state,
+          owner: repositories.owner,
+          name: repositories.name,
+        })
+        .from(pullRequests)
+        .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))
+        .innerJoin(
+          workspaceMembers,
+          and(
+            eq(workspaceMembers.workspaceId, repositories.workspaceId),
+            eq(workspaceMembers.userId, ctx.auth.userId),
+          ),
+        )
+        .where(
+          and(
+            inArray(pullRequests.state, ["open", "draft"]),
+            // Repository monitors keep a synthetic pull request numbered zero.
+            ne(pullRequests.number, 0),
+          ),
+        )
+        .orderBy(desc(pullRequests.updatedAt))
+        .limit(JUMP_PULL_REQUEST_LIMIT),
+    ]);
+    return { monitors, pullRequests: openPullRequests };
   }),
 });
