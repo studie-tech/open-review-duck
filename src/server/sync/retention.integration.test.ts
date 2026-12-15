@@ -542,6 +542,61 @@ describe("deleteReviewSnapshot", () => {
     expect(steps).toBeGreaterThan(8);
   });
 
+  it("removes every AI job itself instead of leaving one to a cascade", async () => {
+    const pullRequestId = randomUUID();
+    await db
+      .insert(pullRequests)
+      .values(pullRequest(pullRequestId, 105, fixture.historyRepositoryId));
+    const old = snapshot(pullRequestId, 1, daysAgo(2));
+    await db
+      .insert(reviewSnapshots)
+      .values([old, snapshot(pullRequestId, 2, daysAgo(1))]);
+    // A review run with a child agent: the parent has no children left only
+    // once a batch of childless jobs has gone.
+    await seedHeavySnapshot({
+      workspaceId: fixture.workspaceId,
+      pullRequestId,
+      snapshotId: old.id,
+      units: 40,
+      files: 5,
+      concepts: 4,
+    });
+    // The snapshot row is deleted last; any job of it still there by then
+    // would be left to the row's cascade.
+    const name = `retention_test_${randomUUID().replaceAll("-", "")}`;
+    await db.execute(
+      sql.raw(`
+        create function ${name}() returns trigger language plpgsql as $$
+        begin
+          if exists (select 1 from open_review_duck_ai_job where "snapshotId" = old.id) then
+            raise exception 'AI jobs of snapshot % were left to a cascade', old.id;
+          end if;
+          return old;
+        end $$`),
+    );
+    await db.execute(
+      sql.raw(
+        `create trigger ${name} before delete on open_review_duck_review_snapshot for each row when (old.id = '${old.id}') execute function ${name}()`,
+      ),
+    );
+    try {
+      expect(
+        await deleteReviewSnapshot((work) => db.transaction(work), old.id),
+      ).toBe(true);
+    } finally {
+      await db.execute(
+        sql.raw(`drop trigger ${name} on open_review_duck_review_snapshot`),
+      );
+      await db.execute(sql.raw(`drop function ${name}()`));
+    }
+    expect(
+      await db
+        .select({ id: aiJobs.id })
+        .from(aiJobs)
+        .where(eq(aiJobs.pullRequestId, pullRequestId)),
+    ).toEqual([]);
+  });
+
   it("can stop between any two steps and finish later", async () => {
     const cascaded = await seedPrunablePullRequest(103);
     const bulk = await seedPrunablePullRequest(104);
@@ -1242,6 +1297,39 @@ describe("adaptive deletion batches", () => {
     }
     expect(await pruneExpiredReviewSnapshots(db, repositoryId)).toBe(1);
     expect(await survivingVersions(stuck)).toEqual([2]);
+  });
+
+  it("keeps the longer limit for steps that cannot shrink", async () => {
+    const repositoryId = randomUUID();
+    await db.insert(repositories).values(repository(repositoryId, 5));
+    const pullRequestId = randomUUID();
+    await db
+      .insert(pullRequests)
+      .values(pullRequest(pullRequestId, 331, repositoryId));
+    const units = [{ key: "alpha", semanticHash: "a1" }];
+    const old = await publish(pullRequestId, 1, units);
+    await publish(pullRequestId, 2, units);
+    await db.transaction((tx) => retireSnapshot(tx, old.snapshotId));
+    // Deleting the snapshot row is one statement however the batches shrink,
+    // and here it takes longer than the batched steps' limit.
+    const restore = await slowDeletes(
+      "open_review_duck_review_snapshot",
+      `o.id = '${old.snapshotId}'`,
+      300,
+    );
+    try {
+      expect(
+        await pruneExpiredReviewSnapshots(
+          db,
+          repositoryId,
+          Date.now() + 60_000,
+          { deletionStatementMilliseconds: 100 },
+        ),
+      ).toBe(1);
+    } finally {
+      await restore();
+    }
+    expect(await survivingVersions(pullRequestId)).toEqual([2]);
   });
 
   it("deletes a large snapshot under a low statement limit", {
