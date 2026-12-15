@@ -178,10 +178,10 @@
       "breakpoints": true
     },
     {
-      "idx": 26,
+      "idx": 25,
       "version": "7",
       "when": 1797356699972,
-      "tag": "0026_review_deletion_indexes",
+      "tag": "0025_review_deletion_indexes",
       "breakpoints": true
     }
   ]
