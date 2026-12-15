@@ -44,6 +44,21 @@ type Database = typeof database;
 
 const PULL_REQUEST_SOURCE_BUDGET_BYTES = 50_000_000;
 
+/**
+ * A pull request that was merged or closed before its synchronization began.
+ *
+ * Its state is recorded, but nothing is analyzed: nobody reviews the head of
+ * a pull request that has already ended.
+ */
+export class PullRequestEndedError extends Error {
+  override name = "PullRequestEndedError";
+
+  /** Names the state the pull request ended in. */
+  constructor(readonly state: "merged" | "closed") {
+    super(`The pull request is ${state}; it was not analyzed`);
+  }
+}
+
 /** Synchronizes provider data and review state for one pull request. */
 export async function syncPullRequest(
   db: Database,
@@ -176,6 +191,16 @@ export async function syncPullRequest(
         unsupportedFiles: [],
       };
     }
+  }
+
+  if (remote.state === "merged" || remote.state === "closed") {
+    if (observedPullRequest) {
+      await db
+        .update(pullRequests)
+        .set({ state: remote.state, lastSyncedAt: new Date() })
+        .where(eq(pullRequests.id, observedPullRequest.id));
+    }
+    throw new PullRequestEndedError(remote.state);
   }
 
   const cache = await createSyncArtifactCache(

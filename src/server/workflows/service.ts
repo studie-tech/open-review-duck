@@ -1,12 +1,14 @@
 import "server-only";
 
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { getRun, start } from "workflow/api";
 import {
   aiJobs,
+  pullRequests,
   repositories,
   repositoryBranchMonitors,
   repositoryBranchSyncRuns,
+  reviewSnapshots,
   syncQueueRequests,
   syncRuns,
   workflowRuns,
@@ -105,9 +107,7 @@ async function deferRepositoryBranchSync(
       ),
       orderBy: [desc(repositoryBranchSyncRuns.createdAt)],
     });
-    if (active?.deferredUntil && deferralOverdue(active.deferredUntil, now)) {
-      return undefined;
-    }
+    if (active && startIsOwedNow(active, now)) return undefined;
     if (active?.deferredUntil) {
       await tx
         .update(repositoryBranchSyncRuns)
@@ -160,6 +160,28 @@ async function startDeferredTimer(kind: DeferredSyncKind, runId: string) {
     // The caller starts the run itself instead of leaving it waiting.
     return false;
   }
+}
+
+/**
+ * Reports whether a request must start an active run itself rather than join
+ * it: a waiting run whose timer evidently died, or a run whose starter died
+ * before linking a workflow and let its start lease lapse.
+ */
+function startIsOwedNow(
+  run: {
+    status: string;
+    deferredUntil: Date | null;
+    workflowRunId: string | null;
+    workflowStartLeaseExpiresAt: Date | null;
+  },
+  now: Date,
+) {
+  if (run.deferredUntil) return deferralOverdue(run.deferredUntil, now);
+  return (
+    run.status === "queued" &&
+    !run.workflowRunId &&
+    (!run.workflowStartLeaseExpiresAt || run.workflowStartLeaseExpiresAt <= now)
+  );
 }
 
 /** Starts or joins the branch's run without waiting for the branch to settle. */
@@ -304,6 +326,11 @@ interface PullRequestSyncRequest {
   defer?: boolean;
   /** When the change behind a deferred request happened, if before now. */
   requestedAt?: Date;
+  /**
+   * A reviewer asked for this: the run starts at once and reads every push
+   * that arrives while it analyzes before it ends.
+   */
+  reviewer?: boolean;
 }
 
 /**
@@ -381,7 +408,10 @@ async function deferPullRequestSync(
         ),
       });
     }
-    if (active?.deferredUntil && deferralOverdue(active.deferredUntil, now)) {
+    if (active && startIsOwedNow(active, now)) return undefined;
+    // A pull request nobody has seen yet is analyzed at once, so it reaches
+    // the queues without waiting; only a moving head is worth waiting for.
+    if (!active && !(await pullRequestHasSnapshot(tx, input))) {
       return undefined;
     }
     let run = active;
@@ -409,6 +439,13 @@ async function deferPullRequestSync(
             current: run.deferredUntil,
           }),
         })
+        .where(eq(syncRuns.id, run.id));
+    } else if (run.status === "running" && run.reviewerRequestedAt) {
+      // A reviewer is waiting on this run: it reads the newer head before it
+      // ends instead of handing it to a follow-up.
+      await tx
+        .update(syncRuns)
+        .set({ requestVersion: sql`${syncRuns.requestVersion} + 1` })
         .where(eq(syncRuns.id, run.id));
     } else if (run.status === "running") {
       // The analysis may already have read an older head. The run asks for
@@ -448,6 +485,25 @@ async function deferPullRequestSync(
     return undefined;
   }
   return { ...outcome.result, workflowRunId: null };
+}
+
+/** Reports whether the pull request already has a review snapshot. */
+async function pullRequestHasSnapshot(
+  tx: Parameters<Parameters<Database["transaction"]>[0]>[0],
+  input: { repositoryId: string; pullRequestNumber: number },
+) {
+  const [snapshot] = await tx
+    .select({ id: reviewSnapshots.id })
+    .from(reviewSnapshots)
+    .innerJoin(pullRequests, eq(reviewSnapshots.pullRequestId, pullRequests.id))
+    .where(
+      and(
+        eq(pullRequests.repositoryId, input.repositoryId),
+        eq(pullRequests.number, input.pullRequestNumber),
+      ),
+    )
+    .limit(1);
+  return Boolean(snapshot);
 }
 
 /** Starts or joins the pull request's run without waiting for it to settle. */
@@ -507,6 +563,7 @@ function startPullRequestSyncNow(db: Database, input: PullRequestSyncRequest) {
               .set({
                 requestVersion: sql`${syncRuns.requestVersion} + 1`,
                 verifySources: sql`${syncRuns.verifySources} or ${input.verifySources ?? false}`,
+                ...(input.reviewer ? { reviewerRequestedAt: new Date() } : {}),
               })
               .where(eq(syncRuns.id, active.id));
             recordedActiveId = active.id;
@@ -571,6 +628,7 @@ function startPullRequestSyncNow(db: Database, input: PullRequestSyncRequest) {
             repositoryId: input.repositoryId,
             pullRequestNumber: input.pullRequestNumber,
             verifySources: input.verifySources ?? false,
+            reviewerRequestedAt: input.reviewer ? new Date() : null,
             workflowStartToken: lease.startToken,
             workflowStartLeaseExpiresAt: lease.leaseExpiresAt,
           })
@@ -602,7 +660,7 @@ function startPullRequestSyncNow(db: Database, input: PullRequestSyncRequest) {
         }),
       ),
     fail: async (claim, startToken, cause) => {
-      await db
+      const failed = await db
         .update(syncRuns)
         .set({
           status: "failed",
@@ -617,7 +675,9 @@ function startPullRequestSyncNow(db: Database, input: PullRequestSyncRequest) {
             eq(syncRuns.status, "queued"),
             eq(syncRuns.workflowStartToken, startToken),
           ),
-        );
+        )
+        .returning({ id: syncRuns.id });
+      if (failed.length > 0) await settleQuietly(db, claim.syncId);
     },
     result: (claim, workflowRunId) => ({ ...claim, workflowRunId }),
   });
@@ -704,11 +764,14 @@ export async function startPullRequestSyncFollowUp(
     ),
   });
   const [first, ...rest] = requests;
+  // A reviewer's run reads the newer head at once, so it never waits.
+  const reviewer = Boolean(run.reviewerRequestedAt);
   const followUp = await startPullRequestSync(db, {
     workspaceId: run.workspaceId,
     repositoryId: run.repositoryId,
     pullRequestNumber: run.pullRequestNumber,
-    defer: true,
+    defer: !reviewer,
+    reviewer,
     requestedAt: run.followUpRequestedAt,
     queue: first && {
       userId: first.userId,
@@ -741,6 +804,84 @@ export async function startPullRequestSyncFollowUp(
       ),
     );
   return followUp;
+}
+
+/**
+ * Opens the follow-ups that ended runs of a repository still ask for.
+ *
+ * Settling a run opens its follow-up, but a run can end where settling never
+ * finishes: a worker lost mid-step, or a follow-up start that kept failing.
+ * The request stays recorded on the run until a follow-up is open, so a later
+ * pass opens it. Reports how many it opened.
+ */
+export async function reopenPendingFollowUps(
+  db: Database,
+  repositoryId: string,
+) {
+  const pending = await db
+    .select({ id: syncRuns.id })
+    .from(syncRuns)
+    .where(
+      and(
+        eq(syncRuns.repositoryId, repositoryId),
+        isNotNull(syncRuns.followUpRequestedAt),
+        inArray(syncRuns.status, ["completed", "failed", "cancelled"]),
+      ),
+    )
+    .limit(PENDING_FOLLOW_UPS_PER_PASS);
+  let opened = 0;
+  for (const run of pending) {
+    if (await startPullRequestSyncFollowUp(db, run.id)) opened += 1;
+  }
+  return opened;
+}
+
+const PENDING_FOLLOW_UPS_PER_PASS = 10;
+
+/**
+ * Settles a run that ended outside its workflow, keeping its ending's outcome
+ * whatever settling does.
+ */
+export async function settleQuietly(db: Database, syncId: string) {
+  try {
+    const { settleEndedPullRequestSync } = await import("./sync-settlement");
+    await settleEndedPullRequestSync(db, syncId);
+  } catch {
+    // Intake reopens a follow-up the latest run still asks for, and the next
+    // run to end maintains the repository.
+  }
+}
+
+/**
+ * Cancels the waiting runs of a pull request that was merged or closed.
+ *
+ * Nobody reviews the head of an ended pull request, so a run still waiting
+ * for its pushes to settle reads nothing; its timer then finds it ended. A
+ * run already started is left to finish.
+ */
+export async function cancelWaitingPullRequestSyncs(
+  db: Database,
+  input: { repositoryIds: string[]; pullRequestNumber: number },
+) {
+  if (input.repositoryIds.length === 0) return 0;
+  const cancelled = await db
+    .update(syncRuns)
+    .set({
+      status: "cancelled",
+      completedAt: new Date(),
+      deferredUntil: null,
+      followUpRequestedAt: null,
+    })
+    .where(
+      and(
+        inArray(syncRuns.repositoryId, input.repositoryIds),
+        eq(syncRuns.pullRequestNumber, input.pullRequestNumber),
+        eq(syncRuns.status, "queued"),
+        isNotNull(syncRuns.deferredUntil),
+      ),
+    )
+    .returning({ id: syncRuns.id });
+  return cancelled.length;
 }
 
 /** Starts one AI workflow exactly once and links its durable run to the job. */

@@ -7,11 +7,9 @@ const mocks = vi.hoisted(() => ({
   update: vi.fn(),
   requestVersion: 1,
   status: "running",
-  snapshotCreated: true,
-  otherInFlight: undefined as { id: string } | undefined,
   completed: vi.fn().mockReturnValue([{}]),
-  followUp: vi.fn(),
-  intake: vi.fn(),
+  settle: vi.fn(),
+  Ended: class PullRequestEndedError extends Error {},
 }));
 vi.mock("workflow", () => ({
   /** Supplies workflow identity without starting the durable runtime. */
@@ -21,20 +19,17 @@ vi.mock("~/server/db", () => ({
   db: {
     query: {
       syncRuns: {
-        /** Answers the run itself, or the repository's other run in flight. */
-        findFirst: async (query: { columns?: unknown }) =>
-          query.columns
-            ? mocks.otherInFlight
-            : {
-                id: "sync",
-                requestVersion: mocks.requestVersion,
-                status: mocks.status,
-                resultSnapshotId: "snapshot",
-                snapshotCreated: mocks.snapshotCreated,
-                repositoryId: "repo",
-                workspaceId: "workspace",
-                pullRequestNumber: 42,
-              },
+        /** Answers the run as the durable steps last left it. */
+        findFirst: async () => ({
+          id: "sync",
+          requestVersion: mocks.requestVersion,
+          status: mocks.status,
+          resultSnapshotId: "snapshot",
+          snapshotCreated: true,
+          repositoryId: "repo",
+          workspaceId: "workspace",
+          pullRequestNumber: 42,
+        }),
       },
       syncQueueRequests: { findMany: async () => [] },
     },
@@ -54,14 +49,11 @@ vi.mock("./run-link", () => ({
 }));
 vi.mock("~/server/sync/service", () => ({
   syncPullRequest: mocks.sync,
-  cleanupPullRequestSources: mocks.cleanup,
+  PullRequestEndedError: mocks.Ended,
 }));
 vi.mock("~/server/review/queue", () => ({ assignPullRequestToQueue: vi.fn() }));
-vi.mock("~/server/providers/intake", () => ({
-  reconcileRepositoryIntake: mocks.intake,
-}));
-vi.mock("./service", () => ({
-  startPullRequestSyncFollowUp: mocks.followUp,
+vi.mock("./sync-settlement", () => ({
+  settleEndedPullRequestSync: mocks.settle,
 }));
 
 import { syncPullRequestWorkflow } from "./sync-pull-request";
@@ -70,10 +62,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.requestVersion = 1;
   mocks.status = "running";
-  mocks.snapshotCreated = true;
-  mocks.otherInFlight = undefined;
   mocks.completed.mockReturnValue([{}]);
-  mocks.cleanup.mockResolvedValue(undefined);
+  mocks.settle.mockResolvedValue(undefined);
   mocks.sync.mockResolvedValue({
     pullRequest: { id: "pr", headSha: "head" },
     snapshot: { id: "snapshot" },
@@ -84,7 +74,7 @@ beforeEach(() => {
 
 describe("synchronization readiness", () => {
   it("makes the revision available before waiting for retention maintenance", async () => {
-    mocks.cleanup.mockImplementation(async () => {
+    mocks.settle.mockImplementation(async () => {
       expect(mocks.update).toHaveBeenCalledWith(
         syncRuns,
         expect.objectContaining({ status: "completed" }),
@@ -104,7 +94,7 @@ describe("synchronization readiness", () => {
       42,
       expect.objectContaining({ deferRetention: true }),
     );
-    expect(mocks.cleanup).toHaveBeenCalledWith(expect.anything(), "repo");
+    expect(mocks.settle).toHaveBeenCalledWith(expect.anything(), "sync");
   });
 
   it("does not announce readiness when source synchronization fails", async () => {
@@ -112,7 +102,8 @@ describe("synchronization readiness", () => {
     await expect(syncPullRequestWorkflow("sync")).rejects.toThrow(
       "Download failed",
     );
-    expect(mocks.cleanup).not.toHaveBeenCalled();
+    // The failed run still settles: its follow-up and maintenance are owed.
+    expect(mocks.settle).toHaveBeenCalledOnce();
     expect(mocks.update).not.toHaveBeenCalledWith(
       syncRuns,
       expect.objectContaining({ status: "completed" }),
@@ -150,7 +141,7 @@ describe("synchronization ownership", () => {
   });
 
   it("keeps a published sync completed when later maintenance fails", async () => {
-    mocks.cleanup.mockRejectedValueOnce(new Error("Maintenance unavailable"));
+    mocks.settle.mockRejectedValue(new Error("Maintenance unavailable"));
     await expect(syncPullRequestWorkflow("sync")).rejects.toThrow(
       "Maintenance unavailable",
     );
@@ -187,27 +178,35 @@ describe("coalesced follow-ups", () => {
     expect(mocks.sync).toHaveBeenCalledOnce();
     expect(mocks.update).toHaveBeenCalledWith(
       syncRuns,
-      expect.objectContaining({ followUpRequestedAt: expect.any(Date) }),
+      expect.objectContaining({
+        followUpRequestedAt: expect.anything(),
+        requestVersion: expect.anything(),
+      }),
     );
     expect(mocks.update).toHaveBeenCalledWith(
       syncRuns,
       expect.objectContaining({ status: "completed" }),
     );
-    expect(mocks.followUp).toHaveBeenCalledWith(expect.anything(), "sync");
+    expect(mocks.settle).toHaveBeenCalledWith(expect.anything(), "sync");
   });
 
-  it("leaves repository-wide maintenance to the last run in flight", async () => {
-    mocks.otherInFlight = { id: "other" };
-    await syncPullRequestWorkflow("sync");
-    expect(mocks.followUp).toHaveBeenCalledWith(expect.anything(), "sync");
-    expect(mocks.cleanup).not.toHaveBeenCalled();
-    expect(mocks.intake).not.toHaveBeenCalled();
+  it("surfaces a failed follow-up start so its durable step is retried", async () => {
+    mocks.settle.mockRejectedValueOnce(new Error("Follow-up start failed"));
+    await expect(syncPullRequestWorkflow("sync")).rejects.toThrow(
+      "Follow-up start failed",
+    );
   });
 
-  it("retires no snapshots after a run that published none", async () => {
-    mocks.snapshotCreated = false;
-    await syncPullRequestWorkflow("sync");
-    expect(mocks.cleanup).not.toHaveBeenCalled();
-    expect(mocks.intake).toHaveBeenCalledOnce();
+  it("completes a pull request that ended before analysis without a snapshot", async () => {
+    mocks.sync.mockRejectedValueOnce(new mocks.Ended("merged"));
+    await expect(syncPullRequestWorkflow("sync")).resolves.toMatchObject({
+      snapshotCreated: false,
+      snapshotId: null,
+    });
+    expect(mocks.update).toHaveBeenCalledWith(
+      syncRuns,
+      expect.objectContaining({ status: "completed", snapshotCreated: false }),
+    );
+    expect(mocks.settle).toHaveBeenCalledWith(expect.anything(), "sync");
   });
 });

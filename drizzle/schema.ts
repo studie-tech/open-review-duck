@@ -1301,6 +1301,9 @@ export const syncRuns = createTable(
     // A push that arrived while this run was analyzing. Once the run ends, a
     // follow-up run waits for the pushes to settle and reads the newest head.
     followUpRequestedAt: timestamp({ withTimezone: true }),
+    // When a reviewer last asked for this run. Such a run reads every push
+    // that arrives while it analyzes before it ends, and never waits.
+    reviewerRequestedAt: timestamp({ withTimezone: true }),
     attempt: integer().notNull().default(0),
     metrics: jsonb().$type<{
       sourceReused: number;

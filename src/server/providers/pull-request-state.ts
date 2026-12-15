@@ -5,7 +5,10 @@ import { pullRequests, repositories } from "@/drizzle/schema";
 import { mapWithLimit } from "~/lib/concurrency";
 import { pullRequestParticipantColumns } from "~/lib/pull-request-involvement";
 import type { db as database } from "~/server/db";
-import { startPullRequestSync } from "~/server/workflows/service";
+import {
+  cancelWaitingPullRequestSyncs,
+  startPullRequestSync,
+} from "~/server/workflows/service";
 import { providerConnectionErrorMessage } from "./connection-error";
 import type { ConnectionAccess } from "./credentials";
 
@@ -16,7 +19,10 @@ const STATE_RECONCILIATION_INTERVAL_MS = 5 * 60_000;
 /** Pooled handles one repository pass takes for its own writes and syncs. */
 const RECONCILIATION_WRITE_CONCURRENCY = 3;
 
-/** Applies a terminal webhook state without creating an analysis sync run. */
+/**
+ * Applies a terminal webhook state without creating an analysis sync run, and
+ * cancels the runs still waiting to analyze the ended pull request.
+ */
 export async function applyTerminalPullRequestState(
   db: Database,
   input: {
@@ -38,6 +44,7 @@ export async function applyTerminalPullRequestState(
       ),
     )
     .returning({ id: pullRequests.id });
+  await cancelWaitingPullRequestSyncs(db, input);
   return terminalRows.length;
 }
 
@@ -131,6 +138,7 @@ export async function refreshRepositoryPullRequestStates(
     let changed = 0;
     const stale: { id: string; refreshed: Partial<TrackedPullRequest> }[] = [];
     const toResync: number[] = [];
+    const ended: number[] = [];
     for (const trackedPullRequest of providerTracked) {
       const remote = remoteByNumber.get(trackedPullRequest.number);
       if (!remote) continue;
@@ -173,6 +181,11 @@ export async function refreshRepositoryPullRequestStates(
         (remote.state === "open" || remote.state === "draft")
       ) {
         toResync.push(remote.number);
+      } else if (
+        providerStateChanged &&
+        (remote.state === "merged" || remote.state === "closed")
+      ) {
+        ended.push(remote.number);
       }
     }
     await mapWithLimit(
@@ -205,6 +218,12 @@ export async function refreshRepositoryPullRequestStates(
         });
       },
     );
+    for (const pullRequestNumber of ended) {
+      await cancelWaitingPullRequestSyncs(db, {
+        repositoryIds: [repository.id],
+        pullRequestNumber,
+      });
+    }
     const [detailFailure] = detailFailures;
     if (detailFailure) throw detailFailure;
     await db

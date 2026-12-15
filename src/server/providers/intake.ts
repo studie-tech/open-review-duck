@@ -23,7 +23,10 @@ import type { db as database } from "~/server/db";
 import { isLocalDeployment } from "~/server/deployment";
 import { assignPullRequestToQueue } from "~/server/review/queue";
 import { pullRequestsMissingSnapshotSources } from "~/server/storage/snapshot-sources";
-import { startPullRequestSync } from "../workflows/service";
+import {
+  reopenPendingFollowUps,
+  startPullRequestSync,
+} from "../workflows/service";
 import { providerConnectionErrorMessage } from "./connection-error";
 import { type ConnectionAccess, connectionAccess } from "./credentials";
 import {
@@ -50,6 +53,11 @@ export async function reconcileRepositoryIntake(
     repositoryId: string;
     force?: boolean;
     retryFailed?: boolean;
+    /**
+     * A reviewer asked for this check: what it starts begins at once, a run
+     * still waiting for its pull request to settle included.
+     */
+    reviewer?: boolean;
   },
 ) {
   const repository = await db.query.repositories.findFirst({
@@ -72,7 +80,7 @@ async function reconcileIntakeForRepository(
   db: Database,
   repository: Repository,
   access: ConnectionAccess,
-  options: { force?: boolean; retryFailed?: boolean },
+  options: { force?: boolean; retryFailed?: boolean; reviewer?: boolean },
 ) {
   if (repository.reviewIntakeMode === "manual") {
     return {
@@ -196,7 +204,11 @@ async function reconcileIntakeForRepository(
     const knownByNumber = new Map(
       knownPullRequests.map((pullRequest) => [pullRequest.number, pullRequest]),
     );
-    const activeNumbers = new Set(activeSyncs.map((sync) => sync.number));
+    const activeNumbers = new Set(
+      activeSyncs.flatMap((sync) =>
+        options.reviewer && sync.deferredUntil ? [] : [sync.number],
+      ),
+    );
     const latestStatusByNumber = new Map(
       latestSyncs.map((sync) => [sync.number, sync.status]),
     );
@@ -269,6 +281,7 @@ async function reconcileIntakeForRepository(
           source: repository.reviewIntakeMode,
           explicit: false,
         },
+        reviewer: options.reviewer,
       });
     }
     let directlyAssigned = 0;
@@ -373,6 +386,11 @@ export async function reconcileWorkspaceIntake(
         pass.queued = stateResult.queued;
       } catch {
         // The repository row records the provider-state failure for diagnostics.
+      }
+      try {
+        pass.queued += await reopenPendingFollowUps(db, repository.id);
+      } catch {
+        // The next pass reopens them.
       }
       if (repository.reviewIntakeMode === "manual") return pass;
       try {
