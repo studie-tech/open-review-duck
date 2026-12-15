@@ -1,0 +1,2 @@
+CREATE INDEX "ai_review_finding_merged_idx" ON "open_review_duck_ai_review_finding" USING btree ("mergedIntoId") WHERE "open_review_duck_ai_review_finding"."mergedIntoId" is not null;--> statement-breakpoint
+CREATE INDEX "ai_review_item_child_job_idx" ON "open_review_duck_ai_review_item" USING btree ("childJobId");

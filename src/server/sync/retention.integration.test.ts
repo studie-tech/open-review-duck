@@ -26,6 +26,9 @@ import {
 import { reviewRouter } from "~/server/api/routers/review";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
+
+type Transaction = Parameters<Parameters<(typeof db)["transaction"]>[0]>[0];
+
 import {
   holdPublishedUnits,
   RETIRED_SNAPSHOT_MESSAGE,
@@ -845,6 +848,206 @@ describe("history-preserving retention", () => {
     // The comment changed what v1 was judged on, so the sweep planned again
     // and deleted v2 instead.
     expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 4]);
+  });
+});
+
+/** Seeds a pull request of four snapshots in its own repository allowing five. */
+async function seedLockedPullRequest(
+  number: number,
+  versions: (version: number) => UnitSpec[],
+) {
+  const repositoryId = randomUUID();
+  await db.insert(repositories).values(repository(repositoryId, 5));
+  const pullRequestId = randomUUID();
+  await db
+    .insert(pullRequests)
+    .values(pullRequest(pullRequestId, number, repositoryId));
+  const snapshots = [];
+  for (const version of [1, 2, 3, 4]) {
+    snapshots.push(await publish(pullRequestId, version, versions(version)));
+  }
+  return { repositoryId, pullRequestId, snapshots };
+}
+
+/** Holds a lock in its own transaction until released. */
+async function holdLock(lock: (tx: Transaction) => Promise<unknown>) {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let held!: () => void;
+  const holding = new Promise<void>((resolve) => {
+    held = resolve;
+  });
+  const transaction = db.transaction(async (tx) => {
+    await lock(tx);
+    held();
+    await released;
+  });
+  await holding;
+  return {
+    release: async () => {
+      release();
+      await transaction;
+    },
+  };
+}
+
+/** Waits until some session waits for a lock another one holds. */
+async function someoneWaits() {
+  await expect
+    .poll(async () => {
+      const { rows } = await db.execute<{ waiting: number }>(
+        sql`select count(*)::int as waiting from pg_locks where not granted`,
+      );
+      return rows[0]?.waiting;
+    })
+    .toBeGreaterThan(0);
+}
+
+describe("concurrent retention", () => {
+  it("keeps a snapshot a comment holds while the sweep retires it", async () => {
+    const { repositoryId, pullRequestId, snapshots } =
+      await seedLockedPullRequest(205, () => [
+        { key: "alpha", semanticHash: "a1" },
+      ]);
+    const unitId = snapshots[0]?.idByKey.get("alpha") as string;
+    // A reviewer's comment holds v1 published and has not been written yet
+    // when the sweep, which planned v1 without any lock, tries to retire it.
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let held!: () => void;
+    const holding = new Promise<void>((resolve) => {
+      held = resolve;
+    });
+    const comment = db.transaction(async (tx) => {
+      await holdPublishedUnits(tx, [unitId]);
+      held();
+      await released;
+      await tx.insert(reviewComments).values({
+        unitId,
+        userId: fixture.userId,
+        source: "user",
+        body: "Written while the sweep waited",
+        line: 1,
+      });
+    });
+    await holding;
+    const sweep = pruneExpiredReviewSnapshots(db, repositoryId);
+    await someoneWaits();
+    release();
+    await comment;
+
+    expect(await sweep).toBe(1);
+    expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 4]);
+    expect(
+      await db
+        .select({ id: reviewComments.id })
+        .from(reviewComments)
+        .where(eq(reviewComments.unitId, unitId)),
+    ).toHaveLength(1);
+  });
+
+  it("keeps a snapshot when a newer sign-off it depended on is withdrawn meanwhile", async () => {
+    // alpha is signed on v1 and again on v2, and changes on v3, so v2 holds
+    // the sign-off the reader needs and v1 is not needed.
+    const { repositoryId, pullRequestId, snapshots } =
+      await seedLockedPullRequest(206, (version) => [
+        version <= 2
+          ? { key: "alpha", semanticHash: "a1", signedOff: true }
+          : {
+              key: "alpha",
+              semanticHash: `a${version}`,
+              requiresReReview: true,
+            },
+      ]);
+    const publication = await holdLock((tx) =>
+      tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${`${repositoryId}:206`}))`,
+      ),
+    );
+    let sweep: Promise<number>;
+    try {
+      sweep = pruneExpiredReviewSnapshots(db, repositoryId);
+      await someoneWaits();
+      // v2's sign-off is withdrawn while the sweep waits, so v1 now holds
+      // the only active one; v1's own sign-offs did not change.
+      await db
+        .update(signOffs)
+        .set({ invalidatedAt: new Date() })
+        .where(
+          eq(signOffs.unitId, snapshots[1]?.idByKey.get("alpha") as string),
+        );
+    } finally {
+      await publication.release();
+    }
+    expect(await sweep).toBe(1);
+    expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 4]);
+  });
+
+  it("leaves a snapshot to the sweep already deleting it", async () => {
+    const { repositoryId, pullRequestId, snapshots } =
+      await seedLockedPullRequest(207, () => [
+        { key: "alpha", semanticHash: "a1" },
+      ]);
+    const [first] = snapshots;
+    if (!first) throw new Error("The fixture snapshot is missing");
+    await db.transaction((tx) => retireSnapshot(tx, first.snapshotId));
+    const other = await holdLock((tx) =>
+      tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${`snapshot-deletion:${first.snapshotId}`}))`,
+      ),
+    );
+    try {
+      expect(await pruneExpiredReviewSnapshots(db, repositoryId)).toBe(0);
+      expect(await survivingVersions(pullRequestId)).toEqual([-1, 2, 3, 4]);
+    } finally {
+      await other.release();
+    }
+    expect(await pruneExpiredReviewSnapshots(db, repositoryId)).toBe(2);
+    expect(await survivingVersions(pullRequestId)).toEqual([3, 4]);
+  });
+
+  it("stops cleanly at the statement limit well before the client gives up", {
+    timeout: 40_000,
+  }, async () => {
+    const { repositoryId, pullRequestId } = await seedLockedPullRequest(
+      208,
+      () => [{ key: "alpha", semanticHash: "a1" }],
+    );
+    const publication = await holdLock((tx) =>
+      tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${`${repositoryId}:208`}))`,
+      ),
+    );
+    try {
+      const started = Date.now();
+      expect(
+        await pruneExpiredReviewSnapshots(
+          db,
+          repositoryId,
+          Date.now() + 60_000,
+        ),
+      ).toBe(0);
+      // The lock wait is cancelled at the statement limit, not by the
+      // client's twenty-second query timeout or the minute-long deadline.
+      expect(Date.now() - started).toBeLessThan(19_000);
+    } finally {
+      await publication.release();
+    }
+    expect(await survivingVersions(pullRequestId)).toEqual([1, 2, 3, 4]);
+  });
+
+  it("has the indexes job deletion reaches findings and items through", async () => {
+    const { rows } = await db.execute<{ indexname: string }>(
+      sql`select indexname from pg_indexes where indexname in ('ai_review_item_child_job_idx', 'ai_review_finding_merged_idx') order by indexname`,
+    );
+    expect(rows.map(({ indexname }) => indexname)).toEqual([
+      "ai_review_finding_merged_idx",
+      "ai_review_item_child_job_idx",
+    ]);
   });
 });
 
