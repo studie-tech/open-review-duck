@@ -432,8 +432,15 @@ function planNeedsSurvey(
 }
 
 export interface ReviewPlanPreview {
-  /** Files a run would dispatch an agent for, with their source size. */
-  selected: Array<{ path: string; sourceBytes: number }>;
+  /**
+   * Files a run would dispatch an agent for, with their source size and the
+   * changed-line count that decides when the run reaches them.
+   */
+  selected: Array<{
+    path: string;
+    sourceBytes: number;
+    changedLineCount: number;
+  }>;
   /** Files a run would record as waived, with the reason it would give. */
   waived: Array<{ path: string; reason: ReviewExcludeReason }>;
   /** Whether the run would also dispatch the cross-file survey agent. */
@@ -468,6 +475,7 @@ export async function previewReviewPlan(
       preview.selected.push({
         path: file.path,
         sourceBytes: file.sourceBytes,
+        changedLineCount: file.changedLineCount,
       });
     } else {
       preview.waived.push({ path: file.path, reason: decision.reason });

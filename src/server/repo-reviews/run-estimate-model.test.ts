@@ -22,6 +22,11 @@ function linearSamples(
   }));
 }
 
+/** One selected file; its path and change width only matter for ordering. */
+function file(sourceBytes: number, changedLineCount = 1, path = "src/a.ts") {
+  return { path, sourceBytes, changedLineCount };
+}
+
 const base = {
   waivedCount: 0,
   survey: false,
@@ -71,13 +76,27 @@ describe("fitTokenCostModel", () => {
     expect(model?.perFileTokens).toBe(0);
     expect(model?.tokensPerByte).toBeGreaterThan(0);
   });
+
+  it("refits through the origin by least squares", () => {
+    const model = fitTokenCostModel([
+      ...Array.from({ length: 7 }, () => ({
+        sourceBytes: 50_000,
+        tokens: 10_000,
+        seconds: null,
+      })),
+      { sourceBytes: 100_000, tokens: 1_000_000, seconds: null },
+    ]);
+    // Σxy / Σx² = (7·5e8 + 1e11) / (7·2.5e9 + 1e10) = 1.035e11 / 2.75e10.
+    expect(model?.perFileTokens).toBe(0);
+    expect(model?.tokensPerByte).toBeCloseTo(3.7636, 3);
+  });
 });
 
 describe("estimateRepositoryRun", () => {
   it("uses the defaults with a wide range when there is no history", () => {
     const estimate = estimateRepositoryRun({
       ...base,
-      files: [{ sourceBytes: 10_000 }, { sourceBytes: 30_000 }],
+      files: [file(10_000), file(30_000)],
       fileSamples: [],
     });
     const expected =
@@ -96,7 +115,7 @@ describe("estimateRepositoryRun", () => {
   it("calibrates from history and narrows the range", () => {
     const estimate = estimateRepositoryRun({
       ...base,
-      files: [{ sourceBytes: 10_000 }],
+      files: [file(10_000)],
       fileSamples: linearSamples(
         10_000,
         1,
@@ -115,7 +134,7 @@ describe("estimateRepositoryRun", () => {
       ...base,
       waivedCount: 3,
       survey: true,
-      files: [{ sourceBytes: 0 }],
+      files: [file(0)],
       fileSamples: [],
     });
     expect(estimate.files).toEqual({
@@ -130,9 +149,15 @@ describe("estimateRepositoryRun", () => {
   });
 
   it("schedules files across slots and reports what the time limit admits", () => {
-    const files = Array.from({ length: 100 }, (_, index) => ({
-      sourceBytes: (100 - index) * 1_000,
-    }));
+    // Byte size runs against change width, so the admitted files show which
+    // order the estimate follows.
+    const files = Array.from({ length: 100 }, (_, index) =>
+      file(
+        (index + 1) * 1_000,
+        100 - index,
+        `src/file-${String(index).padStart(3, "0")}.ts`,
+      ),
+    );
     const estimate = estimateRepositoryRun({
       ...base,
       files,
@@ -148,15 +173,15 @@ describe("estimateRepositoryRun", () => {
     // 25 rounds of 60 s against a 600 s ceiling: 10 rounds of 4 files fit.
     expect(estimate.duration.expectedSeconds).toBe(1_500);
     expect(estimate.duration.filesWithinLimit).toBe(40);
-    // The largest files run first, so they are the ones the limit admits.
-    const largestForty = files
+    // The widest changes run first, so they are the ones the limit admits.
+    const widestForty = files
       .slice(0, 40)
-      .reduce((sum, file) => sum + 10_000 + file.sourceBytes, 0);
-    expect(estimate.duration.tokensWithinLimit).toBe(largestForty);
+      .reduce((sum, { sourceBytes }) => sum + 10_000 + sourceBytes, 0);
+    expect(estimate.duration.tokensWithinLimit).toBe(widestForty);
   });
 
   it("says plainly when the run would exceed what is left", () => {
-    const files = [{ sourceBytes: 100_000 }];
+    const files = [file(100_000)];
     const within = estimateRepositoryRun({
       ...base,
       files,
