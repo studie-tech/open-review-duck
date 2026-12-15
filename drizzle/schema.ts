@@ -1050,6 +1050,11 @@ export const signOffs = createTable(
  * ones; a review event is written once when the reviewer signs off and is
  * only invalidated when they take that review back, so lifetime statistics
  * survive snapshot retention.
+ *
+ * A carried-over event holds experience earned on reviews whose sign-off rows
+ * were pruned before review events existed. It has an empty semantic hash, no
+ * duration and no complexity, counts toward experience only, and is never
+ * invalidated.
  */
 export const reviewEvents = createTable(
   "review_event",
@@ -1063,6 +1068,7 @@ export const reviewEvents = createTable(
     durationSeconds: integer().notNull(),
     complexity: integer().notNull(),
     experience: integer().notNull(),
+    carriedOver: boolean().notNull().default(false),
     invalidatedAt: timestamp({ withTimezone: true }),
   },
   (t) => [
@@ -1073,10 +1079,10 @@ export const reviewEvents = createTable(
       t.durationSeconds,
     ),
     // Lifetime totals and the review-day walk read only a reviewer's active
-    // events, so they are answered from this index alone.
+    // reviews, so they are answered from this index alone.
     index("review_event_active_idx")
       .on(t.userId, t.signedOffAt, t.durationSeconds, t.experience)
-      .where(sql`${t.invalidatedAt} is null`),
+      .where(sql`${t.invalidatedAt} is null and not ${t.carriedOver}`),
   ],
 );
 

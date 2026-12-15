@@ -70,8 +70,8 @@ export function reviewStreaks(
 }
 
 /**
- * Lists the distinct UTC days of a reviewer's active review events, newest
- * first.
+ * Lists the distinct UTC days of a reviewer's active reviews, newest first.
+ * Carried-over experience has no day of its own and is left out.
  *
  * Each step seeks the newest active event before the day already found, so
  * the walk costs one index descent per review day rather than a read of the
@@ -91,6 +91,7 @@ async function reviewDays(tx: Transaction, userId: string) {
           from ${reviewEvents}
           where ${reviewEvents.userId} = ${userId}
             and ${reviewEvents.invalidatedAt} is null
+            and not ${reviewEvents.carriedOver}
           order by ${reviewEvents.signedOffAt} desc
           limit 1
         )
@@ -102,6 +103,7 @@ async function reviewDays(tx: Transaction, userId: string) {
           from ${reviewEvents}
           where ${reviewEvents.userId} = ${userId}
             and ${reviewEvents.invalidatedAt} is null
+            and not ${reviewEvents.carriedOver}
             and ${reviewEvents.signedOffAt} < walk.day
           order by ${reviewEvents.signedOffAt} desc
           limit 1
@@ -112,13 +114,14 @@ async function reviewDays(tx: Transaction, userId: string) {
   return days.map(({ day }) => day);
 }
 
-/** The newest active review event of a reviewer, read at full precision. */
+/** The newest active review of a reviewer, read at full precision. */
 function latestReviewSql(userId: string) {
   return sql`(
     select max(${reviewEvents.signedOffAt})
     from ${reviewEvents}
     where ${reviewEvents.userId} = ${userId}
       and ${reviewEvents.invalidatedAt} is null
+      and not ${reviewEvents.carriedOver}
   )`;
 }
 
@@ -162,6 +165,7 @@ async function recordReviews(
               sql`${reviewUnits.complexity}`,
               sql`${signOffs.durationSeconds}`,
             ).as("experience"),
+            carriedOver: sql`false`.as("carriedOver"),
             invalidatedAt: sql`null::timestamptz`.as("invalidatedAt"),
           },
         )
@@ -219,6 +223,7 @@ async function withdrawReviews(
         sql`${signOffs.id} = any(${idArray(removed)})`,
         eq(reviewEvents.userId, userId),
         isNull(reviewEvents.invalidatedAt),
+        sql`not ${reviewEvents.carriedOver}`,
         eq(reviewEvents.signedOffAt, signOffs.signedOffAt),
         eq(reviewEvents.semanticHash, signOffs.semanticHash),
         eq(reviewEvents.durationSeconds, signOffs.durationSeconds),
@@ -338,6 +343,9 @@ function isSerializationFailure(error: unknown) {
 /**
  * Recomputes a reviewer's statistics from their review events.
  *
+ * Experience sums every active event, carried-over experience included, so
+ * experience a reviewer earned before review events existed is kept.
+ *
  * Sign-off transactions keep the statistics current; this pass corrects any
  * drift between the stored totals and the events. It reads under one
  * repeatable-read snapshot and takes no lock a sign-off waits for: a sign-off
@@ -434,7 +442,10 @@ export async function reconcileReviewStats(
   };
 }
 
-/** Lifetime totals of a reviewer's active review events. */
+/**
+ * Lifetime totals of a reviewer's active reviews. Carried-over experience is
+ * not a review, so it adds to none of them.
+ */
 export async function lifetimeReviewTotals(
   db: Pick<Database, "select">,
   userId: string,
@@ -453,7 +464,11 @@ export async function lifetimeReviewTotals(
     })
     .from(reviewEvents)
     .where(
-      and(eq(reviewEvents.userId, userId), isNull(reviewEvents.invalidatedAt)),
+      and(
+        eq(reviewEvents.userId, userId),
+        isNull(reviewEvents.invalidatedAt),
+        sql`not ${reviewEvents.carriedOver}`,
+      ),
     );
   return {
     reviews: totals?.reviews ?? 0,

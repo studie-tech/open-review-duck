@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -695,6 +696,87 @@ describe("review events", () => {
       });
       expect(outcome.failed).toBe(0);
       expect(await statsOf(userId)).toEqual(credited);
+    } finally {
+      await db.delete(users).where(eq(users.id, userId));
+      await db.delete(pullRequests).where(eq(pullRequests.id, pullRequestId));
+    }
+  });
+
+  it("keeps experience earned on pruned sign-offs through the migration carry-over", async () => {
+    const { userId, caller } = await reviewer();
+    const { pullRequestId, unitIds } = await pullRequestWith([
+      { semanticHash: "e".repeat(64), complexity: 4 },
+      { semanticHash: "f".repeat(64), complexity: 1 },
+    ]);
+    const [prunedId, keptId] = unitIds as [string, string];
+    const pruned = reviewExperience(4, 90);
+    const kept = reviewExperience(1, 90);
+    try {
+      await caller.signOffBatch({
+        signOffs: unitIds.map((unitId) => ({ unitId, durationSeconds: 90 })),
+      });
+      // The state before review events existed: the stored total still holds
+      // a review whose sign-off rows retention has already deleted.
+      await db.delete(reviewEvents).where(eq(reviewEvents.userId, userId));
+      await db.delete(reviewUnits).where(eq(reviewUnits.id, prunedId));
+      expect(await statsOf(userId)).toMatchObject({
+        experiencePoints: pruned + kept,
+      });
+
+      const migration = await readFile(
+        new URL(
+          "../../../../drizzle/0023_lifetime_review_events.sql",
+          import.meta.url,
+        ),
+        "utf8",
+      );
+      const backfill = migration
+        .split("--> statement-breakpoint")
+        .map((statement) => statement.trim())
+        .filter((statement) => statement.startsWith("INSERT INTO"));
+      expect(backfill).toHaveLength(2);
+      for (const statement of backfill) await db.execute(sql.raw(statement));
+
+      const events = await db
+        .select({
+          experience: reviewEvents.experience,
+          carriedOver: reviewEvents.carriedOver,
+        })
+        .from(reviewEvents)
+        .where(eq(reviewEvents.userId, userId))
+        .orderBy(reviewEvents.carriedOver);
+      expect(events).toEqual([
+        { experience: kept, carriedOver: false },
+        { experience: pruned, carriedOver: true },
+      ]);
+
+      await reconcileReviewStats(db, { deadline: Date.now() + 60_000 });
+      expect(await caller.gamification()).toMatchObject({
+        experiencePoints: pruned + kept,
+        totalSignOffs: 1,
+        reviewSeconds: 90,
+        reviewDays: 1,
+        currentStreak: 1,
+      });
+
+      await caller.unreview({ unitId: keptId });
+      expect(await statsOf(userId)).toEqual({
+        experiencePoints: pruned,
+        currentStreak: 0,
+        longestStreak: 0,
+        lastReviewDate: null,
+      });
+      expect(await caller.gamification()).toMatchObject({
+        experiencePoints: pruned,
+        totalSignOffs: 0,
+        reviewSeconds: 0,
+        reviewDays: 0,
+      });
+
+      await reconcileReviewStats(db, { deadline: Date.now() + 60_000 });
+      expect(await statsOf(userId)).toMatchObject({
+        experiencePoints: pruned,
+      });
     } finally {
       await db.delete(users).where(eq(users.id, userId));
       await db.delete(pullRequests).where(eq(pullRequests.id, pullRequestId));
