@@ -50,7 +50,11 @@ import {
   deepReviewFileTools,
 } from "./file-tools";
 import { deepReviewTreeLockKey } from "./finalize";
-import { RunHaltedError, withTransientRetry } from "./provider-retry";
+import {
+  type RunHalt,
+  RunHaltedError,
+  withTransientRetry,
+} from "./provider-retry";
 import { sanitizeReason } from "./redaction";
 import {
   DEEP_REVIEW_PLAN_MAX_CHECKPOINTS,
@@ -502,6 +506,17 @@ async function executeDeepReviewTurn(
   } catch (cause) {
     // The whole point of the catch: this file is now failed coverage, and the
     // other files of the run never learn that it happened.
+    if (cause instanceof RunHaltedError && cause.deferToNextTurn) {
+      // Nothing of this turn was recorded; the next turn's gate decides.
+      return {
+        done: false,
+        state: "selected",
+        itemId: item.id,
+        path: item.path,
+        failureClass: null,
+        reason: null,
+      };
+    }
     if (cause instanceof RunHaltedError) {
       return await closeItem(db, {
         job,
@@ -525,31 +540,72 @@ async function executeDeepReviewTurn(
 }
 
 /**
- * Re-reads whether the run was stopped or ran out of time since the turn began.
+ * Re-runs the run gate for a model call about to be retried.
  *
- * Only cancellation and the wall clock are checked: a retry spends nothing
- * until it succeeds, so the tree's spend has not moved since the gate read it.
+ * A retry waits, and while it waits the run can be stopped, run out of time,
+ * or have its reservation spent by sibling lanes. The same gate the turn
+ * passed before its first attempt is read again with fresh numbers. A stop the
+ * gate would close the file for ends the retries with that stop. A budget the
+ * turn's investigation no longer fits is handed back to the next durable turn,
+ * whose gate decides between a closing turn and a budget failure exactly as it
+ * would have before the first attempt. A closing turn is allowed to finish.
  */
-async function readRunHalt(db: Database, parentJobId: string) {
-  const parent = await db.query.aiJobs.findFirst({
-    columns: { startedAt: true, cancelledAt: true, status: true },
-    where: eq(aiJobs.id, parentJobId),
-  });
+async function readRetryHalt(
+  db: Database,
+  input: {
+    parent: ReviewJob;
+    closing: boolean;
+    pendingInputTokens: number;
+    pricing?: {
+      promptNanoUsdPerToken: number;
+      completionNanoUsdPerToken: number;
+    };
+  },
+): Promise<RunHalt | null> {
+  const [parent, usage, selectedFiles] = await Promise.all([
+    db.query.aiJobs.findFirst({
+      columns: {
+        startedAt: true,
+        cancelledAt: true,
+        status: true,
+        reservedInputTokens: true,
+        reservedOutputTokens: true,
+        reservedMicroUsd: true,
+      },
+      where: eq(aiJobs.id, input.parent.id),
+    }),
+    readDeepReviewRunUsage(db, input.parent.id),
+    db.$count(aiReviewItems, eq(aiReviewItems.parentJobId, input.parent.id)),
+  ]);
   if (!parent) return null;
-  return deepReviewRunStop({
-    parent: {
-      ...parent,
-      reservedInputTokens: 0,
-      reservedOutputTokens: 0,
-      reservedMicroUsd: 0,
-    },
-    usage: {
-      toolCalls: 0,
-      sourceBytes: 0,
-      consumedTokens: 0,
-      consumedMicroUsd: 0,
+  const stop = deepReviewRunStop({
+    parent,
+    usage,
+    limits: {
+      maxToolCalls: Math.max(
+        env.AI_MAX_TOOL_CALLS,
+        selectedFiles * env.DEEP_REVIEW_TOOL_CALLS_PER_FILE,
+      ),
     },
   });
+  if (stop && !stop.allowClosingTurn) return stop;
+  if (input.closing) return null;
+  if (stop) return { ...stop, deferToNextTurn: true };
+  const budget = boundedTurnOutput({
+    pendingInputTokens: input.pendingInputTokens,
+    reservedTokens: parent.reservedInputTokens + parent.reservedOutputTokens,
+    consumedTokens: usage.consumedTokens,
+    reservedMicroUsd: parent.reservedMicroUsd,
+    consumedMicroUsd: usage.consumedMicroUsd,
+    pricing: input.pricing,
+  });
+  if (!budget.limit) return null;
+  return {
+    failureClass: "budget",
+    reason:
+      "The review reached its managed reservation before this file was reviewed.",
+    deferToNextTurn: true,
+  };
 }
 
 /** Runs the model for one turn and records whatever it settles the item as. */
@@ -676,7 +732,18 @@ async function runAgentTurn(
           providerOptions: resolved.providerOptions,
           telemetry: { isEnabled: false },
         }),
-      { halted: () => readRunHalt(db, parent.id) },
+      {
+        halted: () =>
+          readRetryHalt(db, {
+            parent,
+            closing: finalTurn,
+            pendingInputTokens: estimatePendingInputTokens(
+              messages,
+              agent.systemPrompt,
+            ),
+            pricing: pricing ?? undefined,
+          }),
+      },
     ),
   );
   const sequenceStart = messages.length;
