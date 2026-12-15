@@ -33,6 +33,7 @@ vi.mock("~/server/ai/plan", () => ({
   managedSaasModel: () => modelId,
 }));
 
+import { readMonthlyTokenUsage } from "./monthly-usage";
 import { createAiJob, settleAiJobQuota } from "./service";
 
 const fixture = {
@@ -262,5 +263,111 @@ describe("managed AI quota", () => {
     });
     expect(day?.inputTokens).toBe(50);
     expect(day?.outputTokens).toBe(10);
+  });
+
+  describe("running deep reviews", () => {
+    /** Clears today's settled usage so only the jobs under test count. */
+    async function resetDailyUsage() {
+      await db
+        .insert(aiUsage)
+        .values({
+          workspaceId: fixture.workspaceId,
+          userId: fixture.userId,
+          day: utcDayStart(),
+          requests: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+        })
+        .onConflictDoUpdate({
+          target: [aiUsage.workspaceId, aiUsage.userId, aiUsage.day],
+          set: { requests: 0, inputTokens: 0, outputTokens: 0 },
+        });
+    }
+
+    /** Inserts an unsettled review whose children spent the given tokens. */
+    async function insertRunningReview(childTokens: number[]) {
+      const parentId = randomUUID();
+      const job = {
+        workspaceId: fixture.workspaceId,
+        pullRequestId: fixture.pullRequestId,
+        snapshotId: fixture.snapshotId,
+        userId: fixture.userId,
+      };
+      await db
+        .insert(aiJobs)
+        .values({ ...job, id: parentId, kind: "review", status: "running" });
+      await db.insert(aiJobs).values(
+        childTokens.map((tokens) => ({
+          ...job,
+          kind: "review_file" as const,
+          parentJobId: parentId,
+          status: "completed" as const,
+          inputTokens: tokens,
+          outputTokens: 0,
+          totalTokens: tokens,
+        })),
+      );
+      return parentId;
+    }
+
+    /** Reads this month's usage for the fixture user. */
+    function monthlyUsage() {
+      const now = new Date();
+      return readMonthlyTokenUsage(db, {
+        userId: fixture.userId,
+        startsAt: new Date(
+          Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1),
+        ),
+        resetsAt: new Date(
+          Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1),
+        ),
+      });
+    }
+
+    it("counts a running review's children against the monthly ceiling", async () => {
+      await resetDailyUsage();
+      const parentId = await insertRunningReview([60_000, 40_000]);
+      try {
+        await expect(monthlyUsage()).resolves.toEqual({
+          settledTokens: 0,
+          runningTokens: 100_000,
+        });
+        await expect(createAiJob(db, explainInput())).rejects.toThrow(
+          "Monthly AI token limit reached",
+        );
+      } finally {
+        await db.delete(aiJobs).where(eq(aiJobs.id, parentId));
+      }
+    });
+
+    it("counts a review once, before and after it settles", async () => {
+      await resetDailyUsage();
+      const parentId = await insertRunningReview([30_000, 20_000]);
+      try {
+        // Rolling the children up leaves the same tokens on the parent.
+        await db
+          .update(aiJobs)
+          .set({ inputTokens: 50_000, outputTokens: 0 })
+          .where(eq(aiJobs.id, parentId));
+        await expect(monthlyUsage()).resolves.toEqual({
+          settledTokens: 0,
+          runningTokens: 50_000,
+        });
+
+        await settleAiJobQuota(db, parentId, {
+          input: 50_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 50_000,
+        });
+        await expect(monthlyUsage()).resolves.toEqual({
+          settledTokens: 50_000,
+          runningTokens: 0,
+        });
+      } finally {
+        await db.delete(aiJobs).where(eq(aiJobs.id, parentId));
+      }
+    });
   });
 });

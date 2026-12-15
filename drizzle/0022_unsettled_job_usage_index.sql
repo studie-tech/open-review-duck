@@ -1,0 +1,1 @@
+CREATE INDEX "ai_job_unsettled_user_idx" ON "open_review_duck_ai_job" USING btree ("userId","createdAt") WHERE "open_review_duck_ai_job"."parentJobId" is null and "open_review_duck_ai_job"."quotaSettledAt" is null;

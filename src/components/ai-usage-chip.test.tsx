@@ -15,6 +15,7 @@ const queryState = vi.hoisted(() => ({
   },
   planUsage: null as null | {
     usedTokens: number;
+    runningTokens?: number;
     limitTokens: number;
     remainingTokens: number;
     resetsAt: Date;
@@ -60,6 +61,26 @@ describe("AiUsageChip", () => {
     expect(
       screen.getByRole("progressbar", { name: "Monthly AI token usage" }),
     ).toHaveAttribute("aria-valuenow", "25000");
+  });
+
+  it("counts running work and labels it as provisional", () => {
+    queryState.planUsage = {
+      usedTokens: 7_337_000,
+      runningTokens: 7_300_000,
+      limitTokens: 20_000_000,
+      remainingTokens: 12_663_000,
+      resetsAt: new Date("2027-01-01T00:00:00Z"),
+    };
+
+    const { container } = render(<AiUsageChip deploymentMode="saas" />);
+
+    expect(screen.getByText("7.3m/20m")).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", {
+        name: "AI usage, 7.3m of 20m tokens used, Includes 7.3m from work still running, provisional until it finishes · 12.7m left · resets Jan 1",
+      }),
+    ).toBeInTheDocument();
+    expect(container.querySelector("[data-ai-running]")).not.toBeNull();
   });
 
   const statusCases = [
