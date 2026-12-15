@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import {
   afterAll,
   afterEach,
@@ -20,6 +20,7 @@ import {
   syncQueueRequests,
   syncRuns,
   users,
+  workflowRuns,
   workspaceMembers,
   workspaces,
 } from "@/drizzle/schema";
@@ -37,6 +38,7 @@ import { deferredSyncStartWorkflow } from "./deferred-sync-start";
 import { recoverAbandonedPullRequestSyncs } from "./recovery";
 import { repositoryBranchSyncWorkflow } from "./repository-branch-sync";
 import {
+  FollowUpAlreadyOpenedError,
   reopenPendingFollowUps,
   settleQuietly,
   startDeferredSyncIfDue,
@@ -69,11 +71,12 @@ const mocks = vi.hoisted(() => ({
   sync: vi.fn(),
   cleanup: vi.fn(),
   intake: vi.fn(),
+  cancel: vi.fn(),
   remoteState: "open" as "open" | "merged" | "closed",
 }));
 vi.mock("workflow/api", () => ({
-  /** Answers a durable run that can always be cancelled. */
-  getRun: () => ({ cancel: async () => undefined }),
+  /** Answers a durable run whose cancellation the test controls. */
+  getRun: () => ({ cancel: mocks.cancel }),
   start: mocks.start,
 }));
 vi.mock("workflow", () => ({
@@ -108,6 +111,10 @@ vi.mock("~/server/providers/credentials", async (importOriginal) => ({
       webUrl: `https://github.com/reviewduck/coalescing/pull/${number}`,
       labels: [],
     }),
+    /** Fails the first read an analysis makes past the ended-PR guard. */
+    getChangedFiles: async () => {
+      throw new Error("Read past the ended pull request guard");
+    },
   }),
 }));
 
@@ -242,6 +249,60 @@ async function runs() {
   return rows.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
 }
 
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/** Creates a promise that one side resolves to let the other go on. */
+function signal() {
+  const settlers: (() => void)[] = [];
+  const promise = new Promise<void>((settle) => {
+    settlers.push(settle);
+  });
+  return { promise, resolve: () => settlers[0]?.() };
+}
+
+/**
+ * Runs `waiter` after it has read the database but while it waits for an
+ * advisory lock that a concurrent request holds as it makes `change`.
+ */
+async function raceForLock<T>(
+  lockKey: string,
+  change: (tx: Transaction) => Promise<unknown>,
+  waiter: () => Promise<T>,
+) {
+  const released = signal();
+  const holding = signal();
+  const holder = db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${lockKey}))`);
+    await change(tx);
+    holding.resolve();
+    await released.promise;
+  });
+  await holding.promise;
+  const outcome = waiter();
+  for (let poll = 0; poll < 200; poll++) {
+    const { rows } = await db.execute<{ waiting: number }>(
+      sql`select count(*)::int as waiting from pg_locks where locktype = 'advisory' and not granted and objid::bigint = (hashtext(${lockKey})::bigint & 4294967295)`,
+    );
+    if ((rows[0]?.waiting ?? 0) > 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  released.resolve();
+  await holder;
+  return outcome;
+}
+
+/** Creates a workspace that does not hold the fixture's repository. */
+async function otherWorkspace() {
+  const id = randomUUID();
+  await db.insert(workspaces).values({
+    id,
+    ownerId: fixture.userId,
+    name: "Other workspace",
+    slug: `coalescing-other-${randomUUID()}`,
+  });
+  return id;
+}
+
 beforeAll(async () => {
   await db.insert(users).values({ id: fixture.userId });
   await db.insert(workspaces).values({
@@ -335,6 +396,8 @@ beforeEach(async () => {
   mocks.cleanup.mockReset();
   mocks.intake.mockReset();
   mocks.intake.mockResolvedValue({ skipped: true });
+  mocks.cancel.mockReset();
+  mocks.cancel.mockResolvedValue(undefined);
   mocks.remoteState = "open";
   mocks.start.mockImplementation(async (workflow, args: string[]) => ({
     runId:
@@ -607,6 +670,98 @@ describe("pull-request synchronization coalescing", () => {
   });
 });
 
+describe("timers racing later requests", () => {
+  /** Names the advisory lock that guards the fixture pull request's runs. */
+  function scopeLock() {
+    return `sync-workflow:${fixture.repositoryId}:${NUMBER}`;
+  }
+
+  it("sleeps again when a request pushed the start back as the timer woke", async () => {
+    const waiting = await push();
+    at(new Date(T0.getTime() + SYNC_QUIET_PERIOD_MS));
+    const later = new Date(T0.getTime() + SYNC_QUIET_PERIOD_MS + 60_000);
+    const outcome = await raceForLock(
+      scopeLock(),
+      (tx) =>
+        tx
+          .update(syncRuns)
+          .set({ deferredUntil: later })
+          .where(eq(syncRuns.id, waiting.syncId)),
+      () =>
+        startDeferredSyncIfDue(db, {
+          kind: "sync_pull_request",
+          runId: waiting.syncId,
+        }),
+    );
+    expect(outcome).toEqual({
+      syncId: waiting.syncId,
+      started: false,
+      wakeAt: later.getTime(),
+    });
+    expect(await run(waiting.syncId)).toMatchObject({
+      status: "queued",
+      deferredUntil: later,
+    });
+    expect(starts().analyses).toBe(0);
+  });
+
+  it("leaves a run a reviewer started as the timer woke alone", async () => {
+    const waiting = await push();
+    at(new Date(T0.getTime() + SYNC_QUIET_PERIOD_MS));
+    const before = await run(waiting.syncId);
+    const outcome = await raceForLock(
+      scopeLock(),
+      (tx) =>
+        tx
+          .update(syncRuns)
+          .set({
+            deferredUntil: null,
+            workflowStartLeaseExpiresAt: new Date(Date.now() + 60_000),
+          })
+          .where(eq(syncRuns.id, waiting.syncId)),
+      () =>
+        startDeferredSyncIfDue(db, {
+          kind: "sync_pull_request",
+          runId: waiting.syncId,
+        }),
+    );
+    expect(outcome).toEqual({ syncId: waiting.syncId, started: false });
+    expect((await run(waiting.syncId))?.requestVersion).toBe(
+      before?.requestVersion,
+    );
+    expect(starts().analyses).toBe(0);
+  });
+
+  it("sleeps again when a branch check pushed the start back as the timer woke", async () => {
+    const waiting = await startRepositoryBranchSync(db, {
+      workspaceId: fixture.workspaceId,
+      monitorId: fixture.monitorId,
+      defer: true,
+    });
+    at(new Date(T0.getTime() + SYNC_QUIET_PERIOD_MS));
+    const later = new Date(T0.getTime() + SYNC_QUIET_PERIOD_MS + 60_000);
+    const outcome = await raceForLock(
+      `repository-sync-workflow:${fixture.monitorId}`,
+      (tx) =>
+        tx
+          .update(repositoryBranchSyncRuns)
+          .set({ deferredUntil: later })
+          .where(eq(repositoryBranchSyncRuns.id, waiting.syncId)),
+      () =>
+        startDeferredSyncIfDue(db, {
+          kind: "sync_repository_branch",
+          runId: waiting.syncId,
+        }),
+    );
+    expect(outcome).toEqual({
+      syncId: waiting.syncId,
+      started: false,
+      wakeAt: later.getTime(),
+    });
+    expect(starts().captures).toBe(0);
+  });
+});
+
 describe("follow-ups requested during an analysis", () => {
   it("opens one waiting follow-up after an automatic analysis the pull request moved under", async () => {
     const analysis = await analyze();
@@ -835,6 +990,98 @@ describe("follow-up chains and failed analyses", () => {
     expect(followUps[0]?.deferredUntil).not.toBeNull();
   });
 
+  it("opens a follow-up once when callers race over the ended run", async () => {
+    const ended = await insertRun({
+      status: "completed",
+      completedAt: T0,
+      followUpRequestedAt: seconds(-30),
+    });
+    const first = await startPullRequestSyncFollowUp(db, ended.id);
+    // The follow-up ends before a second caller, holding the same request,
+    // gets to open one.
+    await db
+      .update(syncRuns)
+      .set({
+        status: "completed",
+        completedAt: seconds(1),
+        deferredUntil: null,
+      })
+      .where(eq(syncRuns.id, first?.syncId ?? ""));
+    await expect(
+      startPullRequestSync(db, {
+        workspaceId: fixture.workspaceId,
+        repositoryId: fixture.repositoryId,
+        pullRequestNumber: NUMBER,
+        defer: true,
+        followUpCount: 1,
+        requestedAt: seconds(-30),
+        followUpOf: { syncId: ended.id, requestedAt: seconds(-30) },
+      }),
+    ).rejects.toBeInstanceOf(FollowUpAlreadyOpenedError);
+    expect(await runs()).toHaveLength(2);
+  });
+
+  it("keeps the follow-up asked for when its run cannot be started", async () => {
+    const ended = await insertRun({
+      status: "failed",
+      completedAt: T0,
+      reviewerRequestedAt: seconds(-60),
+      followUpRequestedAt: seconds(-30),
+    });
+    mocks.start.mockRejectedValueOnce(new Error("Workflows unavailable"));
+    await expect(startPullRequestSyncFollowUp(db, ended.id)).rejects.toThrow(
+      "Workflows unavailable",
+    );
+    expect((await run(ended.id))?.followUpRequestedAt).toEqual(seconds(-30));
+  });
+
+  it("opens no follow-up for a pull request that was merged", async () => {
+    await db
+      .update(pullRequests)
+      .set({ state: "merged" })
+      .where(eq(pullRequests.id, fixture.pullRequestId));
+    const ended = await insertRun({
+      status: "completed",
+      completedAt: T0,
+      followUpRequestedAt: seconds(-30),
+    });
+    await expect(
+      startPullRequestSyncFollowUp(db, ended.id),
+    ).resolves.toBeUndefined();
+    expect(await runs()).toHaveLength(1);
+    expect((await run(ended.id))?.followUpRequestedAt).toBeNull();
+  });
+
+  it("keeps a reviewer's explicit request explicit when a follow-up joins it", async () => {
+    const ended = await insertRun({
+      status: "completed",
+      completedAt: T0,
+      followUpRequestedAt: seconds(-30),
+    });
+    await db.insert(syncQueueRequests).values({
+      syncRunId: ended.id,
+      userId: fixture.userId,
+      source: "all",
+      explicit: false,
+    });
+    const opened = await startPullRequestSync(db, {
+      workspaceId: fixture.workspaceId,
+      repositoryId: fixture.repositoryId,
+      pullRequestNumber: NUMBER,
+      reviewer: true,
+      queue: { userId: fixture.userId, source: "manual", explicit: true },
+    });
+    const followUp = await startPullRequestSyncFollowUp(db, ended.id, {
+      immediate: true,
+    });
+    expect(followUp?.syncId).toBe(opened.syncId);
+    await expect(
+      db.query.syncQueueRequests.findFirst({
+        where: eq(syncQueueRequests.syncRunId, opened.syncId),
+      }),
+    ).resolves.toMatchObject({ explicit: true });
+  });
+
   it("asks for nothing when a run fails having read every request", async () => {
     const analysis = await analyze();
     mocks.sync.mockRejectedValueOnce(new Error("Download failed"));
@@ -861,6 +1108,22 @@ describe("cancelling a synchronization", () => {
         deferredUntil: new Date(seconds(20).getTime() + SYNC_QUIET_PERIOD_MS),
       }),
     ]);
+  });
+
+  it("settles a cancelled analysis even when its workflow cannot be cancelled", async () => {
+    const analysis = await analyze();
+    await markRunning(analysis.syncId);
+    at(seconds(20));
+    await push();
+    at(seconds(30));
+    mocks.cancel.mockRejectedValueOnce(new Error("Workflow world unreachable"));
+    await expect(
+      reviewer().cancelSync({ syncId: analysis.syncId }),
+    ).rejects.toThrow("Workflow world unreachable");
+    expect(mocks.cancel).toHaveBeenCalledOnce();
+    expect((await run(analysis.syncId))?.status).toBe("cancelled");
+    const followUps = (await runs()).filter(({ id }) => id !== analysis.syncId);
+    expect(followUps).toEqual([expect.objectContaining({ status: "queued" })]);
   });
 
   it("cancels a waiting run that has no workflow yet", async () => {
@@ -922,7 +1185,7 @@ describe("catching up within a deadline", () => {
         },
         { deadline: Date.now() - 1 },
       ),
-    ).resolves.toBe(false);
+    ).resolves.toEqual({ maintained: false });
     expect(mocks.cleanup).toHaveBeenCalledWith(
       expect.anything(),
       fixture.repositoryId,
@@ -939,21 +1202,20 @@ describe("catching up within a deadline", () => {
       .where(eq(repositories.id, fixture.repositoryId));
   });
 
-  it("reopens follow-ups oldest first past one that keeps failing", async () => {
-    const otherWorkspaceId = randomUUID();
-    await db.insert(workspaces).values({
-      id: otherWorkspaceId,
-      ownerId: fixture.userId,
-      name: "Other workspace",
-      slug: `coalescing-other-${randomUUID()}`,
-    });
-    // Its workspace does not hold the repository, so opening it fails.
-    const broken = await insertRun({
-      workspaceId: otherWorkspaceId,
-      status: "completed",
-      completedAt: T0,
-      followUpRequestedAt: seconds(-90),
-    });
+  it("reopens follow-ups oldest first past more than a page that keep failing", async () => {
+    const otherWorkspaceId = await otherWorkspace();
+    // Their workspace does not hold the repository, so opening them fails.
+    const broken = [];
+    for (let index = 0; index < 11; index++) {
+      broken.push(
+        await insertRun({
+          workspaceId: otherWorkspaceId,
+          status: "completed",
+          completedAt: T0,
+          followUpRequestedAt: seconds(-90 + index),
+        }),
+      );
+    }
     const owed = await insertRun({
       status: "completed",
       completedAt: T0,
@@ -963,7 +1225,11 @@ describe("catching up within a deadline", () => {
       reopenPendingFollowUps(db, { repositoryId: fixture.repositoryId }),
     ).resolves.toBe(1);
     expect((await run(owed.id))?.followUpRequestedAt).toBeNull();
-    expect((await run(broken.id))?.followUpRequestedAt).toEqual(seconds(-90));
+    for (const [index, failing] of broken.entries()) {
+      expect((await run(failing.id))?.followUpRequestedAt).toEqual(
+        seconds(-90 + index),
+      );
+    }
     await db.delete(workspaces).where(eq(workspaces.id, otherWorkspaceId));
   });
 });
@@ -1142,6 +1408,90 @@ describe("repository maintenance after synchronizations end", () => {
     expectMaintainedOnce();
   });
 
+  it("is marked due even when the follow-up cannot be opened", async () => {
+    const otherWorkspaceId = await otherWorkspace();
+    // Its workspace does not hold the repository, so opening it fails.
+    const ended = await insertRun({
+      workspaceId: otherWorkspaceId,
+      status: "cancelled",
+      completedAt: T0,
+      followUpRequestedAt: seconds(-30),
+    });
+    await settleQuietly(db, ended.id);
+    expect(await maintenanceDueAt()).toEqual(T0);
+    expect((await run(ended.id))?.followUpRequestedAt).toEqual(seconds(-30));
+    await db.delete(workspaces).where(eq(workspaces.id, otherWorkspaceId));
+  });
+
+  it("waits for a retried run whose latest attempt is in flight", async () => {
+    const firstAttempt = new Date(T0.getTime() - 2 * MAINTENANCE_IN_FLIGHT_MS);
+    const [workflow] = await db
+      .insert(workflowRuns)
+      .values({
+        workspaceId: fixture.workspaceId,
+        providerRunId: `wrun_retry_${randomUUID()}`,
+        kind: "sync_pull_request",
+        status: "running",
+        startedAt: seconds(-60),
+      })
+      .returning();
+    await insertRun({
+      status: "running",
+      createdAt: firstAttempt,
+      startedAt: firstAttempt,
+      workflowRunId: workflow?.id,
+    });
+    const ended = await insertRun({ status: "completed", completedAt: T0 });
+    await settleEndedPullRequestSync(db, ended.id, { maintain: "now" });
+    expect(mocks.cleanup).not.toHaveBeenCalled();
+    expect(mocks.intake).not.toHaveBeenCalled();
+    await db
+      .delete(syncRuns)
+      .where(eq(syncRuns.repositoryId, fixture.repositoryId));
+    await db
+      .delete(workflowRuns)
+      .where(eq(workflowRuns.id, workflow?.id ?? ""));
+  });
+
+  it("passes over repositories a run in flight still holds", async () => {
+    const busy = Array.from({ length: 25 }, () => randomUUID());
+    await db.insert(repositories).values(
+      busy.map((id, index) => ({
+        id,
+        workspaceId: fixture.workspaceId,
+        connectionId: fixture.connectionId,
+        externalId: `coalescing-busy-${id}`,
+        owner: "reviewduck",
+        name: `coalescing-busy-${index}`,
+        defaultBranch: "main",
+        webUrl: `https://github.com/reviewduck/coalescing-busy-${index}`,
+        syncMaintenanceDueAt: seconds(-3_600 + index),
+      })),
+    );
+    await db.insert(syncRuns).values(
+      busy.map((repositoryId) => ({
+        workspaceId: fixture.workspaceId,
+        repositoryId,
+        pullRequestNumber: 1,
+        status: "running" as const,
+        startedAt: T0,
+      })),
+    );
+    await db
+      .update(repositories)
+      .set({ syncMaintenanceDueAt: seconds(-60) })
+      .where(eq(repositories.id, fixture.repositoryId));
+    await maintainDueRepositories(db, { deadline: Date.now() + 60_000 });
+    expect(await maintenanceDueAt()).toBeNull();
+    expect(mocks.cleanup).toHaveBeenCalledWith(
+      expect.anything(),
+      fixture.repositoryId,
+      expect.any(Number),
+    );
+    await db.delete(syncRuns).where(inArray(syncRuns.repositoryId, busy));
+    await db.delete(repositories).where(inArray(repositories.id, busy));
+  });
+
   it("is marked due after a run whose workflow could not be started", async () => {
     mocks.start.mockRejectedValue(new Error("Workflow world unavailable"));
     await expect(analyze()).rejects.toThrow("Workflow world unavailable");
@@ -1253,10 +1603,14 @@ describe("pull requests that are new or have ended", () => {
 
   it("reads an ended pull request past the guard for a reviewer", async () => {
     mocks.remoteState = "merged";
-    const outcome = await actual
-      .syncPullRequest(db, fixture.repositoryId, NUMBER, { analyzeEnded: true })
-      .catch((cause: unknown) => cause);
-    expect(outcome).not.toBeInstanceOf(actual.PullRequestEndedError);
+    await expect(
+      actual.syncPullRequest(db, fixture.repositoryId, NUMBER, {
+        analyzeEnded: true,
+      }),
+    ).rejects.toThrow("Read past the ended pull request guard");
+    await expect(
+      actual.syncPullRequest(db, fixture.repositoryId, NUMBER),
+    ).rejects.toBeInstanceOf(actual.PullRequestEndedError);
   });
 
   it("completes the run of an ended pull request without a snapshot", async () => {
@@ -1325,6 +1679,21 @@ describe("repository-branch synchronization coalescing", () => {
     });
     expect(all).toHaveLength(1);
     expect(starts()).toEqual({ timers: 1, analyses: 0, captures: 1 });
+  });
+
+  it("recaptures the branch when a forced check starts a waiting run", async () => {
+    const waiting = await check();
+    await startRepositoryBranchSync(db, {
+      workspaceId: fixture.workspaceId,
+      monitorId: fixture.monitorId,
+      force: true,
+    });
+    await expect(
+      db.query.repositoryBranchSyncRuns.findFirst({
+        where: eq(repositoryBranchSyncRuns.id, waiting.syncId),
+      }),
+    ).resolves.toMatchObject({ force: true, deferredUntil: null });
+    expect(starts().captures).toBe(1);
   });
 
   it("starts a waiting branch run when its timer fires", async () => {

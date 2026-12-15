@@ -1,6 +1,15 @@
 import "server-only";
 
-import { and, asc, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  notInArray,
+  sql,
+} from "drizzle-orm";
 import { getRun, start } from "workflow/api";
 import {
   aiJobs,
@@ -169,6 +178,44 @@ class WaitingRunGoneError extends Error {
   override name = "WaitingRunGoneError";
 }
 
+/** A request pushed the waiting run's start back after its timer woke. */
+class WaitingRunPostponedError extends Error {
+  override name = "WaitingRunPostponedError";
+  readonly wakeAt: number;
+
+  /** Records when the timer must look again. */
+  constructor(deferredUntil: Date) {
+    super("The waiting run's start was pushed back");
+    this.wakeAt = deferredUntil.getTime();
+  }
+}
+
+/**
+ * Identifies the waiting run a timer or recovery starts, and by when its
+ * start time must have passed; without `dueBy` it starts regardless.
+ */
+interface WaitingRunStart {
+  runId: string;
+  dueBy?: Date;
+}
+
+/**
+ * Confirms, under the run's locks, that the run a timer or recovery woke for
+ * is still waiting and due: a request may have started it or pushed its start
+ * back since the run was read.
+ */
+function assertWaitingRunDue(
+  active: { id: string; deferredUntil: Date | null } | undefined,
+  waiting: WaitingRunStart,
+) {
+  if (active?.id !== waiting.runId || !active.deferredUntil) {
+    throw new WaitingRunGoneError();
+  }
+  if (waiting.dueBy && active.deferredUntil > waiting.dueBy) {
+    throw new WaitingRunPostponedError(active.deferredUntil);
+  }
+}
+
 /**
  * Reports whether a request must start an active run itself rather than join
  * it: a waiting run whose timer evidently died, or a run whose starter died
@@ -198,9 +245,11 @@ function startRepositoryBranchSyncNow(
     workspaceId: string;
     monitorId: string;
     force?: boolean;
-    onlyRun?: string;
+    onlyWaiting?: WaitingRunStart;
   },
 ) {
+  // Reservation polling repeats once the run's start time has been cleared.
+  let waitingChecked = false;
   return establishReservedWorkflow({
     reserve: () =>
       db.transaction(async (tx) => {
@@ -221,8 +270,9 @@ function startRepositoryBranchSyncNow(
           ),
           orderBy: [desc(repositoryBranchSyncRuns.createdAt)],
         });
-        if (input.onlyRun && active?.id !== input.onlyRun) {
-          throw new WaitingRunGoneError();
+        if (input.onlyWaiting && !waitingChecked) {
+          assertWaitingRunDue(active, input.onlyWaiting);
+          waitingChecked = true;
         }
         if (active?.deferredUntil) {
           // Linking takes the workflow-start lock before it writes the run.
@@ -231,7 +281,11 @@ function startRepositoryBranchSyncNow(
           );
           await tx
             .update(repositoryBranchSyncRuns)
-            .set({ deferredUntil: null })
+            .set({
+              deferredUntil: null,
+              // A forced check recaptures the branch the waiting run reads.
+              ...(input.force ? { force: true } : {}),
+            })
             .where(eq(repositoryBranchSyncRuns.id, active.id));
         }
         if (active) {
@@ -349,10 +403,53 @@ interface PullRequestSyncRequest {
   /** How many automatic follow-ups in a row this request continues. */
   followUpCount?: number;
   /**
-   * Start only this run: a waiting run's timer must not start or join
-   * another one once its own was cancelled or ended.
+   * Start only this waiting run: its timer must not start or join another
+   * run once its own was started, cancelled or ended, nor start it before a
+   * later request's start time.
    */
-  onlyRun?: string;
+  onlyWaiting?: WaitingRunStart;
+  /**
+   * The ended run whose recorded follow-up this request opens. It is taken
+   * from that run in the same transaction that opens or joins the follow-up,
+   * so callers racing over one ended run open it once.
+   */
+  followUpOf?: FollowUpHandoff;
+}
+
+/** An ended run's follow-up request, as the caller handing it over read it. */
+interface FollowUpHandoff {
+  syncId: string;
+  requestedAt: Date;
+  /** Set once a transaction that opens or joins the follow-up took it. */
+  taken?: boolean;
+}
+
+/** Another caller already opened the follow-up an ended run asked for. */
+export class FollowUpAlreadyOpenedError extends Error {
+  override name = "FollowUpAlreadyOpenedError";
+}
+
+/**
+ * Takes an ended run's follow-up request inside the transaction that opens
+ * or joins its follow-up, once per handoff.
+ */
+async function takeFollowUpRequest(
+  tx: Parameters<Parameters<Database["transaction"]>[0]>[0],
+  handoff: FollowUpHandoff | undefined,
+) {
+  if (!handoff || handoff.taken) return;
+  const taken = await tx
+    .update(syncRuns)
+    .set({ followUpRequestedAt: null })
+    .where(
+      and(
+        eq(syncRuns.id, handoff.syncId),
+        eq(syncRuns.followUpRequestedAt, handoff.requestedAt),
+      ),
+    )
+    .returning({ id: syncRuns.id });
+  if (taken.length === 0) throw new FollowUpAlreadyOpenedError();
+  handoff.taken = true;
 }
 
 /**
@@ -442,6 +539,7 @@ async function deferPullRequestSync(
     if (!active && !(await pullRequestHasSnapshot(tx, input))) {
       return undefined;
     }
+    await takeFollowUpRequest(tx, input.followUpOf);
     let run = active;
     let created = false;
     if (!run) {
@@ -553,6 +651,8 @@ async function pullRequestHasSnapshot(
 /** Starts or joins the pull request's run without waiting for it to settle. */
 function startPullRequestSyncNow(db: Database, input: PullRequestSyncRequest) {
   let recordedActiveId: string | undefined;
+  // Reservation polling repeats once the run's start time has been cleared.
+  let waitingChecked = false;
   return establishReservedWorkflow({
     reserve: () =>
       db.transaction(async (tx) => {
@@ -593,9 +693,11 @@ function startPullRequestSyncNow(db: Database, input: PullRequestSyncRequest) {
             ),
           });
         }
-        if (input.onlyRun && active?.id !== input.onlyRun) {
-          throw new WaitingRunGoneError();
+        if (input.onlyWaiting && !waitingChecked) {
+          assertWaitingRunDue(active, input.onlyWaiting);
+          waitingChecked = true;
         }
+        await takeFollowUpRequest(tx, input.followUpOf);
         if (active?.deferredUntil) {
           await tx
             .update(syncRuns)
@@ -644,7 +746,7 @@ function startPullRequestSyncNow(db: Database, input: PullRequestSyncRequest) {
                   ],
                   set: {
                     source: input.queue.source,
-                    explicit: input.queue.explicit,
+                    explicit: sql`${syncQueueRequests.explicit} or ${input.queue.explicit}`,
                   },
                 });
             },
@@ -730,6 +832,15 @@ function startPullRequestSyncNow(db: Database, input: PullRequestSyncRequest) {
           ),
         )
         .returning({ id: syncRuns.id });
+      if (input.followUpOf?.taken) {
+        // The ended run asks for its follow-up again, for a later pass.
+        await db
+          .update(syncRuns)
+          .set({
+            followUpRequestedAt: sql`greatest(${syncRuns.followUpRequestedAt}, ${input.followUpOf.requestedAt.toISOString()}::timestamptz)`,
+          })
+          .where(eq(syncRuns.id, input.followUpOf.syncId));
+      }
       if (failed.length > 0) await settleQuietly(db, claim.syncId);
     },
     result: (claim, workflowRunId) => ({ ...claim, workflowRunId }),
@@ -766,14 +877,14 @@ export async function startDeferredSyncIfDue(
         workspaceId: run.workspaceId,
         repositoryId: run.repositoryId,
         pullRequestNumber: run.pullRequestNumber,
-        onlyRun: run.id,
+        onlyWaiting: {
+          runId: run.id,
+          dueBy: input.regardless ? undefined : now,
+        },
       });
       return { syncId: started.syncId, started: true };
     } catch (cause) {
-      if (cause instanceof WaitingRunGoneError) {
-        return { syncId: run.id, started: false };
-      }
-      throw cause;
+      return waitingRunNotStarted(run.id, cause);
     }
   }
   const run = await db.query.repositoryBranchSyncRuns.findFirst({
@@ -793,15 +904,26 @@ export async function startDeferredSyncIfDue(
     const started = await startRepositoryBranchSyncNow(db, {
       workspaceId: run.workspaceId,
       monitorId: run.monitorId,
-      onlyRun: run.id,
+      onlyWaiting: { runId: run.id, dueBy: input.regardless ? undefined : now },
     });
     return { syncId: started.syncId, started: true };
   } catch (cause) {
-    if (cause instanceof WaitingRunGoneError) {
-      return { syncId: run.id, started: false };
-    }
-    throw cause;
+    return waitingRunNotStarted(run.id, cause);
   }
+}
+
+/**
+ * Answers a timer whose waiting run was found, under its locks, started,
+ * ended, or pushed back; any other failure is thrown for a retry.
+ */
+function waitingRunNotStarted(syncId: string, cause: unknown) {
+  if (cause instanceof WaitingRunGoneError) {
+    return { syncId, started: false };
+  }
+  if (cause instanceof WaitingRunPostponedError) {
+    return { syncId, started: false, wakeAt: cause.wakeAt };
+  }
+  throw cause;
 }
 
 /**
@@ -810,8 +932,9 @@ export async function startDeferredSyncIfDue(
  * The follow-up waits for a full quiet period after the last of those pushes
  * and carries the automatic queue requests the ended run received, so the
  * reviewers' queues move to the head it reads. Calling it again for the same
- * run opens nothing more. `immediate` starts it at once, for a check someone
- * asked for by hand.
+ * run, however concurrently, opens nothing more. A merged or closed pull
+ * request gets no follow-up. `immediate` starts it at once, for a check
+ * someone asked for by hand.
  */
 export async function startPullRequestSyncFollowUp(
   db: Database,
@@ -826,6 +949,18 @@ export async function startPullRequestSyncFollowUp(
     run.status === "queued" ||
     run.status === "running"
   ) {
+    return undefined;
+  }
+  const pullRequest = await db.query.pullRequests.findFirst({
+    columns: { state: true },
+    where: and(
+      eq(pullRequests.repositoryId, run.repositoryId),
+      eq(pullRequests.number, run.pullRequestNumber),
+    ),
+  });
+  if (pullRequest?.state === "merged" || pullRequest?.state === "closed") {
+    // Nobody reviews the head of an ended pull request.
+    await clearFollowUpRequest(db, run.id, run.followUpRequestedAt);
     return undefined;
   }
   const requests = await db.query.syncQueueRequests.findMany({
@@ -843,20 +978,27 @@ export async function startPullRequestSyncFollowUp(
     Boolean(run.reviewerRequestedAt) &&
     run.status !== "cancelled" &&
     followUpCount <= FOLLOW_UPS_AT_QUIET_PERIOD;
-  const followUp = await startPullRequestSync(db, {
-    workspaceId: run.workspaceId,
-    repositoryId: run.repositoryId,
-    pullRequestNumber: run.pullRequestNumber,
-    defer: !reviewer && !options.immediate,
-    reviewer,
-    followUpCount,
-    requestedAt: run.followUpRequestedAt,
-    queue: first && {
-      userId: first.userId,
-      source: first.source,
-      explicit: false,
-    },
-  });
+  let followUp: Awaited<ReturnType<typeof startPullRequestSync>>;
+  try {
+    followUp = await startPullRequestSync(db, {
+      workspaceId: run.workspaceId,
+      repositoryId: run.repositoryId,
+      pullRequestNumber: run.pullRequestNumber,
+      defer: !reviewer && !options.immediate,
+      reviewer,
+      followUpCount,
+      requestedAt: run.followUpRequestedAt,
+      followUpOf: { syncId: run.id, requestedAt: run.followUpRequestedAt },
+      queue: first && {
+        userId: first.userId,
+        source: first.source,
+        explicit: false,
+      },
+    });
+  } catch (cause) {
+    if (cause instanceof FollowUpAlreadyOpenedError) return undefined;
+    throw cause;
+  }
   if (rest.length > 0) {
     await db
       .insert(syncQueueRequests)
@@ -872,7 +1014,6 @@ export async function startPullRequestSyncFollowUp(
         target: [syncQueueRequests.syncRunId, syncQueueRequests.userId],
       });
   }
-  await clearFollowUpRequest(db, run.id, run.followUpRequestedAt);
   return followUp;
 }
 
@@ -899,40 +1040,55 @@ async function clearFollowUpRequest(
  * Settling a run opens its follow-up, but a run can end where settling never
  * finishes: a worker lost mid-step, or a follow-up start that kept failing.
  * The request stays recorded on the run until a follow-up is open, so a later
- * pass opens it. Reports how many it opened.
+ * pass opens it. Oldest first, a pass pages past requests that fail, so ones
+ * that keep failing never hold back the rest. Reports how many it opened.
  */
 export async function reopenPendingFollowUps(
   db: Database,
   scope: { repositoryId?: string; deadline?: number } = {},
 ) {
-  const pending = await db
-    .select({ id: syncRuns.id })
-    .from(syncRuns)
-    .where(
-      and(
-        scope.repositoryId
-          ? eq(syncRuns.repositoryId, scope.repositoryId)
-          : undefined,
-        isNotNull(syncRuns.followUpRequestedAt),
-        inArray(syncRuns.status, ["completed", "failed", "cancelled"]),
-      ),
-    )
-    .orderBy(asc(syncRuns.followUpRequestedAt))
-    .limit(PENDING_FOLLOW_UPS_PER_PASS);
   let opened = 0;
-  for (const run of pending) {
-    if (scope.deadline !== undefined && Date.now() >= scope.deadline) break;
-    try {
-      if (await startPullRequestSyncFollowUp(db, run.id)) opened += 1;
-    } catch {
-      // The request stays recorded; one that keeps failing must not hold
-      // back the others, and a later pass tries it again.
+  const attempted: string[] = [];
+  while (
+    opened < PENDING_FOLLOW_UPS_PER_PASS &&
+    attempted.length < PENDING_FOLLOW_UPS_ATTEMPTED_PER_PASS
+  ) {
+    const page = await db
+      .select({ id: syncRuns.id })
+      .from(syncRuns)
+      .where(
+        and(
+          scope.repositoryId
+            ? eq(syncRuns.repositoryId, scope.repositoryId)
+            : undefined,
+          isNotNull(syncRuns.followUpRequestedAt),
+          inArray(syncRuns.status, ["completed", "failed", "cancelled"]),
+          attempted.length > 0 ? notInArray(syncRuns.id, attempted) : undefined,
+        ),
+      )
+      .orderBy(asc(syncRuns.followUpRequestedAt), asc(syncRuns.id))
+      .limit(PENDING_FOLLOW_UPS_PER_PASS);
+    for (const run of page) {
+      if (scope.deadline !== undefined && Date.now() >= scope.deadline) {
+        return opened;
+      }
+      attempted.push(run.id);
+      try {
+        if (await startPullRequestSyncFollowUp(db, run.id)) opened += 1;
+      } catch {
+        // The request stays recorded for a later pass.
+      }
+      if (opened >= PENDING_FOLLOW_UPS_PER_PASS) break;
     }
+    if (page.length < PENDING_FOLLOW_UPS_PER_PASS) break;
   }
   return opened;
 }
 
+/** How many follow-ups one pass opens at most. */
 const PENDING_FOLLOW_UPS_PER_PASS = 10;
+/** How many pending requests one pass tries at most, failures included. */
+const PENDING_FOLLOW_UPS_ATTEMPTED_PER_PASS = 100;
 
 /**
  * Settles a run that ended outside its workflow, keeping its ending's outcome

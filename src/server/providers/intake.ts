@@ -238,6 +238,9 @@ async function reconcileIntakeForRepository(
       knownPullRequests.map((pullRequest) => [pullRequest.number, pullRequest]),
     );
     const activeNumbers = new Set(activeSyncs.map((sync) => sync.number));
+    const waitingNumbers = new Set(
+      activeSyncs.flatMap((sync) => (sync.deferredUntil ? [sync.number] : [])),
+    );
     const latestByNumber = new Map(
       latestSyncs.map((sync) => [sync.number, sync]),
     );
@@ -280,15 +283,28 @@ async function reconcileIntakeForRepository(
     const differsFromKnown = (candidate: (typeof candidates)[number]) =>
       revisionDiffersFromKnown(candidate) ||
       sourceRepairNumbers.has(candidate.number);
+    /**
+     * Reports whether a check by hand owes a candidate a start whatever its
+     * tracked revision: a run waiting for it to settle, or a follow-up its
+     * ended last run asks for, may hold a head already tracked but not yet
+     * analyzed.
+     */
+    const owedByHand = (candidate: (typeof candidates)[number]) =>
+      Boolean(options.checkNow) &&
+      (waitingNumbers.has(candidate.number) ||
+        (!activeNumbers.has(candidate.number) &&
+          Boolean(latestByNumber.get(candidate.number)?.followUpRequestedAt)));
     const changedCandidates = candidates.filter(
       (candidate) =>
-        !activeNumbers.has(candidate.number) &&
-        // A follow-up its last run still owes opens through the pending
-        // follow-ups, waiting as long as its chain has earned; a check by
-        // hand opens it at once below.
-        (options.checkNow ||
-          !latestByNumber.get(candidate.number)?.followUpRequestedAt) &&
-        differsFromKnown(candidate),
+        owedByHand(candidate) ||
+        (!activeNumbers.has(candidate.number) &&
+          // A follow-up its last run still owes opens through the pending
+          // follow-ups, waiting as long as its chain has earned.
+          !latestByNumber.get(candidate.number)?.followUpRequestedAt &&
+          differsFromKnown(candidate)),
+    );
+    const changedNumbers = new Set(
+      changedCandidates.map((candidate) => candidate.number),
     );
     const retryFailed = shouldRetryFailedAutomaticSync(options);
     const eligible = retryFailed
@@ -313,7 +329,8 @@ async function reconcileIntakeForRepository(
       const latest = latestByNumber.get(candidate.number);
       if (options.checkNow && latest?.followUpRequestedAt) {
         // Opened at once, carrying the queues the ended run had; the start
-        // below joins it with this repository's own queue.
+        // below joins it with this repository's own queue. A waiting run is
+        // started by that start, which never waits.
         await startPullRequestSyncFollowUp(db, latest.id, { immediate: true });
       }
       const continued = options.checkNow
@@ -343,6 +360,7 @@ async function reconcileIntakeForRepository(
       if (
         !known ||
         differsFromKnown(candidate) ||
+        changedNumbers.has(candidate.number) ||
         queueStateByNumber.get(candidate.number) === "active"
       ) {
         continue;
@@ -448,10 +466,14 @@ export async function reconcileWorkspaceIntake(
         try {
           // Forced intake runs within it, so the pass below finds intake
           // just attempted and skips a second provider listing.
-          await maintainRepositoryAfterSync(db, {
+          const { intake } = await maintainRepositoryAfterSync(db, {
             repositoryId: repository.id,
             workspaceId: repository.workspaceId,
           });
+          if (intake && !intake.skipped) {
+            pass.checked = 1;
+            pass.queued += intake.queued;
+          }
         } catch {
           // The maintenance job catches up.
         }

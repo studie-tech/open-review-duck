@@ -2,10 +2,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   startPullRequestSync: vi.fn(async () => ({})),
+  cancelWaitingPullRequestSyncs: vi.fn(async () => 0),
 }));
 
 vi.mock("~/server/workflows/service", () => ({
-  cancelWaitingPullRequestSyncs: vi.fn(async () => 0),
+  cancelWaitingPullRequestSyncs: mocks.cancelWaitingPullRequestSyncs,
   startPullRequestSync: mocks.startPullRequestSync,
 }));
 
@@ -146,6 +147,22 @@ describe("terminal pull-request state", () => {
       }),
     ]);
     expect(mocks.startPullRequestSync).not.toHaveBeenCalled();
+  });
+
+  it("leaves the pull request open when its waiting runs cannot be cancelled", async () => {
+    const update = vi.fn();
+    const db = { update } as unknown as Database;
+    const failure = new Error("database unavailable");
+    mocks.cancelWaitingPullRequestSyncs.mockRejectedValueOnce(failure);
+
+    await expect(
+      applyTerminalPullRequestState(db, {
+        repositoryIds: [repository.id],
+        pullRequestNumber: 10,
+        state: "merged",
+      }),
+    ).rejects.toBe(failure);
+    expect(update).not.toHaveBeenCalled();
   });
 });
 
@@ -377,6 +394,21 @@ describe("repository pull-request state refresh", () => {
         values: expect.objectContaining({ state: "merged" }),
       }),
     ]);
+  });
+
+  it("saves no ended state when its waiting runs cannot be cancelled", async () => {
+    const { db, writes } = createClaimedDb([createTracked()]);
+    const { access } = createDetailAccess(
+      [],
+      new Map([[10, createSummary({ state: "merged" })]]),
+    );
+    const failure = new Error("database unavailable");
+    mocks.cancelWaitingPullRequestSyncs.mockRejectedValueOnce(failure);
+
+    await expect(
+      refreshRepositoryPullRequestStates(db, repository, access),
+    ).rejects.toBe(failure);
+    expect(writes.filter((entry) => entry.table === pullRequests)).toEqual([]);
   });
 
   it("persists successful detail refreshes before reporting another PR failure", async () => {

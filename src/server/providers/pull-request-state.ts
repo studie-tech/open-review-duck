@@ -32,6 +32,9 @@ export async function applyTerminalPullRequestState(
   },
 ) {
   if (input.repositoryIds.length === 0) return 0;
+  // Cancelled first: a pull request recorded as ended is never reconciled
+  // again, so a failure here must leave it open for the next event or pass.
+  await cancelWaitingPullRequestSyncs(db, input);
   const terminalRows = await db
     .update(pullRequests)
     .set({ state: input.state, lastSyncedAt: new Date() })
@@ -44,7 +47,6 @@ export async function applyTerminalPullRequestState(
       ),
     )
     .returning({ id: pullRequests.id });
-  await cancelWaitingPullRequestSyncs(db, input);
   return terminalRows.length;
 }
 
@@ -188,6 +190,15 @@ export async function refreshRepositoryPullRequestStates(
         ended.push(remote.number);
       }
     }
+    // Cancelled before any state is saved: a pull request recorded as ended
+    // is never reconciled again, so a failure must leave every one of them
+    // to the next pass.
+    for (const pullRequestNumber of ended) {
+      await cancelWaitingPullRequestSyncs(db, {
+        repositoryIds: [repository.id],
+        pullRequestNumber,
+      });
+    }
     await mapWithLimit(
       stale,
       RECONCILIATION_WRITE_CONCURRENCY,
@@ -218,12 +229,6 @@ export async function refreshRepositoryPullRequestStates(
         });
       },
     );
-    for (const pullRequestNumber of ended) {
-      await cancelWaitingPullRequestSyncs(db, {
-        repositoryIds: [repository.id],
-        pullRequestNumber,
-      });
-    }
     const [detailFailure] = detailFailures;
     if (detailFailure) throw detailFailure;
     await db

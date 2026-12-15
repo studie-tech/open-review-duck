@@ -10,10 +10,12 @@ import {
   isNull,
   lte,
   ne,
+  notInArray,
   or,
 } from "drizzle-orm";
-import { repositories, syncRuns } from "@/drizzle/schema";
+import { repositories, syncRuns, workflowRuns } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import type { reconcileRepositoryIntake } from "~/server/providers/intake";
 import { cleanupPullRequestSources } from "~/server/sync/service";
 import { startPullRequestSyncFollowUp } from "./service";
 
@@ -32,6 +34,12 @@ export const MAINTENANCE_IN_FLIGHT_MS = 35 * 60_000;
 /** How many repositories one maintenance job pass catches up at most. */
 const DUE_REPOSITORIES_PER_PASS = 25;
 
+/** What maintaining a repository did, and the intake it ran if any. */
+interface RepositoryMaintenance {
+  maintained: boolean;
+  intake?: Awaited<ReturnType<typeof reconcileRepositoryIntake>>;
+}
+
 /**
  * Finishes everything a pull-request run owes once it has ended, however it
  * ended: completed, failed, recovered, cancelled, or never started.
@@ -39,7 +47,8 @@ const DUE_REPOSITORIES_PER_PASS = 25;
  * The follow-up run that pushes during it asked for is opened first; a
  * failure there is thrown so a durable step retries it. Only the pushes'
  * newer head is followed up, so a cancelled run is not restarted; its
- * follow-up waits like an automatic one.
+ * follow-up waits like an automatic one. Maintenance left for later is
+ * marked due before, so a follow-up that fails to open cannot lose it.
  *
  * Repository-wide maintenance walks the whole repository and lists its open
  * pull requests at the provider. Only a run's own workflow performs it; an
@@ -57,11 +66,12 @@ export async function settleEndedPullRequestSync(
     where: eq(syncRuns.id, syncId),
   });
   if (!run) return;
+  if (options.maintain === "later") {
+    await markRepositoryMaintenanceDue(db, run.repositoryId);
+  }
   await startPullRequestSyncFollowUp(db, run.id);
   if (options.maintain === "now") {
     await maintainRepositoryAfterSync(db, run);
-  } else {
-    await markRepositoryMaintenanceDue(db, run.repositoryId);
   }
 }
 
@@ -83,37 +93,48 @@ async function markRepositoryMaintenanceDue(
  * Both walk the whole repository. While another run is starting or analyzing
  * they are left to it: it ends through its own workflow, which maintains, or
  * elsewhere, which marks the repository due. A run waiting for its pull
- * request to settle is not in flight. Reports whether maintenance ran.
+ * request to settle is not in flight; a retried run is, from its latest
+ * attempt. Reports whether maintenance ran, and the intake it ran.
  */
 export async function maintainRepositoryAfterSync(
   db: Database,
   run: { id?: string; repositoryId: string; workspaceId: string },
   options: { deadline?: number } = {},
-) {
+): Promise<RepositoryMaintenance> {
   const startedAt = new Date();
   const recent = new Date(startedAt.getTime() - MAINTENANCE_IN_FLIGHT_MS);
-  const other = await db.query.syncRuns.findFirst({
-    columns: { id: true },
-    where: and(
-      eq(syncRuns.repositoryId, run.repositoryId),
-      run.id ? ne(syncRuns.id, run.id) : undefined,
-      inArray(syncRuns.status, ["queued", "running"]),
-      isNull(syncRuns.deferredUntil),
-      or(gt(syncRuns.createdAt, recent), gt(syncRuns.startedAt, recent)),
-    ),
-  });
-  if (other) return false;
+  const [other] = await db
+    .select({ id: syncRuns.id })
+    .from(syncRuns)
+    .leftJoin(workflowRuns, eq(syncRuns.workflowRunId, workflowRuns.id))
+    .where(
+      and(
+        eq(syncRuns.repositoryId, run.repositoryId),
+        run.id ? ne(syncRuns.id, run.id) : undefined,
+        inArray(syncRuns.status, ["queued", "running"]),
+        isNull(syncRuns.deferredUntil),
+        or(
+          gt(syncRuns.createdAt, recent),
+          gt(syncRuns.startedAt, recent),
+          // Each attempt of the run's workflow records when it started.
+          gt(workflowRuns.startedAt, recent),
+        ),
+      ),
+    )
+    .limit(1);
+  if (other) return { maintained: false };
   await cleanupPullRequestSources(db, run.repositoryId, options.deadline);
   // Out of time, retention may have stopped early and intake would list the
   // provider past the deadline: the mark stays for the next catch-up.
   if (options.deadline !== undefined && Date.now() >= options.deadline) {
-    return false;
+    return { maintained: false };
   }
+  let intake: RepositoryMaintenance["intake"];
   try {
     const { reconcileRepositoryIntake } = await import(
       "~/server/providers/intake"
     );
-    await reconcileRepositoryIntake(db, {
+    intake = await reconcileRepositoryIntake(db, {
       workspaceId: run.workspaceId,
       repositoryId: run.repositoryId,
       force: true,
@@ -133,33 +154,44 @@ export async function maintainRepositoryAfterSync(
         lte(repositories.syncMaintenanceDueAt, startedAt),
       ),
     );
-  return true;
+  return { maintained: true, intake };
 }
 
 /**
  * Catches up repositories whose maintenance an ending outside a workflow
- * left due, oldest mark first, until the deadline. Reports how many it
+ * left due, oldest mark first, until the deadline. A repository a run in
+ * flight still holds is passed over for the next one. Reports how many it
  * maintained.
  */
 export async function maintainDueRepositories(
   db: Database,
   options: { deadline: number },
 ) {
-  const due = await db
-    .select({
-      repositoryId: repositories.id,
-      workspaceId: repositories.workspaceId,
-    })
-    .from(repositories)
-    .where(isNotNull(repositories.syncMaintenanceDueAt))
-    .orderBy(asc(repositories.syncMaintenanceDueAt))
-    .limit(DUE_REPOSITORIES_PER_PASS);
   let maintained = 0;
-  for (const repository of due) {
-    if (Date.now() >= options.deadline) break;
-    if (await maintainRepositoryAfterSync(db, repository, options)) {
-      maintained += 1;
+  const visited: string[] = [];
+  while (maintained < DUE_REPOSITORIES_PER_PASS) {
+    const due = await db
+      .select({
+        repositoryId: repositories.id,
+        workspaceId: repositories.workspaceId,
+      })
+      .from(repositories)
+      .where(
+        and(
+          isNotNull(repositories.syncMaintenanceDueAt),
+          visited.length > 0 ? notInArray(repositories.id, visited) : undefined,
+        ),
+      )
+      .orderBy(asc(repositories.syncMaintenanceDueAt), asc(repositories.id))
+      .limit(DUE_REPOSITORIES_PER_PASS);
+    for (const repository of due) {
+      if (Date.now() >= options.deadline) return maintained;
+      visited.push(repository.repositoryId);
+      const result = await maintainRepositoryAfterSync(db, repository, options);
+      if (result.maintained) maintained += 1;
+      if (maintained >= DUE_REPOSITORIES_PER_PASS) break;
     }
+    if (due.length < DUE_REPOSITORIES_PER_PASS) break;
   }
   return maintained;
 }
