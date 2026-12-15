@@ -148,12 +148,14 @@ import {
   currentSnapshotFileForMember,
   finalizeSignOffs,
   finalizeUnreviews,
+  holdSnapshotPublication,
   lockConceptLayoutForReviewer,
   lockConceptLayoutScope,
   type PersistedSignOff,
   persistSignOffs,
   persistUnreviews,
   signOffFailure,
+  withdrawSignOffs,
 } from "~/server/review/sign-off";
 import {
   analyzeFilesForSymbolPeek,
@@ -1480,6 +1482,7 @@ export const reviewRouter = createTRPCRouter({
           await tx.execute(
             sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${input.pullRequestId}:${ctx.auth.userId}`}))`,
           );
+          await holdSnapshotPublication(tx, [current]);
           const withdrawn = await tx
             .update(signOffs)
             .set({ invalidatedAt: new Date() })
@@ -3576,44 +3579,13 @@ export const reviewRouter = createTRPCRouter({
           ctx.auth.userId,
           input,
         );
-        await tx.execute(
-          sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${concept.pullRequestId}:${ctx.auth.userId}`}))`,
+        // Take back the copies of these reviews on earlier snapshots too.
+        const active = await withdrawSignOffs(
+          tx,
+          ctx.auth.userId,
+          concept.members.map(({ id }) => id),
         );
-        const active = await tx
-          .select({
-            id: signOffs.id,
-            unitId: signOffs.unitId,
-            signedOffAt: signOffs.signedOffAt,
-            durationSeconds: signOffs.durationSeconds,
-            complexity: reviewUnits.complexity,
-          })
-          .from(signOffs)
-          .innerJoin(reviewUnits, eq(signOffs.unitId, reviewUnits.id))
-          .where(
-            and(
-              eq(signOffs.userId, ctx.auth.userId),
-              isNull(signOffs.invalidatedAt),
-              inArray(
-                signOffs.unitId,
-                concept.members.map(({ id }) => id),
-              ),
-            ),
-          );
         if (active.length === 0) return { unreviewed: false, unitIds: [] };
-        const withdrawn = await tx
-          .update(signOffs)
-          .set({ invalidatedAt: new Date() })
-          .where(
-            and(
-              inArray(
-                signOffs.id,
-                active.map(({ id }) => id),
-              ),
-              isNull(signOffs.invalidatedAt),
-            ),
-          )
-          .returning({ id: signOffs.id });
-        recordSignOffChanges(tx, { removed: withdrawn.map(({ id }) => id) });
         if (input.sessionId) {
           const session = await tx.query.reviewSessions.findFirst({
             where: and(
@@ -3785,6 +3757,7 @@ export const reviewRouter = createTRPCRouter({
         await tx.execute(
           sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${file.pullRequestId}:${ctx.auth.userId}`}))`,
         );
+        await holdSnapshotPublication(tx, [file]);
         const active = await tx
           .select({
             unitId: signOffs.unitId,

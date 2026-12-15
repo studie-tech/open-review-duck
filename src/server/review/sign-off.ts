@@ -1,7 +1,8 @@
 import "server-only";
 
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNull, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import {
   providerConnections,
   pullRequests,
@@ -50,6 +51,8 @@ export async function currentSnapshotFileForMember(
       id: snapshotFiles.id,
       snapshotId: snapshotFiles.snapshotId,
       pullRequestId: pullRequests.id,
+      repositoryId: pullRequests.repositoryId,
+      number: pullRequests.number,
     })
     .from(snapshotFiles)
     .innerJoin(
@@ -405,6 +408,138 @@ export async function lockConceptLayoutForReviewer(
 }
 
 /**
+ * Waits for, and then holds off, snapshot publication of these pull requests.
+ *
+ * Publication copies each active sign-off onto the new snapshot, so a sign-off
+ * write that ran beside it could be copied in its old state: an undone review
+ * would come back active on the new snapshot. This coordinates with the
+ * publication step only, not with a sync's downloads or analysis. Callers
+ * take it after their pull-request sign-off locks.
+ */
+export async function holdSnapshotPublication(
+  tx: ReviewTransaction,
+  pullRequests: ReadonlyArray<{ repositoryId: string; number: number }>,
+) {
+  const keys = [
+    ...new Set(
+      pullRequests.map(
+        ({ repositoryId, number }) => `${repositoryId}:${number}`,
+      ),
+    ),
+  ].sort();
+  for (const key of keys) {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock_shared(hashtext(${key}))`,
+    );
+  }
+}
+
+/**
+ * Withdraws the reviewer's active sign-offs on these units together with the
+ * copies of the same reviews on the pull request's other snapshots.
+ *
+ * A copy is a sign-off on a unit with the same stable key in the same pull
+ * request, with the same semantic hash and sign-off time; synchronization
+ * makes one for every review it carries onto a new snapshot. Leaving a copy
+ * active would keep the review counted after it was taken back. Returns the
+ * sign-offs that were active on the named units.
+ */
+export async function withdrawSignOffs(
+  tx: ReviewTransaction,
+  userId: string,
+  unitIds: readonly string[],
+) {
+  if (unitIds.length === 0) return [];
+  const scopes = await tx
+    .selectDistinct({
+      pullRequestId: pullRequests.id,
+      repositoryId: pullRequests.repositoryId,
+      number: pullRequests.number,
+    })
+    .from(reviewUnits)
+    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
+    .innerJoin(pullRequests, eq(reviewSnapshots.pullRequestId, pullRequests.id))
+    .where(inArray(reviewUnits.id, [...unitIds]));
+  for (const pullRequestId of scopes
+    .map(({ pullRequestId }) => pullRequestId)
+    .sort()) {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${pullRequestId}:${userId}`}))`,
+    );
+  }
+  await holdSnapshotPublication(tx, scopes);
+  const active = await tx
+    .select({
+      id: signOffs.id,
+      unitId: signOffs.unitId,
+      signedOffAt: signOffs.signedOffAt,
+      durationSeconds: signOffs.durationSeconds,
+      complexity: reviewUnits.complexity,
+      pullRequestId: reviewSnapshots.pullRequestId,
+      stableKey: reviewUnits.stableKey,
+    })
+    .from(signOffs)
+    .innerJoin(reviewUnits, eq(signOffs.unitId, reviewUnits.id))
+    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
+    .where(
+      and(
+        eq(signOffs.userId, userId),
+        isNull(signOffs.invalidatedAt),
+        inArray(signOffs.unitId, [...unitIds]),
+      ),
+    );
+  if (active.length === 0) return [];
+  const lineage = await tx
+    .select({ id: reviewUnits.id })
+    .from(reviewUnits)
+    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
+    .where(
+      or(
+        ...active.map(({ pullRequestId, stableKey }) =>
+          and(
+            eq(reviewSnapshots.pullRequestId, pullRequestId),
+            eq(reviewUnits.stableKey, stableKey),
+          ),
+        ),
+      ),
+    );
+  const activeIds = active.map(({ id }) => id);
+  const original = alias(signOffs, "withdrawn_sign_off");
+  const withdrawn = await tx
+    .update(signOffs)
+    .set({ invalidatedAt: new Date() })
+    .where(
+      and(
+        eq(signOffs.userId, userId),
+        isNull(signOffs.invalidatedAt),
+        inArray(signOffs.unitId, [
+          ...new Set([...unitIds, ...lineage.map(({ id }) => id)]),
+        ]),
+        or(
+          inArray(signOffs.id, activeIds),
+          // Compare the timestamps inside PostgreSQL: reading one through a
+          // JavaScript Date discards its microsecond precision.
+          exists(
+            tx
+              .select({ id: original.id })
+              .from(original)
+              .where(
+                and(
+                  inArray(original.id, activeIds),
+                  eq(original.semanticHash, signOffs.semanticHash),
+                  eq(original.signedOffAt, signOffs.signedOffAt),
+                ),
+              ),
+          ),
+        ),
+      ),
+    )
+    .returning({ id: signOffs.id });
+  recordSignOffChanges(tx, { removed: withdrawn.map(({ id }) => id) });
+  return active;
+}
+
+/**
  * Persists authorized sign-offs in set-at-a-time steps so a batch or concept
  * holds its advisory locks for a fixed number of round trips.
  */
@@ -459,18 +594,9 @@ export async function persistSignOffs(
     );
   }
 
-  // Coordinate with snapshot publication, not its downloads/analysis. A sync
-  // must either carry this sign-off or finish before we resolve its successor.
-  const syncKeys = [
-    ...new Set(
-      requestedUnits.map((unit) => `${unit.repositoryId}:${unit.number}`),
-    ),
-  ].sort();
-  for (const key of syncKeys) {
-    await tx.execute(
-      sql`select pg_advisory_xact_lock_shared(hashtext(${key}))`,
-    );
-  }
+  // A sync must either carry this sign-off or finish before we resolve its
+  // successor.
+  await holdSnapshotPublication(tx, requestedUnits);
 
   const revisionFilters = [...revisionScopes].map(
     ([pullRequestId, stableKeys]) =>
@@ -769,6 +895,8 @@ export async function persistUnreviews(
       complexity: reviewUnits.complexity,
       id: reviewUnits.id,
       pullRequestId: pullRequests.id,
+      repositoryId: pullRequests.repositoryId,
+      number: pullRequests.number,
       semanticHash: reviewUnits.semanticHash,
       snapshotId: reviewUnits.snapshotId,
       stableKey: reviewUnits.stableKey,
@@ -809,6 +937,13 @@ export async function persistUnreviews(
       sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${pullRequestId}:${userId}`}))`,
     );
   }
+  await holdSnapshotPublication(
+    tx,
+    requestedUnits.map(({ repositoryId, number }) => ({
+      repositoryId,
+      number,
+    })),
+  );
   const lockKeys = requestedUnits
     .map(({ id }) => `${id}:${userId}`)
     .sort()
@@ -1117,21 +1252,13 @@ export async function beginReviewWaits(
         sql`select pg_advisory_xact_lock(hashtext(${`${unitId}:${userId}:wait`}))`,
       );
     }
-    const withdrawn = await tx
-      .update(signOffs)
-      .set({ invalidatedAt: new Date() })
-      .where(
-        and(
-          inArray(
-            signOffs.unitId,
-            units.map(({ unitId }) => unitId),
-          ),
-          eq(signOffs.userId, userId),
-          isNull(signOffs.invalidatedAt),
-        ),
-      )
-      .returning({ id: signOffs.id });
-    recordSignOffChanges(tx, { removed: withdrawn.map(({ id }) => id) });
+    // Waiting on a response takes the review back as an undo does, including
+    // the copies that earlier snapshots still hold.
+    await withdrawSignOffs(
+      tx,
+      userId,
+      units.map(({ unitId }) => unitId),
+    );
     const waitingSince = new Date();
     const written: (typeof reviewWaits.$inferSelect)[] = [];
     for (const { unit, activity } of waited) {

@@ -1,5 +1,5 @@
 {
-  "id": "f7fb910b-8358-4b52-b447-d2e5faf1e679",
+  "id": "badf229a-03e9-4be7-8a10-9ce6e0348e81",
   "prevId": "1fb79f3f-213b-4b5c-9a90-bcb01c3c2fa1",
   "version": "7",
   "dialect": "postgresql",
@@ -5891,10 +5891,16 @@
               "isExpression": false,
               "asc": true,
               "nulls": "last"
+            },
+            {
+              "expression": "carriedOver",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
             }
           ],
           "isUnique": false,
-          "where": "\"open_review_duck_review_event\".\"invalidatedAt\" is null and not \"open_review_duck_review_event\".\"carriedOver\"",
+          "where": "\"open_review_duck_review_event\".\"invalidatedAt\" is null",
           "concurrently": false,
           "method": "btree",
           "with": {}

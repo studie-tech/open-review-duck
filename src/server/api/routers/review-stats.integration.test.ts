@@ -6,6 +6,9 @@ import {
   providerConnections,
   pullRequests,
   repositories,
+  reviewConceptLayouts,
+  reviewConceptMembers,
+  reviewConcepts,
   reviewEvents,
   reviewSnapshots,
   reviewUnits,
@@ -467,6 +470,41 @@ async function eventsOf(userId: string) {
     .orderBy(reviewEvents.signedOffAt);
 }
 
+/**
+ * Runs the review-event backfill of the migration for these reviewers only, so
+ * reviewers of concurrently running tests keep their own events.
+ */
+async function runMigrationBackfill(userIds: string[]) {
+  const migration = await readFile(
+    new URL(
+      "../../../../drizzle/0023_lifetime_review_events.sql",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const scope = userIds.map((id) => `'${id}'`).join(", ");
+  const statements = migration
+    .split("--> statement-breakpoint")
+    .map((statement) => statement.trim())
+    .filter((statement) => statement.startsWith("INSERT INTO"))
+    .map((statement) =>
+      statement
+        .replace(
+          'FROM "open_review_duck_sign_off" s',
+          `FROM (select * from "open_review_duck_sign_off" where "userId" in (${scope})) s`,
+        )
+        .replace(
+          'FROM "open_review_duck_user" r',
+          `FROM (select * from "open_review_duck_user" where "id" in (${scope})) r`,
+        ),
+    );
+  expect(statements).toHaveLength(3);
+  for (const statement of statements) {
+    expect(statement).toContain(scope);
+    await db.execute(sql.raw(statement));
+  }
+}
+
 describe("review events", () => {
   it("credits a sign-off inside its own transaction", async () => {
     const { userId, caller } = await reviewer();
@@ -583,7 +621,7 @@ describe("review events", () => {
       expect(await statsOf(userId)).toEqual({
         experiencePoints: 0,
         currentStreak: 0,
-        longestStreak: 0,
+        longestStreak: 1,
         lastReviewDate: null,
       });
       expect(await caller.gamification()).toMatchObject({
@@ -688,7 +726,7 @@ describe("review events", () => {
       const credited = await statsOf(userId);
       await db
         .update(users)
-        .set({ experiencePoints: 999, currentStreak: 9, longestStreak: 9 })
+        .set({ experiencePoints: 999, currentStreak: 9, longestStreak: 0 })
         .where(eq(users.id, userId));
 
       const outcome = await reconcileReviewStats(db, {
@@ -723,19 +761,7 @@ describe("review events", () => {
         experiencePoints: pruned + kept,
       });
 
-      const migration = await readFile(
-        new URL(
-          "../../../../drizzle/0023_lifetime_review_events.sql",
-          import.meta.url,
-        ),
-        "utf8",
-      );
-      const backfill = migration
-        .split("--> statement-breakpoint")
-        .map((statement) => statement.trim())
-        .filter((statement) => statement.startsWith("INSERT INTO"));
-      expect(backfill).toHaveLength(2);
-      for (const statement of backfill) await db.execute(sql.raw(statement));
+      await runMigrationBackfill([userId]);
 
       const events = await db
         .select({
@@ -759,18 +785,21 @@ describe("review events", () => {
         currentStreak: 1,
       });
 
+      // The carried-over review keeps its day after the last kept one is
+      // taken back.
+      const lastReviewDate = (await statsOf(userId))?.lastReviewDate;
       await caller.unreview({ unitId: keptId });
       expect(await statsOf(userId)).toEqual({
         experiencePoints: pruned,
-        currentStreak: 0,
-        longestStreak: 0,
-        lastReviewDate: null,
+        currentStreak: 1,
+        longestStreak: 1,
+        lastReviewDate,
       });
       expect(await caller.gamification()).toMatchObject({
         experiencePoints: pruned,
         totalSignOffs: 0,
         reviewSeconds: 0,
-        reviewDays: 0,
+        reviewDays: 1,
       });
 
       await reconcileReviewStats(db, { deadline: Date.now() + 60_000 });
@@ -780,6 +809,196 @@ describe("review events", () => {
     } finally {
       await db.delete(users).where(eq(users.id, userId));
       await db.delete(pullRequests).where(eq(pullRequests.id, pullRequestId));
+    }
+  });
+  it("keeps the streaks that pruned review days belonged to through the migration", async () => {
+    const { userId, caller } = await reviewer();
+    const { pullRequestId, unitIds } = await pullRequestWith([
+      { semanticHash: "e".repeat(64), complexity: 2 },
+      { semanticHash: "f".repeat(64), complexity: 3 },
+    ]);
+    const [todayId, olderId] = unitIds as [string, string];
+    const experience = reviewExperience(2, 60) + reviewExperience(3, 60);
+    try {
+      // The state before review events existed: a five-day streak ending
+      // today, a longer one before it, and only the first and last day of the
+      // current streak still held by sign-off rows.
+      await db.insert(signOffs).values([
+        {
+          unitId: todayId,
+          userId,
+          semanticHash: "e".repeat(64),
+          durationSeconds: 60,
+          signedOffAt: new Date(today),
+        },
+        {
+          unitId: olderId,
+          userId,
+          semanticHash: "f".repeat(64),
+          durationSeconds: 60,
+          signedOffAt: new Date(today - 4 * dayMs),
+        },
+      ]);
+      await db
+        .update(users)
+        .set({
+          experiencePoints: experience,
+          currentStreak: 5,
+          longestStreak: 9,
+          lastReviewDate: new Date(today),
+        })
+        .where(eq(users.id, userId));
+
+      await runMigrationBackfill([userId]);
+      await recomputeReviewStats(db, userId);
+      expect(await statsOf(userId)).toEqual({
+        experiencePoints: experience,
+        currentStreak: 5,
+        longestStreak: 9,
+        lastReviewDate: new Date(today),
+      });
+      expect(await caller.gamification()).toMatchObject({
+        experiencePoints: experience,
+        currentStreak: 5,
+        longestStreak: 9,
+        totalSignOffs: 2,
+        reviewSeconds: 120,
+        reviewDays: 5,
+      });
+
+      await caller.unreview({ unitId: todayId });
+      expect(await statsOf(userId)).toEqual({
+        experiencePoints: reviewExperience(3, 60),
+        currentStreak: 4,
+        longestStreak: 9,
+        lastReviewDate: new Date(today - dayMs),
+      });
+      await reconcileReviewStats(db, { deadline: Date.now() + 60_000 });
+      expect(await statsOf(userId)).toMatchObject({
+        currentStreak: 4,
+        longestStreak: 9,
+      });
+    } finally {
+      await db.delete(users).where(eq(users.id, userId));
+      await db.delete(pullRequests).where(eq(pullRequests.id, pullRequestId));
+    }
+  });
+
+  it("takes back a concept's reviews on every snapshot that carries them", async () => {
+    const { userId, caller } = await reviewer();
+    const first = await pullRequestWith([
+      { semanticHash: "e".repeat(64), complexity: 2 },
+      { semanticHash: "f".repeat(64), complexity: 4 },
+    ]);
+    try {
+      await caller.signOffBatch({
+        signOffs: first.unitIds.map((unitId) => ({
+          unitId,
+          durationSeconds: 60,
+        })),
+      });
+      const signed = reviewExperience(2, 60) + reviewExperience(4, 60);
+      expect(await statsOf(userId)).toMatchObject({
+        experiencePoints: signed,
+      });
+
+      // A sync publishes an unchanged second snapshot and carries both
+      // sign-offs onto it.
+      const successorSnapshotId = randomUUID();
+      const successorUnitIds = [randomUUID(), randomUUID()];
+      await db.insert(reviewSnapshots).values({
+        id: successorSnapshotId,
+        pullRequestId: first.pullRequestId,
+        headSha: "c".repeat(40),
+        baseSha: "b".repeat(40),
+        version: 2,
+      });
+      await db.insert(reviewUnits).values(
+        [
+          { semanticHash: "e".repeat(64), complexity: 2 },
+          { semanticHash: "f".repeat(64), complexity: 4 },
+        ].map((entry, index) => ({
+          ...unit(
+            {
+              ...signedUnits.latest,
+              ...entry,
+              id: successorUnitIds[index] ?? randomUUID(),
+            },
+            index,
+          ),
+          snapshotId: successorSnapshotId,
+        })),
+      );
+      for (const [index, successorUnitId] of successorUnitIds.entries()) {
+        await db.execute(sql`
+          insert into ${signOffs} ("unitId", "userId", "semanticHash", "durationSeconds", "signedOffAt")
+          select ${successorUnitId}, "userId", "semanticHash", "durationSeconds", "signedOffAt"
+          from ${signOffs}
+          where "userId" = ${userId} and "unitId" = ${first.unitIds[index]}
+        `);
+      }
+      await db
+        .update(pullRequests)
+        .set({ headSha: "c".repeat(40) })
+        .where(eq(pullRequests.id, first.pullRequestId));
+      const layoutId = randomUUID();
+      const conceptId = randomUUID();
+      await db.insert(reviewConceptLayouts).values({
+        id: layoutId,
+        snapshotId: successorSnapshotId,
+        source: "deterministic",
+      });
+      await db.insert(reviewConcepts).values({
+        id: conceptId,
+        layoutId,
+        stableKey: "concept-0",
+        title: "Both units",
+        reviewOrder: 0,
+        changedLineCount: 20,
+        fileCount: 2,
+      });
+      await db.insert(reviewConceptMembers).values(
+        successorUnitIds.map((unitId, memberOrder) => ({
+          layoutId,
+          conceptId,
+          unitId,
+          snapshotId: successorSnapshotId,
+          memberOrder,
+        })),
+      );
+
+      await expect(
+        caller.unreviewConcept({ conceptId, layoutId, layoutVersion: 1 }),
+      ).resolves.toMatchObject({ unreviewed: true });
+      const rows = await db
+        .select({ invalidatedAt: signOffs.invalidatedAt })
+        .from(signOffs)
+        .where(eq(signOffs.userId, userId));
+      expect(rows).toHaveLength(4);
+      expect(rows.every(({ invalidatedAt }) => invalidatedAt !== null)).toBe(
+        true,
+      );
+      expect(await statsOf(userId)).toMatchObject({ experiencePoints: 0 });
+      expect(await caller.gamification()).toMatchObject({
+        totalSignOffs: 0,
+        reviewDays: 0,
+      });
+
+      // Reviewing the concept again earns its experience once.
+      await caller.signOffBatch({
+        signOffs: successorUnitIds.map((unitId) => ({
+          unitId,
+          durationSeconds: 60,
+        })),
+      });
+      expect(await statsOf(userId)).toMatchObject({ experiencePoints: signed });
+      await recomputeReviewStats(db, userId);
+      expect(await statsOf(userId)).toMatchObject({ experiencePoints: signed });
+    } finally {
+      await db.delete(users).where(eq(users.id, userId));
+      await db
+        .delete(pullRequests)
+        .where(eq(pullRequests.id, first.pullRequestId));
     }
   });
 });
