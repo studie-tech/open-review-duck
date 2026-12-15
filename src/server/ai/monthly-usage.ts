@@ -12,6 +12,12 @@ export interface MonthlyTokenUsage {
   settledTokens: number;
   /** Tokens already spent by jobs whose quota has not been settled yet. */
   runningTokens: number;
+  /**
+   * Unsettled jobs that are still live. A run that was just started has spent
+   * nothing yet, so this rather than `runningTokens` says whether usage is
+   * about to move.
+   */
+  activeJobs: number;
 }
 
 /**
@@ -50,6 +56,7 @@ export async function readMonthlyTokenUsage(
           where unsettled_child."parentJobId" = ${job}."id"
         ), 0)
       )), 0)`,
+      active: sql<string>`count(*) filter (where ${job}."status" in ('queued', 'running', 'waiting_for_provider', 'streaming'))`,
     })
     .from(aiJobs)
     .where(
@@ -64,5 +71,6 @@ export async function readMonthlyTokenUsage(
   return {
     settledTokens: Number(row?.settled ?? 0),
     runningTokens: Number(row?.running ?? 0),
+    activeJobs: Number(row?.active ?? 0),
   };
 }

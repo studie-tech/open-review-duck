@@ -40,7 +40,7 @@ export function AiUsageChip({
     refetchOnWindowFocus: true,
     // Running work adds to the total as it goes, so the chip follows it.
     refetchInterval: (query) =>
-      (query.state.data?.runningTokens ?? 0) > 0 ? 15_000 : false,
+      (query.state.data?.activeJobs ?? 0) > 0 ? 15_000 : false,
   });
   const usage = planUsage.data ?? initialPlanUsage;
   const usagePercent = usage

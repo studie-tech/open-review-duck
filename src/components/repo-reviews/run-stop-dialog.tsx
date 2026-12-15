@@ -43,11 +43,23 @@ export function RunStopDialog({
   });
   const name = repositoryRunName(run.reviewPurpose);
   const cancel = api.ai.cancel.useMutation({
-    onSuccess: async () => {
+    onSuccess: async ({ status }) => {
       onClose();
-      toast.success(`${name.charAt(0).toUpperCase()}${name.slice(1)} stopped`, {
-        description: "Findings from the files it reviewed are kept.",
-      });
+      const title = `${name.charAt(0).toUpperCase()}${name.slice(1)}`;
+      if (status === "cancelled") {
+        toast.success(`${title} stopped`, {
+          description: "Findings from the files it reviewed are kept.",
+        });
+      } else {
+        // The run reached its own end while the stop was on its way, and it
+        // keeps that outcome.
+        toast.info(`${title} had already finished`, {
+          description:
+            status === "completed"
+              ? "It completed before it could be stopped; its report is unchanged."
+              : "It ended before it could be stopped; its report is unchanged.",
+        });
+      }
       await Promise.all([
         utils.repoReviews.history.invalidate({ monitorId }),
         utils.repoReviews.findings.invalidate(),

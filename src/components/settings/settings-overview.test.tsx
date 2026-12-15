@@ -141,6 +141,7 @@ describe("SettingsOverview", () => {
           usedTokens: 25_000,
           settledTokens: 25_000,
           runningTokens: 0,
+          activeJobs: 0,
           limitTokens: 100_000,
           remainingTokens: 75_000,
           resetsAt: new Date("2026-09-01T00:00:00Z"),

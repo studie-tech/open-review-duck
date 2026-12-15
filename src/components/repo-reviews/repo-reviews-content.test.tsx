@@ -4,6 +4,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CommandCenterItem } from "~/components/command-center";
 import { PageCommandCenterProvider } from "~/components/page-command-center";
@@ -38,6 +39,7 @@ const ruleCache = vi.hoisted(() => ({
   removeMutate: vi.fn(),
   startRunMutate: vi.fn(),
   cancelMutate: vi.fn(),
+  cancelResult: undefined as undefined | { status: string },
   history: [] as unknown[],
   findings: undefined as unknown,
   estimate: undefined as unknown,
@@ -59,7 +61,7 @@ vi.mock("next/navigation", () => ({
 }));
 
 vi.mock("sonner", () => ({
-  toast: { error: vi.fn(), success: vi.fn() },
+  toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() },
 }));
 
 vi.mock("~/trpc/react", async () => {
@@ -109,9 +111,16 @@ vi.mock("~/trpc/react", async () => {
         },
         planUsage: { useQuery: () => ({ data: ruleCache.planUsage }) },
         cancel: {
-          useMutation: () => ({
+          useMutation: (options?: {
+            onSuccess?: (result: { status: string }) => unknown;
+          }) => ({
             isPending: false,
-            mutate: ruleCache.cancelMutate,
+            mutate: (input: unknown) => {
+              ruleCache.cancelMutate(input);
+              if (ruleCache.cancelResult) {
+                void options?.onSuccess?.(ruleCache.cancelResult);
+              }
+            },
           }),
         },
       },
@@ -298,6 +307,9 @@ afterEach(() => {
   ruleCache.removeMutate.mockReset();
   ruleCache.startRunMutate.mockReset();
   ruleCache.cancelMutate.mockReset();
+  ruleCache.cancelResult = undefined;
+  vi.mocked(toast.success).mockClear();
+  vi.mocked(toast.info).mockClear();
   ruleCache.history = [];
   ruleCache.findings = undefined;
   ruleCache.estimate = undefined;
@@ -914,6 +926,29 @@ describe("a running repository run", () => {
       expect(ruleCache.cancelMutate).toHaveBeenCalledWith({
         jobId: "6d1f8c8e-4c1a-4c39-9a0e-0f6f2b5d1a11",
       });
+    } finally {
+      restore();
+    }
+  });
+
+  it("says so when the run finished before the stop reached it", async () => {
+    ruleCache.history = [historyRun()];
+    ruleCache.cancelResult = { status: "completed" };
+    const restore = withBrowserShowModal();
+    try {
+      const user = renderRunning("findings");
+      const progress = screen.getByRole("status", { name: "Run progress" });
+      await user.click(within(progress).getByRole("button", { name: /Stop/ }));
+      await user.click(screen.getByRole("button", { name: /Stop audit/ }));
+
+      expect(toast.info).toHaveBeenCalledWith(
+        "Code audit had already finished",
+        expect.objectContaining({
+          description:
+            "It completed before it could be stopped; its report is unchanged.",
+        }),
+      );
+      expect(toast.success).not.toHaveBeenCalled();
     } finally {
       restore();
     }
