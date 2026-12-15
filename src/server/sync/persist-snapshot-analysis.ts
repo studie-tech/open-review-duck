@@ -3,7 +3,6 @@ import {
   reviewConceptLayouts,
   reviewConceptMembers,
   reviewConcepts,
-  reviewUnitDependencies,
   reviewUnits,
   reviewWaits,
   signOffs,
@@ -16,6 +15,7 @@ import {
 import { runCooperatively } from "~/server/analysis/cooperative";
 import type { AnalyzedUnit, SourceFile } from "~/server/analysis/types";
 import type { db as database } from "~/server/db";
+import { persistSnapshotDependencyGraph } from "~/server/review/unit-dependencies";
 import { canCarryReviewWait } from "~/server/review/waiting";
 import {
   indexSourceLines,
@@ -45,13 +45,13 @@ const insertedReviewUnitColumns = {
   semanticHash: reviewUnits.semanticHash,
   contentHash: reviewUnits.contentHash,
   requiresReReview: reviewUnits.requiresReReview,
+  reviewOrder: reviewUnits.reviewOrder,
 };
 
 type InsertedReviewUnit = Pick<
   typeof reviewUnits.$inferSelect,
   keyof typeof insertedReviewUnitColumns
 >;
-const DEPENDENCY_INSERT_BATCH_SIZE = 1_000;
 const CONCEPT_INSERT_BATCH_SIZE = 500;
 const CONCEPT_MEMBER_INSERT_BATCH_SIZE = 1_000;
 const CONCEPT_DEPENDENCY_INSERT_BATCH_SIZE = 1_000;
@@ -240,27 +240,21 @@ export async function persistSnapshotAnalysis(
     insertedUnits.map((unit) => [unit.stableKey, unit]),
   );
 
-  const dependencyRows = input.units.flatMap((unit) => {
-    const inserted = insertedByKey.get(unit.stableKey);
-    if (!inserted) return [];
-    return unit.dependencies.flatMap((dependencyKey) => {
-      const dependency = insertedByKey.get(dependencyKey);
-      return dependency
-        ? [{ unitId: inserted.id, dependencyId: dependency.id }]
-        : [];
-    });
-  });
-  for (
-    let offset = 0;
-    offset < dependencyRows.length;
-    offset += DEPENDENCY_INSERT_BATCH_SIZE
-  ) {
-    await tx
-      .insert(reviewUnitDependencies)
-      .values(
-        dependencyRows.slice(offset, offset + DEPENDENCY_INSERT_BATCH_SIZE),
-      );
-  }
+  const analyzedByKey = new Map(
+    input.units.map((unit) => [unit.stableKey, unit]),
+  );
+  await persistSnapshotDependencyGraph(
+    tx,
+    input.snapshotId,
+    insertedUnits,
+    function* dependencyIds(unit) {
+      for (const dependencyKey of analyzedByKey.get(unit.stableKey)
+        ?.dependencies ?? []) {
+        const dependency = insertedByKey.get(dependencyKey);
+        if (dependency) yield dependency.id;
+      }
+    },
+  );
 
   const { conceptDefinitions } = prepared;
   const [baselineLayout] = await tx

@@ -4,7 +4,6 @@ import {
   pullRequests,
   repositories,
   reviewSnapshots,
-  reviewUnitDependencies,
   reviewUnits,
   reviewWaits,
   signOffs,
@@ -24,6 +23,7 @@ import type { db as database } from "~/server/db";
 import { selectByIdsInChunks } from "~/server/db/select-in-chunks";
 import { observeOperation } from "~/server/observability/sentry";
 import { providerForConnection } from "~/server/providers/credentials";
+import { snapshotDependencies } from "~/server/review/unit-dependencies";
 import { reviewSnapshotSourcesAvailable } from "~/server/storage/snapshot-sources";
 import {
   persistSourceBlob,
@@ -365,26 +365,17 @@ export async function syncPullRequest(
     }
     const previousUnits = preexistingUnits;
     const previousUnitIds = previousUnits.map((unit) => unit.id);
-    const previousDependencyRows = await selectByIdsInChunks(
-      previousUnitIds,
-      (chunk) =>
-        tx
-          .select()
-          .from(reviewUnitDependencies)
-          .where(inArray(reviewUnitDependencies.unitId, chunk)),
-    );
+    const previousDependencies = preexistingSnapshot
+      ? await snapshotDependencies(tx, preexistingSnapshot.id, previousUnits)
+      : undefined;
     const previousStableKeyById = new Map(
       previousUnits.map((unit) => [unit.id, unit.stableKey]),
     );
-    const previousDependenciesByUnitId = new Map<string, string[]>();
-    for (const dependency of previousDependencyRows) {
-      const stableKey = previousStableKeyById.get(dependency.dependencyId);
-      if (!stableKey) continue;
-      previousDependenciesByUnitId.set(dependency.unitId, [
-        ...(previousDependenciesByUnitId.get(dependency.unitId) ?? []),
-        stableKey,
-      ]);
-    }
+    /** Names a previous unit's dependencies by stable key. */
+    const previousDependencyKeys = (unitId: string) =>
+      (previousDependencies?.dependenciesOf(unitId) ?? []).flatMap(
+        (dependencyId) => previousStableKeyById.get(dependencyId) ?? [],
+      );
     const previousAnalysisUnits = previousUnits.map(
       (unit): AnalyzedUnit => ({
         stableKey: unit.stableKey,
@@ -403,7 +394,7 @@ export async function syncPullRequest(
         changeType: unit.changeType,
         complexity: unit.complexity,
         changedLineCount: unit.changedLineCount,
-        dependencies: previousDependenciesByUnitId.get(unit.id) ?? [],
+        dependencies: previousDependencyKeys(unit.id),
         depth: unit.depth,
         reviewOrder: unit.reviewOrder,
       }),

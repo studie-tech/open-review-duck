@@ -27,7 +27,6 @@ import {
   reviewQueueItems,
   reviewSessions,
   reviewSnapshots,
-  reviewUnitDependencies,
   reviewUnits,
   reviewWaits,
   signOffs,
@@ -164,6 +163,11 @@ import {
   importedSymbolDefinition,
   parsedSymbolFile,
 } from "~/server/review/symbol-peek";
+import {
+  loadSnapshotDependencies,
+  readSnapshotDependencyGraph,
+  snapshotDependencies,
+} from "~/server/review/unit-dependencies";
 import {
   unitsWithoutSource,
   WORKSPACE_CONCEPT_COLUMNS,
@@ -436,9 +440,9 @@ export const reviewRouter = createTRPCRouter({
       });
       /**
        * Joins a unit reference to the snapshot's reviewable units. Reading
-       * dependencies, sign-offs and waits this way rather than by listing
-       * unit ids keeps a whole-repository snapshot from sending tens of
-       * thousands of parameters.
+       * sign-offs and waits this way rather than by listing unit ids keeps a
+       * whole-repository snapshot from sending tens of thousands of
+       * parameters.
        */
       const reviewableUnitOf = (unitId: AnyPgColumn) =>
         and(
@@ -452,14 +456,14 @@ export const reviewRouter = createTRPCRouter({
         layouts,
         priorSignedUnits,
         priorUnits,
-        dependencyRows,
+        dependencyGraph,
         userSignOffs,
         userWaits,
       ] = await Promise.all([
         ctx.db.query.reviewUnits.findMany({
           where: eq(reviewUnits.snapshotId, snapshot.id),
           orderBy: [reviewUnits.reviewOrder],
-          columns: WORKSPACE_UNIT_COLUMNS,
+          columns: { ...WORKSPACE_UNIT_COLUMNS, reviewOrder: true },
         }),
         ctx.db.query.snapshotFiles.findMany({
           where: eq(snapshotFiles.snapshotId, snapshot.id),
@@ -505,16 +509,7 @@ export const reviewRouter = createTRPCRouter({
               columns: { stableKey: true },
             })
           : [],
-        ctx.db
-          .select({
-            unitId: reviewUnitDependencies.unitId,
-            dependencyId: reviewUnitDependencies.dependencyId,
-          })
-          .from(reviewUnitDependencies)
-          .innerJoin(
-            reviewUnits,
-            reviewableUnitOf(reviewUnitDependencies.unitId),
-          ),
+        readSnapshotDependencyGraph(ctx.db, snapshot.id),
         ctx.db
           .select({
             unitId: signOffs.unitId,
@@ -552,12 +547,12 @@ export const reviewRouter = createTRPCRouter({
       const fileContexts = allUnits
         .filter(({ kind }) => kind === "file")
         .map(workspaceFileContext);
-      const dependenciesByUnit = new Map<string, string[]>();
-      for (const { unitId, dependencyId } of dependencyRows) {
-        const existing = dependenciesByUnit.get(unitId);
-        if (existing) existing.push(dependencyId);
-        else dependenciesByUnit.set(unitId, [dependencyId]);
-      }
+      const unitDependencies = await snapshotDependencies(
+        ctx.db,
+        snapshot.id,
+        storedUnits,
+        dependencyGraph,
+      );
       const signedUnitIds = new Set(
         userSignOffs.map((signOff) => signOff.unitId),
       );
@@ -576,38 +571,40 @@ export const reviewRouter = createTRPCRouter({
       const previousStableKeys = new Set(
         priorUnits.map(({ stableKey }) => stableKey),
       );
-      const workspaceUnits = units.map(({ requiresReReview, ...unit }) => {
-        const wait = waitByUnitId.get(unit.id);
-        const signedOffAt = signedOffAtByUnitId.get(unit.id);
-        const changedSinceSignOff =
-          requiresReReview && previouslySignedStableKeys.has(unit.stableKey);
-        return {
-          ...unit,
-          dependencies: dependenciesByUnit.get(unit.id) ?? [],
-          status: wait
-            ? ("waiting" as const)
-            : signedUnitIds.has(unit.id)
-              ? ("signed_off" as const)
-              : changedSinceSignOff
-                ? ("changed" as const)
-                : ("pending" as const),
-          waitingSince: wait?.waitingSince ?? null,
-          changedSinceSignOff,
-          revisionState:
-            snapshot.version === 1
-              ? ("initial" as const)
-              : !previousStableKeys.has(unit.stableKey)
-                ? ("new" as const)
-                : requiresReReview
-                  ? ("updated" as const)
-                  : ("unchanged" as const),
-          signOffOrigin: signedOffAt
-            ? signedOffAt < snapshot.createdAt
-              ? ("preserved" as const)
-              : ("current" as const)
-            : ("none" as const),
-        };
-      });
+      const workspaceUnits = units.map(
+        ({ requiresReReview, reviewOrder: _reviewOrder, ...unit }) => {
+          const wait = waitByUnitId.get(unit.id);
+          const signedOffAt = signedOffAtByUnitId.get(unit.id);
+          const changedSinceSignOff =
+            requiresReReview && previouslySignedStableKeys.has(unit.stableKey);
+          return {
+            ...unit,
+            dependencies: unitDependencies.dependenciesOf(unit.id),
+            status: wait
+              ? ("waiting" as const)
+              : signedUnitIds.has(unit.id)
+                ? ("signed_off" as const)
+                : changedSinceSignOff
+                  ? ("changed" as const)
+                  : ("pending" as const),
+            waitingSince: wait?.waitingSince ?? null,
+            changedSinceSignOff,
+            revisionState:
+              snapshot.version === 1
+                ? ("initial" as const)
+                : !previousStableKeys.has(unit.stableKey)
+                  ? ("new" as const)
+                  : requiresReReview
+                    ? ("updated" as const)
+                    : ("unchanged" as const),
+            signOffOrigin: signedOffAt
+              ? signedOffAt < snapshot.createdAt
+                ? ("preserved" as const)
+                : ("current" as const)
+              : ("none" as const),
+          };
+        },
+      );
       let conceptLayout: {
         id: string;
         version: number;
@@ -3368,15 +3365,10 @@ export const reviewRouter = createTRPCRouter({
               left.reviewOrder - right.reviewOrder ||
               left.stableKey.localeCompare(right.stableKey),
           );
-        const atomicDependencies = await tx
-          .select()
-          .from(reviewUnitDependencies)
-          .where(
-            inArray(
-              reviewUnitDependencies.unitId,
-              units.map(({ id }) => id),
-            ),
-          );
+        const atomicDependencies = await loadSnapshotDependencies(
+          tx,
+          snapshot.id,
+        );
         const conceptKeyByUnit = new Map(
           definitions.flatMap((definition) =>
             definition.memberUnitIds.map(
@@ -3385,7 +3377,7 @@ export const reviewRouter = createTRPCRouter({
           ),
         );
         const dependencyKeys = new Map<string, Set<string>>();
-        for (const dependency of atomicDependencies) {
+        for (const dependency of atomicDependencies.edges()) {
           const conceptKey = conceptKeyByUnit.get(dependency.unitId);
           const dependencyKey = conceptKeyByUnit.get(dependency.dependencyId);
           if (!conceptKey || !dependencyKey || conceptKey === dependencyKey) {

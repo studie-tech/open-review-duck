@@ -14,8 +14,12 @@ import {
   aiReviewFindingLocations,
   aiReviewFindings,
   aiReviewItems,
-  reviewUnitDependencies,
+  reviewSnapshotDependencyGraphs,
 } from "@/drizzle/schema";
+import {
+  encodeUnitDependencyGraph,
+  unitDependencyGraphFromAdjacency,
+} from "~/server/review/unit-dependency-graph";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
 import type { DeepReviewContext } from "./context";
 import type { DeepReviewToolInvocation } from "./file-tools";
@@ -78,7 +82,8 @@ function tableName(table: unknown): string {
   if (table === aiReviewFindingLocations) return "ai_review_finding_location";
   if (table === aiReviewItems) return "ai_review_item";
   if (table === aiJobEvidence) return "ai_job_evidence";
-  if (table === reviewUnitDependencies) return "review_unit_dependency";
+  if (table === reviewSnapshotDependencyGraphs)
+    return "review_snapshot_dependency_graph";
   return "unknown";
 }
 
@@ -699,7 +704,16 @@ describe("validateDeepReviewSurveyFindings", () => {
 describe("deepReviewSurveyPromptInput", () => {
   it("carries the shape of the change and no file bodies", async () => {
     const { database } = fakeDatabase({
-      review_unit_dependency: [{ unitId: "unit-1", dependencyId: "unit-2" }],
+      // unit-1 depends on unit-2, numbered by their review order.
+      review_snapshot_dependency_graph: [
+        {
+          unitCount: 2,
+          edgeCount: 1,
+          graph: encodeUnitDependencyGraph(
+            unitDependencyGraphFromAdjacency([[1], []]),
+          ),
+        },
+      ],
       ai_review_finding: [
         {
           id: "finding-1",
@@ -736,6 +750,8 @@ describe("deepReviewSurveyPromptInput", () => {
             kind: "function",
             startLine: 1,
             endLine: 3,
+            reviewOrder: 0,
+            stableKey: "src/a.ts:compute",
           },
           {
             id: "unit-2",
@@ -744,6 +760,8 @@ describe("deepReviewSurveyPromptInput", () => {
             kind: "function",
             startLine: 1,
             endLine: 2,
+            reviewOrder: 1,
+            stableKey: "src/b.ts:use",
           },
         ],
       } as never as Partial<DeepReviewContext>),

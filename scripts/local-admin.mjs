@@ -120,6 +120,7 @@ try {
       "snapshot_file",
       "review_unit",
       "review_unit_dependency",
+      "review_snapshot_dependency_graph",
       "review_comment",
       "review_session",
       "review_wait",
