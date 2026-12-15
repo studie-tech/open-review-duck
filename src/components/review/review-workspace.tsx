@@ -2,6 +2,7 @@
 
 import {
   ArrowLeft,
+  ArrowRight,
   Check,
   CheckCheck,
   CheckCircle2,
@@ -130,6 +131,7 @@ import {
   reviewPathSections,
 } from "~/lib/review-navigation";
 import { reviewFoundationPriority } from "~/lib/review-priority";
+import { unreviewedPrerequisites } from "~/lib/review-prerequisites";
 import {
   acknowledgedReviewRevision,
   acknowledgeReviewRevision,
@@ -965,6 +967,13 @@ export function ReviewWorkspace({
   const activeUnitFoundation = activeUnit
     ? reviewFoundationPriority(activeUnit)
     : undefined;
+  const activeUnitOpenPrerequisites = useMemo(
+    () =>
+      activeUnit
+        ? unreviewedPrerequisites(activeUnit, unitsById, unitIndexById)
+        : [],
+    [activeUnit, unitIndexById, unitsById],
+  );
   const updateSelectedCardChrome = useCallback(() => {
     const pane = codeScrollRef.current;
     const card = reviewUnitStartRef.current;
@@ -8838,15 +8847,48 @@ export function ReviewWorkspace({
             )}
             <div className="mt-5 border-t border-line pt-4">
               <p className="text-fog text-[9px] font-semibold tracking-[.14em] uppercase">
-                Why this unit is next
+                {reviewMode === "path"
+                  ? "Why this unit is next"
+                  : "Where this unit fits"}
               </p>
               <p className="text-mist mt-2 text-[11px] leading-5">
-                {activeUnitFoundation?.foundation
-                  ? `This ${activeUnitFoundation.reason === "schema" ? "schema or model" : "data shape"} establishes vocabulary used by later behavior. Its required dependencies still appear first.`
-                  : activeUnit.depth === 0
-                    ? "It relies on nothing else this pull request changes, so it comes before the code that builds on it."
-                    : `It builds on ${activeUnit.depth} ${activeUnit.depth === 1 ? "layer" : "layers"} of changes earlier on this path, so what it relies on is already reviewed.`}
+                {activeUnitOpenPrerequisites.length > 0
+                  ? `It relies on ${activeUnitOpenPrerequisites.length} changed ${activeUnitOpenPrerequisites.length === 1 ? "unit" : "units"} you have not reviewed yet. Reviewing ${activeUnitOpenPrerequisites.length === 1 ? "it" : "them"} first makes this one easier to follow.`
+                  : activeUnitFoundation?.foundation
+                    ? `This ${activeUnitFoundation.reason === "schema" ? "schema or model" : "data shape"} establishes vocabulary used by later behavior.`
+                    : activeUnit.depth === 0
+                      ? "It relies on nothing else this pull request changes, so it comes before the code that builds on it."
+                      : `It builds on ${activeUnit.depth} ${activeUnit.depth === 1 ? "layer" : "layers"} of changes in this pull request, and you have reviewed everything it relies on.`}
               </p>
+              {activeUnitOpenPrerequisites.length > 0 && (
+                <ul className="mt-2 space-y-1">
+                  {activeUnitOpenPrerequisites.slice(0, 3).map((unit) => (
+                    <li key={unit.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const index = unitIndexById.get(unit.id);
+                          if (index !== undefined) selectUnit(index);
+                        }}
+                        className="text-cloud hover:bg-surface-hover flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] transition"
+                      >
+                        <ArrowRight className="text-lime size-3 shrink-0" />
+                        <span className="min-w-0 flex-1 break-words">
+                          {unit.name}
+                          <span className="text-fog ml-1.5 text-[10px]">
+                            {unit.path.split("/").at(-1)}
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                  {activeUnitOpenPrerequisites.length > 3 && (
+                    <li className="text-fog px-2 text-[10px]">
+                      and {activeUnitOpenPrerequisites.length - 3} more
+                    </li>
+                  )}
+                </ul>
+              )}
             </div>
           </div>
           <div className="shrink-0 border-t border-line p-3">
