@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   aiJobs,
   aiReviewItems,
+  aiUsage,
   providerConnections,
   pullRequests,
   repositories,
@@ -12,6 +13,7 @@ import {
   users,
   workspaces,
 } from "@/drizzle/schema";
+import { accumulateAiUsage } from "~/server/ai/usage";
 import { db } from "~/server/db";
 import { cancelDeepReviewTree } from "./cancel";
 import { finalizeDeepReview } from "./finalize";
@@ -119,7 +121,30 @@ async function insertOpenCoverageTree() {
     state: "selected",
     fingerprint: "e".repeat(64),
   });
-  return { parentId, itemId };
+  return { parentId, childId, itemId };
+}
+
+/** Reads the fixture user's charged tokens for the day a parent was created. */
+async function chargedTokens(parentId: string) {
+  const parent = await db.query.aiJobs.findFirst({
+    where: eq(aiJobs.id, parentId),
+  });
+  if (!parent) return 0;
+  const day = new Date(parent.createdAt);
+  day.setUTCHours(0, 0, 0, 0);
+  const row = await db.query.aiUsage.findFirst({
+    where: and(
+      eq(aiUsage.workspaceId, fixture.workspaceId),
+      eq(aiUsage.userId, fixture.userId),
+      eq(aiUsage.day, day),
+    ),
+  });
+  return (row?.inputTokens ?? 0) + (row?.outputTokens ?? 0);
+}
+
+/** One provider report of the given input tokens. */
+function report(input: number) {
+  return { input, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: input };
 }
 
 describe("deep review locks", () => {
@@ -168,6 +193,73 @@ describe("deep review locks", () => {
       new Set(["src/a.bin", "src/b.bin"]),
     );
     expect(items.every((item) => item.state === "waived")).toBe(true);
+  });
+
+  it("seals nothing for a run that was stopped before its plan", async () => {
+    await db.insert(snapshotFiles).values({
+      snapshotId: fixture.snapshotId,
+      path: "src/a.bin",
+      language: "text",
+      changeType: "added",
+      isBinary: true,
+      additions: 4,
+      deletions: 0,
+    });
+    const parentId = randomUUID();
+    await db.insert(aiJobs).values({
+      id: parentId,
+      workspaceId: fixture.workspaceId,
+      pullRequestId: fixture.pullRequestId,
+      snapshotId: fixture.snapshotId,
+      userId: fixture.userId,
+      kind: "review",
+      status: "cancelled",
+      cancelledAt: new Date(),
+    });
+
+    const plan = await sealReviewPlan(db, parentId);
+
+    expect(plan).toMatchObject({ itemCount: 0, surveyJobId: null });
+    await expect(
+      db.query.aiReviewItems.findMany({
+        where: eq(aiReviewItems.parentJobId, parentId),
+      }),
+    ).resolves.toEqual([]);
+    await expect(
+      db.query.aiJobs.findFirst({ where: eq(aiJobs.id, parentId) }),
+    ).resolves.toMatchObject({ status: "cancelled" });
+  });
+
+  it("charges a turn that finishes after its stopped run settled", async () => {
+    const { parentId, childId } = await insertOpenCoverageTree();
+    await accumulateAiUsage(db, childId, report(10_000));
+    const before = await chargedTokens(parentId);
+
+    await cancelDeepReviewTree(db, parentId);
+    expect((await chargedTokens(parentId)) - before).toBe(10_000);
+
+    await accumulateAiUsage(db, childId, report(4_000));
+    expect((await chargedTokens(parentId)) - before).toBe(14_000);
+    const parent = await db.query.aiJobs.findFirst({
+      where: eq(aiJobs.id, parentId),
+    });
+    expect(parent?.inputTokens).toBe(14_000);
+  });
+
+  it("counts a turn racing the stop exactly once", async () => {
+    for (let round = 0; round < 5; round++) {
+      const { parentId, childId } = await insertOpenCoverageTree();
+      await accumulateAiUsage(db, childId, report(10_000));
+      const before = await chargedTokens(parentId);
+
+      await Promise.all([
+        cancelDeepReviewTree(db, parentId),
+        accumulateAiUsage(db, childId, report(5_000)),
+      ]);
+
+      expect((await chargedTokens(parentId)) - before).toBe(15_000);
+      await db.delete(aiJobs).where(eq(aiJobs.id, parentId));
+    }
   });
 
   it("keeps finalize and cancel on one cancelled coverage partition", async () => {

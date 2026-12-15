@@ -1,10 +1,12 @@
 import "server-only";
 
 import { eq, sql } from "drizzle-orm";
-import { aiJobs } from "@/drizzle/schema";
+import { aiJobs, aiUsage, aiUsageLedger } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import { deepReviewTreeLockKey } from "~/server/review/deep/tree-lock";
 
 type Database = typeof database;
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 export interface PersistedAiUsage {
   inputTokens: number;
@@ -66,23 +68,123 @@ export function addAiUsage(left: TokenUsage, right: TokenUsage): TokenUsage {
   };
 }
 
-/** Atomically adds one provider report to a durable AI job's counters. */
+/**
+ * Atomically adds one provider report to a durable AI job's counters.
+ *
+ * A deep-review child records its tokens while the run may be closing. Its
+ * parent settles once, from the sum of its children, so a turn that was
+ * already with the provider when the run was stopped would otherwise finish
+ * onto a child nobody sums again. The child takes the tree lock shared, which
+ * orders it against the closer's exclusive hold: its tokens land either before
+ * the rollup reads them or after the parent settled, and then they are charged
+ * to the account on top of the settlement.
+ */
 export async function accumulateAiUsage(
-  db: Pick<Database, "update">,
+  db: Database | Transaction,
   jobId: string,
   usage: TokenUsage,
 ): Promise<void> {
-  await db
-    .update(aiJobs)
-    .set({
-      inputTokens: sql`${aiJobs.inputTokens} + ${usage.input}`,
-      outputTokens: sql`${aiJobs.outputTokens} + ${usage.output}`,
-      cacheReadTokens: sql`${aiJobs.cacheReadTokens} + ${usage.cacheRead}`,
-      cacheWriteTokens: sql`${aiJobs.cacheWriteTokens} + ${usage.cacheWrite}`,
-      totalTokens: sql`${aiJobs.totalTokens} + ${usage.totalTokens}`,
-      actualMicroUsd: sql`${aiJobs.actualMicroUsd} + ${usage.microUsd ?? 0}`,
+  await db.transaction(async (tx) => {
+    const [job] = await tx
+      .select({ parentJobId: aiJobs.parentJobId })
+      .from(aiJobs)
+      .where(eq(aiJobs.id, jobId));
+    const parentJobId = job?.parentJobId ?? null;
+    if (parentJobId) {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock_shared(hashtext(${deepReviewTreeLockKey(parentJobId)}))`,
+      );
+    }
+    await tx.update(aiJobs).set(addedUsage(usage)).where(eq(aiJobs.id, jobId));
+    if (parentJobId) await chargeLateTreeUsage(tx, parentJobId, usage);
+  });
+}
+
+/** Column increments that add one provider report to a job row. */
+function addedUsage(usage: TokenUsage) {
+  return {
+    inputTokens: sql`${aiJobs.inputTokens} + ${usage.input}`,
+    outputTokens: sql`${aiJobs.outputTokens} + ${usage.output}`,
+    cacheReadTokens: sql`${aiJobs.cacheReadTokens} + ${usage.cacheRead}`,
+    cacheWriteTokens: sql`${aiJobs.cacheWriteTokens} + ${usage.cacheWrite}`,
+    totalTokens: sql`${aiJobs.totalTokens} + ${usage.totalTokens}`,
+    actualMicroUsd: sql`${aiJobs.actualMicroUsd} + ${usage.microUsd ?? 0}`,
+  };
+}
+
+/**
+ * Charges tokens a child spent after its tree was settled.
+ *
+ * The parent keeps the sum of its children, and the account is charged on the
+ * day the settlement used, so the month the run started carries the whole run
+ * whether or not the turn finished in time. Usage reported before settlement
+ * is left to the rollup, which counts it.
+ */
+async function chargeLateTreeUsage(
+  tx: Transaction,
+  parentJobId: string,
+  usage: TokenUsage,
+) {
+  // The settlement's own lock: a settle running outside the tree lock, as a
+  // repeated stop does, must not interleave with this check.
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${parentJobId}))`);
+  const [parent] = await tx
+    .select({
+      workspaceId: aiJobs.workspaceId,
+      userId: aiJobs.userId,
+      createdAt: aiJobs.createdAt,
+      quotaSettledAt: aiJobs.quotaSettledAt,
     })
-    .where(eq(aiJobs.id, jobId));
+    .from(aiJobs)
+    .where(eq(aiJobs.id, parentJobId));
+  if (!parent?.quotaSettledAt) return;
+  await tx
+    .update(aiJobs)
+    .set(addedUsage(usage))
+    .where(eq(aiJobs.id, parentJobId));
+  const microUsd = usage.microUsd ?? 0;
+  if (microUsd > 0) {
+    await tx
+      .insert(aiUsageLedger)
+      .values({
+        workspaceId: parent.workspaceId,
+        jobId: parentJobId,
+        month: parent.createdAt.toISOString().slice(0, 7),
+        kind: "late_settlement",
+        microUsd,
+        inputTokens: usage.input,
+        outputTokens: usage.output,
+      })
+      .onConflictDoUpdate({
+        target: [aiUsageLedger.jobId, aiUsageLedger.kind],
+        set: {
+          microUsd: sql`${aiUsageLedger.microUsd} + ${microUsd}`,
+          inputTokens: sql`${aiUsageLedger.inputTokens} + ${usage.input}`,
+          outputTokens: sql`${aiUsageLedger.outputTokens} + ${usage.output}`,
+        },
+      });
+  }
+  const day = new Date(parent.createdAt);
+  day.setUTCHours(0, 0, 0, 0);
+  await tx
+    .insert(aiUsage)
+    .values({
+      workspaceId: parent.workspaceId,
+      userId: parent.userId,
+      day,
+      requests: 0,
+      reservedInputTokens: 0,
+      reservedOutputTokens: 0,
+      inputTokens: usage.input,
+      outputTokens: usage.output,
+    })
+    .onConflictDoUpdate({
+      target: [aiUsage.workspaceId, aiUsage.userId, aiUsage.day],
+      set: {
+        inputTokens: sql`${aiUsage.inputTokens} + ${usage.input}`,
+        outputTokens: sql`${aiUsage.outputTokens} + ${usage.output}`,
+      },
+    });
 }
 
 /** Settles from persisted usage by default and never reduces an observed counter. */

@@ -148,7 +148,11 @@ function createFakeDb(rows: FakeFindingRow[], options: FakeDbOptions = {}) {
     },
     select() {
       return {
-        from: () => ({ where: async () => rows }),
+        from: (table: unknown) => ({
+          // The job's own row carries no parent, so usage stays on the job.
+          where: async () =>
+            table === aiJobs ? [{ parentJobId: null }] : rows,
+        }),
       };
     },
     update(table: unknown) {
@@ -199,6 +203,10 @@ function createFakeDb(rows: FakeFindingRow[], options: FakeDbOptions = {}) {
       };
     },
     execute: async () => [],
+    /** Nests as a savepoint would: same tables, no rollback of its own. */
+    transaction: async <T>(
+      operation: (tx: Record<string, unknown>) => Promise<T>,
+    ): Promise<T> => operation(client()),
   });
   const db = {
     ...client(),
