@@ -13,8 +13,8 @@ export const env = createEnv({
     DEPLOYMENT_MODE: z.enum(["local", "saas"]).default("saas"),
     DATABASE_URL: z.string().url(),
     MIGRATION_DATABASE_URL: z.string().url().optional(),
-    // Raises the floor the runtime derives from the review lanes and their tool
-    // slots, for deployments that want more headroom than that. The
+    // Raises the floor the runtime derives from DEEP_REVIEW_TOOL_SLOTS, for
+    // deployments that drain whole review lanes inside one process. The
     // ceiling guards a shared Postgres max_connections, because every
     // concurrent serverless instance carries its own pool.
     DATABASE_POOL_MAX: z.coerce.number().int().min(2).max(50).default(5),
@@ -108,12 +108,25 @@ export const env = createEnv({
     // Instantaneous concurrency, never a coverage cap: every selected file is
     // reviewed, and this only bounds how many are in flight at one instant.
     // Each lane holds one model request at a time and every turn is its own
-    // durable step, so lanes are bounded by the provider's rate limit and the
-    // database pool rather than by function time or memory. The pool floor
-    // grows with this value, and rate-limited turns back off as the provider
-    // asks. Throughput is the reason to raise it: with ~45 s per file and the
-    // AI_MAX_DURATION_MS run limit, four lanes review roughly 160 files of a
-    // repository audit before the run stops, sixteen roughly 640.
+    // durable step, so lanes are bounded by the provider's rate limit and by
+    // database connections rather than by function time or memory, and
+    // rate-limited turns back off as the provider asks. Throughput is the
+    // reason to raise it: with ~45 s per file and the AI_MAX_DURATION_MS run
+    // limit, four lanes review roughly 160 files of a repository audit before
+    // the run stops, sixteen roughly 640.
+    //
+    // Raising it needs a connection budget first; the pool does not grow with
+    // it. A lane's tool bodies write on the pooled handle, so one process
+    // draining every lane can want lanes × DEEP_REVIEW_TOOL_SLOTS connections
+    // (64 at sixteen lanes), while the pool stays at max(DATABASE_POOL_MAX,
+    // DEEP_REVIEW_TOOL_SLOTS + 4) and callers wait their turn. Every
+    // concurrent serverless instance carries its own pool against one shared
+    // Postgres max_connections, so instances × pool must stay below it with
+    // room for migrations and admin sessions; a direct connection to a small
+    // server reaches that limit after a few instances. Before raising this,
+    // raise DATABASE_POOL_MAX only as far as that budget allows, or point
+    // DATABASE_URL at the database's PgBouncer port, which multiplexes many
+    // client connections onto few server ones.
     DEEP_REVIEW_EXECUTION_SLOTS: z.coerce
       .number()
       .int()
@@ -128,8 +141,8 @@ export const env = createEnv({
       .min(4)
       .max(200)
       .default(25),
-    // Concurrent tool bodies inside one file scout; with the lane count, the
-    // term the runtime derives the DATABASE_POOL_MAX floor from.
+    // Concurrent tool bodies inside one file scout, and the term the runtime
+    // derives the DATABASE_POOL_MAX floor from.
     DEEP_REVIEW_TOOL_SLOTS: z.coerce.number().int().min(1).max(16).default(4),
     // Durable model turns one file scout may take; each turn is its own step,
     // so a crash resumes at a turn boundary instead of restarting the file.
