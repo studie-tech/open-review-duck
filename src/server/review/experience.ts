@@ -70,8 +70,8 @@ export function reviewStreaks(
 }
 
 /**
- * Lists the distinct UTC days of a reviewer's active reviews, newest first.
- * Carried-over experience has no day of its own and is left out.
+ * Lists the distinct UTC days of a reviewer's active reviews, newest first,
+ * including the review days carried over from before review events existed.
  *
  * Each step seeks the newest active event before the day already found, so
  * the walk costs one index descent per review day rather than a read of the
@@ -91,7 +91,6 @@ async function reviewDays(tx: Transaction, userId: string) {
           from ${reviewEvents}
           where ${reviewEvents.userId} = ${userId}
             and ${reviewEvents.invalidatedAt} is null
-            and not ${reviewEvents.carriedOver}
           order by ${reviewEvents.signedOffAt} desc
           limit 1
         )
@@ -103,26 +102,36 @@ async function reviewDays(tx: Transaction, userId: string) {
           from ${reviewEvents}
           where ${reviewEvents.userId} = ${userId}
             and ${reviewEvents.invalidatedAt} is null
-            and not ${reviewEvents.carriedOver}
             and ${reviewEvents.signedOffAt} < walk.day
           order by ${reviewEvents.signedOffAt} desc
           limit 1
         ) earlier
       )
       select day from walk
+      order by day desc
     ) as days`);
   return days.map(({ day }) => day);
 }
 
-/** The newest active review of a reviewer, read at full precision. */
+/**
+ * The newest active review of a reviewer, read at full precision. A review
+ * carried over from before review events existed keeps its time here.
+ */
 function latestReviewSql(userId: string) {
   return sql`(
     select max(${reviewEvents.signedOffAt})
     from ${reviewEvents}
     where ${reviewEvents.userId} = ${userId}
       and ${reviewEvents.invalidatedAt} is null
-      and not ${reviewEvents.carriedOver}
   )`;
+}
+
+/**
+ * The longest streak never shrinks: review days from before review events
+ * existed are only partly carried over, so a recount can come up short.
+ */
+function longestStreakSql(computed: number) {
+  return sql`greatest(${users.longestStreak}, ${computed})`;
 }
 
 /** Binds a list of sign-off ids as one array parameter. */
@@ -278,8 +287,9 @@ export function recordSignOffChanges(
  *
  * The per-reviewer lock is taken last, after every sign-off lock, so two of a
  * reviewer's transactions apply their changes one after the other and each
- * sees the rows the other committed. Streaks are rebuilt from the review days
- * rather than adjusted, because taking back a review can remove a day.
+ * sees the rows the other committed. The current streak is rebuilt from the
+ * review days rather than adjusted, because taking back a review can remove a
+ * day.
  */
 async function applySignOffChanges(
   tx: Transaction,
@@ -292,7 +302,7 @@ async function applySignOffChanges(
   );
   const lost = await withdrawReviews(tx, userId, [...changes.removed]);
   const gained = await recordReviews(tx, userId, [...changes.added]);
-  const streaks = reviewStreaks(
+  const { currentStreak, longestStreak } = reviewStreaks(
     await reviewDays(tx, userId),
     startOfTodayUtc(),
   );
@@ -300,7 +310,8 @@ async function applySignOffChanges(
     .update(users)
     .set({
       experiencePoints: sql`greatest(${users.experiencePoints} + ${gained - lost}, 0)`,
-      ...streaks,
+      currentStreak,
+      longestStreak: longestStreakSql(longestStreak),
       lastReviewDate: latestReviewSql(userId),
     })
     .where(eq(users.id, userId));
@@ -344,7 +355,8 @@ function isSerializationFailure(error: unknown) {
  * Recomputes a reviewer's statistics from their review events.
  *
  * Experience sums every active event, carried-over experience included, so
- * experience a reviewer earned before review events existed is kept.
+ * experience a reviewer earned before review events existed is kept, and the
+ * days carried over with it keep the streaks they belonged to.
  *
  * Sign-off transactions keep the statistics current; this pass corrects any
  * drift between the stored totals and the events. It reads under one
@@ -371,7 +383,7 @@ export async function recomputeReviewStats(db: Database, userId: string) {
                 isNull(reviewEvents.invalidatedAt),
               ),
             );
-          const streaks = reviewStreaks(
+          const { currentStreak, longestStreak } = reviewStreaks(
             await reviewDays(tx, userId),
             startOfTodayUtc(),
           );
@@ -379,7 +391,8 @@ export async function recomputeReviewStats(db: Database, userId: string) {
             .update(users)
             .set({
               experiencePoints: totals?.experiencePoints ?? 0,
-              ...streaks,
+              currentStreak,
+              longestStreak: longestStreakSql(longestStreak),
               lastReviewDate: latestReviewSql(userId),
               reviewStatsComputedAt: sql`transaction_timestamp()`,
             })
@@ -443,8 +456,8 @@ export async function reconcileReviewStats(
 }
 
 /**
- * Lifetime totals of a reviewer's active reviews. Carried-over experience is
- * not a review, so it adds to none of them.
+ * Lifetime totals of a reviewer's active reviews. Carried-over events stand
+ * for review days, not reviews: they count toward the days only.
  */
 export async function lifetimeReviewTotals(
   db: Pick<Database, "select">,
@@ -452,9 +465,12 @@ export async function lifetimeReviewTotals(
 ) {
   const [totals] = await db
     .select({
-      reviews: sql<number>`count(*)::int`.mapWith(Number),
+      reviews:
+        sql<number>`(count(*) filter (where not ${reviewEvents.carriedOver}))::int`.mapWith(
+          Number,
+        ),
       reviewSeconds:
-        sql<number>`coalesce(sum(${reviewEvents.durationSeconds}), 0)::bigint`.mapWith(
+        sql<number>`coalesce(sum(${reviewEvents.durationSeconds}) filter (where not ${reviewEvents.carriedOver}), 0)::bigint`.mapWith(
           Number,
         ),
       reviewDays:
@@ -464,11 +480,7 @@ export async function lifetimeReviewTotals(
     })
     .from(reviewEvents)
     .where(
-      and(
-        eq(reviewEvents.userId, userId),
-        isNull(reviewEvents.invalidatedAt),
-        sql`not ${reviewEvents.carriedOver}`,
-      ),
+      and(eq(reviewEvents.userId, userId), isNull(reviewEvents.invalidatedAt)),
     );
   return {
     reviews: totals?.reviews ?? 0,
