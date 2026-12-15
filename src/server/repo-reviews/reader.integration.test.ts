@@ -7,12 +7,16 @@ import {
   repositories,
   repositoryBranchMonitors,
   reviewUnits,
+  reviewWaits,
   signOffs,
   users,
   workspaceMembers,
   workspaces,
 } from "@/drizzle/schema";
-import { decodeReaderUnitStates } from "~/lib/reader-index";
+import {
+  decodeReaderUnitStates,
+  encodeReaderUnitState,
+} from "~/lib/reader-index";
 import { reviewRouter } from "~/server/api/routers/review";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
@@ -284,6 +288,44 @@ describe("repository reader", () => {
           status === "signed_off" && signOffOrigin === "current",
       ),
     ).toBe(true);
+  });
+
+  it("reads waits and fresh sign-offs for every file as the workspace does", async () => {
+    const caller = callerFor(fixture.userId);
+    const before = await caller.workspace({
+      pullRequestId: fixture.pullRequestId,
+    });
+    const pending = before.units.filter((unit) => unit.status === "pending");
+    const [waited, signed] = pending;
+    if (!waited || !signed) throw new Error("expected two pending units");
+    await db
+      .insert(reviewWaits)
+      .values({ unitId: waited.id, userId: fixture.userId });
+    await caller.signOff({ unitId: signed.id, durationSeconds: 1 });
+
+    const [index, workspace] = await Promise.all([
+      caller.readerIndex({ pullRequestId: fixture.pullRequestId }),
+      caller.workspace({ pullRequestId: fixture.pullRequestId }),
+    ]);
+    await db.delete(reviewWaits).where(eq(reviewWaits.unitId, waited.id));
+    await caller.unreview({ unitId: signed.id });
+
+    const expected = new Map<string, string>();
+    for (const unit of workspace.units) {
+      expected.set(
+        unit.path,
+        (expected.get(unit.path) ?? "") + encodeReaderUnitState(unit),
+      );
+    }
+    for (const file of index.files) {
+      expect(file.unitStates).toBe(expected.get(file.path) ?? "");
+    }
+    expect(workspace.units.find((unit) => unit.id === waited.id)?.status).toBe(
+      "waiting",
+    );
+    expect(workspace.units.find((unit) => unit.id === signed.id)).toMatchObject(
+      { status: "signed_off", signOffOrigin: "current" },
+    );
   });
 
   it("refuses readers outside the workspace and snapshots of other branches", async () => {
