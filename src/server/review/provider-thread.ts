@@ -15,11 +15,13 @@ import { providerConnectionRecovery } from "~/lib/provider-permission-recovery";
 import type { db as database } from "~/server/db";
 import { isLocalDeployment } from "~/server/deployment";
 import { providerForConnection } from "~/server/providers/credentials";
+import { BRANCH_HEAD_MOVED_FAILURE } from "~/server/providers/http";
 import { isProviderPermissionFailure } from "~/server/providers/status-class";
-import type {
-  ProviderName,
-  ProviderPullRequestLifecycle,
-  PullRequestProvider,
+import {
+  ProviderError,
+  type ProviderName,
+  type ProviderPullRequestLifecycle,
+  type PullRequestProvider,
 } from "~/server/providers/types";
 import { providerForReviewDecision } from "~/server/providers/user-credentials";
 import { enforceRateLimit } from "~/server/security/rate-limit";
@@ -282,10 +284,29 @@ export async function providerLifecycleForConnection(
 export function providerOperationError(
   provider: ProviderName,
   cause: unknown,
-  operation: "review" | "lifecycle" | "merge" | "probe" | "ready",
+  operation:
+    | "review"
+    | "lifecycle"
+    | "merge"
+    | "probe"
+    | "ready"
+    | "update_branch",
 ) {
   if (cause instanceof TRPCError) return cause;
   const label = providerLabel(provider);
+  if (
+    operation === "update_branch" &&
+    cause instanceof ProviderError &&
+    cause.status === 422
+  ) {
+    return new TRPCError({
+      code: "CONFLICT",
+      message: cause.message.includes(BRANCH_HEAD_MOVED_FAILURE)
+        ? `The branch changed on ${label}; refresh and try again`
+        : `${label} could not update this branch. It may conflict with the target branch; refresh and resolve it on ${label}.`,
+      cause,
+    });
+  }
   const permissionDenied = isProviderPermissionFailure(cause);
   const messages = {
     review: {
@@ -299,6 +320,10 @@ export function providerOperationError(
     merge: {
       forbidden: `${label} did not allow merging this pull request. Reconnect it with merge permission, or finish the merge on ${label}.`,
       failed: `${label} could not merge this pull request`,
+    },
+    update_branch: {
+      forbidden: `${label} did not allow updating this branch. Reconnect it with permission to push to the pull request branch, or update it on ${label}.`,
+      failed: `${label} could not update this branch`,
     },
     ready: {
       forbidden: `${label} did not allow marking this pull request ready. Check that the connected account can edit this pull request.`,

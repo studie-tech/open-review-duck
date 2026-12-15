@@ -104,6 +104,20 @@ describe("merged review state", () => {
     expect(onBack).toHaveBeenCalledOnce();
   });
 
+  it("counts a single unit in the singular", () => {
+    render(
+      <MergedReviewFooter
+        signedCount={1}
+        totalCount={1}
+        navigationPending={false}
+        onBack={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByText("Personal review: 1/1 unit signed off"),
+    ).toBeVisible();
+  });
+
   it("offers the next prepared review beside the exit", () => {
     const onNextReview = vi.fn();
     render(

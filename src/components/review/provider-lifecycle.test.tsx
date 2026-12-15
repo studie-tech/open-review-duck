@@ -923,3 +923,137 @@ describe("explicit merge bypass", () => {
     });
   });
 });
+
+describe("ProviderLifecycle branch update", () => {
+  const behindLifecycle: LifecycleState = {
+    ...githubLifecycle,
+    canMerge: false,
+    mergeable: true,
+    summary: "passing",
+    mergeBlockedReason: "Branch is behind the target and must be updated",
+    mergeBlockedFix: "update_branch",
+  };
+  const baseProps = {
+    loading: false,
+    mutationPending: false,
+    pullRequest: githubPullRequest,
+    onRefresh: vi.fn(),
+    onMerge: vi.fn(),
+  };
+
+  it("updates a branch that is behind with one click and keeps the fix prompt", async () => {
+    const onUpdate = vi.fn();
+    render(
+      <ProviderLifecycle
+        {...baseProps}
+        branchUpdate={{ onUpdate, pending: false }}
+        state={behindLifecycle}
+      />,
+    );
+    const update = screen.getByRole("button", { name: "Update branch" });
+    expect(update).toBeEnabled();
+    expect(
+      screen.getByRole("button", {
+        name: "Copy AI fix prompt for the merge block",
+      }),
+    ).toBeInTheDocument();
+    await userEvent.click(update);
+    expect(onUpdate).toHaveBeenCalledOnce();
+    expect(baseProps.onMerge).not.toHaveBeenCalled();
+  });
+
+  it("disables the update and the other provider actions while it is pending", () => {
+    render(
+      <ProviderLifecycle
+        {...baseProps}
+        branchUpdate={{ onUpdate: vi.fn(), pending: true }}
+        state={behindLifecycle}
+      />,
+    );
+    const update = screen.getByRole("button", { name: /Updating branch/ });
+    expect(update).toBeDisabled();
+    expect(update).toHaveAttribute("aria-busy", "true");
+    expect(
+      screen.getByRole("button", { name: "Refresh checks and merge state" }),
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Merge" })).toBeDisabled();
+  });
+
+  it("waits for the new commit instead of offering the same update twice", () => {
+    const branchUpdate = {
+      onUpdate: vi.fn(),
+      pending: false,
+      requestedHeadSha: behindLifecycle.headSha,
+    };
+    const { rerender } = render(
+      <ProviderLifecycle
+        {...baseProps}
+        branchUpdate={branchUpdate}
+        state={behindLifecycle}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", { name: "Update branch" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/Update started; waiting for the new commit/),
+    ).toHaveAttribute("role", "status");
+    rerender(
+      <ProviderLifecycle
+        {...baseProps}
+        branchUpdate={branchUpdate}
+        state={{ ...behindLifecycle, headSha: "def5678" }}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Update branch" })).toBeEnabled();
+  });
+
+  it.each([
+    [
+      "without an update handler",
+      undefined,
+      behindLifecycle,
+      githubPullRequest,
+    ],
+    [
+      "for a stale revision",
+      { onUpdate: vi.fn(), pending: false },
+      { ...behindLifecycle, revisionCurrent: false },
+      githubPullRequest,
+    ],
+    [
+      "without push permission",
+      { onUpdate: vi.fn(), pending: false },
+      { ...behindLifecycle, hasMergePermission: false },
+      githubPullRequest,
+    ],
+    [
+      "for other merge blocks",
+      { onUpdate: vi.fn(), pending: false },
+      {
+        ...behindLifecycle,
+        mergeBlockedReason: "Has merge conflicts",
+        mergeBlockedFix: "resolve_conflicts" as const,
+      },
+      githubPullRequest,
+    ],
+    [
+      "on a provider that cannot update branches",
+      { onUpdate: vi.fn(), pending: false },
+      { ...behindLifecycle, provider: "azure_devops" as const },
+      azurePullRequest,
+    ],
+  ])("offers no branch update %s", (_, branchUpdate, state, pullRequest) => {
+    render(
+      <ProviderLifecycle
+        {...baseProps}
+        pullRequest={pullRequest}
+        branchUpdate={branchUpdate}
+        state={state}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", { name: "Update branch" }),
+    ).not.toBeInTheDocument();
+  });
+});
