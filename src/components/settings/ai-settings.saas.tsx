@@ -239,6 +239,15 @@ export function SaasAiSettings({
                 the work finishes or is stopped.
               </p>
             )}
+            {/*
+              The figure above refreshes while work runs; a rounded copy is
+              announced, so a screen reader hears meaningful changes only.
+            */}
+            <span role="status" aria-live="polite" className="sr-only">
+              {usage.runningTokens > 0
+                ? `Includes about ${formatTokenCount(usage.runningTokens)} tokens from work still running.`
+                : ""}
+            </span>
             <div
               className="bg-surface-subtle h-2 overflow-hidden rounded-full"
               role="progressbar"

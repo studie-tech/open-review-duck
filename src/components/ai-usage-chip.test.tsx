@@ -82,6 +82,9 @@ describe("AiUsageChip", () => {
       }),
     ).toBeInTheDocument();
     expect(container.querySelector("[data-ai-running]")).not.toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "AI usage includes about 7.3m tokens from work still running.",
+    );
   });
 
   it("polls while a run is live, even before it has spent anything", () => {

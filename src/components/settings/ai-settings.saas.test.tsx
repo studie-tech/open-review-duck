@@ -205,10 +205,14 @@ describe("SaasAiSettings", () => {
     expect(screen.getByText("60,000")).toBeVisible();
     expect(screen.getByText("47,500")).toBeVisible();
     expect(
-      screen.getByText(/tokens from work still running/),
+      screen.getByText(/tokens from work still running\. That part/),
     ).toHaveTextContent(
       "Includes 47,500 tokens from work still running. That part is provisional until the work finishes or is stopped.",
     );
+    // Polling refreshes the figure, so a rounded copy is announced politely.
+    expect(
+      screen.getByText("Includes about 48k tokens from work still running."),
+    ).toHaveAttribute("role", "status");
   });
 
   it("does not mention running work when there is none", () => {
