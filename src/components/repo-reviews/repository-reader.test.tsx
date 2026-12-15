@@ -25,6 +25,10 @@ const mutationSpies = vi.hoisted(() => ({
   signOffOptions: vi.fn(),
   signOffIsPending: vi.fn(() => false),
   unreviewMutate: vi.fn(),
+  signOffUnitMutate: vi.fn(),
+  signOffUnitOptions: vi.fn(),
+  unreviewUnitMutate: vi.fn(),
+  unreviewUnitOptions: vi.fn(),
 }));
 const sourceHydrationSpies = vi.hoisted(() => ({
   hydrate: vi.fn(
@@ -196,6 +200,18 @@ vi.mock("~/trpc/react", async () => {
             isPending: false,
             variables: undefined,
           }),
+        },
+        signOff: {
+          useMutation: (options: unknown) => {
+            mutationSpies.signOffUnitOptions(options);
+            return { mutate: mutationSpies.signOffUnitMutate };
+          },
+        },
+        unreview: {
+          useMutation: (options: unknown) => {
+            mutationSpies.unreviewUnitOptions(options);
+            return { mutate: mutationSpies.unreviewUnitMutate };
+          },
         },
       },
     },
@@ -1057,6 +1073,135 @@ describe("RepositoryReader", () => {
     expect(
       screen.getByRole("checkbox", { name: /in src\/second\.ts/i }),
     ).toBeChecked();
+  });
+
+  /** Two units of one file, so the file card paints a marker per unit. */
+  function twoUnitFile(fileId: string) {
+    return [
+      makeUnit({
+        path: "src/pair.ts",
+        snapshotFileId: fileId,
+        name: "firstMember",
+        startLine: 1,
+        endLine: 2,
+      }),
+      makeUnit({
+        path: "src/pair.ts",
+        snapshotFileId: fileId,
+        name: "secondMember",
+        startLine: 4,
+        endLine: 5,
+      }),
+    ];
+  }
+
+  /** The statuses the cached index holds for one file. */
+  function cachedStatuses(fileId: string) {
+    return decodeReaderUnitStates(
+      (
+        readerQueries.index as {
+          files: Array<{ id: string; unitStates: string }>;
+        }
+      ).files.find(({ id }) => id === fileId)?.unitStates ?? "",
+    ).map(({ status }) => status);
+  }
+
+  it("signs off one unit of a file from its marker and takes it back", async () => {
+    const [first, second] = twoUnitFile("file-pair");
+    if (!first || !second) throw new Error("expected two units");
+    render(
+      <ShellHarness>
+        <TestReader data={makeData([first, second])} />
+      </ShellHarness>,
+    );
+    await sourceLoaded();
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Sign off secondMember" }),
+    );
+    expect(mutationSpies.signOffUnitMutate).toHaveBeenCalledWith({
+      unitId: second.id,
+      durationSeconds: 0,
+    });
+    expect(cachedStatuses("file-pair")).toEqual(["pending", "signed_off"]);
+    expect(mutationSpies.signOffMutate).not.toHaveBeenCalled();
+
+    const signOff = mutationSpies.signOffUnitOptions.mock.calls.at(-1)?.[0] as {
+      onSuccess: (result: unknown, input: { unitId: string }) => void;
+    };
+    act(() => signOff.onSuccess({}, { unitId: second.id }));
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Mark secondMember as not reviewed",
+      }),
+    );
+    expect(mutationSpies.unreviewUnitMutate).toHaveBeenCalledWith({
+      unitId: second.id,
+    });
+    expect(cachedStatuses("file-pair")).toEqual(["pending", "pending"]);
+  });
+
+  it("puts a unit back when its sign-off fails", async () => {
+    const [first, second] = twoUnitFile("file-pair-failed");
+    if (!first || !second) throw new Error("expected two units");
+    render(
+      <ShellHarness>
+        <TestReader data={makeData([first, second])} />
+      </ShellHarness>,
+    );
+    await sourceLoaded();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Sign off firstMember" }),
+    );
+    expect(cachedStatuses("file-pair-failed")).toEqual([
+      "signed_off",
+      "pending",
+    ]);
+    const signOff = mutationSpies.signOffUnitOptions.mock.calls.at(-1)?.[0] as {
+      onError: (error: Error, input: { unitId: string }) => void;
+    };
+    act(() =>
+      signOff.onError(new Error("Saving failed"), { unitId: first.id }),
+    );
+    expect(cachedStatuses("file-pair-failed")).toEqual(["pending", "pending"]);
+  });
+
+  it("signs off the unit being read with Enter and takes it back with Mod+U", async () => {
+    const [first, second] = twoUnitFile("file-pair-keys");
+    if (!first || !second) throw new Error("expected two units");
+    render(
+      <ShellHarness>
+        <TestReader data={makeData([first, second])} />
+      </ShellHarness>,
+    );
+    await sourceLoaded();
+
+    fireEvent.keyDown(document, { key: "Enter" });
+    expect(mutationSpies.signOffUnitMutate).toHaveBeenLastCalledWith({
+      unitId: first.id,
+      durationSeconds: 0,
+    });
+    expect(cachedStatuses("file-pair-keys")).toEqual(["signed_off", "pending"]);
+    const signOff = mutationSpies.signOffUnitOptions.mock.calls.at(-1)?.[0] as {
+      onSuccess: (result: unknown, input: { unitId: string }) => void;
+    };
+    act(() => signOff.onSuccess({}, { unitId: first.id }));
+    await act(async () => {});
+
+    // The next stroke moves on to the unit after it.
+    fireEvent.keyDown(document, { key: "Enter" });
+    expect(mutationSpies.signOffUnitMutate).toHaveBeenLastCalledWith({
+      unitId: second.id,
+      durationSeconds: 0,
+    });
+    act(() => signOff.onSuccess({}, { unitId: second.id }));
+    await act(async () => {});
+
+    fireEvent.keyDown(document, { key: "u", ctrlKey: true });
+    expect(mutationSpies.unreviewUnitMutate).toHaveBeenLastCalledWith({
+      unitId: second.id,
+    });
+    expect(cachedStatuses("file-pair-keys")).toEqual(["signed_off", "pending"]);
   });
 
   it("returns every reviewed unit in a file to review together", async () => {

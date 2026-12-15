@@ -6,7 +6,10 @@ import {
   encodeReaderUnitStates,
   type ReaderUnitState,
   readerFileEntry,
+  restoreReaderUnitState,
+  signOffReaderUnitState,
   signOffReaderUnitStates,
+  unreviewReaderUnitState,
   unreviewReaderUnitStates,
   withReaderUnitStates,
 } from "./reader-index";
@@ -62,6 +65,47 @@ describe("reader unit state codec", () => {
 
   it("refuses a character it never produced", () => {
     expect(() => decodeReaderUnitState("~")).toThrow(/Unknown/);
+  });
+});
+
+describe("reader unit sign-off", () => {
+  const before = encodeReaderUnitStates([
+    state(),
+    state({ status: "waiting" }),
+    state({
+      status: "signed_off",
+      signOffOrigin: "preserved",
+      revisionState: "updated",
+    }),
+  ]);
+
+  it("signs off only the unit at the given position", () => {
+    expect(decodeReaderUnitStates(signOffReaderUnitState(before, 0))).toEqual([
+      state({ status: "signed_off", signOffOrigin: "current" }),
+      state({ status: "waiting" }),
+      decodeReaderUnitStates(before)[2],
+    ]);
+    expect(signOffReaderUnitState(before, 1)).toBe(before);
+    expect(signOffReaderUnitState(before, 3)).toBe(before);
+  });
+
+  it("returns only the unit at the given position to review", () => {
+    expect(decodeReaderUnitStates(unreviewReaderUnitState(before, 2))).toEqual([
+      state(),
+      state({ status: "waiting" }),
+      state({ status: "changed", revisionState: "updated" }),
+    ]);
+  });
+
+  it("restores one unit and keeps what other saves wrote since", () => {
+    const signedFirst = signOffReaderUnitState(before, 0);
+    const bothChanged = unreviewReaderUnitState(signedFirst, 2);
+    const restored = restoreReaderUnitState(bothChanged, 2, before.charAt(2));
+    expect(decodeReaderUnitStates(restored)).toEqual([
+      state({ status: "signed_off", signOffOrigin: "current" }),
+      state({ status: "waiting" }),
+      decodeReaderUnitStates(before)[2],
+    ]);
   });
 });
 

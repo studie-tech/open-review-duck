@@ -109,23 +109,39 @@ export function decodeReaderUnitStates(encoded: string) {
   return Array.from(encoded, decodeReaderUnitState);
 }
 
+/** Signs off one outstanding unit; a waiting or signed unit keeps its state. */
+function signedOff(state: ReaderUnitState): ReaderUnitState {
+  return state.status === "signed_off" || state.status === "waiting"
+    ? state
+    : {
+        ...state,
+        status: "signed_off",
+        signOffOrigin: "current",
+        changedSinceSignOff: false,
+      };
+}
+
+/**
+ * Returns one signed unit to review: a unit a revision updated reads as
+ * changed, any other as pending.
+ */
+function returnedToReview(state: ReaderUnitState): ReaderUnitState {
+  return state.status === "signed_off"
+    ? {
+        ...state,
+        status: state.revisionState === "updated" ? "changed" : "pending",
+        signOffOrigin: "none",
+        changedSinceSignOff: false,
+      }
+    : state;
+}
+
 /**
  * Signs off a file's outstanding units, as the file sign-off does on the
  * server: waiting and already signed units keep their state.
  */
 export function signOffReaderUnitStates(encoded: string) {
-  return encodeReaderUnitStates(
-    decodeReaderUnitStates(encoded).map((state) =>
-      state.status === "signed_off" || state.status === "waiting"
-        ? state
-        : {
-            ...state,
-            status: "signed_off",
-            signOffOrigin: "current",
-            changedSinceSignOff: false,
-          },
-    ),
-  );
+  return encodeReaderUnitStates(decodeReaderUnitStates(encoded).map(signedOff));
 }
 
 /**
@@ -134,16 +150,46 @@ export function signOffReaderUnitStates(encoded: string) {
  */
 export function unreviewReaderUnitStates(encoded: string) {
   return encodeReaderUnitStates(
-    decodeReaderUnitStates(encoded).map((state) =>
-      state.status === "signed_off"
-        ? {
-            ...state,
-            status: state.revisionState === "updated" ? "changed" : "pending",
-            signOffOrigin: "none",
-            changedSinceSignOff: false,
-          }
-        : state,
-    ),
+    decodeReaderUnitStates(encoded).map(returnedToReview),
+  );
+}
+
+/** Replaces the state of the unit at one position of a file's states. */
+function withUnitState(
+  encoded: string,
+  position: number,
+  update: (state: ReaderUnitState) => ReaderUnitState,
+) {
+  const character = encoded.charAt(position);
+  if (!character) return encoded;
+  return (
+    encoded.slice(0, position) +
+    encodeReaderUnitState(update(decodeReaderUnitState(character))) +
+    encoded.slice(position + 1)
+  );
+}
+
+/** Signs off the unit at one position of a file's states. */
+export function signOffReaderUnitState(encoded: string, position: number) {
+  return withUnitState(encoded, position, signedOff);
+}
+
+/** Returns the unit at one position of a file's states to review. */
+export function unreviewReaderUnitState(encoded: string, position: number) {
+  return withUnitState(encoded, position, returnedToReview);
+}
+
+/**
+ * Puts back the state one unit had before a save that failed, leaving the
+ * rest of the file as other saves left it.
+ */
+export function restoreReaderUnitState(
+  encoded: string,
+  position: number,
+  previous: string,
+) {
+  return withUnitState(encoded, position, () =>
+    decodeReaderUnitState(previous),
   );
 }
 
