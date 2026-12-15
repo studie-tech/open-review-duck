@@ -26,6 +26,7 @@ import {
   workflowRuns,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import { deferralOverdue } from "~/server/sync/coalescing";
 import { type WorkflowKind, workflowStartLockKey } from "./run-link";
 
 type Database = typeof database;
@@ -122,21 +123,31 @@ function latestActivity(...instants: (Date | null | undefined)[]) {
 }
 
 /**
- * Returns until when nothing but a live starter may start an unlinked run.
+ * Starts a run that is still waiting for its subject to settle once its timer
+ * has evidently been lost.
  *
- * A run waiting for its subject to settle has neither a workflow nor a lease:
- * a durable timer starts it when the wait ends. It is held until then and for
- * the usual grace after, which covers the timer starting it late.
+ * A waiting run has neither a workflow nor a lease, only the durable timer
+ * that starts it. If that timer never started, ran out of retries, or woke
+ * far too late, the request it holds is still owed: the run is started,
+ * never failed, because the head it waits for is already recorded and no
+ * later state check would ask for it again. Reports whether the run is
+ * waiting at all, so recovery leaves it alone either way.
  */
-export function startHeldUntil(run: {
-  workflowStartLeaseExpiresAt: Date | null;
-  deferredUntil: Date | null;
-}) {
-  if (!run.deferredUntil) return run.workflowStartLeaseExpiresAt;
-  const deferred = run.deferredUntil.getTime() + WORKFLOW_RECOVERY_GRACE_MS;
-  return new Date(
-    Math.max(deferred, run.workflowStartLeaseExpiresAt?.getTime() ?? 0),
-  );
+async function startOverdueWaitingRun(
+  db: Database,
+  kind: "sync_pull_request" | "sync_repository_branch",
+  run: { id: string; status: string; deferredUntil: Date | null },
+  now: Date,
+) {
+  if (run.status !== "queued" || !run.deferredUntil) return false;
+  if (!deferralOverdue(run.deferredUntil, now)) return true;
+  try {
+    const { startDeferredSyncIfDue } = await import("./service");
+    await startDeferredSyncIfDue(db, { kind, runId: run.id });
+  } catch {
+    // The next recovery pass or request starts it.
+  }
+  return true;
 }
 
 export const ABANDONED_REPOSITORY_SYNC_MESSAGE =
@@ -329,6 +340,9 @@ export async function recoverAbandonedRepositorySyncs(
 
   let recovered = 0;
   for await (const { run, providerRunId, attemptStartedAt } of candidates) {
+    if (await startOverdueWaitingRun(db, "sync_repository_branch", run, now)) {
+      continue;
+    }
     const lastActivityAt = latestActivity(
       run.createdAt,
       run.startedAt,
@@ -337,7 +351,7 @@ export async function recoverAbandonedRepositorySyncs(
     const abandoned = await runIsAbandoned(
       {
         providerRunId,
-        workflowStartLeaseExpiresAt: startHeldUntil(run),
+        workflowStartLeaseExpiresAt: run.workflowStartLeaseExpiresAt,
         lastActivityAt,
       },
       { now, maxSilenceMs: SYNC_RUN_MAX_SILENCE_MS, ...options },
@@ -435,10 +449,13 @@ export async function recoverAbandonedPullRequestSyncs(
 
   let recovered = 0;
   for await (const { run, providerRunId, attemptStartedAt } of candidates) {
+    if (await startOverdueWaitingRun(db, "sync_pull_request", run, now)) {
+      continue;
+    }
     const abandoned = await runIsAbandoned(
       {
         providerRunId,
-        workflowStartLeaseExpiresAt: startHeldUntil(run),
+        workflowStartLeaseExpiresAt: run.workflowStartLeaseExpiresAt,
         // The run keeps its first start time across attempts; the workflow
         // mirror records when the latest attempt began.
         lastActivityAt: latestActivity(
@@ -487,6 +504,8 @@ export async function recoverAbandonedPullRequestSyncs(
     if (!failed) continue;
     recovered += 1;
     await cancelQuietly(providerRunId);
+    const { settleQuietly } = await import("./service");
+    await settleQuietly(db, run.id);
   }
   return recovered;
 }

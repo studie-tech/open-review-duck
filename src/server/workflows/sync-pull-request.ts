@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { getWorkflowMetadata } from "workflow";
 import { syncQueueRequests, syncRuns, workflowRuns } from "@/drizzle/schema";
 import { SYNC_PROGRESS } from "~/lib/sync-progress";
@@ -6,10 +6,7 @@ import { db } from "~/server/db";
 import { ProviderError } from "~/server/providers/types";
 import { assignPullRequestToQueue } from "~/server/review/queue";
 import { reviewSyncFailureDetails } from "~/server/sync/error";
-import {
-  cleanupPullRequestSources,
-  syncPullRequest,
-} from "~/server/sync/service";
+import { PullRequestEndedError, syncPullRequest } from "~/server/sync/service";
 import { ensureWorkflowRunLink } from "./run-link";
 
 /**
@@ -81,14 +78,7 @@ async function recordTerminalSynchronizationFailure(
         inArray(workflowRuns.status, ["queued", "running"]),
       ),
     );
-  const sync = await db.query.syncRuns.findFirst({
-    where: eq(syncRuns.id, syncId),
-  });
-  if (!sync) return;
-  await startRequestedFollowUp(syncId);
-  if (!(await otherRepositorySyncInFlight(sync))) {
-    await continueAutomaticIntake(sync);
-  }
+  await settleEndedRun(syncId);
 }
 
 /** Runs one coarse, idempotent synchronization step from persisted identity. */
@@ -156,39 +146,34 @@ async function executeSynchronization(
       .update(syncRuns)
       .set({ followUpRequestedAt: null })
       .where(eq(syncRuns.id, sync.id));
-    result = await syncPullRequest(
-      db,
-      sync.repositoryId,
-      sync.pullRequestNumber,
-      {
-        deferRetention: true,
-        confirmLatest: true,
-        onNewerRevision: async () => {
-          await db
-            .update(syncRuns)
-            .set({ followUpRequestedAt: new Date() })
-            .where(
-              and(
-                eq(syncRuns.id, sync.id),
-                isNull(syncRuns.followUpRequestedAt),
-              ),
-            );
+    try {
+      result = await syncPullRequest(
+        db,
+        sync.repositoryId,
+        sync.pullRequestNumber,
+        {
+          deferRetention: true,
+          confirmLatest: true,
+          onNewerRevision: () => requestNewerRevision(sync.id),
+          verifySources,
+          onMetrics: async (metrics) => {
+            await db
+              .update(syncRuns)
+              .set({ metrics })
+              .where(eq(syncRuns.id, sync.id));
+          },
+          onProgress: async (progress) => {
+            await db
+              .update(syncRuns)
+              .set({ progress })
+              .where(eq(syncRuns.id, sync.id));
+          },
         },
-        verifySources,
-        onMetrics: async (metrics) => {
-          await db
-            .update(syncRuns)
-            .set({ metrics })
-            .where(eq(syncRuns.id, sync.id));
-        },
-        onProgress: async (progress) => {
-          await db
-            .update(syncRuns)
-            .set({ progress })
-            .where(eq(syncRuns.id, sync.id));
-        },
-      },
-    );
+      );
+    } catch (cause) {
+      if (!(cause instanceof PullRequestEndedError)) throw cause;
+      return completeEndedSynchronization(sync.id, workflow.id);
+    }
     const latest = await db.query.syncRuns.findFirst({
       where: eq(syncRuns.id, syncId),
     });
@@ -250,77 +235,56 @@ async function executeSynchronization(
 }
 
 /**
- * Runs maintenance separately so its retries never replay source publication.
+ * Records that the pull request moved past the head this pass analyzed.
  *
- * Retention and intake both walk the whole repository, so while another of
- * its runs is still in flight they are left to whichever finishes last: that
- * one sees every run before it settled. A run that published nothing new has
- * nothing new to retire.
+ * A run a reviewer asked for drains another pass at once, so it never ends
+ * on an older head. Any other run asks for one follow-up run that waits for
+ * the pushes to settle.
  */
+async function requestNewerRevision(syncId: string) {
+  await db
+    .update(syncRuns)
+    .set({
+      requestVersion: sql`case when ${syncRuns.reviewerRequestedAt} is null then ${syncRuns.requestVersion} else ${syncRuns.requestVersion} + 1 end`,
+      followUpRequestedAt: sql`case when ${syncRuns.reviewerRequestedAt} is null then coalesce(${syncRuns.followUpRequestedAt}, ${new Date().toISOString()}::timestamptz) else ${syncRuns.followUpRequestedAt} end`,
+    })
+    .where(eq(syncRuns.id, syncId));
+}
+
+/** Completes a run whose pull request had already ended, publishing nothing. */
+async function completeEndedSynchronization(
+  syncId: string,
+  workflowRunId: string,
+) {
+  await db
+    .update(syncRuns)
+    .set({
+      status: "completed",
+      progress: SYNC_PROGRESS.completed,
+      completedAt: new Date(),
+      snapshotCreated: false,
+      followUpRequestedAt: null,
+    })
+    .where(and(eq(syncRuns.id, syncId), eq(syncRuns.status, "running")));
+  await db
+    .update(workflowRuns)
+    .set({ status: "completed", completedAt: new Date() })
+    .where(eq(workflowRuns.id, workflowRunId));
+  return { syncId, snapshotCreated: false, snapshotId: null, unitCount: 0 };
+}
+
+/** Runs maintenance separately so its retries never replay source publication. */
 async function finishSynchronizationMaintenance(syncId: string) {
   "use step";
-  const sync = await db.query.syncRuns.findFirst({
-    where: eq(syncRuns.id, syncId),
-  });
-  if (!sync) return;
-  await startRequestedFollowUp(syncId);
-  if (await otherRepositorySyncInFlight(sync)) return;
-  if (sync.snapshotCreated) {
-    await cleanupPullRequestSources(db, sync.repositoryId);
-  }
-  await continueAutomaticIntake(sync);
+  await settleEndedRun(syncId);
 }
 
 /**
- * Reports whether another run of the repository is starting or analyzing.
- *
- * A run still waiting for its pull request to settle does not count: it may
- * wait for many minutes and would otherwise hold maintenance back.
+ * Opens the follow-up this run's pushes asked for and maintains the
+ * repository if this run was the last in flight. A failure is thrown, so the
+ * step is retried rather than the follow-up being lost.
  */
-async function otherRepositorySyncInFlight(sync: {
-  id: string;
-  repositoryId: string;
-}) {
-  const other = await db.query.syncRuns.findFirst({
-    columns: { id: true },
-    where: and(
-      eq(syncRuns.repositoryId, sync.repositoryId),
-      ne(syncRuns.id, sync.id),
-      inArray(syncRuns.status, ["queued", "running"]),
-      isNull(syncRuns.deferredUntil),
-    ),
-  });
-  return Boolean(other);
-}
-
-/** Opens the follow-up run that pushes during this run asked for. */
-async function startRequestedFollowUp(syncId: string) {
-  try {
-    const { startPullRequestSyncFollowUp } = await import("./service");
-    await startPullRequestSyncFollowUp(db, syncId);
-  } catch {
-    // The pushes stay visible to the next background revision check, which
-    // opens the run that reads them.
-  }
-}
-
-/** Starts the next eligible automatic review without retrying the failed head of a backlog. */
-async function continueAutomaticIntake(sync: {
-  workspaceId: string;
-  repositoryId: string;
-}) {
-  try {
-    const { reconcileRepositoryIntake } = await import(
-      "~/server/providers/intake"
-    );
-    await reconcileRepositoryIntake(db, {
-      workspaceId: sync.workspaceId,
-      repositoryId: sync.repositoryId,
-      force: true,
-      retryFailed: false,
-    });
-  } catch {
-    // Intake stores a safe diagnostic on the repository. A follow-up failure
-    // must not change the terminal result of the synchronization just handled.
-  }
+async function settleEndedRun(syncId: string) {
+  const { settleEndedPullRequestSync } = await import("./sync-settlement");
+  await settleEndedPullRequestSync(db, syncId);
 }

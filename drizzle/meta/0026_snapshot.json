@@ -8091,6 +8091,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "reviewerRequestedAt": {
+          "name": "reviewerRequestedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "attempt": {
           "name": "attempt",
           "type": "integer",

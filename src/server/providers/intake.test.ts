@@ -7,6 +7,10 @@ const mocks = vi.hoisted(() => ({
 vi.mock("./pull-request-state", () => ({
   refreshRepositoryPullRequestStates: mocks.refreshRepositoryPullRequestStates,
 }));
+vi.mock("../workflows/service", () => ({
+  reopenPendingFollowUps: vi.fn(async () => 0),
+  startPullRequestSync: vi.fn(),
+}));
 
 import type { db as database } from "~/server/db";
 import { reconcileWorkspaceIntake } from "./intake";

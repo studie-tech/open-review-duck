@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("~/server/workflows/service", () => ({
+  cancelWaitingPullRequestSyncs: vi.fn(async () => 0),
   startPullRequestSync: mocks.startPullRequestSync,
 }));
 

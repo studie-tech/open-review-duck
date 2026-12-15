@@ -197,6 +197,7 @@ import {
 } from "~/server/sync/error";
 import {
   cancelWorkflowRun,
+  settleQuietly,
   startPullRequestSync,
 } from "~/server/workflows/service";
 import {
@@ -1462,6 +1463,7 @@ export const reviewRouter = createTRPCRouter({
           repositoryId: current.repositoryId,
           pullRequestNumber: current.number,
           verifySources: input.verifySources,
+          reviewer: true,
         })),
       };
     }),
@@ -1549,6 +1551,7 @@ export const reviewRouter = createTRPCRouter({
           workspaceId: current.workspaceId,
           repositoryId: current.repositoryId,
           pullRequestNumber: current.number,
+          reviewer: true,
         })),
       };
     }),
@@ -2899,6 +2902,7 @@ export const reviewRouter = createTRPCRouter({
           source: "manual",
           explicit: true,
         },
+        reviewer: true,
       });
     }),
 
@@ -3132,6 +3136,7 @@ export const reviewRouter = createTRPCRouter({
         .update(syncRuns)
         .set({ status: "cancelled", completedAt: new Date() })
         .where(eq(syncRuns.id, input.syncId));
+      await settleQuietly(ctx.db, input.syncId);
       return { status: "cancelled" as const };
     }),
 
