@@ -149,5 +149,11 @@ export async function createMovedCodeFixture(
       missingMemberError: (key) => `Fixture member ${key} missing`,
     });
   });
-  return { ownerId, workspaceId, pullRequestId, snapshotId };
+  return {
+    ownerId,
+    workspaceId,
+    pullRequestId,
+    snapshotId,
+    analyzedUnits: analyzed.units,
+  };
 }

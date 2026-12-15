@@ -6,12 +6,12 @@ import {
   reviewComments,
   reviewSessions,
   reviewSnapshots,
-  reviewUnitDependencies,
   reviewUnits,
   reviewWaits,
   signOffs,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import { snapshotDependencies } from "~/server/review/unit-dependencies";
 
 type Database = typeof database;
 
@@ -47,12 +47,7 @@ export async function exportRepositoryReviewData(
 
   const [dependencies, signOffRecords, comments, waits, sessions, jobs] =
     await Promise.all([
-      unitIds.length
-        ? db
-            .select()
-            .from(reviewUnitDependencies)
-            .where(inArray(reviewUnitDependencies.unitId, unitIds))
-        : [],
+      exportedDependencies(db, snapshotIds, units),
       unitIds.length
         ? db.select().from(signOffs).where(inArray(signOffs.unitId, unitIds))
         : [],
@@ -95,4 +90,30 @@ export async function exportRepositoryReviewData(
     sessions,
     aiJobs: jobs,
   };
+}
+
+/** Lists every unit dependency of the snapshots as one row an edge. */
+async function exportedDependencies(
+  db: Database,
+  snapshotIds: readonly string[],
+  units: readonly (typeof reviewUnits.$inferSelect)[],
+) {
+  const unitsBySnapshot = new Map<string, (typeof units)[number][]>();
+  for (const unit of units) {
+    const snapshotUnits = unitsBySnapshot.get(unit.snapshotId);
+    if (snapshotUnits) snapshotUnits.push(unit);
+    else unitsBySnapshot.set(unit.snapshotId, [unit]);
+  }
+  const rows: { unitId: string; dependencyId: string }[] = [];
+  for (const snapshotId of snapshotIds) {
+    const snapshotUnits = unitsBySnapshot.get(snapshotId);
+    if (!snapshotUnits) continue;
+    const dependencies = await snapshotDependencies(
+      db,
+      snapshotId,
+      snapshotUnits,
+    );
+    for (const edge of dependencies.edges()) rows.push(edge);
+  }
+  return rows;
 }

@@ -169,6 +169,13 @@
       "when": 1797344519737,
       "tag": "0023_lifetime_review_events",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1797351211244,
+      "tag": "0025_compact_unit_dependencies",
+      "breakpoints": true
     }
   ]
 }

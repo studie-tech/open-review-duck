@@ -12,9 +12,9 @@ import {
   aiReviewFindings,
   aiReviewItems,
   pullRequests,
-  reviewUnitDependencies,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import { snapshotDependencies } from "~/server/review/unit-dependencies";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
 import {
   type AnchorRange,
@@ -646,29 +646,15 @@ export async function deepReviewSurveyPromptInput(
   if (!pullRequest) throw new Error("Deep review pull request not found");
   const units = await input.repository.units();
   const unitById = new Map(units.map((unit) => [unit.id, unit]));
-  const edges =
-    units.length > 0
-      ? await db
-          .select({
-            unitId: reviewUnitDependencies.unitId,
-            dependencyId: reviewUnitDependencies.dependencyId,
-          })
-          .from(reviewUnitDependencies)
-          .where(
-            inArray(
-              reviewUnitDependencies.unitId,
-              units.map((unit) => unit.id),
-            ),
-          )
-      : [];
+  const edges = (
+    await snapshotDependencies(db, input.repository.snapshot.id, units)
+  ).edges();
   const dependencies: SurveyPromptDependencyEdge[] = [];
   for (const edge of edges) {
+    if (dependencies.length >= MAX_PROMPT_DEPENDENCIES) break;
     const from = unitById.get(edge.unitId);
     const to = unitById.get(edge.dependencyId);
-    // An edge into a unit outside this snapshot names nothing the survey can
-    // read, so it is context the prompt is better off without.
-    if (!from || !to || dependencies.length >= MAX_PROMPT_DEPENDENCIES)
-      continue;
+    if (!from || !to) continue;
     dependencies.push({
       fromPath: from.path,
       fromName: from.name,

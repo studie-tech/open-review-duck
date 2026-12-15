@@ -9,12 +9,12 @@ import {
   reviewConceptMembers,
   reviewConcepts,
   reviewSnapshots,
-  reviewUnitDependencies,
   reviewUnits,
   signOffs,
 } from "@/drizzle/schema";
 import { renderAiPromptTemplate } from "~/config/ai-prompt-template";
 import type { db as database } from "~/server/db";
+import { loadSnapshotDependencies } from "~/server/review/unit-dependencies";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
 import { resolveAiModel } from "./models";
 import { loadAiPromptBodies } from "./prompt-store";
@@ -127,24 +127,7 @@ export async function proposeSemanticConceptLayout(
       orderBy: [reviewUnits.reviewOrder],
     });
     const hydratedUnits = await hydrateReviewUnits(db, storedUnits);
-    const dependencyRows = storedUnits.length
-      ? await db
-          .select()
-          .from(reviewUnitDependencies)
-          .where(
-            inArray(
-              reviewUnitDependencies.unitId,
-              storedUnits.map(({ id }) => id),
-            ),
-          )
-      : [];
-    const dependenciesByUnit = new Map<string, string[]>();
-    for (const dependency of dependencyRows) {
-      dependenciesByUnit.set(dependency.unitId, [
-        ...(dependenciesByUnit.get(dependency.unitId) ?? []),
-        dependency.dependencyId,
-      ]);
-    }
+    const dependencies = await loadSnapshotDependencies(db, snapshot.id);
     const concepts = await db.query.reviewConcepts.findMany({
       where: eq(reviewConcepts.layoutId, layout.id),
       orderBy: [reviewConcepts.reviewOrder],
@@ -176,7 +159,7 @@ export async function proposeSemanticConceptLayout(
         kind: unit.kind,
         name: unit.name,
         signature: unit.signature,
-        dependencies: dependenciesByUnit.get(unit.id) ?? [],
+        dependencies: dependencies.dependenciesOf(unit.id),
         changedLineCount: unit.changedLineCount,
         excerpt,
       };

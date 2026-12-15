@@ -3,6 +3,7 @@ import {
   bigint,
   boolean,
   check,
+  customType,
   foreignKey,
   index,
   integer,
@@ -19,6 +20,13 @@ import {
 import type { PullRequestLabel } from "../src/lib/pull-request-labels";
 
 export const createTable = pgTableCreator((name) => `open_review_duck_${name}`);
+
+/** Raw bytes; node-postgres reads `bytea` as a Buffer and writes one as-is. */
+const bytea = customType<{ data: Uint8Array; driverData: Buffer }>({
+  dataType: () => "bytea",
+  toDriver: (value) =>
+    Buffer.from(value.buffer, value.byteOffset, value.byteLength),
+});
 
 export const providerEnum = pgEnum("provider", [
   "github",
@@ -1003,6 +1011,10 @@ export const reviewConceptDependencies = createTable(
   ],
 );
 
+/**
+ * Unit dependencies an edge a row. Nothing writes this table: it is read only
+ * for snapshots that have no `reviewSnapshotDependencyGraphs` row.
+ */
 export const reviewUnitDependencies = createTable(
   "review_unit_dependency",
   {
@@ -1019,6 +1031,31 @@ export const reviewUnitDependencies = createTable(
     // dependency side needs its own index for cascading unit deletes.
     index("review_unit_dependency_dependency_idx").on(t.dependencyId),
   ],
+);
+
+/**
+ * One snapshot's whole unit dependency graph in one row.
+ *
+ * A repository snapshot holds about a million unit dependencies, most of them
+ * repeated from the snapshot before. Encoded as one row they are written once
+ * per snapshot, in a few hundred kilobytes, and leave with it in one delete.
+ * `graph` numbers units by their position in the snapshot ordered by
+ * `reviewOrder`, then `stableKey`, never by id (see
+ * `src/server/review/unit-dependency-graph.ts`), and
+ * `unitCount` and `edgeCount` record its size, so a graph that no longer
+ * matches its snapshot's units is refused rather than misread.
+ */
+export const reviewSnapshotDependencyGraphs = createTable(
+  "review_snapshot_dependency_graph",
+  {
+    snapshotId: uuid()
+      .primaryKey()
+      .references(() => reviewSnapshots.id, { onDelete: "cascade" }),
+    unitCount: integer().notNull(),
+    edgeCount: integer().notNull(),
+    graph: bytea().notNull(),
+    createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
 );
 
 export const signOffs = createTable(
