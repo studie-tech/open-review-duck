@@ -50,6 +50,7 @@ async function signOffFixture(options: {
                   "old-snapshot",
                   "repo",
                   42,
+                  "pull-request-42",
                 ],
               ],
       };

@@ -1464,6 +1464,7 @@ export const reviewRouter = createTRPCRouter({
           repositoryId: repositories.id,
           workspaceId: repositories.workspaceId,
           number: pullRequests.number,
+          externalId: pullRequests.externalId,
         })
         .from(pullRequests)
         .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))

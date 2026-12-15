@@ -763,33 +763,6 @@ export async function syncRepositoryBranch(
       priorByKey.get(unit.stableKey)?.semanticHash !== unit.semanticHash,
     ]),
   );
-  const previousUnitIds = previousUnits.map((unit) => unit.id);
-  const priorSignOffs = await selectByIdsInChunks(previousUnitIds, (chunk) =>
-    db
-      .select()
-      .from(signOffs)
-      .where(
-        and(inArray(signOffs.unitId, chunk), isNull(signOffs.invalidatedAt)),
-      ),
-  );
-  const signOffsByUnit = new Map<string, typeof priorSignOffs>();
-  for (const signOff of priorSignOffs) {
-    signOffsByUnit.set(signOff.unitId, [
-      ...(signOffsByUnit.get(signOff.unitId) ?? []),
-      signOff,
-    ]);
-  }
-  const priorWaits = await selectByIdsInChunks(previousUnitIds, (chunk) =>
-    db.select().from(reviewWaits).where(inArray(reviewWaits.unitId, chunk)),
-  );
-  const waitsByUnit = new Map<string, typeof priorWaits>();
-  for (const wait of priorWaits) {
-    waitsByUnit.set(wait.unitId, [
-      ...(waitsByUnit.get(wait.unitId) ?? []),
-      wait,
-    ]);
-  }
-
   const storedFileByPath = new Map(
     storedFiles.map((file) => [file.file.path, file]),
   );
@@ -863,6 +836,35 @@ export async function syncRepositoryBranch(
       throw new Error(
         "A newer repository synchronization completed while review state was loading",
       );
+    }
+    // Read the review state under the publication lock that sign-off and undo
+    // paths wait for, so a review taken back during analysis is not copied
+    // onto the new snapshot as active.
+    const previousUnitIds = previousUnits.map((unit) => unit.id);
+    const priorSignOffs = await selectByIdsInChunks(previousUnitIds, (chunk) =>
+      tx
+        .select()
+        .from(signOffs)
+        .where(
+          and(inArray(signOffs.unitId, chunk), isNull(signOffs.invalidatedAt)),
+        ),
+    );
+    const signOffsByUnit = new Map<string, typeof priorSignOffs>();
+    for (const signOff of priorSignOffs) {
+      signOffsByUnit.set(signOff.unitId, [
+        ...(signOffsByUnit.get(signOff.unitId) ?? []),
+        signOff,
+      ]);
+    }
+    const priorWaits = await selectByIdsInChunks(previousUnitIds, (chunk) =>
+      tx.select().from(reviewWaits).where(inArray(reviewWaits.unitId, chunk)),
+    );
+    const waitsByUnit = new Map<string, typeof priorWaits>();
+    for (const wait of priorWaits) {
+      waitsByUnit.set(wait.unitId, [
+        ...(waitsByUnit.get(wait.unitId) ?? []),
+        wait,
+      ]);
     }
 
     const [pullRequest] = await tx
