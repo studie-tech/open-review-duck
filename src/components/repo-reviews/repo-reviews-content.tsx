@@ -1574,6 +1574,33 @@ function Findings({
           }
         />
       )}
+      {selectedRun?.stopPending && (
+        <div
+          className="flex flex-col gap-3 rounded-2xl border border-coral/25 bg-coral/6 p-4 @md/findings:flex-row @md/findings:items-center @md/findings:justify-between"
+          role="alert"
+        >
+          <p className="min-w-0 text-xs leading-5 text-cloud">
+            <span className="font-medium">The stop did not finish.</span> This{" "}
+            {repositoryRunName(selectedRun.reviewPurpose)} is marked stopped,
+            but files it had not reached are still open and its tokens are not
+            settled yet. Finish stopping to close them.
+          </p>
+          <Button
+            size="sm"
+            variant="danger"
+            className="shrink-0 self-start @md/findings:self-auto"
+            onClick={() =>
+              onStop({
+                id: selectedRun.id,
+                reviewPurpose: selectedRun.reviewPurpose,
+              })
+            }
+          >
+            <Square className="size-3 fill-current" />
+            Finish stopping
+          </Button>
+        </div>
+      )}
       {selectedRun && runActive && (
         <div
           className="rounded-2xl border border-amber-400/20 bg-amber-400/7 p-4"
@@ -1871,6 +1898,7 @@ function Rules({
       toast.success("Compliance rule added");
       reset();
       void rules.refetch();
+      void utils.repoReviews.runEstimate.invalidate();
     },
     onError: (error) =>
       toast.error("Could not save rule", { description: error.message }),
@@ -1886,6 +1914,7 @@ function Rules({
       toast.success("Compliance rule updated");
       if (editingId === ruleId) reset();
       void utils.repoReviews.rules.invalidate({ monitorId: monitor.id });
+      void utils.repoReviews.runEstimate.invalidate();
     },
     onError: (error) => {
       void utils.repoReviews.rules.invalidate({ monitorId: monitor.id });
@@ -1898,6 +1927,7 @@ function Rules({
       toast.success("Compliance rule archived");
       if (editingId === ruleId) reset();
       void rules.refetch();
+      void utils.repoReviews.runEstimate.invalidate();
     },
     onError: (error) =>
       toast.error("Could not archive rule", { description: error.message }),
@@ -2237,18 +2267,25 @@ function History({
                 <ChevronRight className="size-4 shrink-0 text-mist" />
               )}
             </button>
-            {active && (
+            {(active || run.stopPending) && (
               <Button
                 size="sm"
                 variant="danger"
                 className="shrink-0"
-                aria-label={`Stop ${repositoryRunName(run.reviewPurpose)}`}
+                aria-label={`${active ? "Stop" : "Finish stopping"} ${repositoryRunName(run.reviewPurpose)}`}
+                title={
+                  active
+                    ? undefined
+                    : "The stop did not finish: its open files are not closed and its tokens not settled"
+                }
                 onClick={() =>
                   onStop({ id: run.id, reviewPurpose: run.reviewPurpose })
                 }
               >
                 <Square className="size-3 fill-current" />
-                <span className="max-sm:sr-only">Stop</span>
+                <span className="max-sm:sr-only">
+                  {active ? "Stop" : "Finish stopping"}
+                </span>
               </Button>
             )}
           </div>

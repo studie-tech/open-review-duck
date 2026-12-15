@@ -831,6 +831,10 @@ export const repoReviewsRouter = createTRPCRouter({
               and ${items}."childJobId" is not null
               and ${items}."path" <> ${DEEP_REVIEW_SURVEY_ITEM_PATH}
           )`,
+          // A stop is recorded before the run's files are closed and its
+          // tokens settled; until both have happened the stop can be repeated,
+          // and the status alone cannot tell the two moments apart.
+          stopPending: sql<boolean>`(${run}."status" = 'cancelled' and ${run}."quotaSettledAt" is null)`,
         })
         .from(aiJobs)
         .where(

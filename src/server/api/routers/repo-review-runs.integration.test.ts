@@ -438,10 +438,19 @@ describe("a running repository run", () => {
       state: "selected",
       fingerprint: "5".repeat(64),
     });
+    /** Reads whether History still offers to finish this run's stop. */
+    const stopPending = async () =>
+      (
+        await createRepoReviewsCaller(context).history({
+          monitorId: fixture.monitorId,
+        })
+      ).find(({ id }) => id === parentId)?.stopPending;
+    await expect(stopPending()).resolves.toBe(true);
 
     await expect(
       createAiCaller(context).cancel({ jobId: parentId }),
     ).resolves.toEqual({ status: "cancelled" });
+    await expect(stopPending()).resolves.toBe(false);
 
     const parent = await db.query.aiJobs.findFirst({
       where: eq(aiJobs.id, parentId),

@@ -48,6 +48,7 @@ const ruleCache = vi.hoisted(() => ({
   rules: [] as Rule[],
   listeners: new Set<() => void>(),
   invalidate: vi.fn(),
+  invalidateEstimate: vi.fn(),
   updateOptions: undefined as
     | {
         onMutate?: (input: UpdateInput) => void;
@@ -100,6 +101,7 @@ vi.mock("~/trpc/react", async () => {
           history: { invalidate: vi.fn(), setData: vi.fn() },
           findings: { invalidate: vi.fn() },
           rules: { invalidate: ruleCache.invalidate, setData: setRules },
+          runEstimate: { invalidate: ruleCache.invalidateEstimate },
         },
         ai: { planUsage: { invalidate: vi.fn() } },
       }),
@@ -435,6 +437,8 @@ describe("compliance rules", () => {
     expect(ruleCache.invalidate).toHaveBeenCalledWith({
       monitorId: "monitor-1",
     });
+    // A changed rule changes what a compliance check would review.
+    expect(ruleCache.invalidateEstimate).toHaveBeenCalled();
   });
 });
 
@@ -680,6 +684,7 @@ function historyRun(overrides: Record<string, unknown> = {}) {
     tokensUsed: 7_300_000,
     filesReviewed: 59,
     filesPlanned: 970,
+    stopPending: false,
     ...overrides,
   };
 }
@@ -743,6 +748,36 @@ describe("launching a repository run", () => {
       await user.keyboard("{Escape}");
       expect(ruleCache.startRunMutate).not.toHaveBeenCalled();
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    } finally {
+      restore();
+    }
+  });
+
+  it("warns when every file fits but the survey after them may not", async () => {
+    ruleCache.estimate = estimate({
+      duration: {
+        expectedSeconds: 150,
+        perFileSeconds: 30,
+        slots: 4,
+        limitSeconds: 60,
+        filesWithinLimit: 970,
+        tokensWithinLimit: 30_000_000,
+      },
+    });
+    const restore = withBrowserShowModal();
+    try {
+      const user = renderCockpit();
+      await user.click(screen.getByRole("button", { name: /Run code audit/ }));
+
+      const dialog = screen.getByRole("dialog", {
+        name: "Start a code audit?",
+      });
+      expect(
+        within(dialog).getByText(
+          /Every file should fit, but the cross-file survey that follows them may not finish/,
+        ),
+      ).toBeVisible();
+      expect(within(dialog).queryByText(/files fit \(≈/)).toBeNull();
     } finally {
       restore();
     }
@@ -990,6 +1025,45 @@ describe("a running repository run", () => {
 });
 
 describe("a stopped repository run", () => {
+  it("keeps offering to finish a stop that did not complete", async () => {
+    ruleCache.history = [
+      historyRun({ status: "cancelled", stopPending: true }),
+    ];
+    ruleCache.findings = findingsPayload();
+    const restore = withBrowserShowModal();
+    try {
+      const user = renderCockpit({ initialSection: "findings" });
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "The stop did not finish.",
+      );
+      await user.click(screen.getByRole("button", { name: /Finish stopping/ }));
+      const dialog = screen.getByRole("dialog", {
+        name: "Finish stopping this code audit?",
+      });
+      await user.click(within(dialog).getByRole("button", { name: /Stop/ }));
+      expect(ruleCache.cancelMutate).toHaveBeenCalledWith({
+        jobId: "6d1f8c8e-4c1a-4c39-9a0e-0f6f2b5d1a11",
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  it("offers finishing a pending stop from its History row", () => {
+    ruleCache.history = [
+      historyRun({ status: "cancelled", stopPending: true }),
+      historyRun({
+        id: "2c3c6a0e-8f7b-4a8e-9b7e-3d0c4c1f0a22",
+        status: "cancelled",
+        stopPending: false,
+      }),
+    ];
+    renderCockpit({ initialSection: "history" });
+    expect(
+      screen.getAllByRole("button", { name: "Finish stopping code audit" }),
+    ).toHaveLength(1);
+  });
+
   it("keeps its findings and separates unreached files from failures", () => {
     ruleCache.history = [historyRun({ status: "cancelled", progress: 6 })];
     ruleCache.findings = findingsPayload();
