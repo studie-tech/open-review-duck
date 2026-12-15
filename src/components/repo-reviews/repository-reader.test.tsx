@@ -10,7 +10,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { type ComponentProps, useCallback, useState } from "react";
+import { useCallback, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type CommandCenterItem,
@@ -58,10 +58,19 @@ const sourceHydrationSpies = vi.hoisted(() => ({
 
 vi.mock("~/lib/private-source-client", () => ({
   hydratePrivateReviewSources: sourceHydrationSpies.hydrate,
-  prioritizePrivateReviewSources: <Source,>(sources: readonly Source[]) => [
-    ...sources,
-  ],
+  VerifiedPrivateSourceCache: class {},
 }));
+
+const readerQueries = vi.hoisted(() => ({
+  index: undefined as unknown,
+  files: new Map<string, unknown>(),
+  fetchFile: vi.fn(),
+  error: null as { message: string } | null,
+  refetch: vi.fn(),
+}));
+readerQueries.fetchFile.mockImplementation(async ({ path }: { path: string }) =>
+  readerQueries.files.get(path),
+);
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: navigateSpy }),
@@ -71,6 +80,7 @@ vi.mock("~/trpc/react", () => ({
   api: {
     useUtils: () => ({
       repoReviews: { rules: { invalidate: vi.fn() } },
+      review: { readerFile: { fetch: readerQueries.fetchFile } },
     }),
     repoReviews: {
       addRule: {
@@ -81,6 +91,24 @@ vi.mock("~/trpc/react", () => ({
       },
     },
     review: {
+      readerIndex: {
+        useQuery: () => ({
+          data: readerQueries.index,
+          error: readerQueries.error,
+          refetch: readerQueries.refetch,
+        }),
+      },
+      readerFile: {
+        useQuery: (
+          input: { path: string },
+          options?: { enabled?: boolean },
+        ) => ({
+          data:
+            options?.enabled === false
+              ? undefined
+              : readerQueries.files.get(input.path),
+        }),
+      },
       signOffFile: {
         useMutation: (options: unknown) => {
           mutationSpies.signOffOptions(options);
@@ -102,10 +130,12 @@ vi.mock("~/trpc/react", () => ({
   },
 }));
 
+import { encodeReaderUnitState } from "~/lib/reader-index";
 import { RepositoryReader } from "./repository-reader";
 
 const monitor = {
   id: "monitor-1",
+  pullRequestId: "pr-1",
   repositoryOwner: "reviewduck",
   repositoryName: "hub-app",
   branch: "main",
@@ -117,43 +147,63 @@ let sequence = 0;
  *
  * `snapshotFileId` only names the file entry `makeData` derives for the unit.
  */
-function makeUnit(
-  overrides: Partial<
-    ComponentProps<typeof RepositoryReader>["initialData"]["units"][number]
-  > & { snapshotFileId?: string } = {},
-) {
+function makeUnit(overrides: Partial<ReturnType<typeof baseUnit>> = {}) {
   sequence += 1;
-  const base = {
-    id: `unit-${sequence}`,
-    pullRequestId: "pr-1",
-    snapshotId: "snapshot-1",
-    snapshotFileId: `file-${sequence}`,
-    path: `src/unit${sequence}.ts`,
-    name: `unitName${sequence}`,
+  return { ...baseUnit(sequence), ...overrides };
+}
+
+/** The defaults of one reading-path unit. */
+function baseUnit(number: number) {
+  return {
+    id: `unit-${number}`,
+    snapshotFileId: `file-${number}`,
+    path: `src/unit${number}.ts`,
+    name: `unitName${number}`,
     kind: "function",
-    status: "pending",
+    status: "pending" as "pending" | "changed" | "waiting" | "signed_off",
     startLine: 1,
     endLine: 3,
     language: "text",
-    source: `source of ${sequence}\nline two\nline three\n`,
-    previousSource: null,
+    source: `source of ${number}\nline two\nline three\n`,
+    previousSource: null as string | null,
     changeType: "modified",
     changedLineCount: 3,
     changedSinceSignOff: false,
-    requiresReReview: false,
-    revisionState: "initial",
-    signOffOrigin: "none",
-    waitingSince: null,
-    relatedRanges: [],
+    revisionState: "initial" as "initial" | "new" | "updated" | "unchanged",
+    signOffOrigin: "none" as "none" | "current" | "preserved",
+    relatedRanges: [] as never[],
+    currentBlobId: null,
+    previousBlobId: null,
+    startByte: 0,
+    endByte: 0,
+    previousStartByte: null,
+    previousEndByte: null,
   };
-  return { ...base, ...overrides };
 }
 
-type ReaderData = ComponentProps<typeof RepositoryReader>["initialData"];
+type TestUnit = ReturnType<typeof makeUnit>;
 
-/** Wraps plain units in the workspace payload the reader expects. */
-function makeData(units: ReturnType<typeof makeUnit>[]): ReaderData {
+/** The reader index and per-file units a test serves to the reader. */
+interface ReaderData {
+  snapshot: { id: string; headSha: string; version: number };
+  files: Array<{
+    id: string;
+    path: string;
+    previousPath: string | null;
+    changeType: string;
+    additions: number;
+    deletions: number;
+    isBinary: boolean;
+    skipReason: string | null;
+  }>;
+  units: TestUnit[];
+  fileContexts: Array<Partial<TestUnit> & { path: string }>;
+}
+
+/** Wraps plain units in the index and file details the reader loads. */
+function makeData(units: TestUnit[]): ReaderData {
   return {
+    snapshot: { id: "snapshot-1", headSha: "0000000000", version: 1 },
     units,
     files: [
       ...new Map(
@@ -173,8 +223,66 @@ function makeData(units: ReturnType<typeof makeUnit>[]): ReaderData {
       ).values(),
     ],
     fileContexts: [],
-    snapshot: null,
-  } as unknown as ReaderData;
+  };
+}
+
+/** Serves one test's data through the mocked reader queries. */
+function serve(data: ReaderData) {
+  readerQueries.index = {
+    snapshot: data.snapshot,
+    files: data.files.map((file) => ({
+      ...file,
+      unitStates: data.units
+        .filter((unit) => unit.path === file.path)
+        .map((unit) =>
+          encodeReaderUnitState({
+            ...unit,
+            signOffOrigin:
+              unit.status === "signed_off" && unit.signOffOrigin === "none"
+                ? "current"
+                : unit.signOffOrigin,
+          }),
+        )
+        .join(""),
+    })),
+  };
+  readerQueries.files = new Map(
+    data.files.map((file) => {
+      const context = data.fileContexts.find(
+        (candidate) => candidate.path === file.path,
+      );
+      return [
+        file.path,
+        {
+          units: data.units.filter((unit) => unit.path === file.path),
+          context: context
+            ? {
+                ...baseUnit(0),
+                ...context,
+                kind: "file",
+              }
+            : null,
+        },
+      ];
+    }),
+  );
+}
+
+/** Renders the reader over one test's data. */
+function TestReader({ data }: { data: ReaderData }) {
+  serve(data);
+  return <RepositoryReader monitor={monitor as never} />;
+}
+
+/**
+ * Waits until the open file's units and source are on screen, and the
+ * commands registered for them have reached the shortcut bindings.
+ */
+async function sourceLoaded() {
+  await waitFor(() => {
+    expect(screen.queryByText(/Loading verified source/)).toBeNull();
+  });
+  await act(async () => {});
 }
 
 /**
@@ -218,21 +326,22 @@ function ShellHarness({
 
 afterEach(() => {
   cleanup();
+  readerQueries.index = undefined;
+  readerQueries.error = null;
+  readerQueries.files = new Map();
   sequence = 0;
   vi.clearAllMocks();
   mutationSpies.signOffIsPending.mockReturnValue(false);
 });
 
 describe("RepositoryReader", () => {
-  it("renders as a fixed viewport takeover with an always-visible action footer", () => {
+  it("renders as a fixed viewport takeover with an always-visible action footer", async () => {
     render(
       <ShellHarness>
-        <RepositoryReader
-          initialData={makeData([makeUnit()])}
-          monitor={monitor as never}
-        />
+        <TestReader data={makeData([makeUnit()])} />
       </ShellHarness>,
     );
+    await sourceLoaded();
     expect(document.querySelector(".fixed.inset-0")).not.toBeNull();
     expect(screen.getByRole("button", { name: /sign off/i })).toBeVisible();
     expect(screen.getByRole("button", { name: /previous/i })).toBeVisible();
@@ -244,14 +353,15 @@ describe("RepositoryReader", () => {
 
   it.each(["deleted", "modified"] as const)(
     "uses the file's %s status when all its reviewed units are deletions",
-    (changeType) => {
+    async (changeType) => {
       const data = makeData([makeUnit({ changeType: "deleted" })]);
       data.files = data.files.map((file) => ({ ...file, changeType }));
       render(
         <ShellHarness>
-          <RepositoryReader initialData={data} monitor={monitor as never} />
+          <TestReader data={data} />
         </ShellHarness>,
       );
+      await sourceLoaded();
 
       const notice = screen.queryByText("This file is deleted");
       if (changeType === "deleted") {
@@ -262,38 +372,65 @@ describe("RepositoryReader", () => {
     },
   );
 
-  it("labels the branch with the head sha of the loaded snapshot", () => {
+  it("shows the branch while its index loads and offers a retry when it fails", async () => {
+    const { rerender } = render(
+      <ShellHarness>
+        <RepositoryReader monitor={monitor as never} />
+      </ShellHarness>,
+    );
+    expect(
+      screen.getByRole("status", { name: "Loading repository reader" }),
+    ).toBeVisible();
+    expect(screen.getByText("reviewduck/hub-app")).toBeVisible();
+    expect(screen.queryByText(/could not be opened/i)).toBeNull();
+
+    readerQueries.error = { message: "Network down" };
+    rerender(
+      <ShellHarness>
+        <RepositoryReader monitor={monitor as never} />
+      </ShellHarness>,
+    );
+    expect(
+      screen.getByText("The repository could not be opened"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /try again/i }));
+    expect(readerQueries.refetch).toHaveBeenCalled();
+  });
+
+  it("labels the branch with the head sha of the loaded snapshot", async () => {
     const data = makeData([makeUnit()]);
     render(
       <ShellHarness>
-        <RepositoryReader
-          initialData={
-            {
-              ...data,
-              snapshot: { id: "snapshot-1", headSha: "abcdef1234567890" },
-            } as unknown as ReaderData
-          }
-          monitor={monitor as never}
+        <TestReader
+          data={{
+            ...data,
+            snapshot: {
+              id: "snapshot-1",
+              headSha: "abcdef1234567890",
+              version: 1,
+            },
+          }}
         />
       </ShellHarness>,
     );
+    await sourceLoaded();
     expect(screen.getByText("abcdef1")).toBeVisible();
   });
 
-  it("registers command-center entries for stepping, queue resume, and sign-off", () => {
+  it("registers command-center entries for stepping, queue resume, and sign-off", async () => {
     const registrations: CommandCenterItem[][] = [];
     render(
       <ShellHarness onRegister={(commands) => registrations.push(commands)}>
-        <RepositoryReader
-          initialData={makeData([
+        <TestReader
+          data={makeData([
             makeUnit(),
             makeUnit(),
             makeUnit({ status: "signed_off" }),
           ])}
-          monitor={monitor as never}
         />
       </ShellHarness>,
     );
+    await sourceLoaded();
     expect(registrations.length).toBeGreaterThan(0);
     const ids = registrations.at(-1)?.map(({ id }) => id) ?? [];
     expect(ids).toContain("reader-sign-off");
@@ -306,16 +443,14 @@ describe("RepositoryReader", () => {
     ).toBe(true);
   });
 
-  it("creates a compliance rule from a selected source range", () => {
+  it("creates a compliance rule from a selected source range", async () => {
     const unit = makeUnit({ path: "src/policy.ts", startLine: 10 });
     render(
       <ShellHarness>
-        <RepositoryReader
-          initialData={makeData([unit])}
-          monitor={monitor as never}
-        />
+        <TestReader data={makeData([unit])} />
       </ShellHarness>,
     );
+    await sourceLoaded();
     fireEvent.click(
       screen.getByRole("button", {
         name: "Create compliance rule from line 10",
@@ -355,44 +490,49 @@ describe("RepositoryReader", () => {
     });
   });
 
-  it("hydrates full-file context only for the active source path", async () => {
+  it("loads units and source only for the open file, then reads the next one ahead", async () => {
     const first = makeUnit({ path: "src/one.ts" });
     const second = makeUnit({ path: "src/two.ts" });
-    const data = makeData([first, second]);
-    data.snapshot = {
-      id: "snapshot-1",
-      headSha: "abcdef1234567890",
-    } as ReaderData["snapshot"];
+    const third = makeUnit({ path: "src/three.ts" });
+    const data = makeData([first, second, third]);
     data.fileContexts = [
-      { ...first, id: "context-one", kind: "file", source: "" },
-      { ...second, id: "context-two", kind: "file", source: "" },
-    ] as ReaderData["fileContexts"];
-
+      { path: "src/one.ts", id: "context-one", source: "" },
+      { path: "src/two.ts", id: "context-two", source: "" },
+      { path: "src/three.ts", id: "context-three", source: "" },
+    ];
     render(
       <ShellHarness>
-        <RepositoryReader initialData={data} monitor={monitor as never} />
+        <TestReader data={data} />
       </ShellHarness>,
     );
+    await sourceLoaded();
 
+    // The tree lists one.ts, three.ts, two.ts: the open file's units and its
+    // context load, and the file after it is read ahead.
     await waitFor(() => {
-      expect(sourceHydrationSpies.hydrate).toHaveBeenCalledTimes(2);
+      expect(readerQueries.fetchFile).toHaveBeenCalledWith(
+        expect.objectContaining({ path: "src/three.ts" }),
+        expect.anything(),
+      );
     });
-    const sourceLists = sourceHydrationSpies.hydrate.mock.calls.map(
-      ([sources]) => sources.map(({ path }) => path),
-    );
-    expect(sourceLists).toContainEqual(["src/one.ts", "src/two.ts"]);
-    expect(sourceLists).toContainEqual(["src/one.ts"]);
-    expect(sourceLists.filter((paths) => paths.length > 1)).toEqual([
-      ["src/one.ts", "src/two.ts"],
-    ]);
+    /** Lists the paths of each source download, in request order. */
+    const loadedPaths = () =>
+      sourceHydrationSpies.hydrate.mock.calls.map(([sources]) =>
+        sources.map(({ path }) => path),
+      );
+    await waitFor(() => {
+      expect(loadedPaths()).toContainEqual(["src/three.ts"]);
+    });
+    expect(loadedPaths().flat()).not.toContain("src/two.ts");
+    expect(
+      loadedPaths().filter((paths) => paths.includes("src/one.ts")),
+    ).toEqual([["src/one.ts"], ["src/one.ts"]]);
 
     fireEvent.click(screen.getByRole("button", { name: /two\.ts/i }));
     await waitFor(() => {
-      expect(sourceHydrationSpies.hydrate).toHaveBeenCalledTimes(3);
+      expect(loadedPaths().flat()).toContain("src/two.ts");
     });
-    expect(sourceHydrationSpies.hydrate.mock.calls.at(-1)?.[0]).toEqual([
-      expect.objectContaining({ path: "src/two.ts" }),
-    ]);
+    expect(screen.getByText("src/two.ts", { selector: "div" })).toBeVisible();
   });
 
   it("shows each file once, groups its units in one card, and steps by file", async () => {
@@ -418,12 +558,10 @@ describe("RepositoryReader", () => {
     });
     render(
       <ShellHarness>
-        <RepositoryReader
-          initialData={makeData([first, second, third])}
-          monitor={monitor as never}
-        />
+        <TestReader data={makeData([first, second, third])} />
       </ShellHarness>,
     );
+    await sourceLoaded();
     expect(screen.getAllByRole("button", { name: /a\.ts/i })).toHaveLength(1);
     await waitFor(() => {
       expect(screen.getByText("firstMember")).toBeVisible();
@@ -435,14 +573,14 @@ describe("RepositoryReader", () => {
       ctrlKey: true,
     });
     // A one-unit file card does not paint a member-name marker.
-    expect(screen.getByText("third file source")).toBeVisible();
+    expect(await screen.findByText("third file source")).toBeVisible();
     expect(screen.queryByText("firstMember")).toBeNull();
     fireEvent.keyDown(document, { key: "ArrowUp", ctrlKey: true });
-    expect(screen.getByText("firstMember")).toBeVisible();
-    expect(screen.getByText("secondMember")).toBeVisible();
+    expect(await screen.findByText("firstMember")).toBeVisible();
+    expect(await screen.findByText("secondMember")).toBeVisible();
   });
 
-  it("reveals surrounding file context with the PR review shortcuts", () => {
+  it("reveals surrounding file context with the PR review shortcuts", async () => {
     const unit = makeUnit({
       path: "src/context.ts",
       source: "focus three\nfocus four",
@@ -452,20 +590,20 @@ describe("RepositoryReader", () => {
     const data = makeData([unit]);
     data.fileContexts = [
       {
-        ...unit,
+        path: unit.path,
         id: "file-context-1",
-        kind: "file",
         source:
           "above one\nabove two\nfocus three\nfocus four\nbelow five\nbelow six",
         startLine: 1,
         endLine: 6,
       },
-    ] as ReaderData["fileContexts"];
+    ];
     render(
       <ShellHarness>
-        <RepositoryReader initialData={data} monitor={monitor as never} />
+        <TestReader data={data} />
       </ShellHarness>,
     );
+    await sourceLoaded();
     expect(screen.queryByText("above one")).toBeNull();
     expect(screen.queryByText("below six")).toBeNull();
     expect(
@@ -487,7 +625,7 @@ describe("RepositoryReader", () => {
     expect(screen.getByText("below six")).toBeVisible();
   });
 
-  it("signs off every unit in the active file with one mutation", () => {
+  it("signs off every unit in the active file with one mutation", async () => {
     const first = makeUnit({
       path: "src/grouped.ts",
       snapshotFileId: "file-grouped",
@@ -498,12 +636,10 @@ describe("RepositoryReader", () => {
     });
     render(
       <ShellHarness>
-        <RepositoryReader
-          initialData={makeData([first, second])}
-          monitor={monitor as never}
-        />
+        <TestReader data={makeData([first, second])} />
       </ShellHarness>,
     );
+    await sourceLoaded();
     fireEvent.keyDown(document, { key: "s" });
     expect(mutationSpies.signOffMutate).toHaveBeenCalledWith({
       snapshotFileId: "file-grouped",
@@ -526,23 +662,21 @@ describe("RepositoryReader", () => {
     expect(screen.getByRole("button", { name: /return file/i })).toBeEnabled();
   });
 
-  it("keeps a file visibly pending and prevents duplicate submissions", () => {
+  it("keeps a file visibly pending and prevents duplicate submissions", async () => {
     const first = makeUnit({ snapshotFileId: "file-pending" });
     render(
       <ShellHarness>
-        <RepositoryReader
-          initialData={makeData([first])}
-          monitor={monitor as never}
-        />
+        <TestReader data={makeData([first])} />
       </ShellHarness>,
     );
+    await sourceLoaded();
     fireEvent.keyDown(document, { key: "s" });
     fireEvent.keyDown(document, { key: "s" });
     expect(mutationSpies.signOffMutate).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: /return file/i })).toBeDisabled();
   });
 
-  it("saves a second file while the first is still in flight", () => {
+  it("saves a second file while the first is still in flight", async () => {
     const first = makeUnit({
       path: "src/first.ts",
       snapshotFileId: "file-first",
@@ -553,12 +687,10 @@ describe("RepositoryReader", () => {
     });
     render(
       <ShellHarness>
-        <RepositoryReader
-          initialData={makeData([first, second])}
-          monitor={monitor as never}
-        />
+        <TestReader data={makeData([first, second])} />
       </ShellHarness>,
     );
+    await sourceLoaded();
     const firstBox = screen.getByRole("checkbox", {
       name: /in src\/first\.ts/i,
     });
@@ -596,7 +728,7 @@ describe("RepositoryReader", () => {
     ).toBeChecked();
   });
 
-  it("returns every reviewed unit in a file to review together", () => {
+  it("returns every reviewed unit in a file to review together", async () => {
     const unit = makeUnit({
       status: "signed_off",
       snapshotFileId: "file-reviewed",
@@ -604,12 +736,10 @@ describe("RepositoryReader", () => {
     const registrations: CommandCenterItem[][] = [];
     render(
       <ShellHarness onRegister={(commands) => registrations.push(commands)}>
-        <RepositoryReader
-          initialData={makeData([unit])}
-          monitor={monitor as never}
-        />
+        <TestReader data={makeData([unit])} />
       </ShellHarness>,
     );
+    await sourceLoaded();
     const command = registrations
       .at(-1)
       ?.find(({ id }) => id === "reader-mark-unread");
@@ -623,12 +753,12 @@ describe("RepositoryReader", () => {
   it("focuses the path search with the search stroke and clears it on Escape", async () => {
     render(
       <ShellHarness>
-        <RepositoryReader
-          initialData={makeData([makeUnit(), makeUnit({ name: "needle" })])}
-          monitor={monitor as never}
+        <TestReader
+          data={makeData([makeUnit(), makeUnit({ name: "needle" })])}
         />
       </ShellHarness>,
     );
+    await sourceLoaded();
     fireEvent.keyDown(document, { key: "f" });
     const search = screen.getByLabelText("Find a file");
     await waitFor(() => {
@@ -644,15 +774,13 @@ describe("RepositoryReader", () => {
     expect(screen.queryByText(/No repository files match/)).toBeNull();
   });
 
-  it("toggles the review path panel with the panel stroke", () => {
+  it("toggles the review path panel with the panel stroke", async () => {
     render(
       <ShellHarness>
-        <RepositoryReader
-          initialData={makeData([makeUnit()])}
-          monitor={monitor as never}
-        />
+        <TestReader data={makeData([makeUnit()])} />
       </ShellHarness>,
     );
+    await sourceLoaded();
     expect(screen.getByLabelText("Find a file")).toBeVisible();
     fireEvent.keyDown(document, { key: "b", ctrlKey: true });
     expect(screen.queryByLabelText("Find a file")).toBeNull();
@@ -664,14 +792,14 @@ describe("RepositoryReader", () => {
     const user = userEvent.setup();
     render(
       <ShellHarness>
-        <RepositoryReader
-          initialData={makeData([
+        <TestReader
+          data={makeData([
             makeUnit({ previousSource: "old source line\n", startLine: 7 }),
           ])}
-          monitor={monitor as never}
         />
       </ShellHarness>,
     );
+    await sourceLoaded();
     await user.click(
       screen.getByRole("button", { name: /previous revision/i }),
     );
@@ -700,12 +828,10 @@ describe("RepositoryReader", () => {
     });
     render(
       <ShellHarness>
-        <RepositoryReader
-          initialData={makeData([first, second])}
-          monitor={monitor as never}
-        />
+        <TestReader data={makeData([first, second])} />
       </ShellHarness>,
     );
+    await sourceLoaded();
     await user.click(
       screen.getByRole("button", { name: /previous revision/i }),
     );
@@ -715,15 +841,13 @@ describe("RepositoryReader", () => {
     expect(screen.getByText("olderSecond")).toBeVisible();
   });
 
-  it("renders the completion state when no readable units exist", () => {
+  it("renders the completion state when no readable units exist", async () => {
     render(
       <ShellHarness>
-        <RepositoryReader
-          initialData={makeData([])}
-          monitor={monitor as never}
-        />
+        <TestReader data={makeData([])} />
       </ShellHarness>,
     );
+    await sourceLoaded();
     expect(screen.getByText("No reviewable source units")).toBeVisible();
   });
 
@@ -731,19 +855,17 @@ describe("RepositoryReader", () => {
     const user = userEvent.setup();
     render(
       <ShellHarness>
-        <RepositoryReader
-          initialData={makeData([makeUnit()])}
-          monitor={monitor as never}
-        />
+        <TestReader data={makeData([makeUnit()])} />
       </ShellHarness>,
     );
+    await sourceLoaded();
     await user.click(screen.getByLabelText("Find a file"));
     await user.type(screen.getByLabelText("Find a file"), "s");
     expect(mutationSpies.signOffMutate).not.toHaveBeenCalled();
     expect(screen.getByLabelText("Find a file")).toHaveValue("s");
   });
 
-  it("opens on the first unread file in the order the path panel shows", () => {
+  it("opens on the first unread file in the order the path panel shows", async () => {
     const later = makeUnit({ path: "src/b.ts", snapshotFileId: "file-b" });
     const read = makeUnit({
       path: "src/a.ts",
@@ -757,15 +879,16 @@ describe("RepositoryReader", () => {
     );
     render(
       <ShellHarness>
-        <RepositoryReader initialData={data} monitor={monitor as never} />
+        <TestReader data={data} />
       </ShellHarness>,
     );
+    await sourceLoaded();
 
     expect(screen.getByText("src/a2.ts", { selector: "div" })).toBeVisible();
     expect(screen.getByText(/File 2\/3/)).toBeVisible();
   });
 
-  it("moves on to the next unread file after signing one off", () => {
+  it("moves on to the next unread file after signing one off", async () => {
     const first = makeUnit({ path: "src/first.ts", snapshotFileId: "file-1" });
     const read = makeUnit({
       path: "src/read.ts",
@@ -775,12 +898,10 @@ describe("RepositoryReader", () => {
     const third = makeUnit({ path: "src/third.ts", snapshotFileId: "file-3" });
     render(
       <ShellHarness>
-        <RepositoryReader
-          initialData={makeData([first, read, third])}
-          monitor={monitor as never}
-        />
+        <TestReader data={makeData([first, read, third])} />
       </ShellHarness>,
     );
+    await sourceLoaded();
 
     fireEvent.click(screen.getByRole("button", { name: /sign off/i }));
 
@@ -791,15 +912,13 @@ describe("RepositoryReader", () => {
     expect(screen.getByText("src/third.ts", { selector: "div" })).toBeVisible();
   });
 
-  it("sizes the open file by its lines, not by changed lines", () => {
+  it("sizes the open file by its lines, not by changed lines", async () => {
     render(
       <ShellHarness>
-        <RepositoryReader
-          initialData={makeData([makeUnit()])}
-          monitor={monitor as never}
-        />
+        <TestReader data={makeData([makeUnit()])} />
       </ShellHarness>,
     );
+    await sourceLoaded();
 
     expect(
       screen.getByText("Reviewing 1 individual unit in this card · 3 lines"),
@@ -807,7 +926,7 @@ describe("RepositoryReader", () => {
     expect(screen.queryByText(/changed line/)).not.toBeInTheDocument();
   });
 
-  it("is the page's main landmark and keeps the shell behind it out of reach", () => {
+  it("is the page's main landmark and keeps the shell behind it out of reach", async () => {
     const { unmount } = render(
       <div>
         <nav aria-label="Shell navigation">
@@ -815,14 +934,12 @@ describe("RepositoryReader", () => {
         </nav>
         <div>
           <ShellHarness>
-            <RepositoryReader
-              initialData={makeData([makeUnit()])}
-              monitor={monitor as never}
-            />
+            <TestReader data={makeData([makeUnit()])} />
           </ShellHarness>
         </div>
       </div>,
     );
+    await sourceLoaded();
 
     expect(
       screen.getByRole("main", { name: "Repository reader" }),
@@ -850,12 +967,10 @@ describe("RepositoryReader", () => {
       const user = userEvent.setup();
       render(
         <ShellHarness>
-          <RepositoryReader
-            initialData={makeData([makeUnit()])}
-            monitor={monitor as never}
-          />
+          <TestReader data={makeData([makeUnit()])} />
         </ShellHarness>,
       );
+      await sourceLoaded();
 
       const toggle = screen.getByRole("button", { name: /Show review path/ });
       expect(document.querySelector("aside")).toHaveClass("max-md:hidden");

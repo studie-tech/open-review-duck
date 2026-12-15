@@ -26,7 +26,30 @@ import {
 import { cn } from "~/lib/utils";
 import type { RouterOutputs } from "~/trpc/react";
 
-type ReviewUnit = RouterOutputs["review"]["workspace"]["units"][number];
+type WorkspaceUnit = RouterOutputs["review"]["workspace"]["units"][number];
+
+/**
+ * The unit fields a file card reads. The pull-request workspace and the
+ * repository reader, which loads units one file at a time, both supply them.
+ */
+type ReviewUnit = Pick<
+  WorkspaceUnit,
+  | "id"
+  | "path"
+  | "kind"
+  | "name"
+  | "status"
+  | "revisionState"
+  | "signOffOrigin"
+  | "changeType"
+  | "changedLineCount"
+  | "startLine"
+  | "endLine"
+  | "source"
+  | "previousSource"
+  | "previousStartByte"
+  | "relatedRanges"
+>;
 
 type ReviewCardMemberState = {
   revisionState?: string;

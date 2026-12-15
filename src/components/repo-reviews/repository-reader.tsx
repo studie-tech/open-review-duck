@@ -50,58 +50,52 @@ import { lockDocumentScroll } from "~/lib/document-scroll-lock";
 import { isolateOverlay } from "~/lib/overlay-isolation";
 import {
   hydratePrivateReviewSources,
-  prioritizePrivateReviewSources,
+  VerifiedPrivateSourceCache,
 } from "~/lib/private-source-client";
 import {
-  firstUnreadUnit,
-  nextUnreadFile,
-  readingOrder,
-} from "~/lib/reading-path";
+  type ReaderFileUnit,
+  readerFileEntry,
+  signOffReaderUnitStates,
+  unreviewReaderUnitStates,
+  withReaderUnitStates,
+} from "~/lib/reader-index";
+import { nextUnreadFile } from "~/lib/reading-path";
 import {
   outstandingReviewFileUnits,
   type ReviewFileEntry,
+  sortByReviewFileTreeOrder,
 } from "~/lib/review-files";
-import {
-  optimisticallySignOffReviewUnits,
-  optimisticallyUnreviewReviewUnits,
-} from "~/lib/review-navigation";
 import { shortRevision } from "~/lib/review-revision";
 import { readerShortcuts } from "~/lib/review-shortcuts";
 import { reviewSourceByteLength } from "~/lib/review-source-display";
 import { knownLanguage, useHighlightedSource } from "~/lib/syntax-highlighting";
 import { useMediaQuery } from "~/lib/use-media-query";
-import {
-  preservePrivateSourceReviewState,
-  usePrivateSourceHydration,
-} from "~/lib/use-private-source-hydration";
 import { cn } from "~/lib/utils";
 import { api, type RouterOutputs } from "~/trpc/react";
 import { ReaderToaster, readerToast } from "./reader-toast";
+import { RepositoryReaderSkeleton } from "./repository-reader-skeleton";
 
-type Workspace = RouterOutputs["review"]["workspace"];
+type ReaderIndex = RouterOutputs["review"]["readerIndex"];
+type ReaderFileDetails = RouterOutputs["review"]["readerFile"];
+type ReaderUnit = ReaderFileDetails["units"][number];
+type ReaderFileContext = NonNullable<ReaderFileDetails["context"]>;
+type ReaderEntry = ReviewFileEntry<ReaderFileUnit>;
 type Monitor = RouterOutputs["repoReviews"]["get"];
 
 /** Where the review path fits beside the code instead of covering it. */
 const READER_COLUMN_QUERY = "(min-width: 768px)";
 type RuleSeverity = "critical" | "high" | "medium" | "low";
 
-/** Restores optimistic file-review fields without dropping later source hydration. */
-function restoreFileToggleReviewState(
-  current: Workspace["units"],
-  rollback: Workspace["units"],
-) {
-  const previousById = new Map(rollback.map((unit) => [unit.id, unit]));
-  return current.map((unit) => {
-    const previous = previousById.get(unit.id);
-    if (!previous) return unit;
-    return {
-      ...unit,
-      status: previous.status,
-      changedSinceSignOff: previous.changedSinceSignOff,
-      signOffOrigin: previous.signOffOrigin,
-    };
-  });
-}
+/**
+ * A snapshot never changes, and the reader keeps its own review state once
+ * the index arrives, so neither the index nor a file's units are refetched
+ * behind the reviewer's back.
+ */
+const SNAPSHOT_QUERY_OPTIONS = {
+  staleTime: Number.POSITIVE_INFINITY,
+  refetchOnWindowFocus: false,
+  refetchOnReconnect: false,
+} as const;
 
 /** Starts a file-scoped compliance rule beside the code that inspired it. */
 function newRuleForm(path: string) {
@@ -114,68 +108,111 @@ function newRuleForm(path: string) {
   };
 }
 
-/** Focused repository reader: path, source, and one clear completion action. */
-export function RepositoryReader({
-  initialData,
+/** The first file with something left to read, else the first with units. */
+function firstUnreadFile(files: readonly ReaderEntry[]) {
+  return (
+    files.find((file) => outstandingReviewFileUnits(file).length > 0) ??
+    files.find((file) => file.totalUnits > 0)
+  );
+}
+
+/**
+ * Focused repository reader: path, source, and one clear completion action.
+ *
+ * The page hands over only the branch. The reader loads a compact index of
+ * every file's review state, shows its frame while that arrives, and then
+ * reads one file's units and source at a time as the reviewer opens it.
+ */
+export function RepositoryReader({ monitor }: { monitor: Monitor }) {
+  const index = api.review.readerIndex.useQuery(
+    { pullRequestId: monitor.pullRequestId },
+    SNAPSHOT_QUERY_OPTIONS,
+  );
+  if (!index.data) {
+    return (
+      <RepositoryReaderSkeleton
+        repository={{
+          owner: monitor.repositoryOwner,
+          name: monitor.repositoryName,
+          branch: monitor.branch,
+        }}
+        error={index.error ? index.error.message : undefined}
+        onRetry={() => void index.refetch()}
+      />
+    );
+  }
+  return (
+    <LoadedRepositoryReader
+      key={index.data.snapshot?.id ?? "empty"}
+      index={index.data}
+      monitor={monitor}
+    />
+  );
+}
+
+/** The reader over one snapshot's loaded index. */
+function LoadedRepositoryReader({
+  index,
   monitor,
 }: {
-  initialData: Workspace;
+  index: ReaderIndex;
   monitor: Monitor;
 }) {
-  // A snapshot is immutable. Keep its prioritized manifest stable so a same-
-  // snapshot refresh does not abort and restart verified source downloads.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: snapshot identity owns its immutable source manifest
-  const hydrationPlan = useMemo(() => {
-    const firstPending =
-      initialData.units.find(({ status }) => status !== "signed_off")?.id ??
-      initialData.units[0]?.id;
-    return {
-      snapshotId: initialData.snapshot?.id,
-      units: prioritizePrivateReviewSources(initialData.units, {
-        activeId: firstPending,
-        activePath: initialData.units.find(({ id }) => id === firstPending)
-          ?.path,
-      }),
-      fileContexts: initialData.fileContexts,
-    };
-  }, [initialData.snapshot?.id]);
-  const {
-    pending: sourceLoading,
-    setSources: setUnits,
-    sources: units,
-  } = usePrivateSourceHydration({
-    snapshotId: hydrationPlan.snapshotId,
-    sources: initialData.units,
-    hydrationSources: hydrationPlan.units,
-    sourceKey: ({ id }) => id,
-    sourceConcurrency: 6,
-    preserveSourceState: preservePrivateSourceReviewState,
-    onFailures: (failures) => {
-      const affectedFiles = new Set(
-        failures.map(({ path }) => path).filter(Boolean),
-      ).size;
-      if (affectedFiles > 0) {
-        readerToast.error(
-          `${affectedFiles} source file${affectedFiles === 1 ? "" : "s"} could not be loaded`,
-        );
-        return;
-      }
-      const cause = failures[0]?.cause;
-      readerToast.error("Repository source files could not be loaded", {
-        description:
-          cause instanceof Error ? cause.message : "Please try again.",
-      });
-    },
-  });
-  const [hydratedFileContext, setHydratedFileContext] = useState<{
-    snapshotId: string;
-    context: Workspace["fileContexts"][number];
-  }>();
-  const [activeId, setActiveId] = useState(
-    () =>
-      firstUnreadUnit(readingOrder(initialData.files, initialData.units))?.id ??
-      initialData.units[0]?.id,
+  const snapshotId = index.snapshot?.id;
+  // The tree order is fixed for a snapshot, so it is worked out once and
+  // review progress is laid over it rather than re-sorted on every sign-off.
+  const orderedFiles = useMemo(
+    () => sortByReviewFileTreeOrder(index.files),
+    [index.files],
   );
+  const [unitStates, setUnitStates] = useState(
+    () => new Map(index.files.map((file) => [file.id, file.unitStates])),
+  );
+  const unitStatesRef = useRef(unitStates);
+  unitStatesRef.current = unitStates;
+  const entryCache = useRef(
+    new Map<string, { unitStates: string; entry: ReaderEntry }>(),
+  );
+  const reviewFiles = useMemo(
+    () =>
+      orderedFiles.map((file) => {
+        const states = unitStates.get(file.id) ?? "";
+        const cached = entryCache.current.get(file.id);
+        if (cached?.unitStates === states) return cached.entry;
+        const entry = readerFileEntry(file, states);
+        entryCache.current.set(file.id, { unitStates: states, entry });
+        return entry;
+      }),
+    [orderedFiles, unitStates],
+  );
+  const fileIndexById = useMemo(
+    () => new Map(orderedFiles.map((file, position) => [file.id, position])),
+    [orderedFiles],
+  );
+  const progress = useMemo(() => {
+    let total = 0;
+    let signed = 0;
+    let changedPending = false;
+    for (const file of reviewFiles) {
+      total += file.totalUnits;
+      signed += file.reviewedUnits;
+      changedPending ||= file.units.some(
+        (unit) => unit.status !== "signed_off" && unit.changedSinceSignOff,
+      );
+    }
+    return { total, signed, changedPending };
+  }, [reviewFiles]);
+  const { total: totalUnits, signed } = progress;
+  const percent = totalUnits ? Math.round((signed / totalUnits) * 100) : 0;
+
+  const [activeFileId, setActiveFileId] = useState(
+    () => firstUnreadFile(reviewFiles)?.id,
+  );
+  const activeFileIndex =
+    activeFileId === undefined ? -1 : (fileIndexById.get(activeFileId) ?? -1);
+  const activeFile =
+    activeFileIndex >= 0 ? reviewFiles[activeFileIndex] : undefined;
+
   const [search, setSearch] = useState("");
   // "auto" shows the path as a column beside the code where there is room and
   // keeps the phone drawer closed, decided by CSS so the first paint is right.
@@ -191,7 +228,7 @@ export function RepositoryReader({
     () => setPathPanel(sidebarOpen ? "closed" : "open"),
     [sidebarOpen],
   );
-  const [previousUnitId, setPreviousUnitId] = useState<string>();
+  const [showPrevious, setShowPrevious] = useState(false);
   const [contextBefore, setContextBefore] = useState(0);
   const [contextAfter, setContextAfter] = useState(0);
   const [ruleSelection, setRuleSelection] = useState<{
@@ -199,20 +236,15 @@ export function RepositoryReader({
     endLine: number;
   }>();
   const [ruleForm, setRuleForm] = useState(() =>
-    newRuleForm(initialData.units[0]?.path ?? "**/*"),
+    newRuleForm(activeFile?.path ?? "**/*"),
   );
   const [pendingFiles, setPendingFiles] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
-  const fileToggleRollbacks = useRef(new Map<string, Workspace["units"]>());
+  const fileToggleRollbacks = useRef(new Map<string, string>());
   const searchInputRef = useRef<HTMLInputElement>(null);
   const codeScrollRef = useRef<HTMLDivElement>(null);
   const ruleInstructionRef = useRef<HTMLTextAreaElement>(null);
-  const activeIndex = Math.max(
-    0,
-    units.findIndex(({ id }) => id === activeId),
-  );
-  const active = units[activeIndex];
   // The reader takes over the viewport like the pull-request workspace, so
   // the shell behind it must stop scrolling out of view, and stop taking
   // focus or being read out from behind it.
@@ -222,44 +254,85 @@ export function RepositoryReader({
     [],
   );
 
-  // Full-file context can be much larger than the focused review units. Load
-  // only the active path and replace it on navigation so the reader never
-  // accumulates every repository file in browser memory.
+  const utils = api.useUtils();
+  const details = api.review.readerFile.useQuery(
+    {
+      pullRequestId: monitor.pullRequestId,
+      snapshotId: snapshotId ?? "",
+      path: activeFile?.path ?? "",
+    },
+    {
+      ...SNAPSHOT_QUERY_OPTIONS,
+      enabled: Boolean(snapshotId && activeFile && activeFile.totalUnits > 0),
+    },
+  );
+  // Verified bytes survive moving between files, so a file read ahead is
+  // already in memory when the reviewer reaches it.
+  const sourceCache = useRef<VerifiedPrivateSourceCache>(null);
+  sourceCache.current ??= new VerifiedPrivateSourceCache();
+  const [hydrated, setHydrated] = useState<{
+    path: string;
+    units: ReaderUnit[];
+    context?: ReaderFileContext;
+  }>();
+
+  // Only the open file's units and its whole-file context are downloaded,
+  // and they share one source object, so opening a file costs one verified
+  // download however many units it holds.
   useEffect(() => {
-    const snapshotId = hydrationPlan.snapshotId;
-    if (!snapshotId || !active?.path) return;
-    const context = hydrationPlan.fileContexts.find(
-      ({ path }) => path === active.path,
-    );
-    if (!context) {
-      setHydratedFileContext(undefined);
-      return;
-    }
+    const data = details.data;
+    if (!snapshotId || !data) return;
+    const path = data.units[0]?.path ?? data.context?.path;
+    if (!path) return;
     let live = true;
     const controller = new AbortController();
-    setHydratedFileContext(undefined);
-    void hydratePrivateReviewSources(
-      [context],
-      snapshotId,
-      new Map<string, Promise<Uint8Array>>(),
-      1,
-      controller.signal,
-    )
-      .then((result) => {
-        if (!live) return;
-        const hydrated = result.units[0];
-        if (hydrated && result.successfulIndexes.includes(0)) {
-          setHydratedFileContext({
+    const downloads = new Map<string, Promise<Uint8Array>>();
+    void Promise.all([
+      hydratePrivateReviewSources(
+        data.units,
+        snapshotId,
+        downloads,
+        4,
+        controller.signal,
+        undefined,
+        undefined,
+        sourceCache.current ?? undefined,
+      ),
+      data.context
+        ? hydratePrivateReviewSources(
+            [data.context],
             snapshotId,
-            context: hydrated,
-          });
-        } else if (result.failures.length > 0) {
+            downloads,
+            1,
+            controller.signal,
+            undefined,
+            undefined,
+            sourceCache.current ?? undefined,
+          )
+        : undefined,
+    ])
+      .then(([units, context]) => {
+        if (!live) return;
+        setHydrated({
+          path,
+          units: units.units,
+          context:
+            context?.successfulIndexes.includes(0) && context.units[0]
+              ? context.units[0]
+              : undefined,
+        });
+        if (units.failures.length > 0) {
+          readerToast.error(
+            `${units.failures.length} source ${units.failures.length === 1 ? "unit" : "units"} could not be loaded`,
+          );
+        } else if (context && context.failures.length > 0) {
           readerToast.error("Surrounding file context could not be loaded");
         }
       })
       .catch((cause: unknown) => {
         if (!live || controller.signal.aborted) return;
-        readerToast.error("Surrounding file context could not be loaded", {
+        setHydrated({ path, units: data.units });
+        readerToast.error("Repository source files could not be loaded", {
           description:
             cause instanceof Error ? cause.message : "Please try again.",
         });
@@ -268,64 +341,102 @@ export function RepositoryReader({
       live = false;
       controller.abort();
     };
-  }, [active?.path, hydrationPlan]);
+  }, [details.data, snapshotId]);
 
-  const reviewFiles = useMemo(
-    () => readingOrder(initialData.files, units),
-    [initialData.files, units],
+  const activeHydrated =
+    activeFile && hydrated?.path === activeFile.path ? hydrated : undefined;
+  const sourceLoading = Boolean(
+    activeFile && activeFile.totalUnits > 0 && !activeHydrated,
   );
-  const activeFile = active
-    ? reviewFiles.find(({ path }) => path === active.path)
+  const activeFileStates = activeFile
+    ? unitStates.get(activeFile.id)
     : undefined;
   const activeFileUnits = useMemo(
     () =>
-      activeFile ? units.filter(({ path }) => path === activeFile.path) : [],
-    [activeFile, units],
+      activeHydrated
+        ? withReaderUnitStates(activeHydrated.units, activeFileStates)
+        : [],
+    [activeFileStates, activeHydrated],
   );
-  const activeFileIndex = activeFile
-    ? reviewFiles.findIndex(({ id }) => id === activeFile.id)
-    : -1;
-  const pending = useMemo(
-    () => units.filter(({ status }) => status !== "signed_off"),
-    [units],
-  );
-  const signed = units.length - pending.length;
-  const percent = units.length ? Math.round((signed / units.length) * 100) : 0;
+  const active = actionableReviewCardMember(activeFileUnits);
 
-  /**
-   * Selects one unit and returns the code pane to its top.
-   *
-   * Every navigation path funnels through here so keyboard steps, sidebar
-   * clicks, and footer buttons share one behaviour.
-   */
-  const selectUnit = useCallback(
-    (unit: Workspace["units"][number] | undefined) => {
-      if (!unit) return;
-      setActiveId(unit.id);
-      setPreviousUnitId(undefined);
-      setContextBefore(0);
-      setContextAfter(0);
-      setRuleSelection(undefined);
-      setRuleForm(newRuleForm(unit.path));
-      codeScrollRef.current?.scrollTo?.({ top: 0 });
-    },
-    [],
-  );
+  const nextFile =
+    activeFileIndex >= 0 ? reviewFiles[activeFileIndex + 1] : undefined;
+  // Reads the next file ahead once the open one is on screen, so stepping
+  // forward finds its units and source already loaded.
+  useEffect(() => {
+    if (!snapshotId || !activeHydrated || !nextFile) return;
+    if (nextFile.totalUnits === 0) return;
+    const controller = new AbortController();
+    const input = {
+      pullRequestId: monitor.pullRequestId,
+      snapshotId,
+      path: nextFile.path,
+    };
+    void utils.review.readerFile
+      .fetch(input, SNAPSHOT_QUERY_OPTIONS)
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        const sources = data.context ? [data.context] : data.units.slice(0, 1);
+        return hydratePrivateReviewSources(
+          sources,
+          snapshotId,
+          new Map(),
+          1,
+          controller.signal,
+          undefined,
+          undefined,
+          sourceCache.current ?? undefined,
+        );
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [
+    activeHydrated,
+    monitor.pullRequestId,
+    nextFile,
+    snapshotId,
+    utils.review.readerFile,
+  ]);
 
-  /** Opens one file once, choosing an actionable atomic member as its anchor. */
+  /** Opens one file at its top with every per-file view reset. */
+  const openFile = useCallback((file: ReaderEntry) => {
+    setActiveFileId(file.id);
+    setShowPrevious(false);
+    setContextBefore(0);
+    setContextAfter(0);
+    setRuleSelection(undefined);
+    setRuleForm(newRuleForm(file.path));
+    codeScrollRef.current?.scrollTo?.({ top: 0 });
+  }, []);
+
+  /** Opens one file, closing the phone drawer that chose it. */
   const selectFile = useCallback(
     (file: ReviewFileEntry | undefined) => {
       if (!file) return;
-      const members = units.filter(({ path }) => path === file.path);
-      const member = actionableReviewCardMember(members);
-      if (!member) {
+      if (file.totalUnits === 0) {
         readerToast.info("This file has no semantic review units");
         return;
       }
-      selectUnit(member);
+      const position = fileIndexById.get(file.id);
+      const entry = position === undefined ? undefined : reviewFiles[position];
+      if (!entry) return;
+      openFile(entry);
       if (!wideReader) setPathPanel("closed");
     },
-    [selectUnit, units, wideReader],
+    [fileIndexById, openFile, reviewFiles, wideReader],
+  );
+
+  /** Replaces one file's encoded unit states. */
+  const setFileStates = useCallback(
+    (fileId: string, update: (states: string) => string) => {
+      setUnitStates((current) => {
+        const next = new Map(current);
+        next.set(fileId, update(current.get(fileId) ?? ""));
+        return next;
+      });
+    },
+    [],
   );
 
   /** Releases one saved file without disturbing the others still in flight. */
@@ -338,11 +449,20 @@ export function RepositoryReader({
     });
   }, []);
 
-  const utils = api.useUtils();
+  /** Puts a file's states back as they were before a save that failed. */
+  const rollBackFile = useCallback(
+    (snapshotFileId: string) => {
+      const rollback = fileToggleRollbacks.current.get(snapshotFileId);
+      if (rollback !== undefined) setFileStates(snapshotFileId, () => rollback);
+      resolvePendingFile(snapshotFileId);
+    },
+    [resolvePendingFile, setFileStates],
+  );
+
   const addRule = api.repoReviews.addRule.useMutation({
     onSuccess: () => {
       setRuleSelection(undefined);
-      setRuleForm(newRuleForm(active?.path ?? "**/*"));
+      setRuleForm(newRuleForm(activeFile?.path ?? "**/*"));
       readerToast.success("Compliance rule added");
       void utils.repoReviews.rules.invalidate({ monitorId: monitor.id });
     },
@@ -354,61 +474,25 @@ export function RepositoryReader({
 
   const signOffFile = api.review.signOffFile.useMutation({
     onSuccess: ({ snapshotFileId, signedUnitIds }) => {
-      const signedIds = new Set(signedUnitIds);
-      setUnits((current) =>
-        current.map((unit) =>
-          signedIds.has(unit.id)
-            ? {
-                ...unit,
-                status: "signed_off" as const,
-                changedSinceSignOff: false,
-                signOffOrigin: "current" as const,
-              }
-            : unit,
-        ),
-      );
       resolvePendingFile(snapshotFileId);
       readerToast.success("File reviewed", {
         description: `${signedUnitIds.length} ${signedUnitIds.length === 1 ? "unit" : "units"} signed off together.`,
       });
     },
     onError: (error, { snapshotFileId }) => {
-      const rollback = fileToggleRollbacks.current.get(snapshotFileId);
-      if (rollback) {
-        setUnits((current) => restoreFileToggleReviewState(current, rollback));
-      }
-      resolvePendingFile(snapshotFileId);
+      rollBackFile(snapshotFileId);
       readerToast.error("Could not save file progress", {
         description: error.message,
       });
     },
   });
   const unreviewFile = api.review.unreviewFile.useMutation({
-    onSuccess: ({ snapshotFileId, unreviewedUnitIds }) => {
-      const unreviewedIds = new Set(unreviewedUnitIds);
-      setUnits((current) =>
-        current.map((unit) =>
-          unreviewedIds.has(unit.id)
-            ? {
-                ...unit,
-                status:
-                  unit.revisionState === "updated"
-                    ? ("changed" as const)
-                    : ("pending" as const),
-                signOffOrigin: "none" as const,
-              }
-            : unit,
-        ),
-      );
+    onSuccess: ({ snapshotFileId }) => {
       resolvePendingFile(snapshotFileId);
       readerToast.success("File returned to review");
     },
     onError: (error, { snapshotFileId }) => {
-      const rollback = fileToggleRollbacks.current.get(snapshotFileId);
-      if (rollback) {
-        setUnits((current) => restoreFileToggleReviewState(current, rollback));
-      }
-      resolvePendingFile(snapshotFileId);
+      rollBackFile(snapshotFileId);
       readerToast.error("Could not return file to review", {
         description: error.message,
       });
@@ -429,47 +513,38 @@ export function RepositoryReader({
       if (pendingFiles.has(file.id) || file.totalUnits === 0) return;
       fileToggleRollbacks.current.set(
         file.id,
-        units.filter(({ path }) => path === file.path),
+        unitStatesRef.current.get(file.id) ?? "",
       );
       setPendingFiles((current) => new Set(current).add(file.id));
       if (file.state === "reviewed") {
-        const signedIds = file.units
-          .filter((unit) => unit.status === "signed_off")
-          .map((unit) => unit.id);
-        setUnits((current) =>
-          optimisticallyUnreviewReviewUnits(current, signedIds),
-        );
+        setFileStates(file.id, unreviewReaderUnitStates);
         unreviewFileStart({ snapshotFileId: file.id });
         return;
       }
-      const outstandingIds = outstandingReviewFileUnits(file).map(
-        (unit) => unit.id,
-      );
-      setUnits((current) =>
-        optimisticallySignOffReviewUnits(current, outstandingIds),
-      );
+      setFileStates(file.id, signOffReaderUnitStates);
       signOffFileStart({
         snapshotFileId: file.id,
         durationSeconds: 0,
       });
     },
-    [pendingFiles, setUnits, signOffFileStart, units, unreviewFileStart],
+    [pendingFiles, setFileStates, signOffFileStart, unreviewFileStart],
   );
 
-  /** Advances to the next unread unit, wrapping once past the end. */
+  /** Opens the next file with unread units, wrapping once past the end. */
   const resumeQueue = useCallback(() => {
-    if (pending.length === 0) {
+    if (signed >= totalUnits) {
       readerToast.info("Everything in this snapshot is already read");
       return;
     }
     const next =
-      pending.find(
-        (unit) => units.findIndex(({ id }) => id === unit.id) > activeIndex,
-      ) ?? pending[0];
-    selectUnit(next);
-  }, [activeIndex, pending, selectUnit, units]);
+      (activeFile ? nextUnreadFile(reviewFiles, activeFile.id) : undefined) ??
+      (activeFile && outstandingReviewFileUnits(activeFile).length > 0
+        ? activeFile
+        : firstUnreadFile(reviewFiles));
+    if (next) openFile(next);
+  }, [activeFile, openFile, reviewFiles, signed, totalUnits]);
 
-  /** Steps to the first unit of the neighbouring file that has readable units. */
+  /** Steps to the neighbouring file that has readable units. */
   const stepFile = useCallback(
     (direction: -1 | 1) => {
       if (activeFileIndex < 0) return;
@@ -491,27 +566,18 @@ export function RepositoryReader({
     requestAnimationFrame(() => searchInputRef.current?.focus());
   }, []);
 
-  const showPrevious = Boolean(active && previousUnitId === activeId);
+  const hasPreviousSource = activeFileUnits.some(
+    ({ previousSource }) => previousSource !== null,
+  );
   const togglePreviousSource = useCallback(() => {
-    if (
-      !active ||
-      !activeFileUnits.some(({ previousSource }) => previousSource !== null)
-    )
-      return;
-    setPreviousUnitId(showPrevious ? undefined : active.id);
+    if (!hasPreviousSource) return;
+    setShowPrevious((current) => !current);
     setContextBefore(0);
     setContextAfter(0);
     setRuleSelection(undefined);
-  }, [active, activeFileUnits, showPrevious]);
+  }, [hasPreviousSource]);
 
-  const activeFileContext = active
-    ? hydrationPlan.snapshotId
-      ? hydratedFileContext?.snapshotId === hydrationPlan.snapshotId &&
-        hydratedFileContext.context.path === active.path
-        ? hydratedFileContext.context
-        : undefined
-      : hydrationPlan.fileContexts.find(({ path }) => path === active.path)
-    : undefined;
+  const activeFileContext = activeHydrated?.context;
   const fullFileSource = showPrevious
     ? activeFileContext?.previousSource
     : activeFileContext?.source;
@@ -527,7 +593,7 @@ export function RepositoryReader({
   // Every rendered source line asks which units start on it, so the answer is
   // indexed once per unit rather than recomputed per line.
   const unitMarkersByLine = useMemo(() => {
-    const markers = new Map<number, Array<Workspace["units"][number]>>();
+    const markers = new Map<number, ReaderUnit[]>();
     if (activeFileUnits.length < 2) return markers;
     for (const member of activeFileUnits) {
       for (const { startLine } of reviewCardRanges(
@@ -631,14 +697,16 @@ export function RepositoryReader({
           endLine: Math.max(current.endLine, line),
         };
       });
-      if (active && opening) {
+      if (activeFile && opening) {
         setRuleForm((current) =>
-          current.pathGlob === active.path ? current : newRuleForm(active.path),
+          current.pathGlob === activeFile.path
+            ? current
+            : newRuleForm(activeFile.path),
         );
       }
       window.requestAnimationFrame(() => ruleInstructionRef.current?.focus());
     },
-    [active, ruleSelection],
+    [activeFile, ruleSelection],
   );
 
   /** Saves the compliance rule being drafted beside the selected source. */
@@ -705,13 +773,13 @@ export function RepositoryReader({
         id: "reader-next-pending",
         label: "Resume the reading queue",
         description:
-          signed < units.length
-            ? `Open the next of ${units.length - signed} unread units`
+          signed < totalUnits
+            ? `Open the next of ${totalUnits - signed} unread units`
             : "Every unit in this snapshot is read",
         group: "Reader navigation",
         icon: <BookOpenCheck className="size-4" />,
         shortcut: readerShortcuts.nextPending,
-        disabled: signed >= units.length,
+        disabled: signed >= totalUnits,
         onSelect: resumeQueue,
       },
       {
@@ -773,11 +841,7 @@ export function RepositoryReader({
         group: "Reader navigation",
         icon: <History className="size-4" />,
         shortcut: readerShortcuts.togglePreviousSource,
-        disabled:
-          !active ||
-          !activeFileUnits.some(
-            ({ previousSource }) => previousSource !== null,
-          ),
+        disabled: !hasPreviousSource,
         onSelect: togglePreviousSource,
       },
       {
@@ -823,10 +887,8 @@ export function RepositoryReader({
       },
     ],
     [
-      active,
       activeFile,
       activeFileIndex,
-      activeFileUnits,
       availableAfter,
       availableBefore,
       canSignOff,
@@ -836,6 +898,7 @@ export function RepositoryReader({
       contextBefore,
       contextVisible,
       focusSearch,
+      hasPreviousSource,
       revealContextAbove,
       revealContextBelow,
       resumeQueue,
@@ -848,7 +911,7 @@ export function RepositoryReader({
       togglePathPanel,
       togglePreviousSource,
       toggleContext,
-      units,
+      totalUnits,
       reviewFiles.length,
     ],
   );
@@ -921,12 +984,12 @@ export function RepositoryReader({
             <span className="truncate">{monitor.branch}</span>
             <span>·</span>
             <span className="font-mono">
-              {initialData.snapshot
-                ? shortRevision(initialData.snapshot.headSha)
+              {index.snapshot
+                ? shortRevision(index.snapshot.headSha)
                 : undefined}
             </span>
             <span className="shrink-0 whitespace-nowrap sm:hidden">
-              · {signed}/{units.length} read
+              · {signed}/{totalUnits} read
             </span>
           </div>
         </div>
@@ -942,7 +1005,7 @@ export function RepositoryReader({
         <div className="hidden w-44 sm:block">
           <div className="text-mist flex items-center justify-between text-[11px]">
             <span>
-              {signed}/{units.length} read
+              {signed}/{totalUnits} read
             </span>
             <span>{percent}%</span>
           </div>
@@ -991,9 +1054,7 @@ export function RepositoryReader({
                   className="border-line bg-surface text-cloud focus:border-lime/50 h-10 w-full rounded-xl border pr-3 pl-9 text-xs outline-none"
                 />
               </label>
-              {pending.some(
-                ({ changedSinceSignOff }) => changedSinceSignOff,
-              ) && (
+              {progress.changedPending && (
                 <div className="border-lime/20 bg-lime/7 text-lime mt-3 rounded-xl border px-3 py-2 text-[11px]">
                   Changed since your last read is pinned into the path below.
                 </div>
@@ -1013,16 +1074,16 @@ export function RepositoryReader({
         )}
 
         <section className="bg-code flex min-w-0 flex-1 flex-col">
-          {active ? (
+          {activeFile ? (
             <>
               <div className="bg-panel border-line flex min-h-14 shrink-0 flex-wrap items-center gap-3 border-b px-4 py-2">
                 <div className="min-w-0 flex-1">
                   <div className="text-cloud truncate text-xs font-medium">
-                    {active.path}
+                    {activeFile.path}
                   </div>
                   <div className="text-mist mt-0.5 truncate text-[11px]">
-                    {activeFileUnits.length} review{" "}
-                    {activeFileUnits.length === 1 ? "unit" : "units"} ·{" "}
+                    {activeFile.totalUnits} review{" "}
+                    {activeFile.totalUnits === 1 ? "unit" : "units"} ·{" "}
                     {activeFile?.reviewedUnits ?? 0}/
                     {activeFile?.totalUnits ?? 0} reviewed · File{" "}
                     {activeFileIndex + 1}/{reviewFiles.length}
@@ -1055,9 +1116,7 @@ export function RepositoryReader({
                     />
                   </Button>
                 )}
-                {activeFileUnits.some(
-                  ({ previousSource }) => previousSource !== null,
-                ) && (
+                {hasPreviousSource && (
                   <Button
                     size="sm"
                     variant={showPrevious ? "secondary" : "ghost"}
@@ -1077,7 +1136,7 @@ export function RepositoryReader({
                 ref={codeScrollRef}
                 className="min-h-0 flex-1 overflow-auto [overflow-anchor:none]"
               >
-                {sourceLoading && !displayedSource ? (
+                {sourceLoading ? (
                   <div className="text-mist flex h-full items-center justify-center gap-2 text-sm">
                     <LoaderCircle className="size-4 animate-spin" /> Loading
                     verified source…
@@ -1103,7 +1162,7 @@ export function RepositoryReader({
                       shortcut={readerShortcuts.revealContextAbove}
                     />
                     <HighlightedSourceLines
-                      key={active.id}
+                      key={activeFile.id}
                       lines={highlightedLines}
                       startLine={displayedStartLine}
                       focusRanges={fileFocusRanges}
@@ -1132,7 +1191,7 @@ export function RepositoryReader({
                                     Create compliance rule
                                   </p>
                                   <p className="text-fog mt-1 font-mono text-[9px]">
-                                    {active.path} · lines{" "}
+                                    {activeFile.path} · lines{" "}
                                     {ruleSelection.startLine}
                                     {ruleSelection.endLine !==
                                       ruleSelection.startLine &&
