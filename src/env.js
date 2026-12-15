@@ -13,8 +13,8 @@ export const env = createEnv({
     DEPLOYMENT_MODE: z.enum(["local", "saas"]).default("saas"),
     DATABASE_URL: z.string().url(),
     MIGRATION_DATABASE_URL: z.string().url().optional(),
-    // Raises the floor the runtime derives from DEEP_REVIEW_TOOL_SLOTS, for
-    // deployments that drain whole review lanes inside one process. The
+    // Raises the floor the runtime derives from the review lanes and their tool
+    // slots, for deployments that want more headroom than that. The
     // ceiling guards a shared Postgres max_connections, because every
     // concurrent serverless instance carries its own pool.
     DATABASE_POOL_MAX: z.coerce.number().int().min(2).max(50).default(5),
@@ -107,15 +107,19 @@ export const env = createEnv({
       .default(1_800_000),
     // Instantaneous concurrency, never a coverage cap: every selected file is
     // reviewed, and this only bounds how many are in flight at one instant.
-    // Each lane holds one model request at a time, and every turn is its own
-    // durable step; a host that drains several lanes inside one process wants
-    // DATABASE_POOL_MAX raised to match.
+    // Each lane holds one model request at a time and every turn is its own
+    // durable step, so lanes are bounded by the provider's rate limit and the
+    // database pool rather than by function time or memory. The pool floor
+    // grows with this value, and rate-limited turns back off as the provider
+    // asks. Throughput is the reason to raise it: with ~45 s per file and the
+    // AI_MAX_DURATION_MS run limit, four lanes review roughly 160 files of a
+    // repository audit before the run stops, sixteen roughly 640.
     DEEP_REVIEW_EXECUTION_SLOTS: z.coerce
       .number()
       .int()
       .min(1)
       .max(32)
-      .default(16),
+      .default(4),
     // Sized per file rather than per run: the ceiling bounds how much of a
     // repository one review exposes, and that scales with the files reviewed.
     DEEP_REVIEW_TOOL_CALLS_PER_FILE: z.coerce
@@ -124,8 +128,8 @@ export const env = createEnv({
       .min(4)
       .max(200)
       .default(25),
-    // Concurrent tool bodies inside one file scout, and the term the runtime
-    // derives the DATABASE_POOL_MAX floor from.
+    // Concurrent tool bodies inside one file scout; with the lane count, the
+    // term the runtime derives the DATABASE_POOL_MAX floor from.
     DEEP_REVIEW_TOOL_SLOTS: z.coerce.number().int().min(1).max(16).default(4),
     // Durable model turns one file scout may take; each turn is its own step,
     // so a crash resumes at a turn boundary instead of restarting the file.

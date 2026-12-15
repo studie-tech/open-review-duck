@@ -50,6 +50,7 @@ import {
   deepReviewFileTools,
 } from "./file-tools";
 import { deepReviewTreeLockKey } from "./finalize";
+import { withTransientRetry } from "./provider-retry";
 import { sanitizeReason } from "./redaction";
 import {
   DEEP_REVIEW_PLAN_MAX_CHECKPOINTS,
@@ -100,9 +101,6 @@ const DEEP_REVIEW_PLAN_LINE_THRESHOLD = env.DEEP_REVIEW_PLAN_LINE_THRESHOLD;
  * scouts in one process multiplies it and wants `DATABASE_POOL_MAX` raised.
  */
 const DEEP_REVIEW_TOOL_SLOTS = env.DEEP_REVIEW_TOOL_SLOTS;
-
-/** How many times one turn may retry a purely transport-level failure. */
-const DEEP_REVIEW_PROVIDER_ATTEMPTS = 3;
 
 /** The reason recorded on an item whose scout used every turn it was given. */
 const TURN_LIMIT_REASON = "turn_limit";
@@ -410,32 +408,6 @@ function closingTools(tools: ToolSet): ToolSet {
         name === "finish_survey",
     ),
   );
-}
-
-/**
- * Retries a model call only when the transport, not the model, failed.
- *
- * `generateText` runs with `maxRetries: 0` because the durable layer owns
- * retries — but a thrown turn fails its file permanently, and a live run lost
- * one to a single TLS record error. Budget, cancellation and timeout stops are
- * decisions rather than blips, so only `provider` is worth another attempt.
- */
-async function withTransientRetry<T>(
-  operation: () => Promise<T>,
-  attempts = DEEP_REVIEW_PROVIDER_ATTEMPTS,
-): Promise<T> {
-  let lastCause: unknown;
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    try {
-      return await operation();
-    } catch (cause) {
-      lastCause = cause;
-      if (classifyReviewItemError(cause) !== "provider") throw cause;
-      if (attempt === attempts - 1) throw cause;
-      await new Promise((resolve) => setTimeout(resolve, 1_000 * 2 ** attempt));
-    }
-  }
-  throw lastCause;
 }
 
 /** Drives one durable turn of whichever review agent owns the child job. */

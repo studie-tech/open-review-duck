@@ -2,28 +2,30 @@ import { describe, expect, it } from "vitest";
 import { nodePostgresPoolConfig, reviewPoolSize } from "./pool";
 
 describe("reviewPoolSize", () => {
-  it("covers a file scout's tool slots when the configured pool is smaller", () => {
-    expect(
-      reviewPoolSize({ configured: 5, toolSlots: 4, development: false }),
-    ).toBe(8);
+  const sizes = { toolSlots: 4, executionSlots: 4, development: false };
+
+  it("covers every lane's tool slots when the configured pool is smaller", () => {
+    expect(reviewPoolSize({ ...sizes, configured: 5 })).toBe(20);
   });
 
   it("keeps a configured pool wider than the fan-out floor", () => {
-    expect(
-      reviewPoolSize({ configured: 32, toolSlots: 4, development: false }),
-    ).toBe(32);
+    expect(reviewPoolSize({ ...sizes, configured: 32 })).toBe(32);
   });
 
   it("grows with the tool slots a scout is given", () => {
+    expect(reviewPoolSize({ ...sizes, configured: 5, toolSlots: 8 })).toBe(36);
+  });
+
+  it("grows with the lanes a review runs", () => {
     expect(
-      reviewPoolSize({ configured: 5, toolSlots: 16, development: false }),
-    ).toBe(20);
+      reviewPoolSize({ ...sizes, configured: 5, executionSlots: 16 }),
+    ).toBe(68);
   });
 
   it("runs the floor alone in development", () => {
     expect(
-      reviewPoolSize({ configured: 50, toolSlots: 4, development: true }),
-    ).toBe(8);
+      reviewPoolSize({ ...sizes, configured: 50, development: true }),
+    ).toBe(20);
   });
 });
 

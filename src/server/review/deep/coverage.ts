@@ -203,6 +203,15 @@ export function classifyReviewItemError(cause: unknown): ReviewFailureClass {
   return "unknown";
 }
 
+/** Reports whether a thrown value is the provider throttling requests. */
+export function isRateLimitError(cause: unknown): boolean {
+  const evidence = collectErrorEvidence(cause);
+  return (
+    evidence.statuses.includes(429) ||
+    matchesAny(evidence.text, RATE_LIMIT_MARKERS)
+  );
+}
+
 /** Flattens a thrown value into the text, error names and statuses it carries. */
 function collectErrorEvidence(cause: unknown): ErrorEvidence {
   const fragments: string[] = [];
