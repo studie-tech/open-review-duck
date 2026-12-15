@@ -26,7 +26,10 @@ remain in application storage. Hard deletion removes turns, tool records,
 evidence, chunks, and final results.
 
 SaaS source snapshots are pruned after 30 days or when more than five snapshots
-exist for a pull request by default. Operators can reduce both limits with
+exist for a pull request by default. Within those limits, ReviewDuck keeps the
+newest and the previous snapshot of a pull request, and an older one only while
+it holds a sign-off, comment or AI run that no newer snapshot repeats.
+Operators can reduce both limits with
 `SOURCE_RETENTION_DAYS` and `SOURCE_RETENTION_SNAPSHOTS`, and each repository's
 settings can lower them further or export its review records as JSON.
 Unreferenced objects
