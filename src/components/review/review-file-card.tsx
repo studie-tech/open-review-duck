@@ -638,7 +638,11 @@ export function ReviewFileUnitMarker({
   return (
     // The marker measures its own width, so narrow panes move the line range
     // and change counts under the name instead of squeezing the name away.
-    <div data-review-unit-start={member.id} className="@container my-2 px-4">
+    <div
+      data-review-unit-start={member.id}
+      aria-current={current ? "true" : undefined}
+      className="@container my-2 px-4"
+    >
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-sans">
         <span className="bg-cyan/45 h-px w-5 shrink-0" />
         {onToggleCollapsed ? (

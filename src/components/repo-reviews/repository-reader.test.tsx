@@ -1204,6 +1204,139 @@ describe("RepositoryReader", () => {
     expect(cachedStatuses("file-pair-keys")).toEqual(["signed_off", "pending"]);
   });
 
+  it("signs off the next unit on a second Enter while the first still saves", async () => {
+    const [first, second] = twoUnitFile("file-pair-fast");
+    if (!first || !second) throw new Error("expected two units");
+    const registrations: CommandCenterItem[][] = [];
+    render(
+      <ShellHarness onRegister={(commands) => registrations.push(commands)}>
+        <TestReader data={makeData([first, second])} />
+      </ShellHarness>,
+    );
+    await sourceLoaded();
+    mutationSpies.signOffUnitMutate.mockClear();
+
+    fireEvent.keyDown(document, { key: "Enter" });
+    fireEvent.keyDown(document, { key: "Enter" });
+
+    expect(
+      mutationSpies.signOffUnitMutate.mock.calls.map(([input]) => input.unitId),
+    ).toEqual([first.id, second.id]);
+    expect(cachedStatuses("file-pair-fast")).toEqual([
+      "signed_off",
+      "signed_off",
+    ]);
+    await act(async () => {});
+    expect(
+      registrations.at(-1)?.find(({ id }) => id === "reader-sign-off-unit")
+        ?.disabled,
+    ).toBe(true);
+  });
+
+  it("reads units top to bottom and brings the next one into view", async () => {
+    const lower = makeUnit({
+      path: "src/order.ts",
+      snapshotFileId: "file-order",
+      name: "lowerMember",
+      startLine: 4,
+      endLine: 5,
+    });
+    const upper = makeUnit({
+      path: "src/order.ts",
+      snapshotFileId: "file-order",
+      name: "upperMember",
+      startLine: 1,
+      endLine: 2,
+    });
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+    try {
+      render(
+        <ShellHarness>
+          <TestReader data={makeData([lower, upper])} />
+        </ShellHarness>,
+      );
+      await sourceLoaded();
+      await waitFor(() => {
+        expect(
+          document.querySelector(`[data-review-unit-start="${upper.id}"]`),
+        ).toHaveAttribute("aria-current", "true");
+      });
+      expect(
+        document.querySelector(`[data-review-unit-start="${lower.id}"]`),
+      ).not.toHaveAttribute("aria-current");
+
+      fireEvent.keyDown(document, { key: "Enter" });
+      expect(mutationSpies.signOffUnitMutate).toHaveBeenLastCalledWith({
+        unitId: upper.id,
+        durationSeconds: 0,
+      });
+      await waitFor(() => {
+        expect(
+          document.querySelector(`[data-review-unit-start="${lower.id}"]`),
+        ).toHaveAttribute("aria-current", "true");
+      });
+      expect(scrollIntoView).toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    }
+  });
+
+  it("undoes past sign-offs that no longer stand and keeps one whose return failed", async () => {
+    const [first, second] = twoUnitFile("file-pair-undo");
+    if (!first || !second) throw new Error("expected two units");
+    const registrations: CommandCenterItem[][] = [];
+    render(
+      <ShellHarness onRegister={(commands) => registrations.push(commands)}>
+        <TestReader data={makeData([first, second])} />
+      </ShellHarness>,
+    );
+    await sourceLoaded();
+    /** Whether the undo command is offered. */
+    const undoDisabled = () =>
+      registrations.at(-1)?.find(({ id }) => id === "reader-undo-unit")
+        ?.disabled;
+    expect(undoDisabled()).toBe(true);
+
+    fireEvent.keyDown(document, { key: "Enter" });
+    const signOff = mutationSpies.signOffUnitOptions.mock.calls.at(-1)?.[0] as {
+      onSuccess: (result: unknown, input: { unitId: string }) => void;
+      onError: (error: Error, input: { unitId: string }) => void;
+    };
+    act(() => signOff.onSuccess({}, { unitId: first.id }));
+    await act(async () => {});
+    fireEvent.keyDown(document, { key: "Enter" });
+    act(() =>
+      signOff.onError(new Error("Saving failed"), { unitId: second.id }),
+    );
+    await act(async () => {});
+    expect(cachedStatuses("file-pair-undo")).toEqual(["signed_off", "pending"]);
+    expect(undoDisabled()).toBe(false);
+
+    // The failed sign-off is skipped, and the first unit goes back.
+    fireEvent.keyDown(document, { key: "u", ctrlKey: true });
+    expect(mutationSpies.unreviewUnitMutate).toHaveBeenLastCalledWith({
+      unitId: first.id,
+    });
+    const unreview = mutationSpies.unreviewUnitOptions.mock.calls.at(
+      -1,
+    )?.[0] as {
+      onError: (error: Error, input: { unitId: string }) => void;
+    };
+    act(() =>
+      unreview.onError(new Error("Saving failed"), { unitId: first.id }),
+    );
+    await act(async () => {});
+    expect(cachedStatuses("file-pair-undo")).toEqual(["signed_off", "pending"]);
+
+    // The return failed, so the stroke still reaches the signed unit.
+    mutationSpies.unreviewUnitMutate.mockClear();
+    fireEvent.keyDown(document, { key: "u", ctrlKey: true });
+    expect(mutationSpies.unreviewUnitMutate).toHaveBeenCalledWith({
+      unitId: first.id,
+    });
+  });
+
   it("returns every reviewed unit in a file to review together", async () => {
     const unit = makeUnit({
       status: "signed_off",
