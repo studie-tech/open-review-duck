@@ -283,7 +283,7 @@ export function AchievementsContent({
                 <h2 className="mt-5 text-sm font-medium">{title}</h2>
                 <p className="text-mist mt-2 text-xs">{description}</p>
                 <div className="mt-auto pt-5">
-                  <div className="bg-surface-subtle h-1.5 overflow-hidden rounded-full">
+                  <div className="bg-line h-1.5 overflow-hidden rounded-full">
                     <div
                       role="progressbar"
                       aria-label={`${title} progress`}
@@ -313,7 +313,7 @@ export function AchievementsContent({
                           key={tier.title}
                           title={tier.title}
                           className={`size-1.5 rounded-full ${
-                            index < earned ? "bg-lime" : "bg-surface-subtle"
+                            index < earned ? "bg-lime" : "bg-line-strong"
                           }`}
                         />
                       ))}
