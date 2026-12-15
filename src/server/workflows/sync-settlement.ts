@@ -1,7 +1,18 @@
 import "server-only";
 
-import { and, eq, gt, inArray, isNull, ne, or } from "drizzle-orm";
-import { syncRuns } from "@/drizzle/schema";
+import {
+  and,
+  asc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  lte,
+  ne,
+  or,
+} from "drizzle-orm";
+import { repositories, syncRuns } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import { cleanupPullRequestSources } from "~/server/sync/service";
 import { startPullRequestSyncFollowUp } from "./service";
@@ -18,22 +29,57 @@ type Database = typeof database;
  */
 export const MAINTENANCE_IN_FLIGHT_MS = 35 * 60_000;
 
+/** How many repositories one maintenance job pass catches up at most. */
+const DUE_REPOSITORIES_PER_PASS = 25;
+
 /**
  * Finishes everything a pull-request run owes once it has ended, however it
  * ended: completed, failed, recovered, cancelled, or never started.
  *
  * The follow-up run that pushes during it asked for is opened first; a
- * failure there is thrown so a durable step retries it. Repository-wide
- * maintenance follows.
+ * failure there is thrown so a durable step retries it. A run a reviewer
+ * cancelled opens none: cancelling must not restart the pull request.
+ *
+ * Repository-wide maintenance walks the whole repository and lists its open
+ * pull requests at the provider. Only a run's own workflow performs it; an
+ * ending elsewhere (recovery, a cancel, a start that failed) happens inside
+ * a request or a bounded job, so it marks the repository instead and the
+ * next run to end, intake pass, or maintenance job catches up.
  */
-export async function settleEndedPullRequestSync(db: Database, syncId: string) {
+export async function settleEndedPullRequestSync(
+  db: Database,
+  syncId: string,
+  options: { maintain: "now" | "later"; followUp?: boolean },
+) {
   const run = await db.query.syncRuns.findFirst({
     columns: { id: true, repositoryId: true, workspaceId: true },
     where: eq(syncRuns.id, syncId),
   });
   if (!run) return;
-  await startPullRequestSyncFollowUp(db, run.id);
-  await maintainRepositoryAfterSync(db, run);
+  if (options.followUp === false) {
+    await db
+      .update(syncRuns)
+      .set({ followUpRequestedAt: null })
+      .where(eq(syncRuns.id, run.id));
+  } else {
+    await startPullRequestSyncFollowUp(db, run.id);
+  }
+  if (options.maintain === "now") {
+    await maintainRepositoryAfterSync(db, run);
+  } else {
+    await markRepositoryMaintenanceDue(db, run.repositoryId);
+  }
+}
+
+/** Records that a repository's retention and intake are owed. */
+async function markRepositoryMaintenanceDue(
+  db: Database,
+  repositoryId: string,
+) {
+  await db
+    .update(repositories)
+    .set({ syncMaintenanceDueAt: new Date() })
+    .where(eq(repositories.id, repositoryId));
 }
 
 /**
@@ -41,20 +87,21 @@ export async function settleEndedPullRequestSync(db: Database, syncId: string) {
  * once its last run in flight has ended.
  *
  * Both walk the whole repository. While another run is starting or analyzing
- * they are left to it: every ending, by any path, settles through here, so
- * the last one to end does them. A run waiting for its pull request to settle
- * is not in flight. Reports whether maintenance ran.
+ * they are left to it: it ends through its own workflow, which maintains, or
+ * elsewhere, which marks the repository due. A run waiting for its pull
+ * request to settle is not in flight. Reports whether maintenance ran.
  */
 export async function maintainRepositoryAfterSync(
   db: Database,
-  run: { id: string; repositoryId: string; workspaceId: string },
+  run: { id?: string; repositoryId: string; workspaceId: string },
 ) {
-  const recent = new Date(Date.now() - MAINTENANCE_IN_FLIGHT_MS);
+  const startedAt = new Date();
+  const recent = new Date(startedAt.getTime() - MAINTENANCE_IN_FLIGHT_MS);
   const other = await db.query.syncRuns.findFirst({
     columns: { id: true },
     where: and(
       eq(syncRuns.repositoryId, run.repositoryId),
-      ne(syncRuns.id, run.id),
+      run.id ? ne(syncRuns.id, run.id) : undefined,
       inArray(syncRuns.status, ["queued", "running"]),
       isNull(syncRuns.deferredUntil),
       or(gt(syncRuns.createdAt, recent), gt(syncRuns.startedAt, recent)),
@@ -76,5 +123,41 @@ export async function maintainRepositoryAfterSync(
     // Intake stores a safe diagnostic on the repository. A follow-up failure
     // must not change the outcome of the run that just ended.
   }
+  // A mark made while this ran is left for the next catch-up.
+  await db
+    .update(repositories)
+    .set({ syncMaintenanceDueAt: null })
+    .where(
+      and(
+        eq(repositories.id, run.repositoryId),
+        lte(repositories.syncMaintenanceDueAt, startedAt),
+      ),
+    );
   return true;
+}
+
+/**
+ * Catches up repositories whose maintenance an ending outside a workflow
+ * left due, oldest mark first, until the deadline. Reports how many it
+ * maintained.
+ */
+export async function maintainDueRepositories(
+  db: Database,
+  options: { deadline: number },
+) {
+  const due = await db
+    .select({
+      repositoryId: repositories.id,
+      workspaceId: repositories.workspaceId,
+    })
+    .from(repositories)
+    .where(isNotNull(repositories.syncMaintenanceDueAt))
+    .orderBy(asc(repositories.syncMaintenanceDueAt))
+    .limit(DUE_REPOSITORIES_PER_PASS);
+  let maintained = 0;
+  for (const repository of due) {
+    if (Date.now() >= options.deadline) break;
+    if (await maintainRepositoryAfterSync(db, repository)) maintained += 1;
+  }
+  return maintained;
 }

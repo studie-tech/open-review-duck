@@ -27,6 +27,7 @@ import {
   reopenPendingFollowUps,
   startPullRequestSync,
 } from "../workflows/service";
+import { maintainRepositoryAfterSync } from "../workflows/sync-settlement";
 import { providerConnectionErrorMessage } from "./connection-error";
 import { type ConnectionAccess, connectionAccess } from "./credentials";
 import {
@@ -53,11 +54,6 @@ export async function reconcileRepositoryIntake(
     repositoryId: string;
     force?: boolean;
     retryFailed?: boolean;
-    /**
-     * A reviewer asked for this check: what it starts begins at once, a run
-     * still waiting for its pull request to settle included.
-     */
-    reviewer?: boolean;
   },
 ) {
   const repository = await db.query.repositories.findFirst({
@@ -80,7 +76,7 @@ async function reconcileIntakeForRepository(
   db: Database,
   repository: Repository,
   access: ConnectionAccess,
-  options: { force?: boolean; retryFailed?: boolean; reviewer?: boolean },
+  options: { force?: boolean; retryFailed?: boolean },
 ) {
   if (repository.reviewIntakeMode === "manual") {
     return {
@@ -204,11 +200,7 @@ async function reconcileIntakeForRepository(
     const knownByNumber = new Map(
       knownPullRequests.map((pullRequest) => [pullRequest.number, pullRequest]),
     );
-    const activeNumbers = new Set(
-      activeSyncs.flatMap((sync) =>
-        options.reviewer && sync.deferredUntil ? [] : [sync.number],
-      ),
-    );
+    const activeNumbers = new Set(activeSyncs.map((sync) => sync.number));
     const latestStatusByNumber = new Map(
       latestSyncs.map((sync) => [sync.number, sync.status]),
     );
@@ -261,7 +253,11 @@ async function reconcileIntakeForRepository(
       : changedCandidates.filter(
           (candidate) =>
             sourceRepairNumbers.has(candidate.number) ||
-            latestStatusByNumber.get(candidate.number) !== "failed",
+            // A reviewer who cancelled a run does not want it restarted
+            // behind their back; a new push or Check now asks again.
+            !["failed", "cancelled"].includes(
+              latestStatusByNumber.get(candidate.number) ?? "",
+            ),
         );
     // A run waiting for its pull request to settle analyzes nothing yet, so
     // it does not hold the repository's automatic analysis slot.
@@ -281,7 +277,6 @@ async function reconcileIntakeForRepository(
           source: repository.reviewIntakeMode,
           explicit: false,
         },
-        reviewer: options.reviewer,
       });
     }
     let directlyAssigned = 0;
@@ -388,9 +383,23 @@ export async function reconcileWorkspaceIntake(
         // The repository row records the provider-state failure for diagnostics.
       }
       try {
-        pass.queued += await reopenPendingFollowUps(db, repository.id);
+        pass.queued += await reopenPendingFollowUps(db, {
+          repositoryId: repository.id,
+        });
       } catch {
-        // The next pass reopens them.
+        // The next pass or the maintenance job reopens them.
+      }
+      if (repository.syncMaintenanceDueAt) {
+        try {
+          // Forced intake runs within it, so the pass below finds intake
+          // just attempted and skips a second provider listing.
+          await maintainRepositoryAfterSync(db, {
+            repositoryId: repository.id,
+            workspaceId: repository.workspaceId,
+          });
+        } catch {
+          // The maintenance job catches up.
+        }
       }
       if (repository.reviewIntakeMode === "manual") return pass;
       try {

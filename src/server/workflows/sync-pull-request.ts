@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { getWorkflowMetadata } from "workflow";
 import { syncQueueRequests, syncRuns, workflowRuns } from "@/drizzle/schema";
 import { SYNC_PROGRESS } from "~/lib/sync-progress";
@@ -135,12 +135,35 @@ async function executeSynchronization(
     .update(workflowRuns)
     .set({ status: "running", startedAt: new Date() })
     .where(eq(workflowRuns.id, workflow.id));
+  // The request version the latest pass read: a failure leaves anything
+  // asked for after it to a follow-up instead of dropping it.
+  const read = { version: sync.requestVersion };
+  try {
+    return await analyzeLatestRevision(sync, workflow.id, read);
+  } catch (cause) {
+    await recordUnreadRequests(sync.id, read.version);
+    throw cause;
+  }
+}
+
+/**
+ * Analyzes the newest revision, draining requests that arrive meanwhile, and
+ * completes the run with its snapshot.
+ */
+async function analyzeLatestRevision(
+  sync: typeof syncRuns.$inferSelect,
+  workflowRunId: string,
+  read: { version: number },
+) {
+  const syncId = sync.id;
   let requestVersion = sync.requestVersion;
   let verifySources = sync.verifySources;
+  let reviewer = Boolean(sync.reviewerRequestedAt);
   let result: Awaited<ReturnType<typeof syncPullRequest>> | undefined;
   // Bounded draining coalesces pushes; completed source and extraction are
   // private durable checkpoints, so another pass fetches only cache misses.
   for (let pass = 0; pass < 4; pass++) {
+    read.version = requestVersion;
     // This pass reads the newest head, which covers every push before it.
     await db
       .update(syncRuns)
@@ -154,6 +177,7 @@ async function executeSynchronization(
         {
           deferRetention: true,
           confirmLatest: true,
+          analyzeEnded: reviewer,
           onNewerRevision: () => requestNewerRevision(sync.id),
           verifySources,
           onMetrics: async (metrics) => {
@@ -172,7 +196,7 @@ async function executeSynchronization(
       );
     } catch (cause) {
       if (!(cause instanceof PullRequestEndedError)) throw cause;
-      return completeEndedSynchronization(sync.id, workflow.id);
+      return completeEndedSynchronization(sync.id, workflowRunId);
     }
     const latest = await db.query.syncRuns.findFirst({
       where: eq(syncRuns.id, syncId),
@@ -180,6 +204,7 @@ async function executeSynchronization(
     if (latest?.requestVersion === requestVersion) break;
     requestVersion = latest?.requestVersion ?? requestVersion;
     verifySources = latest?.verifySources ?? verifySources;
+    reviewer = reviewer || Boolean(latest?.reviewerRequestedAt);
     if (pass === 3)
       throw new Error(
         "New updates arrived during synchronization; retrying the latest revision",
@@ -225,13 +250,32 @@ async function executeSynchronization(
   await db
     .update(workflowRuns)
     .set({ status: "completed", completedAt: new Date() })
-    .where(eq(workflowRuns.id, workflow.id));
+    .where(eq(workflowRuns.id, workflowRunId));
   return {
     snapshotCreated: result.snapshotCreated,
     snapshotId: result.snapshot.id,
     syncId,
     unitCount: result.unitCount,
   };
+}
+
+/**
+ * Asks for a follow-up when a run fails after requests it never read.
+ *
+ * A reviewer's run that keeps being pushed to can run out of passes or
+ * retries; the newest head is still owed, and settling the failed run opens
+ * it at once. A retried step clears the request again when its first pass
+ * reads the newest head.
+ */
+async function recordUnreadRequests(syncId: string, readVersion: number) {
+  await db
+    .update(syncRuns)
+    .set({
+      followUpRequestedAt: sql`coalesce(${syncRuns.followUpRequestedAt}, ${new Date().toISOString()}::timestamptz)`,
+    })
+    .where(
+      and(eq(syncRuns.id, syncId), ne(syncRuns.requestVersion, readVersion)),
+    );
 }
 
 /**
@@ -286,5 +330,5 @@ async function finishSynchronizationMaintenance(syncId: string) {
  */
 async function settleEndedRun(syncId: string) {
   const { settleEndedPullRequestSync } = await import("./sync-settlement");
-  await settleEndedPullRequestSync(db, syncId);
+  await settleEndedPullRequestSync(db, syncId, { maintain: "now" });
 }

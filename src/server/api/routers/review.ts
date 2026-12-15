@@ -3136,7 +3136,7 @@ export const reviewRouter = createTRPCRouter({
         .update(syncRuns)
         .set({ status: "cancelled", completedAt: new Date() })
         .where(eq(syncRuns.id, input.syncId));
-      await settleQuietly(ctx.db, input.syncId);
+      await settleQuietly(ctx.db, input.syncId, { cancelled: true });
       return { status: "cancelled" as const };
     }),
 
