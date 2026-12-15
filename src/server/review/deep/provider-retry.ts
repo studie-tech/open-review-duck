@@ -19,6 +19,11 @@ const MAX_HEADER_DEPTH = 6;
 export interface RunHalt {
   failureClass: ReviewFailureClass;
   reason: string;
+  /**
+   * Set when the stop does not end the file but the call as built may no
+   * longer be sent, so the caller hands the decision to its next turn.
+   */
+  deferToNextTurn?: boolean;
 }
 
 /**
@@ -29,12 +34,14 @@ export interface RunHalt {
  */
 export class RunHaltedError extends Error {
   readonly failureClass: ReviewFailureClass;
+  readonly deferToNextTurn: boolean;
 
   /** Wraps the stop the run gate reported. */
   constructor(halt: RunHalt, options?: { cause?: unknown }) {
     super(halt.reason, options);
     this.name = "RunHaltedError";
     this.failureClass = halt.failureClass;
+    this.deferToNextTurn = halt.deferToNextTurn ?? false;
   }
 }
 

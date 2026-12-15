@@ -141,11 +141,16 @@ function createFakeDb(
   const db = {
     query: {
       aiJobs: {
-        /** Alternates child and parent reads; close transactions re-read child. */
-        findFirst: async () =>
-          inTransaction || jobReadCount++ % 2 === 0
+        /**
+         * Alternates child and parent reads; close transactions re-read child.
+         * The retry gate names the parent's columns, so it gets the parent.
+         */
+        findFirst: async (query?: { columns?: Record<string, boolean> }) => {
+          if (query?.columns?.reservedInputTokens) return state.parent;
+          return inTransaction || jobReadCount++ % 2 === 0
             ? state.child
-            : state.parent,
+            : state.parent;
+        },
       },
       aiReviewItems: {
         /** Returns the one item this child job reviews. */
@@ -701,6 +706,65 @@ describe("executeReviewFileTurn", () => {
           update.table === "aiJobs" && update.values.status === "failed",
       ),
     ).toBe(true);
+  });
+
+  it("hands a throttled turn back to the gate once siblings spend the reservation", async () => {
+    const state = createState();
+    Object.assign(state.parent, { reservedInputTokens: 10_000 });
+    const { db, updates } = createFakeDb(state);
+    mocks.generateText.mockImplementation(async () => {
+      // Sibling lanes spend the rest of the reservation while this one waits.
+      state.consumedTokens = 10_000;
+      throw Object.assign(new Error("Provider returned status 429"), {
+        statusCode: 429,
+        responseHeaders: { "retry-after": "20" },
+      });
+    });
+
+    const result = await executeReviewFileTurn(db, {
+      childJobId,
+      turnIndex: 0,
+      maxTurns: 3,
+      context: fakeRepository(),
+    });
+
+    expect(mocks.generateText).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ done: false, state: "selected" });
+    expect(
+      updates.some(
+        (update) =>
+          update.table === "aiReviewItems" && update.values.state === "failed",
+      ),
+    ).toBe(false);
+  });
+
+  it("closes a throttled turn as stopped when the run is stopped", async () => {
+    const state = createState();
+    const { db } = createFakeDb(state);
+    mocks.generateText.mockImplementation(async () => {
+      Object.assign(state.parent, {
+        status: "cancelled",
+        cancelledAt: new Date(),
+      });
+      throw Object.assign(new Error("Provider returned status 429"), {
+        statusCode: 429,
+        responseHeaders: { "retry-after": "20" },
+      });
+    });
+
+    const result = await executeReviewFileTurn(db, {
+      childJobId,
+      turnIndex: 0,
+      maxTurns: 3,
+      context: fakeRepository(),
+    });
+
+    expect(mocks.generateText).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({
+      done: true,
+      state: "failed",
+      failureClass: "cancelled",
+    });
   });
 
   it("redacts a credential out of the reason it persists", async () => {
