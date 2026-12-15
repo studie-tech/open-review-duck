@@ -2,9 +2,19 @@ import { checkIsPending, mergeGatingChecks } from "~/lib/provider-merge-gate";
 import type {
   ProviderCheckState,
   ProviderCheckSummary,
+  ProviderName,
   ProviderPullRequestCheck,
   ProviderPullRequestLifecycle,
 } from "~/server/providers/types";
+
+/**
+ * Reports whether ReviewDuck can bring a branch that is behind its target up
+ * to date. Only GitHub's merge gate reports such a branch; GitLab asks for a
+ * rebase instead, and Azure DevOps merges a stale source without complaint.
+ */
+export function providerSupportsBranchUpdate(provider: ProviderName) {
+  return provider === "github";
+}
 
 /** Rolls individual check states into the badge shown after a review. */
 export function providerCheckSummary(

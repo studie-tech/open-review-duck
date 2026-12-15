@@ -43,7 +43,10 @@ import {
   importPathCandidates,
 } from "~/lib/import-navigation";
 import { attributeFileCommits } from "~/lib/line-commit-history";
-import { buildProviderLifecycle } from "~/lib/provider-lifecycle";
+import {
+  buildProviderLifecycle,
+  providerSupportsBranchUpdate,
+} from "~/lib/provider-lifecycle";
 import { providerConnectionRecovery } from "~/lib/provider-permission-recovery";
 import { activeReviewStreak } from "~/lib/review-streak";
 import {
@@ -72,7 +75,10 @@ import { importReferenceForLocal } from "~/server/analysis/imports";
 import { isLocalDeployment } from "~/server/deployment";
 import { providerForConnection } from "~/server/providers/credentials";
 import { classifyProviderFailureText } from "~/server/providers/status-class";
-import type { ProviderPullRequestLifecycle } from "~/server/providers/types";
+import {
+  ProviderError,
+  type ProviderPullRequestLifecycle,
+} from "~/server/providers/types";
 import {
   providerForReviewDecision,
   providerForReviewerRead,
@@ -1075,6 +1081,119 @@ export const reviewRouter = createTRPCRouter({
         );
       } catch (cause) {
         throw providerOperationError(scope.connection.provider, cause, "merge");
+      }
+    }),
+
+  updatePullRequestBranch: protectedProcedure
+    .input(reviewWorkspaceSchema)
+    .mutation(async ({ ctx, input }) => {
+      await enforceRateLimit(
+        ctx.db,
+        `provider-update-branch:${ctx.auth.userId}`,
+        10,
+        10 * 60_000,
+      );
+      const scope = await providerScopeForPullRequest(
+        ctx.db,
+        ctx.auth.userId,
+        input.pullRequestId,
+      );
+      if (
+        !scope.snapshot ||
+        scope.snapshot.headSha !== scope.headSha ||
+        scope.snapshot.baseSha !== scope.baseSha
+      ) {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "Synchronize the pull request before updating its branch",
+        });
+      }
+      const completion = await reviewCompletionCounts(
+        ctx.db,
+        scope.snapshot.id,
+        ctx.auth.userId,
+      );
+      if (completion.total === 0 || completion.signed < completion.total) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "Complete every review unit before updating the branch",
+        });
+      }
+      if (
+        scope.pullRequestState !== "open" &&
+        scope.pullRequestState !== "draft"
+      ) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "This pull request is no longer open",
+        });
+      }
+      if (!providerSupportsBranchUpdate(scope.connection.provider)) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "This provider's branches cannot be updated from ReviewDuck",
+        });
+      }
+      try {
+        // The same credential that would merge updates the branch, so a
+        // reviewer's personal GitHub account is used whenever merge uses it.
+        const {
+          provider,
+          lifecycle: currentLifecycle,
+          remotePullRequest,
+        } = await providerLifecycleForConnection(
+          ctx.db,
+          scope.connection,
+          scope.repositoryExternalId,
+          scope.pullRequestNumber,
+          ctx.auth.userId,
+        );
+        if (
+          remotePullRequest.headSha !== scope.headSha ||
+          remotePullRequest.baseSha !== scope.baseSha ||
+          currentLifecycle.headSha !== scope.headSha
+        ) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message:
+              "The provider has a newer revision. Synchronize it before updating the branch.",
+          });
+        }
+        if (currentLifecycle.hasMergePermission === false) {
+          throw providerOperationError(
+            scope.connection.provider,
+            new ProviderError(
+              scope.connection.provider,
+              "The connected credential cannot push to this branch",
+              403,
+            ),
+            "update_branch",
+          );
+        }
+        if (
+          currentLifecycle.pullRequestState !== "open" ||
+          currentLifecycle.mergeBlockedFix !== "update_branch" ||
+          !provider.updatePullRequestBranch
+        ) {
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message:
+              currentLifecycle.mergeBlockedReason ??
+              "This branch does not need to be updated",
+          });
+        }
+        await provider.updatePullRequestBranch({
+          repositoryExternalId: scope.repositoryExternalId,
+          pullRequestNumber: scope.pullRequestNumber,
+          headSha: scope.headSha,
+        });
+        return { requestedHeadSha: scope.headSha };
+      } catch (cause) {
+        throw providerOperationError(
+          scope.connection.provider,
+          cause,
+          "update_branch",
+        );
       }
     }),
 

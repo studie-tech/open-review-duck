@@ -375,6 +375,7 @@ import {
 } from "./use-review-synchronization-controller";
 import { useReviewWaitController } from "./use-review-wait-controller";
 import { useStagedReviewWorkspace } from "./use-staged-review-workspace";
+import { useUpdatePullRequestBranch } from "./use-update-pull-request-branch";
 
 type WorkspaceData = RouterOutputs["review"]["workspace"];
 type ReviewUnit = WorkspaceData["units"][number];
@@ -1399,6 +1400,10 @@ export function ReviewWorkspace({
       });
     },
   });
+  const updatePullRequestBranch = useUpdatePullRequestBranch(
+    initialData.pullRequest.id,
+    initialData.pullRequest.provider,
+  );
   const mergePullRequest = api.review.mergePullRequest.useMutation({
     onSuccess: (state) => {
       utils.review.providerLifecycle.setData(
@@ -7068,6 +7073,7 @@ export function ReviewWorkspace({
                       }
                     />
                   }
+                  branchUpdate={updatePullRequestBranch}
                   state={providerLifecycle.data}
                   error={
                     mergePullRequest.error?.message ??
@@ -8285,7 +8291,9 @@ export function ReviewWorkspace({
                     className="text-lime flex items-center gap-2 whitespace-nowrap"
                   >
                     <CheckCheck className="size-3.5" />
-                    All {signedCount} units reviewed
+                    {signedCount === 1
+                      ? "1 unit reviewed"
+                      : `All ${signedCount} units reviewed`}
                   </span>
                 ) : reviewCaughtUp ? (
                   <span

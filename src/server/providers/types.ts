@@ -257,6 +257,16 @@ export interface PullRequestProvider {
     bypassRequirements?: boolean;
     bypassReason?: string;
   }): Promise<void>;
+  /**
+   * Brings the pull request branch up to date with its target, refusing when
+   * the branch no longer points at the reviewed revision. Only providers whose
+   * merge gate reports a branch that must be updated implement this.
+   */
+  updatePullRequestBranch?(input: {
+    repositoryExternalId: string;
+    pullRequestNumber: number;
+    headSha: string;
+  }): Promise<void>;
   /** Fetches the changed source files required for static analysis. */
   getChangedFiles(
     repositoryExternalId: string,

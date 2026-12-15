@@ -5,6 +5,7 @@ import {
   CircleDashed,
   ExternalLink,
   GitMerge,
+  GitPullRequestArrow,
   GitPullRequest,
   LoaderCircle,
   MinusCircle,
@@ -26,6 +27,7 @@ import { providerLabel } from "~/lib/provider-labels";
 import {
   providerCheckStateLabel,
   providerLifecycleSummaryLabel,
+  providerSupportsBranchUpdate,
 } from "~/lib/provider-lifecycle";
 import { cn } from "~/lib/utils";
 import type { RouterOutputs } from "~/trpc/react";
@@ -34,9 +36,18 @@ import { ProviderPermissionRecovery } from "./provider-permission-recovery";
 
 type LifecycleState = RouterOutputs["review"]["providerLifecycle"];
 
+/** Brings a branch that is behind its target up to date on the provider. */
+export interface ProviderBranchUpdate {
+  onUpdate: () => void;
+  pending: boolean;
+  /** Head the last accepted update was requested for. */
+  requestedHeadSha?: string;
+}
+
 /** Renders live CI checks and the provider merge action after a review. */
 export function ProviderLifecycle({
   approval,
+  branchUpdate,
   discussions,
   error,
   loading,
@@ -52,6 +63,8 @@ export function ProviderLifecycle({
 }: {
   /** Personal review controls, placed before the provider merge action. */
   approval?: ReactNode;
+  /** Offered when the provider blocks merge until the branch is updated. */
+  branchUpdate?: ProviderBranchUpdate;
   /** Open review conversations, quoted when they are what blocks merging. */
   discussions?: readonly AiFixPromptDiscussion[];
   error?: string;
@@ -96,6 +109,22 @@ export function ProviderLifecycle({
       (error && (permissionDenied || !state)),
   );
   const mergeReady = Boolean(state?.canMerge && !merged && !closed);
+  const branchUpdateOffered = Boolean(
+    branchUpdate &&
+      state?.revisionCurrent &&
+      state.mergeBlockedFix === "update_branch" &&
+      providerSupportsBranchUpdate(provider) &&
+      !missingMergePermission &&
+      !merged &&
+      !closed,
+  );
+  // The provider writes the new commit after accepting the update; until the
+  // head moves, a second request would only repeat the first.
+  const branchUpdateStarted =
+    branchUpdateOffered &&
+    !branchUpdate?.pending &&
+    branchUpdate?.requestedHeadSha === state?.headSha;
+  const busy = mutationPending || Boolean(branchUpdate?.pending);
   const bypassAvailable = Boolean(
     state?.canBypassMergeRequirements &&
       state.mergeBypassPermission === "allowed" &&
@@ -185,7 +214,7 @@ export function ProviderLifecycle({
         <Button
           type="button"
           size="sm"
-          disabled={mutationPending || loading || !state.revisionCurrent}
+          disabled={busy || loading || !state.revisionCurrent}
           onClick={onMarkReady}
         >
           <GitPullRequest className="size-3.5" />
@@ -196,7 +225,7 @@ export function ProviderLifecycle({
           type="button"
           size="sm"
           variant={bypassActive ? "danger" : "primary"}
-          disabled={mutationPending || !canSubmitMerge}
+          disabled={busy || !canSubmitMerge}
           onClick={() => setConfirming(true)}
         >
           <GitMerge className="size-3.5" />
@@ -276,7 +305,7 @@ export function ProviderLifecycle({
                 variant="ghost"
                 aria-label="Refresh checks and merge state"
                 title="Refresh checks and merge state"
-                disabled={loading || mutationPending}
+                disabled={loading || busy}
                 onClick={onRefresh}
               >
                 {loading ? (
@@ -341,8 +370,10 @@ export function ProviderLifecycle({
                     <div className="text-mist mt-3 rounded-xl border border-line bg-surface/50 px-3 py-2 text-[10px] leading-4">
                       <p>{state.mergeBlockedReason}</p>
                       {/* A bypass only applies to a mergeable pull request held
-                          back by unmet rules, not one still being computed. */}
+                          back by unmet rules, not one still being computed. An
+                          offered branch update is the way forward instead. */}
                       {!bypassAvailable &&
+                        !branchUpdateOffered &&
                         state.mergeable === true &&
                         !draft &&
                         !state.canMerge && (
@@ -357,6 +388,33 @@ export function ProviderLifecycle({
                           </p>
                         )}
                       <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
+                        {branchUpdate &&
+                          branchUpdateOffered &&
+                          (branchUpdateStarted ? (
+                            <span
+                              role="status"
+                              className="text-cyan inline-flex items-center gap-1.5"
+                            >
+                              <LoaderCircle className="size-3 animate-spin" />
+                              Update started; waiting for the new commit…
+                            </span>
+                          ) : (
+                            <Button
+                              type="button"
+                              size="sm"
+                              className="h-8 px-3"
+                              loading={branchUpdate.pending}
+                              disabled={busy}
+                              onClick={branchUpdate.onUpdate}
+                            >
+                              {!branchUpdate.pending && (
+                                <GitPullRequestArrow className="size-3.5" />
+                              )}
+                              {branchUpdate.pending
+                                ? "Updating branch…"
+                                : "Update branch"}
+                            </Button>
+                          ))}
                         <a
                           href={pullRequestUrl}
                           target="_blank"

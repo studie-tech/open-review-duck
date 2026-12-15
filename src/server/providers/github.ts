@@ -805,6 +805,27 @@ export class GitHubProvider implements PullRequestProvider {
     }
   }
 
+  /**
+   * Merges the target into the pull request branch. GitHub accepts the update
+   * and writes the new commit asynchronously; `expected_head_sha` makes it
+   * refuse with 422 when the branch has moved past the reviewed revision.
+   */
+  async updatePullRequestBranch(input: {
+    repositoryExternalId: string;
+    pullRequestNumber: number;
+    headSha: string;
+  }) {
+    await providerFetch<{ message?: string }>(
+      this.name,
+      `${this.apiUrl}/repositories/${input.repositoryExternalId}/pulls/${input.pullRequestNumber}/update-branch`,
+      {
+        method: "PUT",
+        headers: { ...this.headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ expected_head_sha: input.headSha }),
+      },
+    );
+  }
+
   /** Resolves the common ancestor without confusing the target tip with the PR base. */
   async getPullRequestDiffBase(
     repositoryExternalId: string,

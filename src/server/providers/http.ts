@@ -105,6 +105,14 @@ export interface ProviderResponse<T> {
 export const LINE_OUTSIDE_DIFF_FAILURE =
   "line is outside the pull request diff";
 
+/**
+ * Names a refused branch update whose expected head is no longer the branch tip.
+ *
+ * GitHub answers it with a bare 422 that would otherwise read like any other
+ * validation failure, though a refresh is all the reviewer needs.
+ */
+export const BRANCH_HEAD_MOVED_FAILURE = "pull request head moved";
+
 /** Classifies a provider failure without exposing its raw response body. */
 async function providerFailureMessage(
   provider: ProviderName,
@@ -144,6 +152,13 @@ async function providerFailureMessage(
       normalized.includes("line could not be resolved"))
   ) {
     return `${status}: ${LINE_OUTSIDE_DIFF_FAILURE}`;
+  }
+  if (
+    provider === "github" &&
+    response.status === 422 &&
+    normalized.includes("expected head sha")
+  ) {
+    return `${status}: ${BRANCH_HEAD_MOVED_FAILURE}`;
   }
   return status;
 }

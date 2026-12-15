@@ -32,7 +32,7 @@ export function MergedReviewFooter({
           Merged pull request
         </p>
         <p className="text-mist mt-1 text-[10px]">
-          Personal review: {signedCount}/{totalCount} units signed off
+          {`Personal review: ${signedCount}/${totalCount} ${totalCount === 1 ? "unit" : "units"} signed off`}
         </p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
