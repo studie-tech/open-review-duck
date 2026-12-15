@@ -91,7 +91,7 @@ import {
 import { takeOptimisticActionBatch } from "~/lib/optimistic-action-queue";
 import { providerLabel } from "~/lib/provider-labels";
 import {
-  followPendingProviderLifecycle,
+  followProviderLifecycle,
   PROVIDER_STATUS_REFRESH_MS,
   pullRequestEnded,
 } from "~/lib/provider-lifecycle";
@@ -1359,6 +1359,10 @@ export function ReviewWorkspace({
           description: error.message,
         }),
     });
+  const updatePullRequestBranch = useUpdatePullRequestBranch(
+    initialData.pullRequest.id,
+    initialData.pullRequest.provider,
+  );
   // Checks and merge readiness only appear on the completion page. Mid-review,
   // the revision probe reports a merge or close with a single provider read.
   const providerLifecycle = api.review.providerLifecycle.useQuery(
@@ -1369,7 +1373,11 @@ export function ReviewWorkspace({
       refetchOnMount: "always",
       refetchOnWindowFocus: true,
       staleTime: 0,
-      refetchInterval: followPendingProviderLifecycle,
+      refetchInterval: (query) =>
+        followProviderLifecycle(
+          query,
+          updatePullRequestBranch.requestedHeadSha,
+        ),
     },
   );
   const isMerged = reviewIsMerged(
@@ -1400,10 +1408,6 @@ export function ReviewWorkspace({
       });
     },
   });
-  const updatePullRequestBranch = useUpdatePullRequestBranch(
-    initialData.pullRequest.id,
-    initialData.pullRequest.provider,
-  );
   const mergePullRequest = api.review.mergePullRequest.useMutation({
     onSuccess: (state) => {
       utils.review.providerLifecycle.setData(
@@ -7077,6 +7081,7 @@ export function ReviewWorkspace({
                   state={providerLifecycle.data}
                   error={
                     mergePullRequest.error?.message ??
+                    updatePullRequestBranch.error?.message ??
                     providerLifecycle.error?.message
                   }
                   loading={providerLifecycle.isFetching}
@@ -7092,6 +7097,7 @@ export function ReviewWorkspace({
                   permissionDenied={
                     markReadyForReview.error?.data?.code === "FORBIDDEN" ||
                     mergePullRequest.error?.data?.code === "FORBIDDEN" ||
+                    updatePullRequestBranch.error?.data?.code === "FORBIDDEN" ||
                     providerLifecycle.error?.data?.code === "FORBIDDEN"
                   }
                   pullRequest={initialData.pullRequest}
@@ -7104,6 +7110,8 @@ export function ReviewWorkspace({
                       if (!result.error) {
                         mergePullRequest.reset();
                         markReadyForReview.reset();
+                        updatePullRequestBranch.reset();
+                        updatePullRequestBranch.refreshed(result.data);
                       }
                     });
                   }}
