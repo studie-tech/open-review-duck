@@ -44,6 +44,7 @@ import {
 import { attributeFileCommits } from "~/lib/line-commit-history";
 import { buildProviderLifecycle } from "~/lib/provider-lifecycle";
 import { providerConnectionRecovery } from "~/lib/provider-permission-recovery";
+import { activeReviewStreak } from "~/lib/review-streak";
 import {
   matchesPullRequestRepository,
   parsePullRequestLink,
@@ -3875,15 +3876,20 @@ export const reviewRouter = createTRPCRouter({
         .select({
           signOffCount: sql<number>`count(*)`,
           reviewSeconds: sql<number>`coalesce(sum(${reviewEvents.durationSeconds}), 0)`,
+          reviewDays: sql<number>`count(distinct date_trunc('day', ${reviewEvents.signedOffAt} at time zone 'utc'))`,
         })
         .from(reviewEvents),
     ]);
     return {
-      currentStreak: user?.currentStreak ?? 0,
+      currentStreak: activeReviewStreak(
+        user?.currentStreak ?? 0,
+        user?.lastReviewDate,
+      ),
       longestStreak: user?.longestStreak ?? 0,
       experiencePoints: user?.experiencePoints ?? 0,
       totalSignOffs: Number(totals?.signOffCount ?? 0),
       reviewSeconds: Number(totals?.reviewSeconds ?? 0),
+      reviewDays: Number(totals?.reviewDays ?? 0),
     };
   }),
 });

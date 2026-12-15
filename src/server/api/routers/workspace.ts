@@ -5,6 +5,7 @@ import {
   signOffs,
   users,
 } from "@/drizzle/schema";
+import { activeReviewStreak } from "~/lib/review-streak";
 import { isLocalDeployment } from "~/server/deployment";
 import { ensurePersonalWorkspace } from "~/server/workspaces/service";
 import { createTRPCRouter, protectedProcedure } from "../trpc";
@@ -41,7 +42,7 @@ export const workspaceRouter = createTRPCRouter({
           ),
         }),
         ctx.db.query.users.findFirst({
-          columns: { currentStreak: true },
+          columns: { currentStreak: true, lastReviewDate: true },
           where: eq(users.id, ctx.auth.userId),
         }),
       ]);
@@ -52,7 +53,10 @@ export const workspaceRouter = createTRPCRouter({
       // up before AI assistance works.
       hasAiConfiguration: local ? Boolean(localAiConfiguration) : true,
       reviewedToday: Boolean(todaySignOff),
-      currentStreak: user?.currentStreak ?? 0,
+      currentStreak: activeReviewStreak(
+        user?.currentStreak ?? 0,
+        user?.lastReviewDate,
+      ),
       localMode: local,
     };
   }),
