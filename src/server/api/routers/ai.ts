@@ -8,6 +8,7 @@ import {
   isNotNull,
   isNull,
   ne,
+  notInArray,
   sql,
 } from "drizzle-orm";
 import { z } from "zod";
@@ -560,31 +561,58 @@ export const aiRouter = createTRPCRouter({
         ),
       });
       if (!job) throw new TRPCError({ code: "NOT_FOUND" });
-      // A run that finished while the request was in flight keeps the outcome
-      // it reached: relabelling a completed review as cancelled would hide a
-      // full result behind a stopped one.
-      if (
-        terminalStatuses.includes(
-          job.status as (typeof terminalStatuses)[number],
-        )
-      ) {
+      const terminal = terminalStatuses.includes(
+        job.status as (typeof terminalStatuses)[number],
+      );
+      // A run that finished on its own keeps the outcome it reached, and the
+      // closer that finished it owns its settlement: relabelling a completed
+      // review as cancelled would hide a full result behind a stopped one.
+      // Only a stop that already landed is worth repeating, because closing
+      // its tree or settling it may have failed and nothing else retries that.
+      if (job.status !== "cancelled" && terminal) {
         return { status: job.status as (typeof terminalStatuses)[number] };
       }
-      if (job.workflowRunId) {
-        const workflow = await ctx.db.query.workflowRuns.findFirst({
-          where: eq(workflowRuns.id, job.workflowRunId),
-        });
-        if (workflow) await cancelWorkflowRun(ctx.db, workflow.providerRunId);
+      if (job.status === "cancelled" && job.quotaSettledAt) {
+        return { status: "cancelled" as const };
       }
-      await ctx.db
-        .update(aiJobs)
-        .set({
-          status: "cancelled",
-          completionReason: "cancelled",
-          cancelledAt: new Date(),
-          completedAt: new Date(),
-        })
-        .where(eq(aiJobs.id, job.id));
+      if (!terminal) {
+        if (job.workflowRunId) {
+          const workflow = await ctx.db.query.workflowRuns.findFirst({
+            where: eq(workflowRuns.id, job.workflowRunId),
+          });
+          if (workflow) {
+            await cancelWorkflowRun(ctx.db, workflow.providerRunId);
+          }
+        }
+        // Guarded on the live statuses: a run that finalized while its
+        // workflow was being cancelled keeps the outcome it reached.
+        const [stopped] = await ctx.db
+          .update(aiJobs)
+          .set({
+            status: "cancelled",
+            completionReason: "cancelled",
+            cancelledAt: new Date(),
+            completedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(aiJobs.id, job.id),
+              notInArray(aiJobs.status, [...terminalStatuses]),
+            ),
+          )
+          .returning({ id: aiJobs.id });
+        if (!stopped) {
+          const current = await ctx.db.query.aiJobs.findFirst({
+            columns: { status: true },
+            where: eq(aiJobs.id, job.id),
+          });
+          if (current && current.status !== "cancelled") {
+            return {
+              status: current.status as (typeof terminalStatuses)[number],
+            };
+          }
+        }
+      }
       if (job.kind === "review") {
         // Killing the workflow above means nothing will ever sweep the tree
         // again, so without this every child stays live and every item stays
@@ -593,7 +621,8 @@ export const aiRouter = createTRPCRouter({
         // the finalize inside cannot flip the run back to `completed`, and it
         // runs before the settle below because it first rolls the children's
         // tokens onto the parent that one-shot settle would otherwise record
-        // as zero.
+        // as zero. Both steps are idempotent, which is what lets a repeated
+        // stop finish a close that failed part-way.
         await cancelDeepReviewTree(ctx.db, job.id);
       }
       await settleAiJobQuota(ctx.db, job.id);

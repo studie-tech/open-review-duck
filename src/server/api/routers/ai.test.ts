@@ -97,6 +97,8 @@ type Database = typeof database;
 interface FakeState {
   aiJob?: Record<string, unknown>;
   usageRow?: Record<string, unknown>;
+  /** The row a re-read returns after a guarded stop matched nothing. */
+  finishedJob?: Record<string, unknown>;
 }
 
 /** Renders a drizzle predicate so a test can assert on the SQL it emits. */
@@ -116,8 +118,10 @@ function createFakeDb(state: FakeState = {}) {
     query: {
       aiJobs: {
         findFirst: async (config: { where?: unknown }) => {
-          captured.jobWhere = config.where;
-          return state.aiJob;
+          captured.jobWhere ??= config.where;
+          return captured.updates.length > 0 && state.finishedJob
+            ? state.finishedJob
+            : state.aiJob;
         },
       },
       aiPreferences: { findFirst: async () => undefined },
@@ -127,10 +131,13 @@ function createFakeDb(state: FakeState = {}) {
     },
     update: () => ({
       set: (values: Record<string, unknown>) => ({
-        where: async () => {
+        where: () => {
           mocks.order.push("markCancelled");
           captured.updates.push(values);
-          return [];
+          return {
+            returning: async () =>
+              state.finishedJob ? [] : [{ id: state.aiJob?.id }],
+          };
         },
       }),
     }),
@@ -617,6 +624,56 @@ describe("ai.cancel", () => {
     ).resolves.toEqual({ status: "completed" });
     expect(mocks.order).toEqual([]);
     expect(mocks.cancelDeepReviewTree).not.toHaveBeenCalled();
+  });
+
+  it("finishes a stop whose tree close failed the first time", async () => {
+    const { db } = createFakeDb({
+      aiJob: {
+        id: "5d4c3b2a-1908-4f7e-9d6c-5b4a39281706",
+        kind: "review",
+        status: "cancelled",
+        quotaSettledAt: null,
+        workflowRunId: null,
+      },
+    });
+    await expect(
+      caller(db).cancel({ jobId: "5d4c3b2a-1908-4f7e-9d6c-5b4a39281706" }),
+    ).resolves.toEqual({ status: "cancelled" });
+    expect(mocks.order).toEqual(["cancelDeepReviewTree", "settleAiJobQuota"]);
+  });
+
+  it("does nothing more for a stop that already settled", async () => {
+    const { db } = createFakeDb({
+      aiJob: {
+        id: "5d4c3b2a-1908-4f7e-9d6c-5b4a39281706",
+        kind: "review",
+        status: "cancelled",
+        quotaSettledAt: new Date("2026-12-15T10:00:00Z"),
+        workflowRunId: null,
+      },
+    });
+    await expect(
+      caller(db).cancel({ jobId: "5d4c3b2a-1908-4f7e-9d6c-5b4a39281706" }),
+    ).resolves.toEqual({ status: "cancelled" });
+    expect(mocks.order).toEqual([]);
+  });
+
+  it("keeps the outcome of a run that finished while it was being stopped", async () => {
+    const { db, captured } = createFakeDb({
+      aiJob: {
+        id: "5d4c3b2a-1908-4f7e-9d6c-5b4a39281706",
+        kind: "review",
+        status: "running",
+        workflowRunId: null,
+      },
+      finishedJob: { status: "completed" },
+    });
+    await expect(
+      caller(db).cancel({ jobId: "5d4c3b2a-1908-4f7e-9d6c-5b4a39281706" }),
+    ).resolves.toEqual({ status: "completed" });
+    expect(captured.updates).toHaveLength(1);
+    expect(mocks.cancelDeepReviewTree).not.toHaveBeenCalled();
+    expect(mocks.settleAiJobQuota).not.toHaveBeenCalled();
   });
 
   it("leaves an explanation cancel on the single-job path", async () => {
