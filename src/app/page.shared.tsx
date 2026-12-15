@@ -2,11 +2,13 @@ import {
   ArrowRight,
   Check,
   ChevronDown,
+  FolderGit2,
   GitPullRequest,
   Layers3,
   MessageSquareText,
   RefreshCw,
   Send,
+  ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import type { Metadata } from "next";
@@ -95,6 +97,10 @@ const questions = [
   [
     "What happens when new commits are pushed?",
     "Your sign-offs survive. A reviewed unit stays approved until its code, or logic that affects it, changes, so an updated pull request does not send you back to the beginning.",
+  ],
+  [
+    "Can it help me learn a whole repository, not just pull requests?",
+    "Yes. Repo reviews read a branch once in dependency order, then show only the code that is new or changed after each push. You can also run AI audits across the whole tree or check it against your own compliance rules, and every finding links to the code it is about.",
   ],
   [
     "Can I run ReviewDuck myself?",
@@ -515,6 +521,63 @@ export default async function Home() {
               );
             })}
           </div>
+        </div>
+      </section>
+
+      <section id="repositories" className="border-t border-line">
+        <div
+          className={`${pageContainer} grid gap-10 py-20 lg:grid-cols-[.9fr_1.1fr] lg:items-center lg:gap-16`}
+        >
+          <div className="max-w-xl">
+            <p className="text-lime text-xs font-semibold tracking-[.16em] uppercase">
+              Beyond the pull request
+            </p>
+            <h2 className="font-editorial mt-4 text-4xl tracking-[-.04em] sm:text-5xl">
+              Know the whole codebase, not only the diff.
+            </h2>
+            <p className="text-mist mt-6 text-base leading-7 text-pretty">
+              Join a project, inherit a service, or keep up with a busy main
+              branch. Read it once from the foundations up, and ReviewDuck
+              remembers what you understood.
+            </p>
+          </div>
+          <ul className="grid gap-4 sm:grid-cols-3 lg:grid-cols-1 xl:grid-cols-3">
+            {[
+              [
+                FolderGit2,
+                "Read a branch once",
+                "Every function, type, and constant in dependency order, with your sign-offs kept per unit.",
+              ],
+              [
+                RefreshCw,
+                "Catch up after each push",
+                "Only new or changed code comes back, so staying current takes minutes, not a re-read.",
+              ],
+              [
+                ShieldCheck,
+                "Audit against your rules",
+                "Run AI audits across the tree or check it against your own compliance rules, with findings beside the code.",
+              ],
+            ].map(([Icon, title, body]) => {
+              const FeatureIcon = Icon as typeof FolderGit2;
+              return (
+                <li
+                  key={String(title)}
+                  className="bg-surface rounded-2xl border border-line p-6 shadow-[0_18px_50px_var(--app-shadow)]"
+                >
+                  <span className="text-lime grid size-10 place-items-center rounded-xl bg-lime/10">
+                    <FeatureIcon className="size-5" />
+                  </span>
+                  <h3 className="mt-5 text-base font-semibold tracking-tight">
+                    {String(title)}
+                  </h3>
+                  <p className="text-mist mt-2 text-sm leading-6">
+                    {String(body)}
+                  </p>
+                </li>
+              );
+            })}
+          </ul>
         </div>
       </section>
 
