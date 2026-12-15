@@ -186,7 +186,7 @@ describe("pullRequestReviewWorkflow", () => {
   });
 
   it("runs files concurrently without a barrier between them", async () => {
-    mocks.sealReviewPlan.mockResolvedValue(sealedPlan(8));
+    mocks.sealReviewPlan.mockResolvedValue(sealedPlan(20));
     const started: string[] = [];
     const release: Array<() => void> = [];
     mocks.executeReviewFileTurn.mockImplementation(
@@ -199,16 +199,16 @@ describe("pullRequestReviewWorkflow", () => {
 
     const run = pullRequestReviewWorkflow(parentJobId);
     await new Promise((resolve) => setTimeout(resolve, 0));
-    // Four lanes, so exactly four files are in flight while none has finished:
-    // a wave design would have dispatched all eight and then waited.
-    expect(started).toHaveLength(4);
-    expect(new Set(started).size).toBe(4);
-    for (let index = 0; index < 8; index += 1) {
+    // Sixteen lanes, so exactly sixteen files are in flight while none has
+    // finished: a wave design would have dispatched all twenty and waited.
+    expect(started).toHaveLength(16);
+    expect(new Set(started).size).toBe(16);
+    for (let index = 0; index < 20; index += 1) {
       release.shift()?.();
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
     await run;
-    expect(started).toHaveLength(8);
+    expect(started).toHaveLength(20);
   });
 
   it("finalizes without dispatching when the plan selected nothing", async () => {

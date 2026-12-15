@@ -48,7 +48,7 @@ type DeepReviewWorkflowResult = Awaited<
  * Splits the selected files into fixed lanes drained in parallel.
  *
  * Not waves: there is no barrier anywhere, so a file that takes ten minutes
- * delays only the rest of its own lane and never the other three. The lanes are
+ * delays only the rest of its own lane and never the others. The lanes are
  * a static, index-derived partition rather than a work-stealing queue because a
  * workflow body is replayed, and a queue whose assignment depended on
  * completion order would hand a different file to a different lane on replay.

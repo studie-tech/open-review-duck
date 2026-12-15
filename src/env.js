@@ -107,12 +107,15 @@ export const env = createEnv({
       .default(1_800_000),
     // Instantaneous concurrency, never a coverage cap: every selected file is
     // reviewed, and this only bounds how many are in flight at one instant.
+    // Each lane holds one model request at a time, and every turn is its own
+    // durable step; a host that drains several lanes inside one process wants
+    // DATABASE_POOL_MAX raised to match.
     DEEP_REVIEW_EXECUTION_SLOTS: z.coerce
       .number()
       .int()
       .min(1)
       .max(32)
-      .default(4),
+      .default(16),
     // Sized per file rather than per run: the ceiling bounds how much of a
     // repository one review exposes, and that scales with the files reviewed.
     DEEP_REVIEW_TOOL_CALLS_PER_FILE: z.coerce
