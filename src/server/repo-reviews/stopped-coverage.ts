@@ -14,15 +14,14 @@ const RUN_STOP_FAILURE_CLASSES: ReadonlySet<string> = new Set([
  *
  * Cancelling a run, or a run reaching its time or budget limit, closes every
  * file still waiting as `failed`, so a run stopped early would otherwise read
- * as hundreds of errors. A failed file counts as not reviewed when it was
- * cancelled, or when its agent never took a single turn because the run was
- * stopped: the run was cancelled, or the gate closed the file for a run-wide
- * limit. A file that failed for a reason of its own stays a failure, whether
- * or not its agent got to a first turn.
+ * as hundreds of errors. A failed file counts as not reviewed only when the
+ * run stopped it: it was cancelled, or its agent never took a single turn and
+ * the run gate closed it for a run-wide limit. A file that failed for a reason
+ * of its own keeps that failure, whether or not its agent got to a first turn
+ * and whether or not the run was later cancelled.
  */
 export function splitStoppedCoverage<
   Payload extends {
-    status: string;
     coverage: { failed: number };
     items: ReadonlyArray<{
       id: string;
@@ -37,11 +36,9 @@ export function splitStoppedCoverage<
   items: Array<Payload["items"][number] & { notReviewed: boolean }>;
   coverage: Payload["coverage"] & { notReviewed: number };
 } {
-  const runCancelled = payload.status === "cancelled";
   const items = payload.items.map((item) => {
     const neverStarted = !startedItemIds.has(item.id);
-    const stoppedByRun =
-      runCancelled || RUN_STOP_FAILURE_CLASSES.has(item.failureClass ?? "");
+    const stoppedByRun = RUN_STOP_FAILURE_CLASSES.has(item.failureClass ?? "");
     return {
       ...item,
       notReviewed:
