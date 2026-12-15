@@ -290,6 +290,12 @@ export function AppShell({
   const [commandCenterMode, setCommandCenterMode] =
     useState<CommandCenterMode>();
   const [pageCommands, setPageCommands] = useState<CommandCenterItem[][]>([]);
+  // Loaded the first time quick actions open, then kept for a minute, so
+  // the palette can jump straight to a repository or pull request.
+  const jumpTargets = api.workspace.jumpTargets.useQuery(undefined, {
+    enabled: commandCenterMode === "commands",
+    staleTime: 60_000,
+  });
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const mobileMoreRef = useRef<HTMLDivElement>(null);
   const mobileMoreButtonRef = useRef<HTMLButtonElement>(null);
@@ -367,8 +373,35 @@ export function AppShell({
       },
       ...(commandCenterMode === "shortcuts" ? [] : generalCommands),
       ...pageCommands.flat(),
+      ...(jumpTargets.data?.monitors ?? []).map(
+        (monitor): CommandCenterItem => ({
+          id: `jump-monitor-${monitor.id}`,
+          label: `${monitor.owner}/${monitor.name}`,
+          description: `Repo review · ${monitor.branch}`,
+          group: "Repositories",
+          keywords: [monitor.name, monitor.branch, "repository"],
+          icon: <GitBranch className="size-4" />,
+          searchOnly: true,
+          onSelect: () =>
+            navigate(`/repo-reviews?monitor=${encodeURIComponent(monitor.id)}`),
+        }),
+      ),
+      ...(jumpTargets.data?.pullRequests ?? []).map(
+        (pullRequest): CommandCenterItem => ({
+          id: `jump-pull-request-${pullRequest.id}`,
+          label: pullRequest.title,
+          description: `${pullRequest.owner}/${pullRequest.name} #${pullRequest.number}${pullRequest.state === "draft" ? " · draft" : ""}`,
+          group: "Pull requests",
+          keywords: [`#${pullRequest.number}`, String(pullRequest.number)],
+          icon: <GitPullRequest className="size-4" />,
+          searchOnly: true,
+          onSelect: () =>
+            navigate(`/review/${encodeURIComponent(pullRequest.id)}`),
+        }),
+      ),
     ];
   }, [
+    jumpTargets.data,
     commandCenterMode,
     navigate,
     navigation,

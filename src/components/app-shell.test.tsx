@@ -16,6 +16,30 @@ const shellState = vi.hoisted(() => ({
   pathname: "/dashboard",
   reconcileIntake: vi.fn(),
   reconcileRepositories: vi.fn(),
+  navigate: vi.fn(),
+  jumpTargets: {
+    monitors: [
+      { id: "monitor-hub", owner: "DSAIE", name: "hub-app", branch: "main" },
+    ],
+    pullRequests: [
+      {
+        id: "pr-2910",
+        number: 2910,
+        title: "Explain private spars on the battle log",
+        state: "open",
+        owner: "studie-tech",
+        name: "TheNinjaRPG",
+      },
+      {
+        id: "pr-17",
+        number: 17,
+        title: "Add hub status page",
+        state: "draft",
+        owner: "DSAIE",
+        name: "hub-app",
+      },
+    ],
+  },
 }));
 
 vi.mock("next/navigation", () => ({
@@ -27,7 +51,7 @@ vi.mock("@clerk/nextjs", () => ({ UserButton: () => null }));
 vi.mock("~/components/theme-toggle", () => ({ ThemeToggle: () => null }));
 
 vi.mock("~/components/navigation-progress", () => ({
-  usePendingNavigation: () => ({ navigate: vi.fn() }),
+  usePendingNavigation: () => ({ navigate: shellState.navigate }),
 }));
 
 vi.mock("~/trpc/react", () => {
@@ -65,6 +89,11 @@ vi.mock("~/trpc/react", () => {
             data: options.initialData,
           }),
         },
+        jumpTargets: {
+          useQuery: (_input: unknown, options: { enabled: boolean }) => ({
+            data: options.enabled ? shellState.jumpTargets : undefined,
+          }),
+        },
       },
       ai: {
         configuration: { useQuery: () => ({ data: null }) },
@@ -90,6 +119,7 @@ afterEach(() => {
   shellState.pathname = "/dashboard";
   shellState.reconcileIntake.mockReset();
   shellState.reconcileRepositories.mockReset();
+  shellState.navigate.mockReset();
 });
 
 /** Renders the shell around a placeholder page. */
@@ -176,6 +206,31 @@ describe("AppShell", () => {
     expect(options).toHaveLength(1);
     expect(options[0]).toHaveAccessibleName(/Go to AI assistant/);
     expect(options[0]).toBeDisabled();
+  });
+
+  it("jumps to a repository or pull request from quick actions", async () => {
+    const user = userEvent.setup();
+    renderShell();
+
+    fireEvent.keyDown(document, { key: "q" });
+    expect(
+      screen.queryByRole("option", { name: /hub-app/ }),
+    ).not.toBeInTheDocument();
+    const search = screen.getByRole("combobox", { name: "Search commands" });
+    await user.type(search, "hub");
+
+    expect(
+      screen.getByRole("option", {
+        name: /DSAIE\/hub-app.*Repo review · main/,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: /Add hub status page.*#17 · draft/ }),
+    ).toBeInTheDocument();
+
+    await user.clear(search);
+    await user.type(search, "ninja 2910{Enter}");
+    expect(shellState.navigate).toHaveBeenCalledWith("/review/pr-2910");
   });
 
   it("does not reconcile providers from a hidden tab", () => {

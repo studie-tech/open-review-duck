@@ -433,7 +433,7 @@ export function CommandCenter({
       )
         return false;
       if (!normalized) return !command.searchOnly;
-      return [
+      const haystack = [
         command.label,
         command.description,
         command.group,
@@ -441,8 +441,10 @@ export function CommandCenter({
       ]
         .filter(Boolean)
         .join(" ")
-        .toLowerCase()
-        .includes(normalized);
+        .toLowerCase();
+      // Every word has to appear somewhere, in any order, so "ninja 2910"
+      // finds pull request #2910 in TheNinjaRPG.
+      return normalized.split(/\s+/).every((word) => haystack.includes(word));
     });
   }, [commands, mode, query]);
   const groups = useMemo(
