@@ -40,8 +40,10 @@ type LifecycleState = RouterOutputs["review"]["providerLifecycle"];
 export interface ProviderBranchUpdate {
   onUpdate: () => void;
   pending: boolean;
-  /** Head the last accepted update was requested for. */
+  /** Head the last accepted update was requested for, while it is awaited. */
   requestedHeadSha?: string;
+  /** Head an accepted update never moved within the wait. */
+  stalledHeadSha?: string;
 }
 
 /** Renders live CI checks and the provider merge action after a review. */
@@ -124,6 +126,11 @@ export function ProviderLifecycle({
     branchUpdateOffered &&
     !branchUpdate?.pending &&
     branchUpdate?.requestedHeadSha === state?.headSha;
+  const branchUpdateStalled =
+    branchUpdateOffered &&
+    !branchUpdateStarted &&
+    !branchUpdate?.pending &&
+    branchUpdate?.stalledHeadSha === state?.headSha;
   const busy = mutationPending || Boolean(branchUpdate?.pending);
   const bypassAvailable = Boolean(
     state?.canBypassMergeRequirements &&
@@ -369,6 +376,12 @@ export function ProviderLifecycle({
                   !missingMergePermission && (
                     <div className="text-mist mt-3 rounded-xl border border-line bg-surface/50 px-3 py-2 text-[10px] leading-4">
                       <p>{state.mergeBlockedReason}</p>
+                      {branchUpdateStalled && (
+                        <p role="status" className="mt-1">
+                          {providerName} hasn't added the update commit yet.
+                          Update the branch again or check it on {providerName}.
+                        </p>
+                      )}
                       {/* A bypass only applies to a mergeable pull request held
                           back by unmet rules, not one still being computed. An
                           offered branch update is the way forward instead. */}

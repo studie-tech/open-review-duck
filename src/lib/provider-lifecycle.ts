@@ -95,10 +95,28 @@ export function pullRequestEnded(state: string | null | undefined) {
   return state === "merged" || state === "closed";
 }
 
+/** Poll cadence while a requested branch update has not moved the head yet. */
+export const BRANCH_UPDATE_POLL_MS = 5_000;
+
+/**
+ * Follows provider status, polling quickly while a branch update the reviewer
+ * requested still shows the head it was requested for.
+ */
+export function followProviderLifecycle(
+  query: Parameters<typeof followPendingProviderLifecycle>[0],
+  awaitedHeadSha?: string,
+) {
+  if (awaitedHeadSha && query.state.data?.headSha === awaitedHeadSha) {
+    return BRANCH_UPDATE_POLL_MS;
+  }
+  return followPendingProviderLifecycle(query);
+}
+
 /** Follows external changes, with faster polling while CI or mergeability settles. */
 export function followPendingProviderLifecycle(query: {
   state: {
     data?: {
+      headSha?: string;
       summary?: ProviderCheckSummary;
       mergeable?: boolean | null;
       mergeBlockedReason?: string;

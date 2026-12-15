@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  BRANCH_UPDATE_POLL_MS,
   buildProviderLifecycle,
   followPendingProviderLifecycle,
+  followProviderLifecycle,
   PROVIDER_STATUS_REFRESH_MS,
   providerCheckStateLabel,
   providerCheckSummary,
@@ -195,6 +197,32 @@ describe("followPendingProviderLifecycle", () => {
         }),
       ).toBe(false);
     }
+  });
+});
+
+describe("followProviderLifecycle", () => {
+  const behind = {
+    state: {
+      data: {
+        headSha: "requested",
+        summary: "passing" as const,
+        mergeable: true,
+        pullRequestState: "open" as const,
+      },
+    },
+  };
+
+  it("polls quickly while the requested branch update has not landed", () => {
+    expect(followProviderLifecycle(behind, "requested")).toBe(
+      BRANCH_UPDATE_POLL_MS,
+    );
+  });
+
+  it("returns to the settled cadence once the head moves or nothing is awaited", () => {
+    expect(followProviderLifecycle(behind, "older")).toBe(
+      PROVIDER_STATUS_REFRESH_MS,
+    );
+    expect(followProviderLifecycle(behind)).toBe(PROVIDER_STATUS_REFRESH_MS);
   });
 });
 

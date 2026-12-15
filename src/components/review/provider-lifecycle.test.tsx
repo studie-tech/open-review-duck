@@ -998,14 +998,64 @@ describe("ProviderLifecycle branch update", () => {
     expect(
       screen.getByText(/Update started; waiting for the new commit/),
     ).toHaveAttribute("role", "status");
+    // Once GitHub writes the commit, the reviewed revision is stale: the
+    // lifecycle reports the newer revision and no branch fix any more.
     rerender(
       <ProviderLifecycle
         {...baseProps}
         branchUpdate={branchUpdate}
-        state={{ ...behindLifecycle, headSha: "def5678" }}
+        state={{
+          ...behindLifecycle,
+          headSha: "def5678",
+          revisionCurrent: false,
+          mergeBlockedReason:
+            "The provider has a newer revision. Synchronize this pull request before merging.",
+          mergeBlockedFix: undefined,
+        }}
       />,
     );
-    expect(screen.getByRole("button", { name: "Update branch" })).toBeEnabled();
+    expect(
+      screen.getByText(
+        "The provider has a newer revision. Synchronize this pull request before merging.",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/Update started; waiting for the new commit/),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Update branch" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "Copy AI fix prompt for the merge block",
+      }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Merge" })).toBeDisabled();
+  });
+
+  it("offers the update again when GitHub never added the commit", async () => {
+    const onUpdate = vi.fn();
+    render(
+      <ProviderLifecycle
+        {...baseProps}
+        branchUpdate={{
+          onUpdate,
+          pending: false,
+          stalledHeadSha: behindLifecycle.headSha,
+        }}
+        state={behindLifecycle}
+      />,
+    );
+    expect(
+      screen.getByText(/GitHub hasn't added the update commit yet/),
+    ).toHaveAttribute("role", "status");
+    expect(
+      screen.queryByText(/Update started; waiting for the new commit/),
+    ).not.toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Update branch" }),
+    );
+    expect(onUpdate).toHaveBeenCalledOnce();
   });
 
   it.each([
