@@ -1408,6 +1408,12 @@ export const aiJobs = createTable(
       name: "ai_job_parent_fk",
     }).onDelete("cascade"),
     index("ai_job_parent_idx").on(t.parentJobId),
+    // Monthly usage reads every unsettled top-level job of one account on each
+    // page load and AI start. Settled jobs and deep-review children never
+    // match, so the index stays as small as the work in flight.
+    index("ai_job_unsettled_user_idx")
+      .on(t.userId, t.createdAt)
+      .where(sql`${t.parentJobId} is null and ${t.quotaSettledAt} is null`),
     // A coverage item carries the parent it belongs to and names the child that
     // reviews it. That pair is only checkable if the run a child belongs to can
     // be reached through the child itself.

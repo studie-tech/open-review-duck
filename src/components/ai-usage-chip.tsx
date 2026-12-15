@@ -38,6 +38,9 @@ export function AiUsageChip({
     enabled: !localMode,
     initialData: initialPlanUsage ?? undefined,
     refetchOnWindowFocus: true,
+    // Running work adds to the total as it goes, so the chip follows it.
+    refetchInterval: (query) =>
+      (query.state.data?.runningTokens ?? 0) > 0 ? 15_000 : false,
   });
   const usage = planUsage.data ?? initialPlanUsage;
   const usagePercent = usage
@@ -59,10 +62,11 @@ export function AiUsageChip({
     : usage
       ? `${formatTokenCount(usage.usedTokens)}/${formatTokenCount(usage.limitTokens)}`
       : "AI";
+  const running = usage?.runningTokens ?? 0;
   const detail = localMode
     ? localStatus.detail
     : usage
-      ? `${formatTokenCount(usage.remainingTokens)} left · resets ${resetLabel}`
+      ? `${running > 0 ? `Includes ${formatTokenCount(running)} from work still running, provisional until it finishes · ` : ""}${formatTokenCount(usage.remainingTokens)} left · resets ${resetLabel}`
       : "View AI usage and plans";
   const ariaLabel = localMode
     ? `AI assistant, ${localStatus.label}. ${localStatus.detail}`
@@ -99,6 +103,14 @@ export function AiUsageChip({
         }
       />
       <span className="hidden tabular-nums sm:inline">{label}</span>
+      {!localMode && running > 0 && (
+        <span
+          aria-hidden="true"
+          data-ai-running
+          title="Includes work still running"
+          className="hidden size-1.5 animate-pulse rounded-full bg-amber-400 sm:block"
+        />
+      )}
       {!localMode && usage && (
         <span
           className="bg-surface-subtle hidden h-1 w-8 overflow-hidden rounded-full sm:block"

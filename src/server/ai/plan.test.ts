@@ -10,6 +10,12 @@ vi.mock("~/env", () => ({
   },
 }));
 
+const monthlyUsage = vi.hoisted(() => ({ read: vi.fn() }));
+
+vi.mock("~/server/ai/monthly-usage", () => ({
+  readMonthlyTokenUsage: monthlyUsage.read,
+}));
+
 import {
   managedAiMonthlyTokenLimit,
   managedAiMonthWindow,
@@ -50,20 +56,12 @@ describe("managed AI plans", () => {
     });
   });
 
-  it("counts settled tokens against the account allowance", async () => {
-    const where = vi.fn(() =>
-      Promise.resolve([
-        {
-          input: 20_000,
-          output: 5_000,
-        },
-      ]),
-    );
-    const db = {
-      select: vi.fn(() => ({
-        from: vi.fn(() => ({ where })),
-      })),
-    };
+  it("counts settled and running tokens against the account allowance", async () => {
+    monthlyUsage.read.mockResolvedValueOnce({
+      settledTokens: 25_000,
+      runningTokens: 40_000,
+    });
+    const db = {};
 
     await expect(
       managedAiPlanUsage(db as never, {
@@ -74,11 +72,32 @@ describe("managed AI plans", () => {
     ).resolves.toEqual({
       tier: "free",
       subscribed: false,
-      usedTokens: 25_000,
+      usedTokens: 65_000,
+      settledTokens: 25_000,
+      runningTokens: 40_000,
       limitTokens: 100_000,
-      remainingTokens: 75_000,
+      remainingTokens: 35_000,
       resetsAt: new Date("2026-09-01T00:00:00Z"),
     });
-    expect(where).toHaveBeenCalledOnce();
+    expect(monthlyUsage.read).toHaveBeenCalledWith(db, {
+      userId: "user_1",
+      startsAt: new Date("2026-08-01T00:00:00Z"),
+      resetsAt: new Date("2026-09-01T00:00:00Z"),
+    });
+  });
+
+  it("never reports a negative remainder when running work overshoots", async () => {
+    monthlyUsage.read.mockResolvedValueOnce({
+      settledTokens: 90_000,
+      runningTokens: 60_000,
+    });
+
+    const usage = await managedAiPlanUsage({} as never, {
+      userId: "user_1",
+      tier: "free",
+      now: new Date("2026-08-03T12:00:00Z"),
+    });
+    expect(usage.usedTokens).toBe(150_000);
+    expect(usage.remainingTokens).toBe(0);
   });
 });

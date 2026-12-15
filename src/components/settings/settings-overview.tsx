@@ -252,6 +252,12 @@ function SaasAiSection({ usage }: { usage: AiPlanUsage | null }) {
             </p>
             <p className="text-mist text-xs">Resets {resetLabel}</p>
           </div>
+          {usage.runningTokens > 0 && (
+            <p className="text-fog mt-1 text-xs">
+              Includes {formatTokenCount(usage.runningTokens)} from work still
+              running (provisional)
+            </p>
+          )}
           <div
             role="progressbar"
             aria-label="Monthly AI token usage"

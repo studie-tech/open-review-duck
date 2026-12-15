@@ -44,6 +44,8 @@ const freeUsage: PlanUsage = {
   tier: "free",
   subscribed: false,
   usedTokens: 12_500,
+  settledTokens: 12_500,
+  runningTokens: 0,
   limitTokens: 100_000,
   remainingTokens: 87_500,
   resetsAt: new Date("2026-09-01T00:00:00Z"),
@@ -187,6 +189,32 @@ describe("SaasAiSettings", () => {
     expect(mocks.guidanceInvalidate).toHaveBeenCalledOnce();
     expect(mocks.refresh).toHaveBeenCalledOnce();
     expect(mocks.toastSuccess).toHaveBeenCalledWith("AI preferences saved");
+  });
+
+  it("labels the part of the usage that running work has spent", () => {
+    renderSaasSettings({
+      usage: {
+        usedTokens: 60_000,
+        settledTokens: 12_500,
+        runningTokens: 47_500,
+        remainingTokens: 40_000,
+      },
+    });
+
+    expect(screen.getByText("60,000")).toBeVisible();
+    expect(screen.getByText("47,500")).toBeVisible();
+    expect(
+      screen.getByText(/tokens from work still running/),
+    ).toHaveTextContent(
+      "Includes 47,500 tokens from work still running. That part is provisional until the work finishes or is stopped.",
+    );
+  });
+
+  it("does not mention running work when there is none", () => {
+    renderSaasSettings();
+    expect(
+      screen.queryByText(/tokens from work still running/),
+    ).not.toBeInTheDocument();
   });
 
   it("saves the automatic publish preference", async () => {

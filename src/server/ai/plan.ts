@@ -1,8 +1,7 @@
 import "server-only";
 
-import { and, eq, gte, lt, sum } from "drizzle-orm";
-import { aiUsage } from "@/drizzle/schema";
 import { env } from "~/env";
+import { readMonthlyTokenUsage } from "~/server/ai/monthly-usage";
 import type { db as database } from "~/server/db";
 
 type Database = typeof database;
@@ -56,31 +55,32 @@ export function managedAiMonthlyTokenLimit(tier: ManagedAiPlanTier) {
   }
 }
 
-/** Returns settled managed token usage for the current month. */
+/**
+ * Returns this month's managed token usage, including work still running.
+ *
+ * `usedTokens` is what the allowance is enforced against: settled usage plus
+ * the tokens running jobs have already spent. `runningTokens` is that second,
+ * provisional part on its own, so a reader can label it; it becomes settled
+ * when the job finishes or is cancelled.
+ */
 export async function managedAiPlanUsage(
   db: Database,
   input: { userId: string; tier: ManagedAiPlanTier; now?: Date },
 ) {
   const { startsAt, resetsAt } = managedAiMonthWindow(input.now);
-  const [usage] = await db
-    .select({
-      input: sum(aiUsage.inputTokens),
-      output: sum(aiUsage.outputTokens),
-    })
-    .from(aiUsage)
-    .where(
-      and(
-        eq(aiUsage.userId, input.userId),
-        gte(aiUsage.day, startsAt),
-        lt(aiUsage.day, resetsAt),
-      ),
-    );
-  const usedTokens = Number(usage?.input ?? 0) + Number(usage?.output ?? 0);
+  const { settledTokens, runningTokens } = await readMonthlyTokenUsage(db, {
+    userId: input.userId,
+    startsAt,
+    resetsAt,
+  });
+  const usedTokens = settledTokens + runningTokens;
   const limitTokens = managedAiMonthlyTokenLimit(input.tier);
   return {
     tier: input.tier,
     subscribed: input.tier !== "free",
     usedTokens,
+    settledTokens,
+    runningTokens,
     limitTokens,
     remainingTokens: Math.max(0, limitTokens - usedTokens),
     resetsAt,

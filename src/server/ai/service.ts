@@ -1,18 +1,7 @@
 import "server-only";
 
 import { isDeepStrictEqual } from "node:util";
-import {
-  and,
-  eq,
-  gte,
-  inArray,
-  isNull,
-  lt,
-  ne,
-  or,
-  sql,
-  sum,
-} from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, ne, or, sql, sum } from "drizzle-orm";
 import {
   aiJobs,
   aiPreferences,
@@ -39,6 +28,7 @@ import {
   managedAiMonthWindow,
   managedSaasModel,
 } from "~/server/ai/plan";
+import { readMonthlyTokenUsage } from "~/server/ai/monthly-usage";
 import type { db as database } from "~/server/db";
 import { isLocalDeployment } from "~/server/deployment";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
@@ -215,21 +205,15 @@ async function reserveManagedQuota(
   ) {
     throw new Error("Daily user AI request limit reached");
   }
-  const [monthly] = await tx
-    .select({
-      input: sum(aiUsage.inputTokens),
-      output: sum(aiUsage.outputTokens),
-    })
-    .from(aiUsage)
-    .where(
-      and(
-        eq(aiUsage.userId, input.userId),
-        gte(aiUsage.day, monthStart),
-        lt(aiUsage.day, monthEnd),
-      ),
-    );
-  const usedMonthlyTokens =
-    Number(monthly?.input ?? 0) + Number(monthly?.output ?? 0);
+  // Running work counts too: a deep review settles only when it ends, so an
+  // allowance read from settled usage alone would admit new work for as long
+  // as a run that already crossed it keeps going.
+  const monthly = await readMonthlyTokenUsage(tx, {
+    userId: input.userId,
+    startsAt: monthStart,
+    resetsAt: monthEnd,
+  });
+  const usedMonthlyTokens = monthly.settledTokens + monthly.runningTokens;
   if (usedMonthlyTokens >= input.monthlyTokenLimit) {
     throw new Error("Monthly AI token limit reached");
   }

@@ -123,10 +123,11 @@ export function SaasAiSettings({
   // Read from the configuration rather than from `planUsage.subscribed`, so
   // this page and the review workspace gate on exactly one predicate.
   const deepReviewAvailable = initialConfiguration.deepReviewAvailable;
-  const planUsage = api.ai.planUsage.useQuery(
-    undefined,
-    hydratedQueryOptions(initialPlanUsage, fetchedAt),
-  );
+  const planUsage = api.ai.planUsage.useQuery(undefined, {
+    ...hydratedQueryOptions(initialPlanUsage, fetchedAt),
+    refetchInterval: (query) =>
+      (query.state.data?.runningTokens ?? 0) > 0 ? 15_000 : false,
+  });
   const usage = planUsage.data ?? initialPlanUsage;
   const currentPlan = planDetails[usage.tier];
   const usagePercent = Math.min(
@@ -222,6 +223,16 @@ export function SaasAiSettings({
                 / {planTokenLimit}
               </span>
             </p>
+            {usage.runningTokens > 0 && (
+              <p className="text-fog -mt-3 text-xs leading-5">
+                Includes{" "}
+                <span className="text-cloud tabular-nums">
+                  {usage.runningTokens.toLocaleString("en-US")}
+                </span>{" "}
+                tokens from work still running. That part is provisional until
+                the work finishes or is stopped.
+              </p>
+            )}
             <div
               className="bg-surface-subtle h-2 overflow-hidden rounded-full"
               role="progressbar"
