@@ -1033,6 +1033,31 @@ describe("ProviderLifecycle branch update", () => {
     expect(screen.getByRole("button", { name: "Merge" })).toBeDisabled();
   });
 
+  it("keeps a bypass merge unavailable while the update awaits its commit", async () => {
+    render(
+      <ProviderLifecycle
+        {...baseProps}
+        branchUpdate={{
+          onUpdate: vi.fn(),
+          pending: false,
+          requestedHeadSha: behindLifecycle.headSha,
+        }}
+        state={{
+          ...behindLifecycle,
+          canBypassMergeRequirements: true,
+          mergeBypassPermission: "allowed",
+        }}
+      />,
+    );
+    await userEvent.click(screen.getByRole("checkbox"));
+    expect(
+      screen.getByRole("button", { name: "Merge with bypass" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Refresh checks and merge state" }),
+    ).toBeEnabled();
+  });
+
   it("offers the update again when GitHub never added the commit", async () => {
     const onUpdate = vi.fn();
     render(

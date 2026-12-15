@@ -232,7 +232,7 @@ export function ProviderLifecycle({
           type="button"
           size="sm"
           variant={bypassActive ? "danger" : "primary"}
-          disabled={busy || !canSubmitMerge}
+          disabled={busy || branchUpdateStarted || !canSubmitMerge}
           onClick={() => setConfirming(true)}
         >
           <GitMerge className="size-3.5" />
