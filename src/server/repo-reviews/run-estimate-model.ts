@@ -85,11 +85,17 @@ export function fitTokenCostModel(
   const tokensPerByte = covariance / variance;
   const perFileTokens = meanTokens - tokensPerByte * meanBytes;
   if (perFileTokens >= 0) return { perFileTokens, tokensPerByte };
-  // The overhead cannot be negative; refit through the origin instead.
-  const totalBytes = meanBytes * n;
+  // The overhead cannot be negative; refit through the origin instead, where
+  // the least-squares slope is Σxy / Σx².
+  let crossProducts = 0;
+  let squaredBytes = 0;
+  for (const sample of samples) {
+    crossProducts += sample.sourceBytes * sample.tokens;
+    squaredBytes += sample.sourceBytes ** 2;
+  }
   return {
     perFileTokens: 0,
-    tokensPerByte: totalBytes > 0 ? (meanTokens * n) / totalBytes : 0,
+    tokensPerByte: squaredBytes > 0 ? crossProducts / squaredBytes : 0,
   };
 }
 
@@ -107,7 +113,11 @@ function median(values: readonly (number | null)[]): number | null {
 
 export interface RepositoryRunEstimateInput {
   /** The files the run would review, in any order. */
-  files: ReadonlyArray<{ sourceBytes: number }>;
+  files: ReadonlyArray<{
+    path: string;
+    sourceBytes: number;
+    changedLineCount: number;
+  }>;
   waivedCount: number;
   survey: boolean;
   fileSamples: readonly FileReviewSample[];
@@ -128,11 +138,15 @@ export function estimateRepositoryRun(input: RepositoryRunEstimateInput) {
   /** Predicts one file's tokens from its source size. */
   const fileTokens = (sourceBytes: number) =>
     model.perFileTokens + model.tokensPerByte * sourceBytes;
-  // A run dispatches its largest files first, so they are the ones a time
-  // limit lets through.
-  const bySize = input.files
-    .map(({ sourceBytes }) => sourceBytes)
-    .sort((left, right) => right - left);
+  // A run dispatches its widest changes first, then by path, so those are the
+  // files a time limit lets through.
+  const inDispatchOrder = [...input.files]
+    .sort(
+      (left, right) =>
+        right.changedLineCount - left.changedLineCount ||
+        (left.path < right.path ? -1 : left.path > right.path ? 1 : 0),
+    )
+    .map(({ sourceBytes }) => sourceBytes);
   const surveyTokens =
     input.survey && input.surveySamples.length > 0
       ? (median(input.surveySamples.map(({ tokens }) => tokens)) ??
@@ -140,7 +154,10 @@ export function estimateRepositoryRun(input: RepositoryRunEstimateInput) {
       : input.survey
         ? DEFAULT_SURVEY_TOKENS
         : 0;
-  const filesTokens = bySize.reduce((sum, bytes) => sum + fileTokens(bytes), 0);
+  const filesTokens = inDispatchOrder.reduce(
+    (sum, bytes) => sum + fileTokens(bytes),
+    0,
+  );
   const expected = Math.round(filesTokens + surveyTokens);
   const range = RANGE[basis];
 
@@ -152,20 +169,20 @@ export function estimateRepositoryRun(input: RepositoryRunEstimateInput) {
     ? (median(input.surveySamples.map(({ seconds }) => seconds)) ??
       DEFAULT_SURVEY_SECONDS)
     : 0;
-  const rounds = Math.ceil(bySize.length / slots);
+  const rounds = Math.ceil(inDispatchOrder.length / slots);
   const expectedSeconds = Math.round(rounds * perFileSeconds + surveySeconds);
   const limitSeconds = Math.floor(input.maxDurationMs / 1000);
   const filesWithinLimit =
     expectedSeconds > limitSeconds
       ? Math.min(
-          bySize.length,
+          inDispatchOrder.length,
           Math.floor(limitSeconds / perFileSeconds) * slots,
         )
-      : bySize.length;
+      : inDispatchOrder.length;
   const tokensWithinLimit =
-    filesWithinLimit < bySize.length
+    filesWithinLimit < inDispatchOrder.length
       ? Math.round(
-          bySize
+          inDispatchOrder
             .slice(0, filesWithinLimit)
             .reduce((sum, bytes) => sum + fileTokens(bytes), 0),
         )
@@ -173,9 +190,9 @@ export function estimateRepositoryRun(input: RepositoryRunEstimateInput) {
 
   return {
     files: {
-      selected: bySize.length,
+      selected: inDispatchOrder.length,
       waived: input.waivedCount,
-      sourceBytes: bySize.reduce((sum, bytes) => sum + bytes, 0),
+      sourceBytes: inDispatchOrder.reduce((sum, bytes) => sum + bytes, 0),
       survey: input.survey,
     },
     tokens: {
