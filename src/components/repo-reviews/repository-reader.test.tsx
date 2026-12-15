@@ -61,76 +61,150 @@ vi.mock("~/lib/private-source-client", () => ({
   VerifiedPrivateSourceCache: class {},
 }));
 
-const readerQueries = vi.hoisted(() => ({
-  index: undefined as unknown,
-  files: new Map<string, unknown>(),
-  fetchFile: vi.fn(),
-  error: null as { message: string } | null,
-  refetch: vi.fn(),
-}));
+const readerQueries = vi.hoisted(() => {
+  const listeners = new Set<() => void>();
+  const queries = {
+    index: undefined as unknown,
+    indexOptions: undefined as unknown,
+    indexFetching: false,
+    files: new Map<string, unknown>(),
+    fileErrors: new Map<string, { message: string }>(),
+    fetchFile: vi.fn(),
+    refetchFile: vi.fn(),
+    error: null as { message: string } | null,
+    refetch: vi.fn(),
+    cancelIndex: vi.fn(),
+    invalidateIndex: vi.fn(),
+    /** Replaces the cached index and tells its readers. */
+    setIndex(next: unknown) {
+      queries.index = next;
+      for (const listener of listeners) listener();
+    },
+    /** Subscribes one reader of the cached index. */
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+  return queries;
+});
 readerQueries.fetchFile.mockImplementation(async ({ path }: { path: string }) =>
   readerQueries.files.get(path),
 );
+
+const panelSpy = vi.hoisted(() =>
+  vi.fn<(props: { onSelect: unknown; onToggle: unknown }) => void>(),
+);
+vi.mock("~/components/review/review-files-panel", async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import("~/components/review/review-files-panel")
+    >();
+  return {
+    ...actual,
+    ReviewFilesPanel: (
+      props: Parameters<typeof actual.ReviewFilesPanel>[0],
+    ) => {
+      panelSpy(props);
+      return <actual.ReviewFilesPanel {...props} />;
+    },
+  };
+});
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: navigateSpy }),
 }));
 
-vi.mock("~/trpc/react", () => ({
-  api: {
-    useUtils: () => ({
-      repoReviews: { rules: { invalidate: vi.fn() } },
-      review: { readerFile: { fetch: readerQueries.fetchFile } },
-    }),
-    repoReviews: {
-      addRule: {
-        useMutation: () => ({
-          mutate: mutationSpies.addRuleMutate,
-          isPending: false,
-        }),
-      },
-    },
-    review: {
-      readerIndex: {
-        useQuery: () => ({
-          data: readerQueries.index,
-          error: readerQueries.error,
-          refetch: readerQueries.refetch,
-        }),
-      },
-      readerFile: {
-        useQuery: (
-          input: { path: string },
-          options?: { enabled?: boolean },
-        ) => ({
-          data:
-            options?.enabled === false
-              ? undefined
-              : readerQueries.files.get(input.path),
-        }),
-      },
-      signOffFile: {
-        useMutation: (options: unknown) => {
-          mutationSpies.signOffOptions(options);
-          return {
-            mutate: mutationSpies.signOffMutate,
-            isPending: mutationSpies.signOffIsPending(),
-            variables: undefined,
-          };
+vi.mock("~/trpc/react", async () => {
+  const { useSyncExternalStore } = await import("react");
+  return {
+    api: {
+      useUtils: () => ({
+        repoReviews: { rules: { invalidate: vi.fn() } },
+        review: {
+          readerFile: { fetch: readerQueries.fetchFile },
+          readerIndex: {
+            cancel: readerQueries.cancelIndex,
+            invalidate: readerQueries.invalidateIndex,
+            setData: (
+              _input: unknown,
+              updater: (current: unknown) => unknown,
+            ) => readerQueries.setIndex(updater(readerQueries.index)),
+          },
+        },
+      }),
+      repoReviews: {
+        addRule: {
+          useMutation: () => ({
+            mutate: mutationSpies.addRuleMutate,
+            isPending: false,
+          }),
         },
       },
-      unreviewFile: {
-        useMutation: () => ({
-          mutate: mutationSpies.unreviewMutate,
-          isPending: false,
-          variables: undefined,
-        }),
+      review: {
+        readerIndex: {
+          useQuery: (_input: unknown, options: unknown) => {
+            readerQueries.indexOptions = options;
+            return {
+              data: useSyncExternalStore(
+                readerQueries.subscribe,
+                () => readerQueries.index,
+              ),
+              error: readerQueries.error,
+              isFetching: readerQueries.indexFetching,
+              refetch: readerQueries.refetch,
+            };
+          },
+        },
+        readerFile: {
+          useQuery: (
+            input: { path: string },
+            options?: { enabled?: boolean },
+          ) => {
+            const error =
+              options?.enabled === false
+                ? undefined
+                : readerQueries.fileErrors.get(input.path);
+            return {
+              data:
+                options?.enabled === false || error
+                  ? undefined
+                  : readerQueries.files.get(input.path),
+              isError: Boolean(error),
+              error,
+              refetch: readerQueries.refetchFile,
+            };
+          },
+        },
+        signOffFile: {
+          useMutation: (options: unknown) => {
+            mutationSpies.signOffOptions(options);
+            return {
+              mutate: mutationSpies.signOffMutate,
+              isPending: mutationSpies.signOffIsPending(),
+              variables: undefined,
+            };
+          },
+        },
+        unreviewFile: {
+          useMutation: () => ({
+            mutate: mutationSpies.unreviewMutate,
+            isPending: false,
+            variables: undefined,
+          }),
+        },
       },
     },
-  },
-}));
+  };
+});
 
-import { encodeReaderUnitState } from "~/lib/reader-index";
+import {
+  decodeReaderUnitStates,
+  encodeReaderUnitState,
+  signOffReaderUnitStates,
+} from "~/lib/reader-index";
 import { RepositoryReader } from "./repository-reader";
 
 const monitor = {
@@ -270,7 +344,7 @@ function serve(data: ReaderData) {
 
 /** Renders the reader over one test's data. */
 function TestReader({ data }: { data: ReaderData }) {
-  serve(data);
+  useState(() => serve(data));
   return <RepositoryReader monitor={monitor as never} />;
 }
 
@@ -328,7 +402,9 @@ afterEach(() => {
   cleanup();
   readerQueries.index = undefined;
   readerQueries.error = null;
+  readerQueries.indexFetching = false;
   readerQueries.files = new Map();
+  readerQueries.fileErrors = new Map();
   sequence = 0;
   vi.clearAllMocks();
   mutationSpies.signOffIsPending.mockReturnValue(false);
@@ -660,6 +736,191 @@ describe("RepositoryReader", () => {
       });
     });
     expect(screen.getByRole("button", { name: /return file/i })).toBeEnabled();
+  });
+
+  it("reads the index again every time the reader opens", async () => {
+    render(
+      <ShellHarness>
+        <TestReader data={makeData([makeUnit()])} />
+      </ShellHarness>,
+    );
+    await sourceLoaded();
+    expect(readerQueries.indexOptions).toMatchObject({
+      refetchOnMount: "always",
+    });
+  });
+
+  it("shows sign-offs made elsewhere once the index refreshes", async () => {
+    const first = makeUnit({ path: "src/a.ts", snapshotFileId: "file-a" });
+    const second = makeUnit({ path: "src/b.ts", snapshotFileId: "file-b" });
+    render(
+      <ShellHarness>
+        <TestReader data={makeData([first, second])} />
+      </ShellHarness>,
+    );
+    await sourceLoaded();
+    expect(
+      screen.getByRole("listitem", {
+        name: "src/b.ts, 0 of 1 review units reviewed",
+      }),
+    ).toBeVisible();
+
+    const index = readerQueries.index as {
+      files: Array<{ id: string; unitStates: string }>;
+    };
+    act(() => {
+      readerQueries.setIndex({
+        ...index,
+        files: index.files.map((file) =>
+          file.id === "file-b"
+            ? { ...file, unitStates: signOffReaderUnitStates(file.unitStates) }
+            : file,
+        ),
+      });
+    });
+
+    expect(
+      screen.getByRole("listitem", {
+        name: "src/b.ts, 1 of 1 review units reviewed",
+      }),
+    ).toBeVisible();
+  });
+
+  it("writes a sign-off into the cached index and refreshes it once saved", async () => {
+    const unit = makeUnit({ snapshotFileId: "file-cached" });
+    readerQueries.indexFetching = true;
+    render(
+      <ShellHarness>
+        <TestReader data={makeData([unit])} />
+      </ShellHarness>,
+    );
+    await sourceLoaded();
+    fireEvent.keyDown(document, { key: "s" });
+
+    // The refresh that was running would land over the sign-off, so it is
+    // cancelled and the cached index carries the signed state.
+    expect(readerQueries.cancelIndex).toHaveBeenCalled();
+    /** The statuses the cached index holds for the file. */
+    const cachedStates = () =>
+      decodeReaderUnitStates(
+        (
+          readerQueries.index as {
+            files: Array<{ id: string; unitStates: string }>;
+          }
+        ).files.find(({ id }) => id === "file-cached")?.unitStates ?? "",
+      ).map(({ status }) => status);
+    expect(cachedStates()).toEqual(["signed_off"]);
+    expect(readerQueries.invalidateIndex).not.toHaveBeenCalled();
+
+    const options = mutationSpies.signOffOptions.mock.calls.at(-1)?.[0] as {
+      onSuccess: (result: {
+        snapshotFileId: string;
+        signedUnitIds: string[];
+      }) => void;
+    };
+    act(() => {
+      options.onSuccess({
+        snapshotFileId: "file-cached",
+        signedUnitIds: [unit.id],
+      });
+    });
+    expect(cachedStates()).toEqual(["signed_off"]);
+    expect(readerQueries.invalidateIndex).toHaveBeenCalledTimes(1);
+  });
+
+  it("puts a failed sign-off back in the cached index", async () => {
+    const unit = makeUnit({ snapshotFileId: "file-failed" });
+    render(
+      <ShellHarness>
+        <TestReader data={makeData([unit])} />
+      </ShellHarness>,
+    );
+    await sourceLoaded();
+    fireEvent.keyDown(document, { key: "s" });
+    const options = mutationSpies.signOffOptions.mock.calls.at(-1)?.[0] as {
+      onError: (error: Error, input: { snapshotFileId: string }) => void;
+    };
+    act(() => {
+      options.onError(new Error("Saving failed"), {
+        snapshotFileId: "file-failed",
+      });
+    });
+    const states = (
+      readerQueries.index as { files: Array<{ unitStates: string }> }
+    ).files[0]?.unitStates;
+    expect(decodeReaderUnitStates(states ?? "")).toEqual([
+      expect.objectContaining({ status: "pending" }),
+    ]);
+    // Nothing was cancelled, so there is nothing to refresh.
+    expect(readerQueries.invalidateIndex).not.toHaveBeenCalled();
+  });
+
+  it("offers a retry when the open file cannot be loaded", async () => {
+    const unit = makeUnit({ path: "src/broken.ts" });
+    readerQueries.fileErrors.set("src/broken.ts", {
+      message: "Internal server error",
+    });
+    render(
+      <ShellHarness>
+        <TestReader data={makeData([unit])} />
+      </ShellHarness>,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "This file could not be opened",
+    );
+    expect(screen.getByText("Internal server error")).toBeVisible();
+    expect(screen.queryByText(/Loading verified source/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /try again/i }));
+    expect(readerQueries.refetchFile).toHaveBeenCalled();
+  });
+
+  it("keeps the tree's handlers across a sign-off", async () => {
+    const panelProps: Array<{ onSelect: unknown; onToggle: unknown }> = [];
+    panelSpy.mockImplementation((props) => panelProps.push(props));
+    render(
+      <ShellHarness>
+        <TestReader data={makeData([makeUnit(), makeUnit()])} />
+      </ShellHarness>,
+    );
+    await sourceLoaded();
+    const before = panelProps.at(-1);
+    fireEvent.keyDown(document, { key: "s" });
+    const after = panelProps.at(-1);
+    expect(after).not.toBe(before);
+    expect(after?.onSelect).toBe(before?.onSelect);
+    expect(after?.onToggle).toBe(before?.onToggle);
+  });
+
+  it("joins the read-ahead downloads when it advances to that file", async () => {
+    const first = makeUnit({ path: "src/a.ts" });
+    const second = makeUnit({ path: "src/b.ts" });
+    const data = makeData([first, second]);
+    data.fileContexts = [
+      { path: "src/a.ts", id: "context-a", source: "" },
+      { path: "src/b.ts", id: "context-b", source: "" },
+    ];
+    render(
+      <ShellHarness>
+        <TestReader data={data} />
+      </ShellHarness>,
+    );
+    await sourceLoaded();
+    /** The hydration calls made for one path. */
+    const callsFor = (path: string) =>
+      sourceHydrationSpies.hydrate.mock.calls.filter(([sources]) =>
+        sources.some((source) => source.path === path),
+      );
+    await waitFor(() => expect(callsFor("src/b.ts")).toHaveLength(1));
+    const [readAhead] = callsFor("src/b.ts");
+
+    fireEvent.keyDown(document, { key: "ArrowDown", ctrlKey: true });
+    await waitFor(() => expect(callsFor("src/b.ts")).toHaveLength(3));
+
+    expect(readAhead?.[4]?.aborted).toBe(false);
+    for (const call of callsFor("src/b.ts").slice(1)) {
+      expect(call[2]).toBe(readAhead?.[2]);
+    }
   });
 
   it("keeps a file visibly pending and prevents duplicate submissions", async () => {
