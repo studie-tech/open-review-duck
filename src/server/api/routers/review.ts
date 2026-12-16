@@ -3090,11 +3090,13 @@ export const reviewRouter = createTRPCRouter({
       );
       return ctx.db.transaction(async (tx) => {
         await lockConceptLayoutScope(tx, ctx.auth.userId, input.snapshotId);
-        const [snapshot] = await tx
+        const [found] = await tx
           .select({
             id: reviewSnapshots.id,
             createdAt: reviewSnapshots.createdAt,
-            unitStorage: reviewSnapshots.unitStorage,
+            repositoryId: pullRequests.repositoryId,
+            number: pullRequests.number,
+            externalId: pullRequests.externalId,
           })
           .from(reviewSnapshots)
           .innerJoin(
@@ -3119,7 +3121,17 @@ export const reviewRouter = createTRPCRouter({
             ),
           )
           .limit(1);
-        if (!snapshot) throw new TRPCError({ code: "NOT_FOUND" });
+        if (!found) throw new TRPCError({ code: "NOT_FOUND" });
+        // Whether the snapshot names its units by version is read while
+        // publication and the unit storage backfill are held off, so the
+        // concepts below are written in the storage the snapshot keeps.
+        await holdSnapshotPublication(tx, [found]);
+        const [stored] = await tx
+          .select({ unitStorage: reviewSnapshots.unitStorage })
+          .from(reviewSnapshots)
+          .where(eq(reviewSnapshots.id, found.id));
+        if (!stored) throw new TRPCError({ code: "NOT_FOUND" });
+        const snapshot = { ...found, unitStorage: stored.unitStorage };
         if (await hasSignOffSinceSnapshot(tx, ctx.auth.userId, snapshot)) {
           throw new TRPCError({
             code: "PRECONDITION_FAILED",
