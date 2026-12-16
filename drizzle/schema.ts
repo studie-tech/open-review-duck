@@ -836,12 +836,12 @@ export const snapshotFiles = createTable(
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
-    // Readers zip the arrays by position, which only works if they agree in
-    // length. Added NOT VALID, so it binds new writes without scanning the
-    // rows that predate it.
+    // Readers zip the arrays by position, which only works if they are all
+    // set or all unset, are flat, and agree in length. Added NOT VALID, so it
+    // binds new writes without scanning the rows that predate it.
     check(
       "snapshot_file_unit_arrays_check",
-      sql`cardinality(${t.unitIds}) = cardinality(${t.unitReviewOrders}) and cardinality(${t.unitIds}) = cardinality(${t.unitDepths}) and cardinality(${t.unitIds}) = cardinality(${t.unitFlags})`,
+      sql`cardinality(${t.unitIds}) is not distinct from cardinality(${t.unitReviewOrders}) and cardinality(${t.unitIds}) is not distinct from cardinality(${t.unitDepths}) and cardinality(${t.unitIds}) is not distinct from cardinality(${t.unitFlags}) and coalesce(array_ndims(${t.unitIds}), 1) = 1 and coalesce(array_ndims(${t.unitReviewOrders}), 1) = 1 and coalesce(array_ndims(${t.unitDepths}), 1) = 1 and coalesce(array_ndims(${t.unitFlags}), 1) = 1`,
     ),
     uniqueIndex("snapshot_file_path_idx").on(t.snapshotId, t.path),
     index("snapshot_file_current_blob_idx").on(t.currentBlobId),
@@ -1009,8 +1009,7 @@ export const reviewConceptLayouts = createTable(
     version: integer().notNull().default(1),
     /**
      * The layout whose concepts this one shows. A personal layout that only
-     * locks the baseline points at it instead of copying its concepts, and
-     * goes with it.
+     * locks the baseline points at it instead of copying its concepts.
      */
     baseLayoutId: uuid(),
     lockedAt: timestamp({ withTimezone: true }),
@@ -1033,11 +1032,6 @@ export const reviewConceptLayouts = createTable(
     // The unique snapshot indexes are partial, so deleting a snapshot needs a
     // plain one to find every layout it cascades to.
     index("review_concept_layout_snapshot_idx").on(t.snapshotId),
-    foreignKey({
-      columns: [t.baseLayoutId],
-      foreignColumns: [t.id],
-      name: "review_concept_layout_base_fk",
-    }).onDelete("cascade"),
   ],
 );
 
@@ -1225,11 +1219,6 @@ export const signOffs = createTable(
   (t) => [
     index("sign_off_unit_user_idx").on(t.unitId, t.userId),
     index("sign_off_user_date_idx").on(t.userId, t.signedOffAt),
-    foreignKey({
-      columns: [t.pullRequestId],
-      foreignColumns: [pullRequests.id],
-      name: "sign_off_pull_request_fk",
-    }).onDelete("cascade"),
   ],
 );
 
@@ -2129,11 +2118,6 @@ export const reviewComments = createTable(
       t.aiFindingIndex,
     ),
     foreignKey({
-      columns: [t.pullRequestId],
-      foreignColumns: [pullRequests.id],
-      name: "review_comment_pull_request_fk",
-    }).onDelete("cascade"),
-    foreignKey({
       columns: [t.unitVersionId],
       foreignColumns: [reviewUnitVersions.id],
       name: "review_comment_unit_version_fk",
@@ -2177,11 +2161,6 @@ export const reviewWaits = createTable(
   (t) => [
     uniqueIndex("review_wait_unit_user_idx").on(t.unitId, t.userId),
     index("review_wait_user_date_idx").on(t.userId, t.waitingSince),
-    foreignKey({
-      columns: [t.pullRequestId],
-      foreignColumns: [pullRequests.id],
-      name: "review_wait_pull_request_fk",
-    }).onDelete("cascade"),
   ],
 );
 
