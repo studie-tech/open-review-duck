@@ -27,6 +27,7 @@ import {
 import { db } from "~/server/db";
 import { snapshotReviewCounts } from "~/server/review/snapshot-units";
 import { UNIT_FLAGS } from "~/server/sync/persist-snapshot-analysis";
+import { snapshotPublicationLockKey } from "~/server/sync/publication-lock";
 import { pruneUnlistedUnitVersions } from "~/server/sync/retention";
 import {
   deleteReviewSnapshot,
@@ -624,6 +625,69 @@ describe("review unit versions", () => {
     expect(after.has(tail)).toBe(false);
     expect(after.has(again)).toBe(false);
     for (const id of listed) expect(after.has(id)).toBe(true);
+    await db
+      .delete(rateLimits)
+      .where(
+        like(rateLimits.key, `unit-version-sweep:${fixture.pullRequestId}:%`),
+      );
+  });
+
+  it("finds unlisted versions while the pull request publishes and deletes them once it is done", async () => {
+    const [template] = await db
+      .select()
+      .from(reviewUnitVersions)
+      .where(eq(reviewUnitVersions.pullRequestId, fixture.pullRequestId))
+      .limit(1);
+    if (!template) throw new Error("expected a version");
+    const { id: _id, createdAt: _createdAt, ...payload } = template;
+    const [orphan] = await db
+      .insert(reviewUnitVersions)
+      .values({ ...payload, payloadDigest: randomBytes(16) })
+      .returning({ id: reviewUnitVersions.id });
+    if (!orphan) throw new Error("expected an inserted version");
+    const [subject] = await db
+      .select({
+        repositoryId: pullRequests.repositoryId,
+        number: pullRequests.number,
+        externalId: pullRequests.externalId,
+      })
+      .from(pullRequests)
+      .where(eq(pullRequests.id, fixture.pullRequestId));
+    if (!subject) throw new Error("expected the pull request");
+    const options = {
+      createdBefore: new Date(Date.now() + 60_000),
+      pullRequestIds: [fixture.pullRequestId],
+      idleRatio: 0,
+    };
+    const released = Promise.withResolvers<void>();
+    const holding = Promise.withResolvers<void>();
+    const publication = db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${snapshotPublicationLockKey(subject)}))`,
+      );
+      holding.resolve();
+      await released.promise;
+    });
+    try {
+      await holding.promise;
+      const busy = await pruneUnlistedUnitVersions(
+        db,
+        Date.now() + 60_000,
+        options,
+      );
+      expect(busy).toEqual({ deleted: 0, more: true });
+      expect((await allVersionIds()).has(orphan.id)).toBe(true);
+    } finally {
+      released.resolve();
+      await publication;
+    }
+    const done = await pruneUnlistedUnitVersions(
+      db,
+      Date.now() + 60_000,
+      options,
+    );
+    expect(done.deleted).toBeGreaterThanOrEqual(1);
+    expect((await allVersionIds()).has(orphan.id)).toBe(false);
     await db
       .delete(rateLimits)
       .where(
