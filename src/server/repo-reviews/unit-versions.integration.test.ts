@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   aiJobs,
@@ -725,5 +725,58 @@ describe("review unit versions", () => {
       stableKey: carriedWaitUnit.stableKey,
       contentHash: carriedWaitUnit.contentHash,
     });
+  });
+
+  it("stores each unit's version on sign-offs written together", async () => {
+    const [newest] = await db
+      .select({ id: reviewSnapshots.id })
+      .from(reviewSnapshots)
+      .where(eq(reviewSnapshots.pullRequestId, fixture.pullRequestId))
+      .orderBy(desc(reviewSnapshots.version))
+      .limit(1);
+    if (!newest) throw new Error("expected a snapshot");
+    const versions = await versionIdByKey(newest.id);
+    // Two units of one file and units of other files, so one file lists
+    // several of them.
+    const units = await Promise.all(
+      ["read0", "Store0", "read1", "Store3", "read11"].map((name) =>
+        unitNamed(newest.id, name),
+      ),
+    );
+    await caller().signOffBatch({
+      signOffs: units.map((unit) => ({ unitId: unit.id, durationSeconds: 1 })),
+    });
+    const written = await db
+      .select({
+        unitId: signOffs.unitId,
+        pullRequestId: signOffs.pullRequestId,
+        stableKey: signOffs.stableKey,
+        unitVersionId: signOffs.unitVersionId,
+      })
+      .from(signOffs)
+      .where(
+        and(
+          inArray(
+            signOffs.unitId,
+            units.map(({ id }) => id),
+          ),
+          isNull(signOffs.invalidatedAt),
+        ),
+      );
+    expect(
+      written.sort((left, right) => left.unitId.localeCompare(right.unitId)),
+    ).toEqual(
+      units
+        .map((unit) => ({
+          unitId: unit.id,
+          pullRequestId: fixture.pullRequestId,
+          stableKey: unit.stableKey,
+          unitVersionId: versions.get(unit.stableKey),
+        }))
+        .sort((left, right) => left.unitId.localeCompare(right.unitId)),
+    );
+    expect(
+      new Set(written.map(({ unitVersionId }) => unitVersionId)).size,
+    ).toBe(units.length);
   });
 });
