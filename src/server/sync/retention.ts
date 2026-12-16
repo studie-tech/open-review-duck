@@ -5,6 +5,8 @@ import {
   exists,
   getTableName,
   gt,
+  inArray,
+  like,
   lt,
   or,
   sql,
@@ -12,6 +14,7 @@ import {
 import {
   aiJobs,
   pullRequests,
+  rateLimits,
   repositories,
   reviewComments,
   reviewSnapshots,
@@ -668,18 +671,67 @@ const UNLISTED_VERSION_MINIMUM_AGE_MILLISECONDS = 24 * 60 * 60 * 1_000;
 /** How many unit versions one sweep statement looks at. */
 const UNLISTED_VERSION_BATCH_SIZE = 1_000;
 
+/** What the keys keeping where a pull request's version sweep stopped start with. */
+const UNLISTED_VERSION_CURSOR_KEY = "unit-version-sweep:";
+
+/** How long a sweep's stopping point is kept for the next one. */
+const UNLISTED_VERSION_CURSOR_DAYS = 7;
+
+/** What the key keeping where a pull request's version sweep stopped starts with. */
+function unlistedVersionCursorPrefix(pullRequestId: string) {
+  return `${UNLISTED_VERSION_CURSOR_KEY}${pullRequestId}:`;
+}
+
+/** The digest after which the last sweep of a pull request's versions stopped. */
+async function readUnlistedVersionCursor(
+  tx: Transaction,
+  pullRequestId: string,
+) {
+  const prefix = unlistedVersionCursorPrefix(pullRequestId);
+  const [row] = await tx
+    .select({ key: rateLimits.key })
+    .from(rateLimits)
+    .where(
+      and(
+        like(rateLimits.key, `${prefix}%`),
+        gt(rateLimits.expiresAt, sql`now()`),
+      ),
+    )
+    .limit(1);
+  return row ? Buffer.from(row.key.slice(prefix.length), "hex") : undefined;
+}
+
+/**
+ * Keeps the digest after which the next sweep of a pull request's versions
+ * goes on, or forgets it so the next sweep starts from the first digest.
+ */
+async function saveUnlistedVersionCursor(
+  tx: Transaction,
+  pullRequestId: string,
+  after: Buffer | undefined,
+) {
+  const prefix = unlistedVersionCursorPrefix(pullRequestId);
+  await tx.delete(rateLimits).where(like(rateLimits.key, `${prefix}%`));
+  if (!after) return;
+  await tx.insert(rateLimits).values({
+    key: `${prefix}${after.toString("hex")}`,
+    count: 0,
+    expiresAt: sql`now() + ${`${UNLISTED_VERSION_CURSOR_DAYS} days`}::interval`,
+  });
+}
+
 /**
  * Looks at up to `limit` of a pull request's unit versions created before
- * `createdBefore`, in digest order after `after`, and deletes those none of
- * its snapshots lists. Returns how many it looked at and deleted, and the
- * digest to continue after.
+ * `createdBefore`, in digest order after `after` and up to `until`, and
+ * deletes those none of its snapshots lists. Returns how many it looked at
+ * and deleted, and the digest to continue after.
  */
 async function deleteUnlistedUnitVersions(
   tx: Transaction,
   pullRequestId: string,
   createdBefore: Date,
   limit: number,
-  after: Buffer | undefined,
+  { after, until }: { after?: Buffer; until?: Buffer },
 ) {
   const versionTable = sql.identifier(getTableName(reviewUnitVersions));
   const {
@@ -695,6 +747,7 @@ async function deleteUnlistedUnitVersions(
       where version."pullRequestId" = ${pullRequestId}
         and version."createdAt" < ${createdBefore.toISOString()}
         ${after ? sql`and version."payloadDigest" > ${after}` : sql``}
+        ${until ? sql`and version."payloadDigest" <= ${until}` : sql``}
       order by version."payloadDigest"
       limit ${limit}
     ),
@@ -725,15 +778,30 @@ export interface UnitVersionSweep {
   more: boolean;
 }
 
+/** Limits on one sweep of unlisted unit versions. */
+export interface UnitVersionSweepOptions {
+  /** Only versions created before this; a day ago by default. */
+  createdBefore?: Date;
+  /** Only these pull requests; every one by default. */
+  pullRequestIds?: readonly string[];
+  /** How many versions each statement looks at. */
+  batchSize?: number;
+  /** The most statements the sweep runs on each pull request. */
+  statementsPerPullRequest?: number;
+}
+
 /**
  * Deletes the unit versions that no snapshot of their pull request lists,
  * once they are a day old.
  *
  * Deleting a snapshot deletes the versions only it listed, so this finds
  * those whose snapshot deletion stopped before it got to them. Each pull
- * request is swept under its publication lock, so a version a snapshot is
- * being published with is never taken; one that is publishing is left for a
- * later run. Pull requests are visited in random order until the deadline, so
+ * request's versions are walked in digest order, a batch per statement under
+ * its publication lock, so a version a snapshot is being published with is
+ * never taken; one that is publishing is left for a later run. Where the walk
+ * stops is kept with the batch, so the next run goes on from there, and a
+ * walk that reaches the last digest starts again from the first, up to where
+ * it began. Pull requests are visited in random order until the deadline, so
  * a backlog one run cannot finish is covered by later runs; one whose
  * statement times out is left for a later run too.
  */
@@ -744,7 +812,10 @@ export async function pruneUnlistedUnitVersions(
     createdBefore = new Date(
       Date.now() - UNLISTED_VERSION_MINIMUM_AGE_MILLISECONDS,
     ),
-  }: { createdBefore?: Date } = {},
+    pullRequestIds,
+    batchSize = UNLISTED_VERSION_BATCH_SIZE,
+    statementsPerPullRequest = Number.POSITIVE_INFINITY,
+  }: UnitVersionSweepOptions = {},
 ): Promise<UnitVersionSweep> {
   const bounded = boundedTransactions(db, deadline);
   let deleted = 0;
@@ -760,41 +831,71 @@ export async function pruneUnlistedUnitVersions(
         })
         .from(pullRequests)
         .where(
-          exists(
-            tx
-              .select({ id: reviewUnitVersions.id })
-              .from(reviewUnitVersions)
-              .where(
-                and(
-                  eq(reviewUnitVersions.pullRequestId, pullRequests.id),
-                  lt(reviewUnitVersions.createdAt, createdBefore),
+          and(
+            pullRequestIds
+              ? inArray(pullRequests.id, [...pullRequestIds])
+              : undefined,
+            exists(
+              tx
+                .select({ id: reviewUnitVersions.id })
+                .from(reviewUnitVersions)
+                .where(
+                  and(
+                    eq(reviewUnitVersions.pullRequestId, pullRequests.id),
+                    lt(reviewUnitVersions.createdAt, createdBefore),
+                  ),
                 ),
-              ),
+            ),
           ),
         )
         .orderBy(sql`random()`),
     );
     for (const subject of subjects) {
+      const { pullRequestId } = subject;
       try {
-        for (let after: Buffer | undefined; ; ) {
-          const from = after;
+        const began = await bounded((tx) =>
+          readUnlistedVersionCursor(tx, pullRequestId),
+        );
+        let after: Buffer | undefined = began;
+        let until: Buffer | undefined;
+        for (let statements = 0; ; statements++) {
+          if (statements >= statementsPerPullRequest) {
+            more = true;
+            break;
+          }
+          const range = { after, until };
           const batch = await bounded(
-            (tx) =>
-              deleteUnlistedUnitVersions(
+            async (tx) => {
+              const result = await deleteUnlistedUnitVersions(
                 tx,
-                subject.pullRequestId,
+                pullRequestId,
                 createdBefore,
-                UNLISTED_VERSION_BATCH_SIZE,
-                from,
-              ),
+                batchSize,
+                range,
+              );
+              const finished = result.examined < batchSize;
+              await saveUnlistedVersionCursor(
+                tx,
+                pullRequestId,
+                finished ? undefined : result.last,
+              );
+              return { ...result, finished };
+            },
             {
               lockKey: snapshotPublicationLockKey(subject),
               skipIfLocked: true,
             },
           );
           deleted += batch.deleted;
-          if (batch.examined < UNLISTED_VERSION_BATCH_SIZE) break;
-          after = batch.last;
+          if (!batch.finished) {
+            after = batch.last;
+            continue;
+          }
+          // The walk reached the last digest; one that began part way goes
+          // on from the first digest to where it began.
+          if (!began || until) break;
+          after = undefined;
+          until = began;
         }
       } catch (cause) {
         if (cause instanceof PublicationBusy) {
@@ -804,7 +905,7 @@ export async function pruneUnlistedUnitVersions(
         if (!isStatementTimeout(cause)) throw cause;
         more = true;
         console.warn(
-          `Unit version sweep skipped pull request ${subject.pullRequestId} for now: its statement timed out`,
+          `Unit version sweep skipped pull request ${pullRequestId} for now: its statement timed out`,
           cause,
         );
       }
