@@ -54,11 +54,25 @@ export type SnapshotDeletionStep = <T>(
     batched?: boolean;
     /**
      * Holds the pull request's publication lock while the step runs, for a
-     * step that must not interleave with a snapshot being published.
+     * step that must not interleave with a snapshot being published. A
+     * runner may raise {@link PublicationBusy} instead of waiting for it.
      */
     publication?: boolean;
   },
 ) => Promise<T>;
+
+/**
+ * Raised by a step that needs the publication lock while a snapshot of its
+ * pull request is being published.
+ *
+ * Publishing a large snapshot holds the lock far longer than a deletion step
+ * may run, so the step gives up at once rather than wait and be taken for a
+ * batch that is too large. Only the unit versions are left: when it is
+ * raised, `snapshotRemoved` says whether the snapshot row was already gone.
+ */
+export class PublicationBusy extends Error {
+  snapshotRemoved = false;
+}
 
 /** The bounds of one kind of batch, in rows or ids per statement. */
 interface BatchLimits {
@@ -676,7 +690,8 @@ async function deleteSnapshotFiles(
  *
  * Once the snapshot row is gone, the unit versions it listed that no other
  * snapshot of its pull request lists are deleted as well. A deletion that
- * stops before then leaves them to the maintenance sweep of unlisted
+ * stops before then, or that raises {@link PublicationBusy} because the pull
+ * request is publishing, leaves them to the maintenance sweep of unlisted
  * versions.
  *
  * Returns whether this call removed the snapshot row.
@@ -709,7 +724,16 @@ export async function deleteReviewSnapshot(
       .returning({ id: reviewSnapshots.id });
   });
   if (pullRequestId) {
-    await deleteUnlistedUnitVersions(step, pullRequestId, [...listedVersions]);
+    try {
+      await deleteUnlistedUnitVersions(step, pullRequestId, [
+        ...listedVersions,
+      ]);
+    } catch (cause) {
+      if (cause instanceof PublicationBusy) {
+        cause.snapshotRemoved = removed.length > 0;
+      }
+      throw cause;
+    }
   }
   return removed.length > 0;
 }
