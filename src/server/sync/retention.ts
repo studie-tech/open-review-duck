@@ -18,7 +18,6 @@ import {
   reviewUnits,
   reviewUnitVersions,
   signOffs,
-  snapshotFiles,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import {
@@ -33,6 +32,7 @@ import {
   retireSnapshot,
   SnapshotDeletionStalled,
   type SnapshotDeletionStep,
+  unitVersionListed,
 } from "./snapshot-deletion";
 
 type Database = typeof database;
@@ -665,40 +665,56 @@ export async function pruneExpiredReviewSnapshots(
 /** How old an unlisted unit version must be before the sweep deletes it. */
 const UNLISTED_VERSION_MINIMUM_AGE_MILLISECONDS = 24 * 60 * 60 * 1_000;
 
-/** How many unit versions one sweep statement deletes at most. */
+/** How many unit versions one sweep statement looks at. */
 const UNLISTED_VERSION_BATCH_SIZE = 1_000;
 
 /**
- * Deletes up to `limit` of a pull request's unit versions created before
- * `createdBefore` that none of its snapshots lists. Returns how many it
- * deleted.
+ * Looks at up to `limit` of a pull request's unit versions created before
+ * `createdBefore`, in digest order after `after`, and deletes those none of
+ * its snapshots lists. Returns how many it looked at and deleted, and the
+ * digest to continue after.
  */
 async function deleteUnlistedUnitVersions(
   tx: Transaction,
   pullRequestId: string,
   createdBefore: Date,
   limit: number,
+  after: Buffer | undefined,
 ) {
-  const snapshotTable = sql.identifier(getTableName(reviewSnapshots));
-  const fileTable = sql.identifier(getTableName(snapshotFiles));
   const versionTable = sql.identifier(getTableName(reviewUnitVersions));
-  const result = await tx.execute(sql`
-    with listed as materialized (
-      select member.id
-      from ${snapshotTable} snapshot
-      join ${fileTable} file on file."snapshotId" = snapshot.id
-      cross join lateral unnest(file."unitIds") as member(id)
-      where snapshot."pullRequestId" = ${pullRequestId}
-    )
-    delete from ${versionTable}
-    where id in (
-      select version.id from ${versionTable} version
+  const {
+    rows: [result],
+  } = await tx.execute<{
+    examined: number;
+    deleted: number;
+    last: Buffer | null;
+  }>(sql`
+    with candidate as materialized (
+      select version.id, version.path, version."payloadDigest"
+      from ${versionTable} version
       where version."pullRequestId" = ${pullRequestId}
         and version."createdAt" < ${createdBefore.toISOString()}
-        and not exists (select 1 from listed where listed.id = version.id)
+        ${after ? sql`and version."payloadDigest" > ${after}` : sql``}
+      order by version."payloadDigest"
       limit ${limit}
-    )`);
-  return result.rowCount ?? 0;
+    ),
+    deleted as (
+      delete from ${versionTable} target
+      using candidate
+      where target.id = candidate.id
+        and not ${unitVersionListed(pullRequestId, sql`candidate`)}
+      returning target.id
+    )
+    select
+      (select count(*)::int from candidate) as examined,
+      (select count(*)::int from deleted) as deleted,
+      (select "payloadDigest" from candidate
+        order by "payloadDigest" desc limit 1) as last`);
+  return {
+    examined: result?.examined ?? 0,
+    deleted: result?.deleted ?? 0,
+    last: result?.last ?? undefined,
+  };
 }
 
 /** What one sweep of unlisted unit versions did. */
@@ -760,22 +776,25 @@ export async function pruneUnlistedUnitVersions(
     );
     for (const subject of subjects) {
       try {
-        for (;;) {
-          const removed = await bounded(
+        for (let after: Buffer | undefined; ; ) {
+          const from = after;
+          const batch = await bounded(
             (tx) =>
               deleteUnlistedUnitVersions(
                 tx,
                 subject.pullRequestId,
                 createdBefore,
                 UNLISTED_VERSION_BATCH_SIZE,
+                from,
               ),
             {
               lockKey: snapshotPublicationLockKey(subject),
               skipIfLocked: true,
             },
           );
-          deleted += removed;
-          if (removed < UNLISTED_VERSION_BATCH_SIZE) break;
+          deleted += batch.deleted;
+          if (batch.examined < UNLISTED_VERSION_BATCH_SIZE) break;
+          after = batch.last;
         }
       } catch (cause) {
         if (cause instanceof PublicationBusy) {

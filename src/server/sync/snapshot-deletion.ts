@@ -7,6 +7,7 @@ import {
   gte,
   inArray,
   or,
+  type SQL,
   sql,
 } from "drizzle-orm";
 import {
@@ -657,11 +658,11 @@ export async function deleteReviewSnapshot(
  * Deletes those of a pull request's unit versions, among `candidates`, that
  * none of its snapshots lists.
  *
- * Which candidates are still listed is read once, without the publication
- * lock, together with the newest snapshot version at that moment. Each
- * deletion then holds the publication lock and spares any version a snapshot
- * published since lists: publication can name an older version again when
- * the code returns to it, and does so under the same lock.
+ * Each batch is deleted under the publication lock, and the statement itself
+ * checks every snapshot of the pull request: publication and the unit storage
+ * backfill can list a version again, in a new snapshot or an older one, and
+ * both do so under the same lock. A version can only be listed by a file
+ * with its own path, so each candidate reads one file of each snapshot.
  */
 async function deleteUnlistedUnitVersions(
   step: SnapshotDeletionStep,
@@ -669,46 +670,36 @@ async function deleteUnlistedUnitVersions(
   candidates: readonly string[],
 ) {
   if (candidates.length === 0) return;
-  const snapshotTable = sql.identifier(getTableName(reviewSnapshots));
-  const fileTable = sql.identifier(getTableName(snapshotFiles));
   const versionTable = sql.identifier(getTableName(reviewUnitVersions));
-  const listing = await step(async (tx) => {
-    const {
-      rows: [row],
-    } = await tx.execute<{ newest: number; listed: string[] }>(sql`
-      select
-        (select coalesce(max(version), 0) from ${snapshotTable}
-          where "pullRequestId" = ${pullRequestId}) as newest,
-        array(
-          select distinct member.id
-          from ${snapshotTable} snapshot
-          join ${fileTable} file on file."snapshotId" = snapshot.id
-          cross join lateral unnest(file."unitIds") as member(id)
-          where snapshot."pullRequestId" = ${pullRequestId}
-            and member.id in (select unnest(${uuidArray(candidates)}))
-        ) as listed`);
-    return { newest: Number(row?.newest ?? 0), listed: row?.listed ?? [] };
-  });
-  const listed = new Set(listing.listed);
-  const unlisted = candidates.filter((id) => !listed.has(id));
   await inBatches(
     step,
     "unitVersions",
-    unlisted,
+    candidates,
     (tx, batch) =>
       tx.execute(sql`
         delete from ${versionTable} version
         where version.id = any(${uuidArray(batch)})
           and version."pullRequestId" = ${pullRequestId}
-          and not exists (
-            select 1
-            from ${snapshotTable} snapshot
-            join ${fileTable} file on file."snapshotId" = snapshot.id
-            cross join lateral unnest(file."unitIds") as member(id)
-            where snapshot."pullRequestId" = ${pullRequestId}
-              and snapshot.version > ${listing.newest}
-              and member.id = version.id
-          )`),
+          and not ${unitVersionListed(pullRequestId, sql`version`)}`),
     { publication: true },
   );
+}
+
+/**
+ * Whether any snapshot of the pull request lists the version a statement
+ * names `version`. Only the file with the version's path is read in each
+ * snapshot, through `snapshot_file_path_idx`, so the check costs a few index
+ * reads a version whatever the snapshots hold.
+ */
+export function unitVersionListed(pullRequestId: string, version: SQL) {
+  const snapshotTable = sql.identifier(getTableName(reviewSnapshots));
+  const fileTable = sql.identifier(getTableName(snapshotFiles));
+  return sql`exists (
+    select 1
+    from ${snapshotTable} snapshot
+    join ${fileTable} file
+      on file."snapshotId" = snapshot.id and file.path = ${version}.path
+    where snapshot."pullRequestId" = ${pullRequestId}
+      and ${version}.id = any(file."unitIds")
+  )`;
 }

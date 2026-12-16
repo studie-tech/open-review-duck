@@ -779,4 +779,86 @@ describe("review unit versions", () => {
       new Set(written.map(({ unitVersionId }) => unitVersionId)).size,
     ).toBe(units.length);
   });
+
+  it("keeps a version an older snapshot lists again while the deletion runs", async () => {
+    // A newer snapshot changes one more module, so it alone lists the
+    // versions of that module's units.
+    const deleted = await publish("f1", new Map([[7, 5]]));
+    const [older] = await db
+      .select({ id: reviewSnapshots.id })
+      .from(reviewSnapshots)
+      .where(
+        and(
+          eq(reviewSnapshots.pullRequestId, fixture.pullRequestId),
+          sql`${reviewSnapshots.version} > 0`,
+          sql`${reviewSnapshots.id} <> ${deleted.id}`,
+        ),
+      )
+      .orderBy(asc(reviewSnapshots.version))
+      .limit(1);
+    if (!older) throw new Error("expected an older snapshot");
+    const elsewhere = new Set<string>();
+    for (const { id } of await db
+      .select({ id: reviewSnapshots.id })
+      .from(reviewSnapshots)
+      .where(eq(reviewSnapshots.pullRequestId, fixture.pullRequestId))) {
+      if (id === deleted.id) continue;
+      for (const versionId of await listedVersionIds(id)) {
+        elsewhere.add(versionId);
+      }
+    }
+    const ownId = (await listedVersionIds(deleted.id)).find(
+      (id) => !elsewhere.has(id),
+    );
+    const own = await db.query.reviewUnitVersions.findFirst({
+      where: eq(reviewUnitVersions.id, ownId ?? ""),
+    });
+    if (!own) throw new Error("expected a version only the snapshot lists");
+    const [file] = await db
+      .select()
+      .from(snapshotFiles)
+      .where(
+        and(
+          eq(snapshotFiles.snapshotId, older.id),
+          eq(snapshotFiles.path, own.path),
+        ),
+      );
+    if (!file?.unitIds)
+      throw new Error("expected the file in the older snapshot");
+
+    // The older snapshot lists the version again after the deletion began and
+    // before it deletes versions, as a conversion of that snapshot would.
+    let listedAgain = false;
+    /** Runs each step on its own, listing the version before the first locked one. */
+    const step: SnapshotDeletionStep = async (work, options) => {
+      if (options?.publication && !listedAgain) {
+        listedAgain = true;
+        await db
+          .update(snapshotFiles)
+          .set({
+            unitIds: [...(file.unitIds ?? []), own.id],
+            unitReviewOrders: [...(file.unitReviewOrders ?? []), 0],
+            unitDepths: [...(file.unitDepths ?? []), 0],
+            unitFlags: [...(file.unitFlags ?? []), 0],
+          })
+          .where(eq(snapshotFiles.id, file.id));
+      }
+      return db.transaction(work);
+    };
+    try {
+      expect(await deleteReviewSnapshot(step, deleted.id)).toBe(true);
+      expect(listedAgain).toBe(true);
+      expect((await allVersionIds()).has(own.id)).toBe(true);
+    } finally {
+      await db
+        .update(snapshotFiles)
+        .set({
+          unitIds: file.unitIds,
+          unitReviewOrders: file.unitReviewOrders,
+          unitDepths: file.unitDepths,
+          unitFlags: file.unitFlags,
+        })
+        .where(eq(snapshotFiles.id, file.id));
+    }
+  });
 });
