@@ -228,8 +228,15 @@ export interface SnapshotFileUnits {
 
 /** The counts a snapshot stores about its reviewable units. */
 export interface SnapshotUnitCounts {
+  /** Units a reviewer can sign off, leaving out whole-file context units. */
   reviewableUnitCount: number;
+  /**
+   * Reviewable units flagged as requiring re-review, the `changed` figure of
+   * the snapshot's review progress. Units new in this snapshot are not
+   * counted.
+   */
   changedUnitCount: number;
+  /** Files that hold at least one reviewable unit. */
   reviewableFileCount: number;
 }
 

@@ -549,6 +549,8 @@ export async function syncPullRequest(
     });
 
     const reviewableUnits = insertedUnits.filter(({ kind }) => kind !== "file");
+    // Units new or changed in this revision, which is what the caller reports.
+    // The snapshot's own changedUnitCount leaves new units out.
     const changedUnitCount = reviewableUnits.filter(
       (unit) => unit.requiresReReview || !priorByKey.has(unit.stableKey),
     ).length;
