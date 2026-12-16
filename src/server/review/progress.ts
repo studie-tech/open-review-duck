@@ -1,11 +1,7 @@
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
-import {
-  reviewSnapshots,
-  reviewUnits,
-  signOffs,
-  snapshotFiles,
-} from "@/drizzle/schema";
+import { desc, inArray, sql } from "drizzle-orm";
+import { reviewSnapshots, snapshotFiles } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import { snapshotReviewCounts } from "~/server/review/snapshot-units";
 
 type Database = Pick<typeof database, "select">;
 
@@ -41,11 +37,8 @@ export async function latestReviewSnapshots(
 
 /**
  * Counts each snapshot's reviewable units and one reviewer's progress through
- * them, keyed by snapshot.
- *
- * Postgres returns one row per snapshot, and every unit column it reads is in
- * the partial review_unit_progress_idx, so the wide unit rows are never
- * fetched. Snapshots without reviewable units are absent from the result.
+ * them, keyed by snapshot. Snapshots without reviewable units are absent from
+ * the result.
  */
 export async function snapshotReviewProgress(
   db: Database,
@@ -54,41 +47,7 @@ export async function snapshotReviewProgress(
 ) {
   const progress = new Map<string, SnapshotReviewProgress>();
   if (snapshotIds.length === 0) return progress;
-  const rows = await db
-    .select({
-      snapshotId: reviewUnits.snapshotId,
-      total: sql<number>`count(distinct ${reviewUnits.id})`.mapWith(Number),
-      signed: sql<number>`count(distinct ${signOffs.unitId})`.mapWith(Number),
-      carried:
-        sql<number>`count(distinct ${signOffs.unitId}) filter (where ${signOffs.signedOffAt} < ${reviewUnits.createdAt})`.mapWith(
-          Number,
-        ),
-      changed:
-        sql<number>`count(distinct ${reviewUnits.id}) filter (where ${reviewUnits.requiresReReview})`.mapWith(
-          Number,
-        ),
-      reviewableFiles:
-        sql<number>`count(distinct ${reviewUnits.snapshotFileId})`.mapWith(
-          Number,
-        ),
-    })
-    .from(reviewUnits)
-    .leftJoin(
-      signOffs,
-      and(
-        eq(signOffs.unitId, reviewUnits.id),
-        eq(signOffs.userId, userId),
-        isNull(signOffs.invalidatedAt),
-      ),
-    )
-    .where(
-      and(
-        inArray(reviewUnits.snapshotId, [...snapshotIds]),
-        // Spelled as a literal so the planner can match the partial index.
-        sql`${reviewUnits.kind} <> 'file'`,
-      ),
-    )
-    .groupBy(reviewUnits.snapshotId);
+  const rows = await snapshotReviewCounts(db, userId, snapshotIds);
   for (const { snapshotId, ...counts } of rows) {
     progress.set(snapshotId, counts);
   }
