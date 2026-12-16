@@ -156,6 +156,7 @@ import {
   signedOffSinceSnapshot,
   unitsWithStableKeys,
   unitVersionIdOfUnit,
+  unitVersionIdsByStableKey,
   waitingUnitIds,
 } from "~/server/review/snapshot-units";
 import {
@@ -3093,6 +3094,7 @@ export const reviewRouter = createTRPCRouter({
           .select({
             id: reviewSnapshots.id,
             createdAt: reviewSnapshots.createdAt,
+            unitStorage: reviewSnapshots.unitStorage,
           })
           .from(reviewSnapshots)
           .innerJoin(
@@ -3284,6 +3286,7 @@ export const reviewRouter = createTRPCRouter({
                 members.length === 1 &&
                 changedLineCount > MAX_CONCEPT_CHANGED_LINES,
               memberUnitIds: members.map(({ id }) => id),
+              memberStableKeys: members.map(({ stableKey }) => stableKey),
             };
           })
           .sort(
@@ -3347,6 +3350,14 @@ export const reviewRouter = createTRPCRouter({
           ordered.push(definition);
         };
         for (const definition of definitions) visit(definition);
+        const versionIdByKey =
+          snapshot.unitStorage === 1
+            ? undefined
+            : await unitVersionIdsByStableKey(
+                tx,
+                snapshot.id,
+                units.map(({ path }) => path),
+              );
         const createdConcepts = await tx
           .insert(reviewConcepts)
           .values(
@@ -3359,6 +3370,17 @@ export const reviewRouter = createTRPCRouter({
               changedLineCount: concept.changedLineCount,
               fileCount: concept.fileCount,
               oversized: concept.oversized,
+              memberUnitIds: versionIdByKey
+                ? concept.memberStableKeys.map((stableKey) => {
+                    const versionId = versionIdByKey.get(stableKey);
+                    if (!versionId) {
+                      throw new Error(
+                        `Review unit ${stableKey} has no version in its snapshot`,
+                      );
+                    }
+                    return versionId;
+                  })
+                : null,
             })),
           )
           .returning({
