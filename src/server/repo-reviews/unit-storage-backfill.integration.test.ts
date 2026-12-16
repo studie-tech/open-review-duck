@@ -48,6 +48,7 @@ import {
   forgetUnitStorageBackfillBatchSizes,
   UNIT_STORAGE_GRAPH_SWEEP_MILLISECONDS,
   type UnitStorageBackfillOptions,
+  unitStorageBackfillLease,
 } from "~/server/sync/unit-storage-backfill";
 import { verifyUnitStorage } from "~/server/sync/unit-storage-verification";
 import {
@@ -1216,7 +1217,8 @@ describe("unit storage backfill", () => {
       count: 0,
       expiresAt: new Date(Date.now() + 60_000),
     });
-    const concepts = { ...quick, phases: ["concepts" as const] };
+    // Only a check of every subject keeps its place.
+    const concepts = { idleRatio: 0, phases: ["concepts" as const] };
     expect(
       await backfillUnitStorage(db, Date.now() + 60_000, concepts),
     ).toEqual(expect.objectContaining({ more: false }));
@@ -1225,6 +1227,18 @@ describe("unit storage backfill", () => {
     await backfillUnitStorage(db, Date.now() + 60_000, concepts);
     expect(await describeSnapshot(newest?.id ?? "")).toEqual(before);
     expect(await cursor()).toEqual([]);
+    // A check of named subjects leaves that place alone.
+    const place = `unit-storage-backfill:concepts:after:${newest?.id}`;
+    await db.insert(rateLimits).values({
+      key: place,
+      count: 0,
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    await backfillUnitStorage(db, Date.now() + 60_000, {
+      ...quick,
+      phases: ["concepts"],
+    });
+    expect(await cursor()).toEqual([{ key: place }]);
     await forgetBackfillState();
   });
 
@@ -1334,6 +1348,44 @@ describe("unit storage backfill", () => {
       expect(await older.renew(db, first ?? 0)).toBe(false);
       expect(await older.claim(db)).toBeUndefined();
       expect(await newer.renew(db, second ?? 0)).toBe(true);
+    } finally {
+      await db.delete(rateLimits).where(eq(rateLimits.key, key));
+    }
+  });
+
+  it("commits nothing more once its lease has been taken", async () => {
+    const { key } = unitStorageBackfillLease;
+    await db.delete(rateLimits).where(eq(rateLimits.key, key));
+    await storeAsRowsOnly();
+    const generation = await unitStorageBackfillLease.claim(db);
+    if (generation === undefined) throw new Error("expected the lease");
+    try {
+      const before = await storageById();
+      const versions = (await versionsOfSubject()).size;
+      // A newer backfill takes the lease.
+      await db
+        .update(rateLimits)
+        .set({ count: generation + 1 })
+        .where(eq(rateLimits.key, key));
+      const sweep = await backfillUnitStorage(db, Date.now() + 60_000, {
+        ...quick,
+        leaseGeneration: generation,
+      });
+      expect(sweep).toMatchObject({ snapshots: 0, versions: 0, more: true });
+      expect(await storageById()).toEqual(before);
+      expect((await versionsOfSubject()).size).toBe(versions);
+
+      await db
+        .update(rateLimits)
+        .set({ count: generation })
+        .where(eq(rateLimits.key, key));
+      const sweeps = await backfillToTheEnd({
+        ...quick,
+        leaseGeneration: generation,
+      });
+      expect(
+        sweeps.reduce((sum, { snapshots }) => sum + snapshots, 0),
+      ).toBeGreaterThan(0);
     } finally {
       await db.delete(rateLimits).where(eq(rateLimits.key, key));
     }

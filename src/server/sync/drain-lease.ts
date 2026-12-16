@@ -3,6 +3,7 @@ import { rateLimits } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 
 type Database = typeof database;
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 /**
  * How long a drain owns its lease without renewing it. A drain renews it
@@ -28,7 +29,9 @@ const GENERATIONS_PER_FORMAT = 1_048_576;
  * every such change, up to 2,047. The format is part of the generation, and
  * a drain of a newer format takes the lease from a live one of an older
  * format, whose next renewal then fails and stops it. Without a format, only
- * an expired lease is taken over.
+ * an expired lease is taken over. A drain that writes under the lease holds
+ * it in each of its transactions, so the lease cannot be taken while one is
+ * open and none commits once it has been.
  */
 export function drainLease(key: string, { format }: { format?: number } = {}) {
   return {
@@ -76,6 +79,18 @@ export function drainLease(key: string, { format }: { format?: number } = {}) {
         .where(and(eq(rateLimits.key, key), eq(rateLimits.count, generation)))
         .returning({ key: rateLimits.key });
       return renewed.length > 0;
+    },
+    /**
+     * Holds the lease until the transaction ends, so no claim takes it
+     * meanwhile, and reports whether this generation still owns it.
+     */
+    async hold(tx: Transaction, generation: number) {
+      const held = await tx
+        .select({ key: rateLimits.key })
+        .from(rateLimits)
+        .where(and(eq(rateLimits.key, key), eq(rateLimits.count, generation)))
+        .for("share");
+      return held.length > 0;
     },
     /** Gives the lease up if this generation still owns it. */
     async release(db: Database, generation: number) {

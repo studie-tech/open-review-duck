@@ -596,15 +596,33 @@ describe("review unit versions", () => {
     }
     expect((await allVersionIds()).has(last)).toBe(false);
 
-    // A walk that reaches the last digest starts again from the first.
+    // A walk that began part way goes on, in the same run, from the first
+    // digest up to where it began once it reaches the last digest.
+    await db
+      .delete(rateLimits)
+      .where(
+        like(rateLimits.key, `unit-version-sweep:${fixture.pullRequestId}:%`),
+      );
+    await db.insert(rateLimits).values({
+      key: `unit-version-sweep:${fixture.pullRequestId}:${Buffer.concat([
+        Buffer.from([0xf0]),
+        Buffer.alloc(15),
+      ]).toString("hex")}`,
+      count: 0,
+      expiresAt: new Date(Date.now() + 86_400_000),
+    });
+    const tail = await orphan(0xf8);
     const again = await orphan(0x00);
-    runs = 0;
-    while ((await allVersionIds()).has(again) && runs < 6) {
-      await sweepOnce();
-      runs += 1;
-    }
-    expect((await allVersionIds()).has(again)).toBe(false);
+    const wrapped = await pruneUnlistedUnitVersions(db, Date.now() + 60_000, {
+      createdBefore: new Date(Date.now() + 60_000),
+      pullRequestIds: [fixture.pullRequestId],
+      batchSize: total + 2,
+      statementsPerPullRequest: 2,
+    });
+    expect(wrapped.deleted).toBeGreaterThanOrEqual(2);
     const after = await allVersionIds();
+    expect(after.has(tail)).toBe(false);
+    expect(after.has(again)).toBe(false);
     for (const id of listed) expect(after.has(id)).toBe(true);
     await db
       .delete(rateLimits)
