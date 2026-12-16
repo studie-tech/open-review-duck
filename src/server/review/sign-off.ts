@@ -1,20 +1,9 @@
 import "server-only";
 
 import { TRPCError } from "@trpc/server";
-import {
-  and,
-  desc,
-  eq,
-  exists,
-  inArray,
-  isNull,
-  lte,
-  or,
-  sql,
-} from "drizzle-orm";
+import { and, eq, exists, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
-  providerConnections,
   pullRequests,
   repositories,
   reviewComments,
@@ -24,7 +13,6 @@ import {
   reviewConcepts,
   reviewSessions,
   reviewSnapshots,
-  reviewUnits,
   reviewWaits,
   signOffs,
   snapshotFiles,
@@ -44,6 +32,20 @@ import {
   holdPublishedUnits,
   RETIRED_SNAPSHOT_MESSAGE,
 } from "./published-snapshots";
+import {
+  activeSignOffsOnUnits,
+  activeSignOffsWithUnits,
+  conceptMemberUnits,
+  type LatestMember,
+  latestMembersByStableKey,
+  loadSnapshotUnits,
+  pullRequestsOfUnits,
+  resolveUnitsForMember,
+  resolveUnitsWithProviderForMember,
+  signOffTarget,
+  unitsWithStableKeys,
+  waitingUnitIds,
+} from "./snapshot-units";
 import {
   assignProviderThreadsToUnits,
   providerActivityForUnit,
@@ -290,18 +292,7 @@ export async function conceptMembersForMutation(
     }
     resolved = { ...personal, pullRequestId: candidate.pullRequestId };
   }
-  const members = await tx
-    .select({
-      id: reviewUnits.id,
-      complexity: reviewUnits.complexity,
-      semanticHash: reviewUnits.semanticHash,
-      stableKey: reviewUnits.stableKey,
-      memberOrder: reviewConceptMembers.memberOrder,
-    })
-    .from(reviewConceptMembers)
-    .innerJoin(reviewUnits, eq(reviewConceptMembers.unitId, reviewUnits.id))
-    .where(eq(reviewConceptMembers.conceptId, resolved.conceptId))
-    .orderBy(reviewConceptMembers.memberOrder);
+  const members = await conceptMemberUnits(tx, resolved.conceptId);
   if (members.length === 0) {
     throw new TRPCError({
       code: "CONFLICT",
@@ -485,17 +476,7 @@ export async function withdrawSignOffs(
   unitIds: readonly string[],
 ) {
   if (unitIds.length === 0) return [];
-  const scopes = await tx
-    .selectDistinct({
-      pullRequestId: pullRequests.id,
-      repositoryId: pullRequests.repositoryId,
-      number: pullRequests.number,
-      externalId: pullRequests.externalId,
-    })
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
-    .innerJoin(pullRequests, eq(reviewSnapshots.pullRequestId, pullRequests.id))
-    .where(inArray(reviewUnits.id, [...unitIds]));
+  const scopes = await pullRequestsOfUnits(tx, unitIds);
   for (const pullRequestId of scopes
     .map(({ pullRequestId }) => pullRequestId)
     .sort()) {
@@ -504,41 +485,15 @@ export async function withdrawSignOffs(
     );
   }
   await holdSnapshotPublication(tx, scopes);
-  const active = await tx
-    .select({
-      id: signOffs.id,
-      unitId: signOffs.unitId,
-      signedOffAt: signOffs.signedOffAt,
-      durationSeconds: signOffs.durationSeconds,
-      complexity: reviewUnits.complexity,
-      pullRequestId: reviewSnapshots.pullRequestId,
-      stableKey: reviewUnits.stableKey,
-    })
-    .from(signOffs)
-    .innerJoin(reviewUnits, eq(signOffs.unitId, reviewUnits.id))
-    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
-    .where(
-      and(
-        eq(signOffs.userId, userId),
-        isNull(signOffs.invalidatedAt),
-        inArray(signOffs.unitId, [...unitIds]),
-      ),
-    );
+  const active = await activeSignOffsWithUnits(tx, userId, unitIds);
   if (active.length === 0) return [];
-  const lineage = await tx
-    .select({ id: reviewUnits.id })
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
-    .where(
-      or(
-        ...active.map(({ pullRequestId, stableKey }) =>
-          and(
-            eq(reviewSnapshots.pullRequestId, pullRequestId),
-            eq(reviewUnits.stableKey, stableKey),
-          ),
-        ),
-      ),
-    );
+  const lineage = await unitsWithStableKeys(
+    tx,
+    active.map(({ pullRequestId, stableKey }) => ({
+      pullRequestId,
+      stableKeys: [stableKey],
+    })),
+  );
   const activeIds = active.map(({ id }) => id);
   const original = alias(signOffs, "withdrawn_sign_off");
   const withdrawn = await tx
@@ -586,34 +541,22 @@ export async function persistSignOffs(
 ): Promise<Map<string, SignOffOutcome>> {
   const outcomes = new Map<string, SignOffOutcome>();
   if (inputs.length === 0) return outcomes;
-  const requestedUnits = await tx
-    .select({
-      id: reviewUnits.id,
-      stableKey: reviewUnits.stableKey,
-      semanticHash: reviewUnits.semanticHash,
-      pullRequestId: pullRequests.id,
-      complexity: reviewUnits.complexity,
-      snapshotId: reviewUnits.snapshotId,
-      repositoryId: pullRequests.repositoryId,
-      number: pullRequests.number,
-      externalId: pullRequests.externalId,
-    })
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
-    .innerJoin(pullRequests, eq(reviewSnapshots.pullRequestId, pullRequests.id))
-    .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))
-    .innerJoin(
-      workspaceMembers,
-      eq(repositories.workspaceId, workspaceMembers.workspaceId),
-    )
-    .where(
-      and(
-        inArray(reviewUnits.id, [
-          ...new Set(inputs.map(({ unitId }) => unitId)),
-        ]),
-        eq(workspaceMembers.userId, userId),
-      ),
-    );
+  const requestedUnits = await resolveUnitsForMember(
+    tx,
+    userId,
+    inputs.map(({ unitId }) => unitId),
+    ({ unit, pullRequest }) => ({
+      id: unit.id,
+      stableKey: unit.stableKey,
+      semanticHash: unit.semanticHash,
+      pullRequestId: pullRequest.id,
+      complexity: unit.complexity,
+      snapshotId: unit.snapshotId,
+      repositoryId: pullRequest.repositoryId,
+      number: pullRequest.number,
+      externalId: pullRequest.externalId,
+    }),
+  );
   const requestedById = new Map(requestedUnits.map((unit) => [unit.id, unit]));
 
   const revisionScopes = new Map<string, Set<string>>();
@@ -635,51 +578,9 @@ export async function persistSignOffs(
   // successor.
   await holdSnapshotPublication(tx, requestedUnits);
 
-  const revisionFilters = [...revisionScopes].map(
-    ([pullRequestId, stableKeys]) =>
-      and(
-        eq(reviewSnapshots.pullRequestId, pullRequestId),
-        eq(
-          reviewSnapshots.id,
-          tx
-            .select({ id: reviewSnapshots.id })
-            .from(reviewSnapshots)
-            .where(eq(reviewSnapshots.pullRequestId, pullRequestId))
-            .orderBy(desc(reviewSnapshots.version))
-            .limit(1),
-        ),
-        inArray(reviewUnits.stableKey, [...stableKeys]),
-      ),
-  );
   // Resolve against the latest published snapshot, even while a newer head
-  // is preparing. Restrict the snapshot before looking up stable keys so a
-  // removed unit cannot resolve to an arbitrary intermediate revision.
-  const latestRevisions = revisionFilters.length
-    ? await tx
-        .selectDistinctOn(
-          [reviewSnapshots.pullRequestId, reviewUnits.stableKey],
-          {
-            id: reviewUnits.id,
-            stableKey: reviewUnits.stableKey,
-            semanticHash: reviewUnits.semanticHash,
-            complexity: reviewUnits.complexity,
-            requiresReReview: reviewUnits.requiresReReview,
-            snapshotId: reviewUnits.snapshotId,
-            pullRequestId: reviewSnapshots.pullRequestId,
-          },
-        )
-        .from(reviewUnits)
-        .innerJoin(
-          reviewSnapshots,
-          eq(reviewUnits.snapshotId, reviewSnapshots.id),
-        )
-        .where(or(...revisionFilters))
-        .orderBy(
-          reviewSnapshots.pullRequestId,
-          reviewUnits.stableKey,
-          desc(reviewSnapshots.version),
-        )
-    : [];
+  // is preparing.
+  const latestRevisions = await latestMembersByStableKey(tx, revisionScopes);
   const latestByStableKey = new Map(
     latestRevisions.map((unit) => [
       revisionKey(unit.pullRequestId, unit.stableKey),
@@ -691,7 +592,7 @@ export async function persistSignOffs(
     input: SignOffInput;
     pullRequestId: string;
     unit: Pick<
-      (typeof latestRevisions)[number],
+      LatestMember,
       "id" | "semanticHash" | "complexity" | "snapshotId"
     >;
   }
@@ -705,13 +606,7 @@ export async function persistSignOffs(
     const latest = latestByStableKey.get(
       revisionKey(requested.pullRequestId, requested.stableKey),
     );
-    // Save the version actually reviewed. Only an unchanged successor can
-    // inherit approval; changed or removed code stays pending in the new view.
-    const unit =
-      latest?.semanticHash === requested.semanticHash &&
-      (latest.id === requested.id || !latest.requiresReReview)
-        ? latest
-        : requested;
+    const unit = signOffTarget<ResolvedSignOff["unit"]>(requested, latest);
     resolved.push({ input, pullRequestId: requested.pullRequestId, unit });
   }
   // A reviewer may still sign off a unit of an older snapshot, which
@@ -768,16 +663,9 @@ export async function persistSignOffs(
     .filter(({ input, unit }) => input.unitId !== unit.id)
     .map(({ unit }) => unit.id);
   if (successorIds.length > 0) {
-    const waiting = await tx
-      .select({ unitId: reviewWaits.unitId })
-      .from(reviewWaits)
-      .where(
-        and(
-          eq(reviewWaits.userId, userId),
-          inArray(reviewWaits.unitId, successorIds),
-        ),
-      )
-      .limit(1);
+    const waiting = await waitingUnitIds(tx, userId, successorIds, {
+      limit: 1,
+    });
     if (waiting.length > 0) {
       throw new TRPCError({
         code: "PRECONDITION_FAILED",
@@ -786,16 +674,7 @@ export async function persistSignOffs(
       });
     }
   }
-  const activeSignOffs = await tx
-    .select()
-    .from(signOffs)
-    .where(
-      and(
-        eq(signOffs.userId, userId),
-        inArray(signOffs.unitId, targetUnitIds),
-        isNull(signOffs.invalidatedAt),
-      ),
-    );
+  const activeSignOffs = await activeSignOffsOnUnits(tx, userId, targetUnitIds);
   const activeByRevision = new Map<string, (typeof activeSignOffs)[number]>();
   for (const signOff of activeSignOffs) {
     const key = revisionKey(signOff.unitId, signOff.semanticHash);
@@ -964,34 +843,23 @@ export async function persistUnreviews(
   const outcomes = new Map<string, UnreviewOutcome>();
   if (inputs.length === 0) return outcomes;
   const requestedIds = [...new Set(inputs.map(({ unitId }) => unitId))];
-  const requestedUnits = await tx
-    .select({
-      complexity: reviewUnits.complexity,
-      id: reviewUnits.id,
-      pullRequestId: pullRequests.id,
-      repositoryId: pullRequests.repositoryId,
-      number: pullRequests.number,
-      externalId: pullRequests.externalId,
-      semanticHash: reviewUnits.semanticHash,
-      snapshotId: reviewUnits.snapshotId,
-      stableKey: reviewUnits.stableKey,
-    })
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
-    .innerJoin(pullRequests, eq(reviewSnapshots.pullRequestId, pullRequests.id))
-    .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))
-    .innerJoin(
-      workspaceMembers,
-      eq(repositories.workspaceId, workspaceMembers.workspaceId),
-    )
-    .where(
-      and(
-        inArray(reviewUnits.id, requestedIds),
-        eq(reviewSnapshots.headSha, pullRequests.headSha),
-        eq(reviewSnapshots.baseSha, pullRequests.baseSha),
-        eq(workspaceMembers.userId, userId),
-      ),
-    );
+  const requestedUnits = await resolveUnitsForMember(
+    tx,
+    userId,
+    requestedIds,
+    ({ unit, pullRequest }) => ({
+      complexity: unit.complexity,
+      id: unit.id,
+      pullRequestId: pullRequest.id,
+      repositoryId: pullRequest.repositoryId,
+      number: pullRequest.number,
+      externalId: pullRequest.externalId,
+      semanticHash: unit.semanticHash,
+      snapshotId: unit.snapshotId,
+      stableKey: unit.stableKey,
+    }),
+    { currentRevision: true },
+  );
   const requestedById = new Map(requestedUnits.map((unit) => [unit.id, unit]));
   for (const input of inputs) {
     if (!requestedById.has(input.unitId)) {
@@ -1024,20 +892,12 @@ export async function persistUnreviews(
     )}]::text[]) as locks(key)`,
   );
 
-  const activeSignOffs = await tx
-    .select()
-    .from(signOffs)
-    .where(
-      and(
-        eq(signOffs.userId, userId),
-        inArray(
-          signOffs.unitId,
-          requestedUnits.map(({ id }) => id),
-        ),
-        isNull(signOffs.invalidatedAt),
-      ),
-    )
-    .orderBy(desc(signOffs.signedOffAt));
+  const activeSignOffs = await activeSignOffsOnUnits(
+    tx,
+    userId,
+    requestedUnits.map(({ id }) => id),
+    { newestFirst: true },
+  );
   const activeByUnitId = new Map<string, (typeof activeSignOffs)[number]>();
   for (const signOff of activeSignOffs) {
     if (!activeByUnitId.has(signOff.unitId)) {
@@ -1075,24 +935,13 @@ export async function persistUnreviews(
     stableKeys.add(unit.stableKey);
     lineageScopes.set(unit.pullRequestId, stableKeys);
   }
-  const lineageUnits = await tx
-    .select({
-      id: reviewUnits.id,
-      pullRequestId: reviewSnapshots.pullRequestId,
-      stableKey: reviewUnits.stableKey,
-    })
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
-    .where(
-      or(
-        ...[...lineageScopes].map(([pullRequestId, stableKeys]) =>
-          and(
-            eq(reviewSnapshots.pullRequestId, pullRequestId),
-            inArray(reviewUnits.stableKey, [...stableKeys]),
-          ),
-        ),
-      ),
-    );
+  const lineageUnits = await unitsWithStableKeys(
+    tx,
+    [...lineageScopes].map(([pullRequestId, stableKeys]) => ({
+      pullRequestId,
+      stableKeys: [...stableKeys],
+    })),
+  );
   const lineageIds = new Map<string, string[]>();
   for (const unit of lineageUnits) {
     const key = revisionKey(unit.pullRequestId, unit.stableKey);
@@ -1191,39 +1040,25 @@ export async function beginReviewWaits(
   requested: string[],
 ) {
   const unitIds = [...new Set(requested)];
-  const scopes = await db
-    .select({
-      unitId: reviewUnits.id,
-      path: reviewUnits.path,
-      startLine: reviewUnits.startLine,
-      endLine: reviewUnits.endLine,
-      snapshotId: reviewUnits.snapshotId,
-      snapshotHeadSha: reviewSnapshots.headSha,
-      snapshotBaseSha: reviewSnapshots.baseSha,
-      pullRequestNumber: pullRequests.number,
-      headSha: pullRequests.headSha,
-      baseSha: pullRequests.baseSha,
-      repositoryExternalId: repositories.externalId,
-      connection: providerConnections,
-    })
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
-    .innerJoin(pullRequests, eq(reviewSnapshots.pullRequestId, pullRequests.id))
-    .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))
-    .leftJoin(
-      providerConnections,
-      eq(repositories.connectionId, providerConnections.id),
-    )
-    .innerJoin(
-      workspaceMembers,
-      eq(repositories.workspaceId, workspaceMembers.workspaceId),
-    )
-    .where(
-      and(
-        inArray(reviewUnits.id, unitIds),
-        eq(workspaceMembers.userId, userId),
-      ),
-    );
+  const scopes = await resolveUnitsWithProviderForMember(
+    db,
+    userId,
+    unitIds,
+    ({ unit, snapshot, pullRequest, repository, connection }) => ({
+      unitId: unit.id,
+      path: unit.path,
+      startLine: unit.startLine,
+      endLine: unit.endLine,
+      snapshotId: unit.snapshotId,
+      snapshotHeadSha: snapshot.headSha,
+      snapshotBaseSha: snapshot.baseSha,
+      pullRequestNumber: pullRequest.number,
+      headSha: pullRequest.headSha,
+      baseSha: pullRequest.baseSha,
+      repositoryExternalId: repository.externalId,
+      connection,
+    }),
+  );
   const units = [
     ...new Map(scopes.map((scope) => [scope.unitId, scope])).values(),
   ];
@@ -1260,16 +1095,20 @@ export async function beginReviewWaits(
       cause,
     });
   }
-  const allSnapshotUnits = await db
-    .select({
-      id: reviewUnits.id,
-      path: reviewUnits.path,
-      kind: reviewUnits.kind,
-      startLine: reviewUnits.startLine,
-      endLine: reviewUnits.endLine,
-    })
-    .from(reviewUnits)
-    .where(eq(reviewUnits.snapshotId, scope.snapshotId));
+  const allSnapshotUnits = await loadSnapshotUnits(
+    db,
+    { snapshotId: scope.snapshotId },
+    {
+      columns: {
+        id: true,
+        path: true,
+        kind: true,
+        startLine: true,
+        endLine: true,
+      },
+      order: "none",
+    },
+  );
   const snapshotUnits = allSnapshotUnits.filter(({ kind }) => kind !== "file");
   const localComments = await db
     .select({
