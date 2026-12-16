@@ -312,6 +312,16 @@ export async function createAiJob(
     await managedReservationPricing(db, scope.model);
   }
   return db.transaction(async (tx) => {
+    if (input.unitId) {
+      // The job names the unit's version as the snapshot lists it now; a
+      // snapshot is completed under its publication lock, so holding that
+      // off until the job is stored lets the completion see the job. It is
+      // taken before any other lock, so a start that waits for a publication
+      // holds nothing other job starts wait for.
+      await tx.execute(
+        sql`select pg_advisory_xact_lock_shared(hashtext(${snapshotPublicationLockKey(scope.subject)}))`,
+      );
+    }
     // A PR-wide lock survives snapshot refreshes and agent upgrades. Check
     // before reserving quota so simultaneous starts reuse the same run.
     if (
@@ -418,14 +428,6 @@ export async function createAiJob(
         ? reviewJobTokenReservation(scope.maxReviewTokens)
         : { input: 0, output: 0 };
     const jobId = crypto.randomUUID();
-    if (input.unitId) {
-      // The job names the unit's version as the snapshot lists it now; a
-      // snapshot is completed under its publication lock, so holding that
-      // off until the job is stored lets the completion see the job.
-      await tx.execute(
-        sql`select pg_advisory_xact_lock_shared(hashtext(${snapshotPublicationLockKey(scope.subject)}))`,
-      );
-    }
     const [job] = await tx
       .insert(aiJobs)
       .values({
