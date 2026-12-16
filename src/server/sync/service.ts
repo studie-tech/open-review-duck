@@ -29,6 +29,7 @@ import {
   prepareSourceBlobs,
 } from "~/server/storage/source-blobs";
 import { pruneReviewSnapshotsAndDrain } from "~/server/workflows/retention-drain-start";
+import { startUnitStorageBackfillQuietly } from "~/server/workflows/unit-storage-backfill-start";
 import { createSyncArtifactCache } from "./artifact-cache";
 import { analyzeFilesIncrementally } from "./incremental-analysis";
 import {
@@ -593,6 +594,7 @@ export async function cleanupPullRequestSources(
 ) {
   try {
     await pruneReviewSnapshotsAndDrain(db, repositoryId, deadline);
+    await startUnitStorageBackfillQuietly(db);
   } catch (cause) {
     console.error("Source-retention cleanup will be retried", {
       name: cause instanceof Error ? cause.name : "UnknownError",
