@@ -31,6 +31,7 @@ import {
   reviewSnapshots,
   reviewUnitDependencies,
   reviewUnits,
+  reviewUnitVersions,
   reviewWaits,
   signOffs,
   snapshotFiles,
@@ -45,10 +46,18 @@ type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
  * Runs one bounded step of a snapshot deletion in its own transaction.
  * `batched` marks a step whose size shrinks when it times out, which can
  * therefore run under a tighter statement limit than one that cannot.
+ * `publication` marks one that also needs the publication lock.
  */
 export type SnapshotDeletionStep = <T>(
   work: (tx: Transaction) => Promise<T>,
-  options?: { batched?: boolean },
+  options?: {
+    batched?: boolean;
+    /**
+     * Holds the pull request's publication lock while the step runs, for a
+     * step that must not interleave with a snapshot being published.
+     */
+    publication?: boolean;
+  },
 ) => Promise<T>;
 
 /** The bounds of one kind of batch, in rows or ids per statement. */
@@ -76,6 +85,7 @@ const BATCH_LIMITS = {
   conceptEdges: { start: 1_000, min: 10, max: 10_000 },
   concepts: { start: 250, min: 10, max: 1_000 },
   files: { start: 100, min: 10, max: 1_000 },
+  unitVersions: { start: 1_000, min: 10, max: 1_000 },
 } satisfies Record<string, BatchLimits>;
 
 type BatchKind = keyof typeof BATCH_LIMITS;
@@ -177,13 +187,17 @@ async function adaptiveStep<T>(
   kind: BatchKind,
   work: (tx: Transaction, size: number) => Promise<T>,
   full: (result: T, size: number) => boolean,
+  { publication = false }: { publication?: boolean } = {},
 ): Promise<{ result: T; size: number }> {
   for (;;) {
     const size = snapshotDeletionBatchSize(kind);
     const started = performance.now();
     let result: T;
     try {
-      result = await step((tx) => work(tx, size), { batched: true });
+      result = await step((tx) => work(tx, size), {
+        batched: true,
+        publication,
+      });
     } catch (cause) {
       if (!isStatementTimeout(cause)) throw cause;
       if (size <= BATCH_LIMITS[kind].min) {
@@ -229,6 +243,7 @@ async function inBatches(
   kind: BatchKind,
   ids: readonly string[],
   work: (tx: Transaction, batch: string[]) => Promise<unknown>,
+  options?: { publication?: boolean },
 ) {
   for (let offset = 0; offset < ids.length; ) {
     const start = offset;
@@ -237,6 +252,7 @@ async function inBatches(
       kind,
       (tx, size) => work(tx, ids.slice(start, start + size)),
       (_, size) => start + size <= ids.length,
+      options,
     );
     offset = start + size;
   }
@@ -595,16 +611,24 @@ async function deleteSnapshotConcepts(
   );
 }
 
-/** Removes the files of a snapshot and the AI evidence quoting them. */
+/**
+ * Removes the files of a snapshot and the AI evidence quoting them, and adds
+ * the unit versions each file listed to `listedVersions`.
+ */
 async function deleteSnapshotFiles(
   step: SnapshotDeletionStep,
   snapshotId: string,
+  listedVersions: Set<string>,
 ) {
   for (let after: string | undefined, more = true; more; ) {
     const from = after;
     const walk = await step((tx) =>
       tx
-        .select({ id: snapshotFiles.id, path: snapshotFiles.path })
+        .select({
+          id: snapshotFiles.id,
+          path: snapshotFiles.path,
+          unitIds: snapshotFiles.unitIds,
+        })
         .from(snapshotFiles)
         .where(
           and(
@@ -615,6 +639,9 @@ async function deleteSnapshotFiles(
         .orderBy(asc(snapshotFiles.path))
         .limit(SNAPSHOT_DELETION_BATCH_SIZE),
     );
+    for (const { unitIds } of walk) {
+      for (const id of unitIds ?? []) listedVersions.add(id);
+    }
     await inBatches(
       step,
       "files",
@@ -647,18 +674,31 @@ async function deleteSnapshotFiles(
  * read and refuses writes to it until it is gone. The foreign keys stay in
  * place.
  *
+ * Once the snapshot row is gone, the unit versions it listed that no other
+ * snapshot of its pull request lists are deleted as well. A deletion that
+ * stops before then leaves them to the maintenance sweep of unlisted
+ * versions.
+ *
  * Returns whether this call removed the snapshot row.
  */
 export async function deleteReviewSnapshot(
   step: SnapshotDeletionStep,
   snapshotId: string,
 ) {
-  await step((tx) => retireSnapshot(tx, snapshotId));
+  const pullRequestId = await step(async (tx) => {
+    await retireSnapshot(tx, snapshotId);
+    const [snapshot] = await tx
+      .select({ pullRequestId: reviewSnapshots.pullRequestId })
+      .from(reviewSnapshots)
+      .where(eq(reviewSnapshots.id, snapshotId));
+    return snapshot?.pullRequestId;
+  });
   await deleteSnapshotReviewState(step, snapshotId);
   await deleteSnapshotAiJobs(step, snapshotId);
   await deleteSnapshotUnits(step, snapshotId);
   await deleteSnapshotConcepts(step, snapshotId);
-  await deleteSnapshotFiles(step, snapshotId);
+  const listedVersions = new Set<string>();
+  await deleteSnapshotFiles(step, snapshotId, listedVersions);
   const removed = await step(async (tx) => {
     await tx
       .delete(reviewSnapshotDependencyGraphs)
@@ -668,5 +708,68 @@ export async function deleteReviewSnapshot(
       .where(eq(reviewSnapshots.id, snapshotId))
       .returning({ id: reviewSnapshots.id });
   });
+  if (pullRequestId) {
+    await deleteUnlistedUnitVersions(step, pullRequestId, [...listedVersions]);
+  }
   return removed.length > 0;
+}
+
+/**
+ * Deletes those of a pull request's unit versions, among `candidates`, that
+ * none of its snapshots lists.
+ *
+ * Which candidates are still listed is read once, without the publication
+ * lock, together with the newest snapshot version at that moment. Each
+ * deletion then holds the publication lock and spares any version a snapshot
+ * published since lists: publication can name an older version again when
+ * the code returns to it, and does so under the same lock.
+ */
+async function deleteUnlistedUnitVersions(
+  step: SnapshotDeletionStep,
+  pullRequestId: string,
+  candidates: readonly string[],
+) {
+  if (candidates.length === 0) return;
+  const snapshotTable = sql.identifier(getTableName(reviewSnapshots));
+  const fileTable = sql.identifier(getTableName(snapshotFiles));
+  const versionTable = sql.identifier(getTableName(reviewUnitVersions));
+  const listing = await step(async (tx) => {
+    const {
+      rows: [row],
+    } = await tx.execute<{ newest: number; listed: string[] }>(sql`
+      select
+        (select coalesce(max(version), 0) from ${snapshotTable}
+          where "pullRequestId" = ${pullRequestId}) as newest,
+        array(
+          select distinct member.id
+          from ${snapshotTable} snapshot
+          join ${fileTable} file on file."snapshotId" = snapshot.id
+          cross join lateral unnest(file."unitIds") as member(id)
+          where snapshot."pullRequestId" = ${pullRequestId}
+            and member.id in (select unnest(${uuidArray(candidates)}))
+        ) as listed`);
+    return { newest: Number(row?.newest ?? 0), listed: row?.listed ?? [] };
+  });
+  const listed = new Set(listing.listed);
+  const unlisted = candidates.filter((id) => !listed.has(id));
+  await inBatches(
+    step,
+    "unitVersions",
+    unlisted,
+    (tx, batch) =>
+      tx.execute(sql`
+        delete from ${versionTable} version
+        where version.id = any(${uuidArray(batch)})
+          and version."pullRequestId" = ${pullRequestId}
+          and not exists (
+            select 1
+            from ${snapshotTable} snapshot
+            join ${fileTable} file on file."snapshotId" = snapshot.id
+            cross join lateral unnest(file."unitIds") as member(id)
+            where snapshot."pullRequestId" = ${pullRequestId}
+              and snapshot.version > ${listing.newest}
+              and member.id = version.id
+          )`),
+    { publication: true },
+  );
 }
