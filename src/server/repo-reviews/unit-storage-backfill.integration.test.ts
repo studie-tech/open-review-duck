@@ -46,6 +46,7 @@ import { digestKey } from "~/server/sync/persist-snapshot-analysis";
 import {
   backfillUnitStorage,
   forgetUnitStorageBackfillBatchSizes,
+  UNIT_STORAGE_GRAPH_SWEEP_MILLISECONDS,
   type UnitStorageBackfillOptions,
 } from "~/server/sync/unit-storage-backfill";
 import { verifyUnitStorage } from "~/server/sync/unit-storage-verification";
@@ -704,6 +705,54 @@ describe("unit storage backfill", () => {
     expect(count).toBe(rowGraph.edges);
   });
 
+  it("counts a graph the deadline cuts off only when it had a whole graph sweep", async () => {
+    const { snapshotId } = rowGraph;
+    await db
+      .delete(reviewSnapshotDependencyGraphs)
+      .where(eq(reviewSnapshotDependencyGraphs.snapshotId, snapshotId));
+    /** The attempts counted for the snapshot's graph. */
+    const attempts = async () => {
+      const [row] = await db
+        .select({ count: rateLimits.count })
+        .from(rateLimits)
+        .where(
+          eq(
+            rateLimits.key,
+            `unit-storage-backfill:graphs:stalls:${snapshotId}`,
+          ),
+        );
+      return row?.count ?? 0;
+    };
+    const graphs: UnitStorageBackfillOptions = {
+      idleRatio: 0,
+      pullRequestIds: [fixture.pullRequestId],
+      phases: ["graphs"],
+    };
+    // A sweep shorter than a graph sweep is cut off after reading the units.
+    const short = await backfillUnitStorage(db, Date.now() + 60_000, {
+      ...graphs,
+      maxSlices: 2,
+    });
+    expect(short.more).toBe(true);
+    expect(await attempts()).toBe(0);
+    // A graph sweep counts the attempt before it starts.
+    const whole = await backfillUnitStorage(
+      db,
+      Date.now() + UNIT_STORAGE_GRAPH_SWEEP_MILLISECONDS,
+      { ...graphs, maxSlices: 3 },
+    );
+    expect(whole.more).toBe(true);
+    expect(await attempts()).toBe(1);
+    // Storing the graph forgets its attempts.
+    await backfillToTheEnd(graphs);
+    expect(await attempts()).toBe(0);
+    const [graph] = await db
+      .select()
+      .from(reviewSnapshotDependencyGraphs)
+      .where(eq(reviewSnapshotDependencyGraphs.snapshotId, snapshotId));
+    expect(Buffer.from(graph?.graph ?? [])).toEqual(rowGraph.graph);
+  });
+
   it("finds nothing to correct once every snapshot is stored both ways", async () => {
     const report = await verifyUnitStorage(db, {
       snapshotIds: (await snapshotsNewestFirst()).map(({ id }) => id),
@@ -1027,6 +1076,39 @@ describe("unit storage backfill", () => {
     expect((await storageById()).get(middleId)).toBe(2);
   });
 
+  it("leaves a snapshot that deadlocks for a later sweep and holds the older ones back", async () => {
+    await storeAsRowsOnly();
+    const [newest] = await snapshotsNewestFirst();
+    const newestId = newest?.id ?? "";
+    const restore = await failFileWrites(newestId, "40P01");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const sweep = await backfillUnitStorage(db, Date.now() + 60_000, {
+        ...quick,
+        phases: ["units"],
+      });
+      expect(sweep).toMatchObject({ snapshots: 0, setAside: 0, more: true });
+      // The older snapshots wait, so their versions are not created first.
+      expect(new Set((await storageById()).values())).toEqual(new Set([1]));
+      const kept = await db
+        .select({ key: rateLimits.key, count: rateLimits.count })
+        .from(rateLimits)
+        .where(
+          like(rateLimits.key, `unit-storage-backfill:units:%${newestId}`),
+        );
+      expect(kept).toEqual([
+        { key: `unit-storage-backfill:units:stalls:${newestId}`, count: 1 },
+      ]);
+    } finally {
+      warn.mockRestore();
+      await restore();
+    }
+    const sweeps = await backfillToTheEnd({ ...quick, phases: ["units"] });
+    expect(sweeps.reduce((sum, sweep) => sum + sweep.setAside, 0)).toBe(0);
+    expect(new Set((await storageById()).values())).toEqual(new Set([2]));
+    await forgetBackfillState();
+  });
+
   it("points review state written during a conversion at its version", async () => {
     await storeAsRowsOnly();
     const [newest, older] = await snapshotsNewestFirst();
@@ -1117,8 +1199,33 @@ describe("unit storage backfill", () => {
             .where(eq(reviewConceptLayouts.snapshotId, newest?.id ?? "")),
         ),
       );
-    await backfillToTheEnd({ ...quick, phases: ["units"] });
+    // Sweeps of the other parts leave stored snapshots alone.
+    await backfillToTheEnd(quick);
+    expect(await describeSnapshot(newest?.id ?? "")).not.toEqual(before);
+    // The check of stored snapshots goes on from where the last one stopped,
+    // here just past the snapshot, so it is only filled in once the check
+    // starts from the first snapshot again.
+    /** The key keeping where the check of stored snapshots stopped. */
+    const cursor = () =>
+      db
+        .select({ key: rateLimits.key })
+        .from(rateLimits)
+        .where(like(rateLimits.key, "unit-storage-backfill:concepts:after:%"));
+    await db.insert(rateLimits).values({
+      key: `unit-storage-backfill:concepts:after:${newest?.id}`,
+      count: 0,
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    const concepts = { ...quick, phases: ["concepts" as const] };
+    expect(
+      await backfillUnitStorage(db, Date.now() + 60_000, concepts),
+    ).toEqual(expect.objectContaining({ more: false }));
+    expect(await describeSnapshot(newest?.id ?? "")).not.toEqual(before);
+    expect(await cursor()).toEqual([]);
+    await backfillUnitStorage(db, Date.now() + 60_000, concepts);
     expect(await describeSnapshot(newest?.id ?? "")).toEqual(before);
+    expect(await cursor()).toEqual([]);
+    await forgetBackfillState();
   });
 
   it("compares every file with the same previous snapshot when the one it compared with is retired", async () => {

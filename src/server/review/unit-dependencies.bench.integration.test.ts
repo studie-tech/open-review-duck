@@ -17,6 +17,7 @@ import { db } from "~/server/db";
 import { selectByIdsInChunks } from "~/server/db/select-in-chunks";
 import {
   backfillUnitStorage,
+  UNIT_STORAGE_GRAPH_SWEEP_MILLISECONDS,
   type UnitStorageBackfillSlice,
 } from "~/server/sync/unit-storage-backfill";
 import {
@@ -294,22 +295,47 @@ describe.skipIf(UNITS === 0 && !GRAPH_FILE)("unit dependency storage", () => {
         .delete(reviewSnapshotDependencyGraphs)
         .where(eq(reviewSnapshotDependencyGraphs.snapshotId, snapshotId)),
     );
-    const slices: UnitStorageBackfillSlice[] = [];
-    const backfill = await timed(() =>
-      backfillUnitStorage(db, Date.now() + 600_000, {
-        phases: ["graphs"],
-        pullRequestIds: [pullRequestId],
-        idleRatio: 0,
-        observe: (slice) => {
-          slices.push(slice);
-        },
-      }),
-    );
-    expect(backfill.value).toMatchObject({ graphs: 1, more: false });
-    const longest = Math.max(...slices.map(({ milliseconds }) => milliseconds));
-    report(
-      `backfill: ${backfill.ms} ms for the run in ${slices.length} transactions, the longest ${Math.round(longest)} ms`,
-    );
+    /**
+     * Stores the graph again through the backfill's graph phase, and reports
+     * the transactions it took by step.
+     */
+    const backfillGraph = async (label: string, options: object) => {
+      await db
+        .delete(reviewSnapshotDependencyGraphs)
+        .where(eq(reviewSnapshotDependencyGraphs.snapshotId, snapshotId));
+      const slices: UnitStorageBackfillSlice[] = [];
+      const run = await timed(() =>
+        backfillUnitStorage(
+          db,
+          Date.now() + UNIT_STORAGE_GRAPH_SWEEP_MILLISECONDS,
+          {
+            phases: ["graphs"],
+            pullRequestIds: [pullRequestId],
+            observe: (slice) => {
+              slices.push(slice);
+            },
+            ...options,
+          },
+        ),
+      );
+      expect(run.value).toMatchObject({ graphs: 1, more: false });
+      const busy = slices.reduce(
+        (sum, { milliseconds }) => sum + milliseconds,
+        0,
+      );
+      const longest = Math.max(
+        ...slices.map(({ milliseconds }) => milliseconds),
+      );
+      const steps = [...new Set(slices.map(({ step }) => step))].map((step) => {
+        const of = slices.filter((slice) => slice.step === step);
+        return `${step} ${of.length} in ${Math.round(of.reduce((sum, { milliseconds }) => sum + milliseconds, 0))} ms`;
+      });
+      report(
+        `backfill ${label}: ${run.ms} ms in all, ${Math.round(busy)} ms in ${slices.length} transactions (${steps.join(", ")}), the longest ${Math.round(longest)} ms`,
+      );
+    };
+    await backfillGraph("without pauses", { idleRatio: 0 });
+    await backfillGraph("as a graph sweep runs it", {});
     const [backfilled] = await db
       .select()
       .from(reviewSnapshotDependencyGraphs)
