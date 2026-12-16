@@ -22,6 +22,7 @@ import {
   persistedUnitSourceRange,
   previousSourceRange,
 } from "./source-range";
+import { unitVersionBlobIds } from "./unit-version";
 
 type Database = typeof database;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -191,11 +192,7 @@ export async function persistSnapshotAnalysis(
     return {
       snapshotId: input.snapshotId,
       snapshotFileId: snapshotFile.id,
-      currentBlobId:
-        persistedSource.objectSide === "previous"
-          ? (storedFile.previousBlob?.id ?? storedFile.currentBlob?.id)
-          : (storedFile.currentBlob?.id ?? storedFile.previousBlob?.id),
-      previousBlobId: storedFile.previousBlob?.id,
+      ...unitVersionBlobIds(persistedSource, storedFile),
       stableKey: unit.stableKey,
       path: unit.path,
       language: unit.language,

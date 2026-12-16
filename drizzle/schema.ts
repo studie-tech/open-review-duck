@@ -11,6 +11,7 @@ import {
   pgEnum,
   pgTableCreator,
   primaryKey,
+  smallint,
   text,
   timestamp,
   uniqueIndex,
@@ -713,6 +714,21 @@ export const reviewSnapshots = createTable(
     baseSha: varchar({ length: 64 }).notNull(),
     version: integer().notNull(),
     analysisVersion: integer().notNull().default(1),
+    /**
+     * Where this snapshot's units are stored: 1 in `review_unit` rows only,
+     * 2 in those rows and in the unit arrays of its `snapshot_file` rows, 3 in
+     * the unit arrays only. The arrays name `review_unit_version` rows.
+     */
+    unitStorage: smallint().notNull().default(1),
+    /**
+     * Units a reviewer can sign off, which leaves out whole-file context
+     * units. Null when the snapshot was published without counting them.
+     */
+    reviewableUnitCount: integer(),
+    /** Reviewable units whose semantics differ from the previous snapshot's. */
+    changedUnitCount: integer(),
+    /** Files that hold at least one reviewable unit. */
+    reviewableFileCount: integer(),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [uniqueIndex("snapshot_version_idx").on(t.pullRequestId, t.version)],
@@ -797,9 +813,36 @@ export const snapshotFiles = createTable(
     deletions: integer().notNull().default(0),
     isBinary: boolean().notNull().default(false),
     skipReason: varchar({ length: 32 }),
+    /**
+     * The file's units in this snapshot, as `review_unit_version` ids in
+     * review order. The three arrays after it run parallel to this one: entry
+     * i of each describes unit i here.
+     *
+     * Storing membership on the file row means a snapshot that repeats most of
+     * its predecessor writes only the versions that changed, and one file's
+     * units are read through `snapshot_file_path_idx` without decoding the
+     * rest of the snapshot.
+     */
+    unitIds: uuid().array(),
+    /** Each unit's position in the snapshot's review order. */
+    unitReviewOrders: integer().array(),
+    /** Each unit's depth in the snapshot's dependency order. */
+    unitDepths: integer().array(),
+    /**
+     * Each unit's per-snapshot flags: 1 requires re-review, 2 existed in the
+     * previous snapshot, 4 is a whole-file context unit.
+     */
+    unitFlags: smallint().array(),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
+    // Readers zip the arrays by position, which only works if they agree in
+    // length. Added NOT VALID, so it binds new writes without scanning the
+    // rows that predate it.
+    check(
+      "snapshot_file_unit_arrays_check",
+      sql`cardinality(${t.unitIds}) = cardinality(${t.unitReviewOrders}) and cardinality(${t.unitIds}) = cardinality(${t.unitDepths}) and cardinality(${t.unitIds}) = cardinality(${t.unitFlags})`,
+    ),
     uniqueIndex("snapshot_file_path_idx").on(t.snapshotId, t.path),
     index("snapshot_file_current_blob_idx").on(t.currentBlobId),
     index("snapshot_file_previous_blob_idx").on(t.previousBlobId),
@@ -878,6 +921,82 @@ export const reviewUnits = createTable(
   ],
 );
 
+/**
+ * One immutable review unit payload, shared by every snapshot of its pull
+ * request that contains it unchanged.
+ *
+ * A version is addressed by `payloadDigest`, the SHA-256 of every column here
+ * except `id`, `pullRequestId`, `payloadDigest` and `createdAt` (see
+ * `src/server/sync/unit-version.ts`). Snapshots name versions from the unit
+ * arrays of their `snapshot_file` rows, which also hold what is specific to
+ * one snapshot: review order, depth and flags.
+ *
+ * The blob columns carry no foreign key. A version's blobs are always those of
+ * the `snapshot_file` rows that list it, and blob collection already checks
+ * those rows, so a version no snapshot lists is never read even after its
+ * blobs are gone.
+ */
+export const reviewUnitVersions = createTable(
+  "review_unit_version",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    pullRequestId: uuid()
+      .notNull()
+      .references(() => pullRequests.id, { onDelete: "cascade" }),
+    payloadDigest: bytea().notNull(),
+    analysisVersion: integer().notNull(),
+    stableKey: text().notNull(),
+    path: text().notNull(),
+    language: varchar({ length: 32 }).notNull(),
+    kind: symbolKindEnum().notNull(),
+    name: text().notNull(),
+    signature: text(),
+    startLine: integer().notNull(),
+    endLine: integer().notNull(),
+    startByte: integer().notNull(),
+    endByte: integer().notNull(),
+    previousStartByte: integer(),
+    previousEndByte: integer(),
+    relatedRanges:
+      jsonb().$type<
+        Array<{
+          startLine?: number;
+          endLine?: number;
+          previousStartLine?: number;
+          previousEndLine?: number;
+        }>
+      >(),
+    contentHash: varchar({ length: 64 }).notNull(),
+    semanticHash: varchar({ length: 64 }).notNull(),
+    changeType: sourceChangeTypeEnum().notNull(),
+    complexity: integer().notNull(),
+    changedLineCount: integer().notNull(),
+    currentBlobId: uuid(),
+    previousBlobId: uuid(),
+    createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("review_unit_version_digest_idx").on(
+      t.pullRequestId,
+      t.payloadDigest,
+    ),
+    // Review state is keyed by the code a reviewer saw, so sign-offs and
+    // waits find their versions by stable key and semantic hash. The
+    // migration also INCLUDEs id and contentHash, which drizzle cannot
+    // declare, so the lookup never reads the wide version rows.
+    index("review_unit_version_review_key_idx").on(
+      t.pullRequestId,
+      t.stableKey,
+      t.semanticHash,
+    ),
+    // Symbol peeks look declarations up by name, and file, module and binary
+    // units never answer them.
+    index("review_unit_version_name_idx")
+      .on(t.pullRequestId, t.name)
+      .where(sql`${t.kind} not in ('file', 'module', 'binary')`),
+  ],
+);
+
 export const reviewConceptLayouts = createTable(
   "review_concept_layout",
   {
@@ -888,6 +1007,12 @@ export const reviewConceptLayouts = createTable(
     userId: text().references(() => users.id, { onDelete: "cascade" }),
     source: reviewConceptLayoutSourceEnum().notNull(),
     version: integer().notNull().default(1),
+    /**
+     * The layout whose concepts this one shows. A personal layout that only
+     * locks the baseline points at it instead of copying its concepts, and
+     * goes with it.
+     */
+    baseLayoutId: uuid(),
     lockedAt: timestamp({ withTimezone: true }),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp({ withTimezone: true })
@@ -908,6 +1033,11 @@ export const reviewConceptLayouts = createTable(
     // The unique snapshot indexes are partial, so deleting a snapshot needs a
     // plain one to find every layout it cascades to.
     index("review_concept_layout_snapshot_idx").on(t.snapshotId),
+    foreignKey({
+      columns: [t.baseLayoutId],
+      foreignColumns: [t.id],
+      name: "review_concept_layout_base_fk",
+    }).onDelete("cascade"),
   ],
 );
 
@@ -925,6 +1055,11 @@ export const reviewConcepts = createTable(
     changedLineCount: integer().notNull(),
     fileCount: integer().notNull(),
     oversized: boolean().notNull().default(false),
+    /**
+     * The concept's units as `review_unit_version` ids, in member order: a
+     * unit's position here is its `memberOrder`.
+     */
+    memberUnitIds: uuid().array(),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
@@ -1073,6 +1208,15 @@ export const signOffs = createTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     semanticHash: varchar({ length: 64 }).notNull(),
+    /**
+     * The review subject the sign-off belongs to. With `stableKey` and
+     * `semanticHash` it names the reviewed code in any snapshot of that
+     * subject, not just the one `unitId` belongs to.
+     */
+    pullRequestId: uuid(),
+    stableKey: text(),
+    /** The `review_unit_version` the reviewer signed off, kept for audit. */
+    unitVersionId: uuid(),
     note: text(),
     durationSeconds: integer().notNull().default(0),
     signedOffAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
@@ -1081,6 +1225,11 @@ export const signOffs = createTable(
   (t) => [
     index("sign_off_unit_user_idx").on(t.unitId, t.userId),
     index("sign_off_user_date_idx").on(t.userId, t.signedOffAt),
+    foreignKey({
+      columns: [t.pullRequestId],
+      foreignColumns: [pullRequests.id],
+      name: "sign_off_pull_request_fk",
+    }).onDelete("cascade"),
   ],
 );
 
@@ -1382,6 +1531,8 @@ export const aiJobs = createTable(
       .notNull()
       .references(() => reviewSnapshots.id, { onDelete: "cascade" }),
     unitId: uuid().references(() => reviewUnits.id, { onDelete: "cascade" }),
+    /** The `review_unit_version` a unit-scoped job reviews. */
+    unitVersionId: uuid(),
     userId: text()
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
@@ -1529,6 +1680,11 @@ export const aiJobs = createTable(
     // reviews it. That pair is only checkable if the run a child belongs to can
     // be reached through the child itself.
     uniqueIndex("ai_job_parent_scope_idx").on(t.id, t.parentJobId),
+    foreignKey({
+      columns: [t.unitVersionId],
+      foreignColumns: [reviewUnitVersions.id],
+      name: "ai_job_unit_version_fk",
+    }).onDelete("cascade"),
   ],
 );
 
@@ -1720,6 +1876,8 @@ export const aiReviewFindings = createTable(
     endLine: integer(),
     anchorAmbiguous: boolean().notNull().default(false),
     unitId: uuid().references(() => reviewUnits.id, { onDelete: "set null" }),
+    /** The `review_unit_version` the finding is anchored to, if any. */
+    unitVersionId: uuid(),
     mergedIntoId: varchar({ length: 64 }),
     orderIndex: integer(),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
@@ -1753,6 +1911,11 @@ export const aiReviewFindings = createTable(
     // Evidence links carry the job as well, and that copy is only trustworthy
     // if it can be tied back to the finding.
     uniqueIndex("ai_review_finding_job_scope_idx").on(t.id, t.jobId),
+    foreignKey({
+      columns: [t.unitVersionId],
+      foreignColumns: [reviewUnitVersions.id],
+      name: "ai_review_finding_unit_version_fk",
+    }).onDelete("set null"),
   ],
 );
 
@@ -1907,6 +2070,16 @@ export const reviewComments = createTable(
     unitId: uuid()
       .notNull()
       .references(() => reviewUnits.id, { onDelete: "cascade" }),
+    /** The review subject the comment was written on. */
+    pullRequestId: uuid(),
+    /** The file the comment was written on. */
+    path: text(),
+    /**
+     * The `review_unit_version` the comment was written on. Cleared rather
+     * than cascaded when the version is collected, so the authorship ledger
+     * outlives it.
+     */
+    unitVersionId: uuid(),
     userId: text()
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
@@ -1955,6 +2128,16 @@ export const reviewComments = createTable(
       t.aiJobId,
       t.aiFindingIndex,
     ),
+    foreignKey({
+      columns: [t.pullRequestId],
+      foreignColumns: [pullRequests.id],
+      name: "review_comment_pull_request_fk",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [t.unitVersionId],
+      foreignColumns: [reviewUnitVersions.id],
+      name: "review_comment_unit_version_fk",
+    }).onDelete("set null"),
   ],
 );
 
@@ -1965,6 +2148,14 @@ export const reviewWaits = createTable(
     unitId: uuid()
       .notNull()
       .references(() => reviewUnits.id, { onDelete: "cascade" }),
+    /**
+     * The review subject the wait belongs to. With `stableKey` and
+     * `contentHash` it names the code being waited on in any snapshot of that
+     * subject, so the wait ends once that code changes.
+     */
+    pullRequestId: uuid(),
+    stableKey: text(),
+    contentHash: varchar({ length: 64 }),
     userId: text()
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
@@ -1986,6 +2177,11 @@ export const reviewWaits = createTable(
   (t) => [
     uniqueIndex("review_wait_unit_user_idx").on(t.unitId, t.userId),
     index("review_wait_user_date_idx").on(t.userId, t.waitingSince),
+    foreignKey({
+      columns: [t.pullRequestId],
+      foreignColumns: [pullRequests.id],
+      name: "review_wait_pull_request_fk",
+    }).onDelete("cascade"),
   ],
 );
 
