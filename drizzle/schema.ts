@@ -1032,6 +1032,13 @@ export const reviewConceptLayouts = createTable(
     // The unique snapshot indexes are partial, so deleting a snapshot needs a
     // plain one to find every layout it cascades to.
     index("review_concept_layout_snapshot_idx").on(t.snapshotId),
+    // Deleting a layout finds the layouts based on it through this index.
+    index("review_concept_layout_base_layout_idx").on(t.baseLayoutId),
+    foreignKey({
+      columns: [t.baseLayoutId],
+      foreignColumns: [t.id],
+      name: "review_concept_layout_base_layout_fk",
+    }).onDelete("cascade"),
   ],
 );
 
@@ -1219,6 +1226,18 @@ export const signOffs = createTable(
   (t) => [
     index("sign_off_unit_user_idx").on(t.unitId, t.userId),
     index("sign_off_user_date_idx").on(t.userId, t.signedOffAt),
+    // Deleting a pull request removes its sign-offs, active or not, through
+    // this index; the review key index below only holds active ones.
+    index("sign_off_pull_request_idx").on(t.pullRequestId),
+    // A reviewer's active sign-off on a unit is found by the code it names.
+    index("sign_off_review_key_idx")
+      .on(t.pullRequestId, t.userId, t.stableKey, t.semanticHash)
+      .where(sql`${t.invalidatedAt} is null`),
+    foreignKey({
+      columns: [t.pullRequestId],
+      foreignColumns: [pullRequests.id],
+      name: "sign_off_pull_request_fk",
+    }).onDelete("cascade"),
   ],
 );
 
@@ -1669,6 +1688,8 @@ export const aiJobs = createTable(
     // reviews it. That pair is only checkable if the run a child belongs to can
     // be reached through the child itself.
     uniqueIndex("ai_job_parent_scope_idx").on(t.id, t.parentJobId),
+    // Collecting a version deletes the unit jobs run on it.
+    index("ai_job_unit_version_idx").on(t.unitVersionId),
     foreignKey({
       columns: [t.unitVersionId],
       foreignColumns: [reviewUnitVersions.id],
@@ -1900,6 +1921,10 @@ export const aiReviewFindings = createTable(
     // Evidence links carry the job as well, and that copy is only trustworthy
     // if it can be tied back to the finding.
     uniqueIndex("ai_review_finding_job_scope_idx").on(t.id, t.jobId),
+    // Collecting a version clears the findings anchored to it.
+    index("ai_review_finding_unit_version_idx")
+      .on(t.unitVersionId)
+      .where(sql`${t.unitVersionId} is not null`),
     foreignKey({
       columns: [t.unitVersionId],
       foreignColumns: [reviewUnitVersions.id],
@@ -2117,11 +2142,25 @@ export const reviewComments = createTable(
       t.aiJobId,
       t.aiFindingIndex,
     ),
+    // Who published a provider comment is asked by pull request, and
+    // deleting a pull request finds its comments through the leading column.
+    index("review_comment_pull_request_comment_idx").on(
+      t.pullRequestId,
+      t.providerCommentExternalId,
+    ),
+    // A unit's discussion lists its comments in order, and collecting a
+    // version clears the comments written on it.
+    index("review_comment_unit_version_idx").on(t.unitVersionId, t.createdAt),
     foreignKey({
       columns: [t.unitVersionId],
       foreignColumns: [reviewUnitVersions.id],
       name: "review_comment_unit_version_fk",
     }).onDelete("set null"),
+    foreignKey({
+      columns: [t.pullRequestId],
+      foreignColumns: [pullRequests.id],
+      name: "review_comment_pull_request_fk",
+    }).onDelete("cascade"),
   ],
 );
 
@@ -2161,6 +2200,19 @@ export const reviewWaits = createTable(
   (t) => [
     uniqueIndex("review_wait_unit_user_idx").on(t.unitId, t.userId),
     index("review_wait_user_date_idx").on(t.userId, t.waitingSince),
+    // A reviewer's wait on a unit is found by the code it names, and
+    // deleting a pull request finds its waits through the leading column.
+    index("review_wait_review_key_idx").on(
+      t.pullRequestId,
+      t.userId,
+      t.stableKey,
+      t.contentHash,
+    ),
+    foreignKey({
+      columns: [t.pullRequestId],
+      foreignColumns: [pullRequests.id],
+      name: "review_wait_pull_request_fk",
+    }).onDelete("cascade"),
   ],
 );
 
