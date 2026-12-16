@@ -1,11 +1,13 @@
-import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { randomBytes, randomUUID } from "node:crypto";
+import { and, asc, desc, eq, inArray, isNull, like, sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   aiJobs,
   managedAiModels,
   providerConnections,
   pullRequests,
+  rateLimits,
   repositories,
   repositoryBranchMonitors,
   reviewComments,
@@ -531,6 +533,86 @@ describe("review unit versions", () => {
       .where(eq(reviewUnitVersions.id, fresh?.id ?? ""));
   });
 
+  it("goes on where the last sweep of a pull request's versions stopped", async () => {
+    const [template] = await db
+      .select()
+      .from(reviewUnitVersions)
+      .where(eq(reviewUnitVersions.pullRequestId, fixture.pullRequestId))
+      .limit(1);
+    if (!template) throw new Error("expected a version");
+    const { id: _id, createdAt: _createdAt, ...payload } = template;
+    /** Inserts a version no snapshot lists, whose digest starts with `lead`. */
+    const orphan = async (lead: number) => {
+      const [row] = await db
+        .insert(reviewUnitVersions)
+        .values({
+          ...payload,
+          payloadDigest: Buffer.concat([
+            Buffer.alloc(4, lead),
+            randomBytes(12),
+          ]),
+        })
+        .returning({ id: reviewUnitVersions.id });
+      if (!row) throw new Error("expected an inserted version");
+      return row.id;
+    };
+    const listed = new Set<string>();
+    for (const { id } of await db
+      .select({ id: reviewSnapshots.id })
+      .from(reviewSnapshots)
+      .where(eq(reviewSnapshots.pullRequestId, fixture.pullRequestId))) {
+      for (const versionId of await listedVersionIds(id)) listed.add(versionId);
+    }
+    const first = await orphan(0x00);
+    const last = await orphan(0xff);
+    const total = (await allVersionIds()).size;
+    const batchSize = Math.ceil(total / 4);
+    /** Runs one statement of the sweep on the fixture's pull request. */
+    const sweepOnce = () =>
+      pruneUnlistedUnitVersions(db, Date.now() + 60_000, {
+        createdBefore: new Date(Date.now() + 60_000),
+        pullRequestIds: [fixture.pullRequestId],
+        batchSize,
+        statementsPerPullRequest: 1,
+      });
+    /** The keys keeping where the sweep of the pull request stopped. */
+    const cursors = () =>
+      db
+        .select({ key: rateLimits.key })
+        .from(rateLimits)
+        .where(
+          like(rateLimits.key, `unit-version-sweep:${fixture.pullRequestId}:%`),
+        );
+
+    expect((await sweepOnce()).more).toBe(true);
+    expect((await allVersionIds()).has(first)).toBe(false);
+    expect(await cursors()).toHaveLength(1);
+    // Each run goes on from where the last one stopped, so the last digest
+    // is reached in as many runs as the batches it takes.
+    let runs = 1;
+    while ((await allVersionIds()).has(last) && runs < 6) {
+      await sweepOnce();
+      runs += 1;
+    }
+    expect((await allVersionIds()).has(last)).toBe(false);
+
+    // A walk that reaches the last digest starts again from the first.
+    const again = await orphan(0x00);
+    runs = 0;
+    while ((await allVersionIds()).has(again) && runs < 6) {
+      await sweepOnce();
+      runs += 1;
+    }
+    expect((await allVersionIds()).has(again)).toBe(false);
+    const after = await allVersionIds();
+    for (const id of listed) expect(after.has(id)).toBe(true);
+    await db
+      .delete(rateLimits)
+      .where(
+        like(rateLimits.key, `unit-version-sweep:${fixture.pullRequestId}:%`),
+      );
+  });
+
   it("names the members' versions on a concept layout a reviewer writes", async () => {
     const snapshot = heads.e;
     const reviewable = (
@@ -860,5 +942,59 @@ describe("review unit versions", () => {
         })
         .where(eq(snapshotFiles.id, file.id));
     }
+  });
+
+  it("deletes under the publication lock only versions no snapshot listed", async () => {
+    const deleted = await publish("f2", new Map([[8, 5]]));
+    const elsewhere = new Set<string>();
+    for (const { id } of await db
+      .select({ id: reviewSnapshots.id })
+      .from(reviewSnapshots)
+      .where(eq(reviewSnapshots.pullRequestId, fixture.pullRequestId))) {
+      if (id === deleted.id) continue;
+      for (const versionId of await listedVersionIds(id)) {
+        elsewhere.add(versionId);
+      }
+    }
+    const own = (await listedVersionIds(deleted.id)).filter(
+      (id) => !elsewhere.has(id),
+    );
+    expect(own.length).toBeGreaterThan(0);
+    expect(elsewhere.size).toBeGreaterThan(own.length);
+
+    const dialect = new PgDialect();
+    const locked = new Set<string>();
+    /** Runs each step on its own, noting the version ids a locked one names. */
+    const step: SnapshotDeletionStep = (work, options) =>
+      db.transaction((tx) => {
+        if (!options?.publication) return work(tx);
+        const execute = tx.execute.bind(tx);
+        const noting = new Proxy(tx, {
+          get(target, property, receiver) {
+            if (property !== "execute") {
+              return Reflect.get(target, property, receiver);
+            }
+            return (query: Parameters<typeof tx.execute>[0]) => {
+              const { params } = dialect.sqlToQuery(
+                query as Parameters<PgDialect["sqlToQuery"]>[0],
+              );
+              for (const param of params) {
+                if (typeof param !== "string" || !param.startsWith("{")) {
+                  continue;
+                }
+                for (const id of param.slice(1, -1).split(",")) locked.add(id);
+              }
+              return execute(query);
+            };
+          },
+        });
+        return work(noting);
+      });
+
+    expect(await deleteReviewSnapshot(step, deleted.id)).toBe(true);
+    expect([...locked].sort()).toEqual([...own].sort());
+    const after = await allVersionIds();
+    for (const id of own) expect(after.has(id)).toBe(false);
+    for (const id of elsewhere) expect(after.has(id)).toBe(true);
   });
 });

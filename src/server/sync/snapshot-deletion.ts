@@ -658,11 +658,15 @@ export async function deleteReviewSnapshot(
  * Deletes those of a pull request's unit versions, among `candidates`, that
  * none of its snapshots lists.
  *
- * Each batch is deleted under the publication lock, and the statement itself
- * checks every snapshot of the pull request: publication and the unit storage
+ * A first pass, without the publication lock, keeps only the candidates no
+ * snapshot lists, which after a snapshot deletion are few. A version listed
+ * at that moment can only become unlisted later, by another deletion, and the
+ * sweep of unlisted versions collects it then. The rest are deleted under the
+ * publication lock, a batch at a time, and that statement checks every
+ * snapshot of the pull request again: publication and the unit storage
  * backfill can list a version again, in a new snapshot or an older one, and
  * both do so under the same lock. A version can only be listed by a file
- * with its own path, so each candidate reads one file of each snapshot.
+ * with its own path, so each check reads one file of each snapshot.
  */
 async function deleteUnlistedUnitVersions(
   step: SnapshotDeletionStep,
@@ -671,10 +675,19 @@ async function deleteUnlistedUnitVersions(
 ) {
   if (candidates.length === 0) return;
   const versionTable = sql.identifier(getTableName(reviewUnitVersions));
+  const unlisted: string[] = [];
+  await inBatches(step, "unitVersions", candidates, async (tx, batch) => {
+    const { rows } = await tx.execute<{ id: string }>(sql`
+      select version.id from ${versionTable} version
+      where version.id = any(${uuidArray(batch)})
+        and version."pullRequestId" = ${pullRequestId}
+        and not ${unitVersionListed(pullRequestId, sql`version`)}`);
+    unlisted.push(...rows.map(({ id }) => id));
+  });
   await inBatches(
     step,
     "unitVersions",
-    candidates,
+    unlisted,
     (tx, batch) =>
       tx.execute(sql`
         delete from ${versionTable} version
