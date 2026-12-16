@@ -45,6 +45,7 @@ import {
   repositoryBranchExternalId,
 } from "~/server/sync/publication-lock";
 import { pruneReviewSnapshotsAndDrain } from "~/server/workflows/retention-drain-start";
+import { startUnitStorageBackfillQuietly } from "~/server/workflows/unit-storage-backfill-start";
 import { analyzeRepository } from "./isolated-analysis";
 
 type Database = typeof database;
@@ -998,6 +999,7 @@ export async function pruneRepositoryBranchSnapshots(
       monitor.repositoryId,
       deadline,
     );
+    await startUnitStorageBackfillQuietly(db);
     return sweep.deleted;
   } catch {
     // Retention is maintenance rather than part of a successful branch sync.

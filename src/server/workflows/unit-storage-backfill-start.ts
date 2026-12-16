@@ -1,6 +1,8 @@
 import "server-only";
 
+import { sql } from "drizzle-orm";
 import { start } from "workflow/api";
+import { rateLimits, reviewSnapshots } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import {
   backfillUnitStorage,
@@ -43,5 +45,64 @@ export async function backfillUnitStorageAndContinue(
     return { ...sweep, continuing };
   } finally {
     if (!continuing) await unitStorageBackfillLease.release(db, generation);
+  }
+}
+
+/**
+ * How long one start of the durable backfill after a sync keeps later syncs
+ * from looking again. Snapshots the backfill set aside still wait for it, so
+ * without this every sync would start a backfill that finds nothing to do.
+ */
+const START_INTERVAL = "30 minutes";
+
+/**
+ * Starts the durable unit storage backfill when snapshots still wait for it,
+ * at most once per {@link START_INTERVAL} and never while a backfill runs.
+ *
+ * Syncs call this so a backlog drains without waiting for the nightly
+ * maintenance run. It does no backfill work itself, and reports whether it
+ * started one.
+ */
+export async function startUnitStorageBackfill(db: Database) {
+  const [turn] = await db
+    .insert(rateLimits)
+    .values({
+      key: "unit-storage-backfill:start",
+      count: 1,
+      expiresAt: sql`now() + ${START_INTERVAL}::interval`,
+    })
+    .onConflictDoUpdate({
+      target: rateLimits.key,
+      set: { count: sql`1`, expiresAt: sql`excluded."expiresAt"` },
+      setWhere: sql`${rateLimits.expiresAt} <= now()`,
+    })
+    .returning({ key: rateLimits.key });
+  if (!turn) return false;
+  const [waiting] = await db
+    .select({ id: reviewSnapshots.id })
+    .from(reviewSnapshots)
+    .where(sql`${reviewSnapshots.unitStorage} = 1`)
+    .limit(1);
+  if (!waiting) return false;
+  const generation = await unitStorageBackfillLease.claim(db);
+  if (generation === undefined) return false;
+  try {
+    await start(unitStorageBackfillWorkflow, [generation]);
+    return true;
+  } catch (cause) {
+    await unitStorageBackfillLease.release(db, generation);
+    throw cause;
+  }
+}
+
+/** Starts the backfill like {@link startUnitStorageBackfill}, logging instead of throwing. */
+export async function startUnitStorageBackfillQuietly(db: Database) {
+  try {
+    return await startUnitStorageBackfill(db);
+  } catch (cause) {
+    console.error("The unit storage backfill could not start", {
+      name: cause instanceof Error ? cause.name : "UnknownError",
+    });
+    return false;
   }
 }
