@@ -25,6 +25,7 @@ import { snapshotPublicationLockKey } from "./publication-lock";
 import {
   deleteReviewSnapshot,
   isStatementTimeout,
+  PublicationBusy,
   retireSnapshot,
   SnapshotDeletionStalled,
   type SnapshotDeletionStep,
@@ -363,17 +364,21 @@ const DELETION_STATEMENT_MILLISECONDS = 5_000;
 
 /**
  * Makes a runner of bounded units of work: each runs in a transaction that
- * cannot outlive the deadline, optionally under an advisory lock.
+ * cannot outlive the deadline, optionally under a publication lock.
  *
  * A statement that reaches its own limit before the deadline fails with its
  * timeout, for the caller to handle; reaching the deadline raises
- * {@link SweepDeadlineReached}, which ends the sweep.
+ * {@link SweepDeadlineReached}, which ends the sweep. With `skipIfLocked`,
+ * the lock is taken only if it is free, before any statement limit applies,
+ * and {@link PublicationBusy} is raised if it is not; without it, waiting for
+ * the lock counts against the statement limit.
  */
 function boundedTransactions(db: Database, deadline: number) {
   return async <T>(
     work: (tx: Transaction) => Promise<T>,
     options: {
       lockKey?: string;
+      skipIfLocked?: boolean;
       repeatableRead?: boolean;
       statementMilliseconds?: number;
     } = {},
@@ -387,10 +392,18 @@ function boundedTransactions(db: Database, deadline: number) {
     try {
       return await db.transaction(
         async (tx) => {
+          if (options.lockKey && options.skipIfLocked) {
+            const [lock] = await tx
+              .execute<{ taken: boolean }>(
+                sql`select pg_try_advisory_xact_lock(hashtext(${options.lockKey})) as taken`,
+              )
+              .then(({ rows }) => rows);
+            if (!lock?.taken) throw new PublicationBusy();
+          }
           await tx.execute(
             sql`select set_config('statement_timeout', ${`${statementMilliseconds}ms`}, true), set_config('transaction_timeout', ${`${remainingMilliseconds + TRANSACTION_GRACE_MILLISECONDS}ms`}, true)`,
           );
-          if (options.lockKey) {
+          if (options.lockKey && !options.skipIfLocked) {
             await tx.execute(
               sql`select pg_advisory_xact_lock(hashtext(${options.lockKey}))`,
             );
@@ -583,7 +596,8 @@ export interface RetentionSweep {
  * Only the deadline ends a sweep. A deletion step that hits its statement
  * limit is repeated with a smaller batch, and a pull request whose step does
  * not fit even then waits for a later sweep while the others take their
- * turns.
+ * turns. So does a pull request that is publishing a snapshot when its unit
+ * versions are due to be deleted.
  */
 export async function pruneExpiredReviewSnapshots(
   db: Database,
@@ -599,7 +613,8 @@ export async function pruneExpiredReviewSnapshots(
    * publication lock, but each step claims the snapshot, and a sweep that
    * finds another deleting it leaves the snapshot to that one. Only batched
    * steps, which shrink when they time out, run under the deletion limit,
-   * and only the steps that delete unit versions take the publication lock.
+   * and only the steps that delete unit versions take the publication lock,
+   * which they do not wait for.
    */
   const deletionSteps =
     (snapshotId: string, lockKey: string): SnapshotDeletionStep =>
@@ -618,12 +633,13 @@ export async function pruneExpiredReviewSnapshots(
           ...(batched
             ? { statementMilliseconds: deletionStatementMilliseconds }
             : {}),
-          ...(publication ? { lockKey } : {}),
+          ...(publication ? { lockKey, skipIfLocked: true } : {}),
         },
       );
 
   let deleted = 0;
   let stalled = false;
+  let deferred = false;
   try {
     const scopes = stalledLast(await sweepScopes(db, repositoryId), Date.now());
     const replanned = new Set<string>();
@@ -688,6 +704,14 @@ export async function pruneExpiredReviewSnapshots(
         // Another sweep is deleting this snapshot; it finishes the pull
         // request's backlog too.
         if (cause instanceof SnapshotBusy) continue;
+        // The pull request is publishing, which can take longer than a step
+        // may run. Its versions wait for a later sweep, and its next snapshot
+        // would only have to wait for the same lock to retire.
+        if (cause instanceof PublicationBusy) {
+          if (cause.snapshotRemoved) deleted += 1;
+          deferred = true;
+          continue;
+        }
         // A step that cannot finish within its limit even at its smallest
         // batch leaves this pull request until a later sweep, and the rest
         // take their turns now. Every step that finished has committed.
@@ -714,7 +738,7 @@ export async function pruneExpiredReviewSnapshots(
     if (cause instanceof SweepDeadlineReached) return { deleted, more: true };
     throw cause;
   }
-  return { deleted, more: stalled };
+  return { deleted, more: stalled || deferred };
 }
 
 /** How old an unlisted unit version must be before the sweep deletes it. */
@@ -771,9 +795,10 @@ export interface UnitVersionSweep {
  * Deleting a snapshot deletes the versions only it listed, so this finds
  * those whose snapshot deletion stopped before it got to them. Each pull
  * request is swept under its publication lock, so a version a snapshot is
- * being published with is never taken. Pull requests are visited in random
- * order until the deadline, so a backlog one run cannot finish is covered by
- * later runs; one whose statement times out is left for a later run too.
+ * being published with is never taken; one that is publishing is left for a
+ * later run. Pull requests are visited in random order until the deadline, so
+ * a backlog one run cannot finish is covered by later runs; one whose
+ * statement times out is left for a later run too.
  */
 export async function pruneUnlistedUnitVersions(
   db: Database,
@@ -823,12 +848,19 @@ export async function pruneUnlistedUnitVersions(
                 createdBefore,
                 UNLISTED_VERSION_BATCH_SIZE,
               ),
-            { lockKey: snapshotPublicationLockKey(subject) },
+            {
+              lockKey: snapshotPublicationLockKey(subject),
+              skipIfLocked: true,
+            },
           );
           deleted += removed;
           if (removed < UNLISTED_VERSION_BATCH_SIZE) break;
         }
       } catch (cause) {
+        if (cause instanceof PublicationBusy) {
+          more = true;
+          continue;
+        }
         if (!isStatementTimeout(cause)) throw cause;
         more = true;
         console.warn(

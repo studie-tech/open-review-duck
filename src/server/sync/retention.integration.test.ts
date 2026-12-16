@@ -18,7 +18,9 @@ import {
   reviewComments,
   reviewSnapshots,
   reviewUnits,
+  reviewUnitVersions,
   signOffs,
+  snapshotFiles,
   users,
   workspaceMembers,
   workspaces,
@@ -35,8 +37,13 @@ import {
 } from "~/server/review/published-snapshots";
 import { readerFile, readerIndex } from "~/server/review/reader";
 import {
+  lockSnapshotPublication,
+  snapshotPublicationLockKey,
+} from "./publication-lock";
+import {
   forgetStalledSnapshotDeletions,
   pruneExpiredReviewSnapshots,
+  pruneUnlistedUnitVersions,
 } from "./retention";
 import {
   deleteReviewSnapshot,
@@ -1488,6 +1495,101 @@ describe("adaptive deletion batches", () => {
     }
     expect(await prunedCount(db, repositoryId)).toBe(1);
     expect(await survivingVersions(stuck)).toEqual([2]);
+  });
+
+  it("leaves unit versions to a later sweep while their pull request publishes", async () => {
+    const repositoryId = randomUUID();
+    await db.insert(repositories).values(repository(repositoryId, 5));
+    const publishing = pullRequest(randomUUID(), 321, repositoryId);
+    await db.insert(pullRequests).values(publishing);
+    const units = [{ key: "alpha", semanticHash: "a1" }];
+    const old = await publish(publishing.id, 1, units);
+    await publish(publishing.id, 2, units);
+    const [version] = await db
+      .insert(reviewUnitVersions)
+      .values({
+        pullRequestId: publishing.id,
+        payloadDigest: Buffer.from(randomUUID().replaceAll("-", ""), "hex"),
+        analysisVersion: 1,
+        stableKey: "alpha",
+        path: "src/history.ts",
+        language: "typescript",
+        kind: "function",
+        name: "alpha",
+        startLine: 1,
+        endLine: 5,
+        startByte: 0,
+        endByte: 40,
+        contentHash: "a1",
+        semanticHash: "a1",
+        changeType: "modified",
+        complexity: 1,
+        changedLineCount: 1,
+      })
+      .returning({ id: reviewUnitVersions.id });
+    if (!version) throw new Error("The fixture is missing");
+    await db.insert(snapshotFiles).values({
+      snapshotId: old.snapshotId,
+      path: "src/history.ts",
+      language: "typescript",
+      changeType: "modified",
+      unitIds: [version.id],
+      unitReviewOrders: [0],
+      unitDepths: [0],
+      unitFlags: [0],
+    });
+    await db.transaction((tx) => retireSnapshot(tx, old.snapshotId));
+    /** Reports whether the version is still stored. */
+    const versionKept = async () =>
+      (
+        await db
+          .select({ id: reviewUnitVersions.id })
+          .from(reviewUnitVersions)
+          .where(eq(reviewUnitVersions.id, version.id))
+      ).length === 1;
+
+    // A publication of the pull request holds its lock throughout.
+    const released = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    const publication = db.transaction(async (tx) => {
+      await lockSnapshotPublication(tx, snapshotPublicationLockKey(publishing));
+      held.resolve();
+      await released.promise;
+    });
+    await held.promise;
+    const warn = vi.spyOn(console, "warn");
+    try {
+      const started = Date.now();
+      expect(
+        await pruneExpiredReviewSnapshots(
+          db,
+          repositoryId,
+          Date.now() + 60_000,
+          { deletionStatementMilliseconds: 2_000 },
+        ),
+      ).toEqual({ deleted: 1, more: true });
+      // The step neither waited for the lock nor counted as a slow batch.
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(snapshotDeletionBatchSize("unitVersions")).toBe(1_000);
+      expect(warn).not.toHaveBeenCalled();
+      expect(await survivingVersions(publishing.id)).toEqual([2]);
+      expect(await versionKept()).toBe(true);
+
+      // The sweep of unlisted versions leaves the pull request too.
+      await db
+        .update(reviewUnitVersions)
+        .set({ createdAt: daysAgo(2) })
+        .where(eq(reviewUnitVersions.id, version.id));
+      const sweep = await pruneUnlistedUnitVersions(db, Date.now() + 60_000);
+      expect(sweep.more).toBe(true);
+      expect(await versionKept()).toBe(true);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      released.resolve();
+      await publication;
+    }
+    await pruneUnlistedUnitVersions(db, Date.now() + 60_000);
+    expect(await versionKept()).toBe(false);
   });
 
   it("keeps the longer limit for steps that cannot shrink", async () => {
