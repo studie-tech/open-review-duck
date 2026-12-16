@@ -462,6 +462,29 @@ export function unitVersionIdOfUnit(unitId: SQLWrapper | string): SQL {
 }
 
 /**
+ * Maps the stable keys of a snapshot's units in these files to the
+ * `review_unit_version` ids the files list for them, in one read of the files'
+ * unit arrays. A snapshot stored without versions maps nothing.
+ */
+export async function unitVersionIdsByStableKey(
+  db: Pick<Reader, "execute">,
+  snapshotId: string,
+  paths: readonly string[],
+): Promise<Map<string, string>> {
+  if (paths.length === 0) return new Map();
+  const fileTable = sql.identifier(getTableName(snapshotFiles));
+  const versionTable = sql.identifier(getTableName(reviewUnitVersions));
+  const { rows } = await db.execute<{ stableKey: string; id: string }>(sql`
+    select version."stableKey", version.id
+    from ${fileTable} file
+    cross join lateral unnest(file."unitIds") as member(id)
+    join ${versionTable} version on version.id = member.id
+    where file."snapshotId" = ${snapshotId}
+      and file.path = any(${sql.param([...new Set(paths)])}::text[])`);
+  return new Map(rows.map(({ stableKey, id }) => [stableKey, id]));
+}
+
+/**
  * Reads the published version of the snapshots holding these units, and holds
  * those snapshots with a share lock until the transaction ends.
  */

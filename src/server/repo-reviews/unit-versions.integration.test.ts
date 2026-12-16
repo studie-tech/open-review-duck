@@ -531,6 +531,106 @@ describe("review unit versions", () => {
       .where(eq(reviewUnitVersions.id, fresh?.id ?? ""));
   });
 
+  it("names the members' versions on a concept layout a reviewer writes", async () => {
+    const snapshot = heads.e;
+    const reviewable = (
+      await db
+        .select({
+          id: reviewUnits.id,
+          path: reviewUnits.path,
+          kind: reviewUnits.kind,
+        })
+        .from(reviewUnits)
+        .where(eq(reviewUnits.snapshotId, snapshot.id))
+    ).filter(({ kind }) => kind !== "file");
+    const byPath = new Map<string, string[]>();
+    for (const unit of reviewable) {
+      byPath.set(unit.path, [...(byPath.get(unit.path) ?? []), unit.id]);
+    }
+    const concepts = [...byPath].map(([path, memberUnitIds]) => ({
+      title: path,
+      memberUnitIds,
+    }));
+    expect(concepts.some(({ memberUnitIds }) => memberUnitIds.length > 1)).toBe(
+      true,
+    );
+    const keyByUnitId = new Map(
+      (
+        await db
+          .select({ id: reviewUnits.id, stableKey: reviewUnits.stableKey })
+          .from(reviewUnits)
+          .where(eq(reviewUnits.snapshotId, snapshot.id))
+      ).map(({ id, stableKey }) => [id, stableKey]),
+    );
+    let expectedVersion = 1;
+    /**
+     * Writes the reviewer's layout and reads back each concept's stored
+     * version ids beside its members' stable keys in member order.
+     */
+    const replace = async () => {
+      const { layoutId, version } = await caller().replacePersonalConceptLayout(
+        {
+          pullRequestId: fixture.pullRequestId,
+          snapshotId: snapshot.id,
+          expectedVersion,
+          source: "manual",
+          concepts,
+        },
+      );
+      expectedVersion = version;
+      const written = await db
+        .select({
+          id: reviewConcepts.id,
+          memberUnitIds: reviewConcepts.memberUnitIds,
+        })
+        .from(reviewConcepts)
+        .where(eq(reviewConcepts.layoutId, layoutId));
+      return Promise.all(
+        written.map(async (concept) => ({
+          memberUnitIds: concept.memberUnitIds,
+          memberKeys: (
+            await db
+              .select({ unitId: reviewConceptMembers.unitId })
+              .from(reviewConceptMembers)
+              .where(eq(reviewConceptMembers.conceptId, concept.id))
+              .orderBy(asc(reviewConceptMembers.memberOrder))
+          ).map(({ unitId }) => keyByUnitId.get(unitId)),
+        })),
+      );
+    };
+
+    // A snapshot stored without versions has none to name.
+    await db
+      .update(reviewSnapshots)
+      .set({ unitStorage: 1 })
+      .where(eq(reviewSnapshots.id, snapshot.id));
+    const unversioned = await replace().finally(() =>
+      db
+        .update(reviewSnapshots)
+        .set({ unitStorage: 2 })
+        .where(eq(reviewSnapshots.id, snapshot.id)),
+    );
+    expect(unversioned).toHaveLength(concepts.length);
+    for (const concept of unversioned) expect(concept.memberUnitIds).toBeNull();
+
+    const versioned = await replace();
+    const versions = await versionsById(await listedVersionIds(snapshot.id));
+    expect(versioned).toHaveLength(concepts.length);
+    for (const concept of versioned) {
+      expect(
+        (concept.memberUnitIds ?? []).map((id) => versions.get(id)?.stableKey),
+      ).toEqual(concept.memberKeys);
+    }
+    await db
+      .delete(reviewConceptLayouts)
+      .where(
+        and(
+          eq(reviewConceptLayouts.snapshotId, snapshot.id),
+          eq(reviewConceptLayouts.userId, fixture.userId),
+        ),
+      );
+  });
+
   it("stores the review subject and version on review state written after publication", async () => {
     const snapshot = heads.e;
     const versions = await versionIdByKey(snapshot.id);
