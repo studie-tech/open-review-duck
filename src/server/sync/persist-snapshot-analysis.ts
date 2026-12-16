@@ -325,7 +325,7 @@ export function snapshotUnitMembership(
 }
 
 /** Writes a payload digest as a map key. */
-function digestKey(digest: Uint8Array) {
+export function digestKey(digest: Uint8Array) {
   return Buffer.from(
     digest.buffer,
     digest.byteOffset,

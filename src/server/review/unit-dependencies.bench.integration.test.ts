@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
 import { eq, sql } from "drizzle-orm";
@@ -16,6 +15,10 @@ import {
 } from "@/drizzle/schema";
 import { db } from "~/server/db";
 import { selectByIdsInChunks } from "~/server/db/select-in-chunks";
+import {
+  backfillUnitStorage,
+  type UnitStorageBackfillSlice,
+} from "~/server/sync/unit-storage-backfill";
 import {
   persistSnapshotDependencyGraph,
   readSnapshotDependencyGraph,
@@ -291,20 +294,19 @@ describe.skipIf(UNITS === 0 && !GRAPH_FILE)("unit dependency storage", () => {
         .delete(reviewSnapshotDependencyGraphs)
         .where(eq(reviewSnapshotDependencyGraphs.snapshotId, snapshotId)),
     );
+    const slices: UnitStorageBackfillSlice[] = [];
     const backfill = await timed(() =>
-      execFileSync(
-        process.execPath,
-        ["scripts/backfill-unit-dependency-graphs.ts", "--pause-ms", "0"],
-        {
-          encoding: "utf8",
-          env: {
-            ...process.env,
-            MIGRATION_DATABASE_URL: process.env.DATABASE_URL,
-          },
-        },
-      ),
+      backfillUnitStorage(db, Date.now() + 600_000, {
+        phases: ["graphs"],
+        idleRatio: 0,
+        observe: (slice) => slices.push(slice),
+      }),
     );
-    report(`backfill: ${backfill.ms} ms for the run\n${backfill.value.trim()}`);
+    expect(backfill.value).toMatchObject({ graphs: 1, more: false });
+    const longest = Math.max(...slices.map(({ milliseconds }) => milliseconds));
+    report(
+      `backfill: ${backfill.ms} ms for the run in ${slices.length} transactions, the longest ${Math.round(longest)} ms`,
+    );
     const [backfilled] = await db
       .select()
       .from(reviewSnapshotDependencyGraphs)
