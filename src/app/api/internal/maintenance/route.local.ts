@@ -35,6 +35,12 @@ export async function POST(request: Request) {
   }
   const deadline = Date.now() + 60_000;
   const params = new URL(request.url).searchParams;
+  let verification: ReturnType<typeof unitStorageVerificationRequest>;
+  try {
+    verification = unitStorageVerificationRequest(params, deadline);
+  } catch (cause) {
+    return invalidRequest(cause);
+  }
   const tasks = {
     repositoryBranches: () =>
       reconcileRepositoryBranchMonitors(db, {
@@ -49,8 +55,7 @@ export async function POST(request: Request) {
     snapshots: () => pruneReviewSnapshotsAndDrain(db, undefined, deadline),
     unitVersions: () => pruneUnlistedUnitVersions(db, deadline),
     unitStorage: () => backfillUnitStorageAndContinue(db, deadline),
-    unitStorageVerification: () =>
-      verifyUnitStorage(db, unitStorageVerificationRequest(params, deadline)),
+    unitStorageVerification: () => verifyUnitStorage(db, verification),
     reviewStats: () => reconcileReviewStats(db, { deadline }),
     rateLimits: () => pruneExpiredRateLimits(db),
     streamLeases: () => pruneExpiredAiStreamLeases(db),
@@ -60,13 +65,18 @@ export async function POST(request: Request) {
   try {
     selected = selectMaintenanceTasks(tasks, params.get("only"));
   } catch (cause) {
-    return NextResponse.json(
-      { error: cause instanceof Error ? cause.message : "Unknown tasks" },
-      { status: 400 },
-    );
+    return invalidRequest(cause);
   }
   const outcome = await settleMaintenanceTasks(selected);
   return NextResponse.json(outcome.results, {
     status: outcome.failed ? 500 : 200,
   });
+}
+
+/** Answers a maintenance request whose options cannot be read. */
+function invalidRequest(cause: unknown) {
+  return NextResponse.json(
+    { error: cause instanceof Error ? cause.message : "Invalid request" },
+    { status: 400 },
+  );
 }

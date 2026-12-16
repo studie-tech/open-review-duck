@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
-import { eq } from "drizzle-orm";
+import {
+  eq,
+  getTableName,
+  like,
+  sql,
+  TransactionRollbackError,
+} from "drizzle-orm";
 import { afterAll, describe, expect, it } from "vitest";
 import {
   providerConnections,
@@ -11,12 +17,15 @@ import {
   reviewConcepts,
   reviewSnapshots,
   reviewUnits,
+  reviewUnitVersions,
   signOffs,
   snapshotFiles,
   users,
   workspaces,
 } from "@/drizzle/schema";
 import { db } from "~/server/db";
+import { pruneUnlistedUnitVersions } from "./retention";
+import { deleteReviewSnapshot, unitVersionListed } from "./snapshot-deletion";
 import {
   backfillUnitStorage,
   type UnitStorageBackfillSlice,
@@ -24,18 +33,22 @@ import {
 import { verifyUnitStorage } from "./unit-storage-verification";
 
 /**
- * Times storing two repository snapshots kept as unit rows as unit versions,
- * a transaction at a time. It only runs when asked for:
+ * Times storing repository snapshots kept as unit rows as unit versions, a
+ * transaction at a time, and collecting versions once they are stored. It
+ * only runs when asked for:
  *
- *   UNIT_STORAGE_BENCH_UNITS=46000 \
- *   UNIT_STORAGE_BENCH_REPORT=/tmp/unit-storage.txt \
+ *   UNIT_STORAGE_BENCH_UNITS=46000 UNIT_STORAGE_BENCH_SNAPSHOTS=2 \
+ *   UNIT_STORAGE_BENCH_REVIEWERS=5 UNIT_STORAGE_BENCH_REPORT=/tmp/unit-storage.txt \
  *     pnpm test:integration src/server/sync/unit-storage-backfill.bench.integration.test.ts
  *
- * Both snapshots hold the same files of twenty units; a tenth of the newer
- * snapshot's units changed. Every file is a concept of the baseline layout,
- * and a reviewer signed off a unit in every tenth file of the older snapshot.
+ * Every snapshot holds the same files of twenty units, and in each after
+ * the first a tenth of the units changed. Every file is a concept of the
+ * baseline layout, and every reviewer signed off every unit of every
+ * snapshot, as synchronization carries sign-offs onto each new snapshot.
  */
 const UNITS = Number(process.env.UNIT_STORAGE_BENCH_UNITS ?? 0);
+const SNAPSHOTS = Number(process.env.UNIT_STORAGE_BENCH_SNAPSHOTS ?? 2);
+const REVIEWERS = Number(process.env.UNIT_STORAGE_BENCH_REVIEWERS ?? 5);
 const REPORT = process.env.UNIT_STORAGE_BENCH_REPORT;
 const UNITS_PER_FILE = 20;
 const INSERT_BATCH = 2_000;
@@ -52,6 +65,13 @@ function percentile(sorted: readonly number[], fraction: number) {
     sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * fraction))] ??
     0
   );
+}
+
+/** Times an operation in milliseconds. */
+async function timedRun<T>(operation: () => Promise<T>) {
+  const startedAt = performance.now();
+  const value = await operation();
+  return { value, ms: Math.round(performance.now() - startedAt) };
 }
 
 const ownerId = `unit-storage-bench-${randomUUID()}`;
@@ -177,8 +197,20 @@ async function seedSnapshot(
 
 afterAll(async () => {
   if (UNITS === 0) return;
+  // The snapshots go the way retention deletes them, in short steps, so
+  // the cleanup does not run into the client's query timeout.
+  const snapshots = await db
+    .select({ id: reviewSnapshots.id })
+    .from(reviewSnapshots)
+    .where(eq(reviewSnapshots.pullRequestId, pullRequestId));
+  for (const { id } of snapshots) {
+    const deleted = await timedRun(() =>
+      deleteReviewSnapshot((work) => db.transaction(work), id),
+    );
+    report(`delete snapshot: ${deleted.ms} ms`);
+  }
   await db.delete(pullRequests).where(eq(pullRequests.id, pullRequestId));
-  await db.delete(users).where(eq(users.id, ownerId));
+  await db.delete(users).where(like(users.id, `${ownerId}%`));
 }, 600_000);
 
 describe.skipIf(UNITS === 0)("unit storage backfill bench", () => {
@@ -223,32 +255,55 @@ describe.skipIf(UNITS === 0)("unit storage backfill bench", () => {
       baseSha: "a".repeat(40),
       webUrl: "https://github.com/bench/monorepo/pull/1",
     });
-    const older = await seedSnapshot(1, () => false);
-    const newer = await seedSnapshot(2, (unit) => unit % 10 === 3);
-    await insertInBatches(
-      older.unitIds.filter((_, unit) => unit % (UNITS_PER_FILE * 10) === 1),
-      (batch) =>
-        db.insert(signOffs).values(
-          batch.map((unitId) => ({
+    const reviewers = Array.from(
+      { length: REVIEWERS },
+      (_, index) => `${ownerId}-reviewer-${index}`,
+    );
+    if (reviewers.length > 0) {
+      await db.insert(users).values(reviewers.map((id) => ({ id })));
+    }
+    const snapshots = [];
+    for (let version = 1; version <= SNAPSHOTS; version++) {
+      const snapshot = await seedSnapshot(
+        version,
+        (unit) => version > 1 && unit % 10 === version % 10,
+      );
+      // Every reviewer signed off every unit, and synchronization carried
+      // each sign-off onto every later snapshot.
+      await insertInBatches(
+        snapshot.unitIds.flatMap((unitId) =>
+          reviewers.map((userId) => ({
             unitId,
-            userId: ownerId,
+            userId,
             semanticHash: "0".padEnd(64, "a"),
           })),
         ),
+        (batch) => db.insert(signOffs).values(batch),
+      );
+      snapshots.push(snapshot);
+    }
+    report(
+      `units ${UNITS} a snapshot, ${SNAPSHOTS} snapshots, ${reviewers.length} reviewers signed off every unit (${UNITS * SNAPSHOTS * reviewers.length} sign-offs)`,
     );
-    report(`units ${UNITS} a snapshot, two snapshots`);
 
     const slices: UnitStorageBackfillSlice[] = [];
     const startedAt = performance.now();
     const sweep = await backfillUnitStorage(db, Date.now() + 1_800_000, {
       phases: ["units"],
+      pullRequestIds: [pullRequestId],
       idleRatio: 0,
-      observe: (slice) => slices.push(slice),
+      observe: (slice) => {
+        slices.push(slice);
+      },
     });
     const total = Math.round(performance.now() - startedAt);
-    expect(sweep).toMatchObject({ snapshots: 2, more: false, setAside: 0 });
+    expect(sweep).toMatchObject({
+      snapshots: SNAPSHOTS,
+      more: false,
+      setAside: 0,
+    });
     report(
-      `backfill: ${total} ms in ${slices.length} transactions, ${sweep.versions} versions`,
+      `backfill: ${total} ms in ${slices.length} transactions, ${sweep.versions} versions, ${sweep.reviewKeys} review state rows linked`,
     );
     const steps = new Map<string, UnitStorageBackfillSlice[]>();
     for (const slice of slices) {
@@ -263,25 +318,59 @@ describe.skipIf(UNITS === 0)("unit storage backfill bench", () => {
         `  ${step}: ${taken.length} transactions, ${rows} rows, median ${Math.round(percentile(times, 0.5))} ms, p95 ${Math.round(percentile(times, 0.95))} ms, longest ${Math.round(times.at(-1) ?? 0)} ms, total ${Math.round(times.reduce((sum, time) => sum + time, 0))} ms`,
       );
     }
-    for (const { snapshotId } of [newer, older]) {
-      const ownSlices = slices.filter(
-        (slice) => slice.snapshotId === snapshotId,
-      );
+    for (const [index, { snapshotId }] of snapshots.entries()) {
+      const own = slices.filter((slice) => slice.snapshotId === snapshotId);
       report(
-        `  snapshot ${snapshotId === newer.snapshotId ? "newer" : "older"}: ${ownSlices.length} transactions, ${Math.round(ownSlices.reduce((sum, { milliseconds }) => sum + milliseconds, 0))} ms`,
+        `  snapshot ${index + 1}: ${own.length} transactions, ${Math.round(own.reduce((sum, { milliseconds }) => sum + milliseconds, 0))} ms`,
       );
     }
 
+    // Collecting versions checks each candidate against one file of every
+    // snapshot of the pull request.
+    const newestListed = await db
+      .select({ unitIds: snapshotFiles.unitIds })
+      .from(snapshotFiles)
+      .where(eq(snapshotFiles.snapshotId, snapshots.at(-1)?.snapshotId ?? ""));
+    const candidates = newestListed
+      .flatMap(({ unitIds }) => unitIds ?? [])
+      .slice(0, 1_000);
+    const explained: string[] = [];
+    await db
+      .transaction(async (tx) => {
+        const { rows } = await tx.execute<{ "QUERY PLAN": string }>(sql`
+          explain (analyze, buffers)
+          delete from ${sql.identifier(getTableName(reviewUnitVersions))} version
+          where version.id = any(${sql.param(candidates)}::uuid[])
+            and version."pullRequestId" = ${pullRequestId}
+            and not ${unitVersionListed(pullRequestId, sql`version`)}`);
+        explained.push(...rows.map((row) => row["QUERY PLAN"]));
+        tx.rollback();
+      })
+      .catch((cause: unknown) => {
+        if (!(cause instanceof TransactionRollbackError)) throw cause;
+      });
+    report(
+      `collect versions: ${candidates.length} listed candidates against ${SNAPSHOTS} snapshots\n${explained.map((line) => `    ${line}`).join("\n")}`,
+    );
+    const swept = await timedRun(() =>
+      pruneUnlistedUnitVersions(db, Date.now() + 600_000, {
+        createdBefore: new Date(Date.now() + 60_000),
+      }),
+    );
+    report(
+      `sweep of unlisted versions over ${sweep.versions} versions: ${swept.ms} ms, deleted ${swept.value.deleted}`,
+    );
+
     const verifiedAt = performance.now();
     const verification = await verifyUnitStorage(db, {
-      snapshotIds: [newer.snapshotId, older.snapshotId],
+      snapshotIds: snapshots.map(({ snapshotId }) => snapshotId),
       deadline: Date.now() + 600_000,
     });
     report(
       `verify: ${Math.round(performance.now() - verifiedAt)} ms for ${verification.units} units, mismatches ${JSON.stringify(verification.mismatches)}`,
     );
     expect(verification).toMatchObject({
-      snapshots: 2,
+      snapshots: SNAPSHOTS,
       mismatches: {},
       complete: true,
     });

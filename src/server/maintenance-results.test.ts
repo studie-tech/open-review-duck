@@ -29,8 +29,12 @@ describe("maintenance task settlement", () => {
     expect(
       Object.keys(selectMaintenanceTasks(tasks, " third, first ")),
     ).toEqual(["third", "first"]);
+    expect(selectMaintenanceTasks(tasks, "")).toBe(tasks);
     expect(() => selectMaintenanceTasks(tasks, "first,fourth")).toThrow(
       "Unknown maintenance tasks: fourth",
+    );
+    expect(() => selectMaintenanceTasks(tasks, " , ")).toThrow(
+      "The task list names no tasks",
     );
   });
 });
