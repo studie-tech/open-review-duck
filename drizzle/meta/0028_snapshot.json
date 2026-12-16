@@ -1014,6 +1014,7 @@
             }
           ],
           "isUnique": false,
+          "where": "\"open_review_duck_ai_job\".\"unitVersionId\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}

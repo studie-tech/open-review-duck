@@ -1688,8 +1688,11 @@ export const aiJobs = createTable(
     // reviews it. That pair is only checkable if the run a child belongs to can
     // be reached through the child itself.
     uniqueIndex("ai_job_parent_scope_idx").on(t.id, t.parentJobId),
-    // Collecting a version deletes the unit jobs run on it.
-    index("ai_job_unit_version_idx").on(t.unitVersionId),
+    // Collecting a version deletes the unit jobs run on it. Only unit jobs
+    // name a version, and the cascade's equality implies the predicate.
+    index("ai_job_unit_version_idx")
+      .on(t.unitVersionId)
+      .where(sql`${t.unitVersionId} is not null`),
     foreignKey({
       columns: [t.unitVersionId],
       foreignColumns: [reviewUnitVersions.id],

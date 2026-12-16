@@ -1,10 +1,15 @@
 -- Foreign keys are emitted after every index because drizzle-kit orders
 -- composite keys ahead of the unique indexes they reference, which
 -- Postgres rejects with 42830 on a fresh database.
+-- Every lock below is taken on a table writers use. A lock that is not
+-- granted within ten seconds fails the migration rather than queueing every
+-- writer behind it, for example behind a long snapshot publication.
+SET LOCAL lock_timeout = '10s';
+--> statement-breakpoint
 -- Each index supports a cascade below or a lookup by review subject. On a
 -- database that already holds rows they are built CONCURRENTLY before this
 -- migration runs, and IF NOT EXISTS leaves them in place.
-CREATE INDEX IF NOT EXISTS "ai_job_unit_version_idx" ON "open_review_duck_ai_job" USING btree ("unitVersionId");
+CREATE INDEX IF NOT EXISTS "ai_job_unit_version_idx" ON "open_review_duck_ai_job" USING btree ("unitVersionId") WHERE "open_review_duck_ai_job"."unitVersionId" is not null;
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "ai_review_finding_unit_version_idx" ON "open_review_duck_ai_review_finding" USING btree ("unitVersionId") WHERE "open_review_duck_ai_review_finding"."unitVersionId" is not null;
 --> statement-breakpoint
