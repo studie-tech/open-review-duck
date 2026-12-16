@@ -8,10 +8,11 @@
  * whether a revision changed it). A reviewer's state on a member is derived
  * from their active sign-offs and waits.
  *
- * Callers ask for members, unit columns, units named by a client, and review
- * state through the functions below, and never join the unit, sign-off or
- * wait tables themselves. Writers that create or delete units during
- * synchronization and retention are the only exception.
+ * Callers read members, unit columns, units named by a client, and a
+ * reviewer's sign-offs and waits on units through the functions below. A
+ * statement that writes sign-offs, waits or concept membership keeps its own
+ * SQL but finds the units it writes through this module. Synchronization and
+ * retention, which create and delete units, read them directly.
  *
  * Contracts every implementation keeps:
  * - A unit id names one unit of one snapshot, and its `snapshotId` is that
@@ -121,8 +122,6 @@ export interface SnapshotUnitQuery<
   include?: "all" | "reviewable" | "fileContexts";
   /** Leaves units of these kinds out. */
   excludeKinds?: readonly ReviewUnitKind[];
-  /** Only units whose revision changed them, or only units it did not. */
-  requiresReReview?: boolean;
   /**
    * `review` (the default) orders by review order, `reviewThenId` breaks ties
    * by id, and `none` leaves the order to the database.
@@ -172,9 +171,6 @@ function unitQueryFilter(
     query.excludeKinds
       ? notInArray(reviewUnits.kind, [...query.excludeKinds])
       : undefined,
-    query.requiresReReview === undefined
-      ? undefined
-      : eq(reviewUnits.requiresReReview, query.requiresReReview),
   ];
 }
 
