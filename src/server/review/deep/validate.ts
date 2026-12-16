@@ -15,7 +15,7 @@ import { resolveAiModel } from "~/server/ai/models";
 import { accumulateAiUsage, providerUsage } from "~/server/ai/usage";
 import type { db as database } from "~/server/db";
 import { observeOperation } from "~/server/observability/sentry";
-import { unitVersionIdOfUnit } from "~/server/review/snapshot-units";
+import { unitVersionsOfUnits } from "~/server/review/snapshot-units";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
 import {
   type AnchorRange,
@@ -722,6 +722,10 @@ async function persistValidation(
   findings: readonly DeepReviewValidatedFinding[],
   resealed: ReadonlyMap<string, string>,
 ): Promise<void> {
+  const versions = unitVersionsOfUnits(
+    db,
+    findings.map((finding) => finding.unitId),
+  );
   const values: PgUpdateSetSource<typeof aiReviewFindings> = {
     state: settledColumn(
       findings,
@@ -768,12 +772,10 @@ async function persistValidation(
       aiReviewFindings.unitId,
       (finding) => finding.unitId,
     ),
-    unitVersionId: unitVersionIdOfUnit(
-      settledColumn(
-        findings,
-        aiReviewFindings.unitId,
-        (finding) => finding.unitId,
-      ),
+    unitVersionId: settledColumn(
+      findings,
+      aiReviewFindings.unitVersionId,
+      (finding) => versions.of(finding.unitId),
     ),
   };
   if (resealed.size > 0) {
@@ -786,6 +788,7 @@ async function persistValidation(
     )}, ${aiReviewFindings.encryptedContent})`;
   }
   await db
+    .with(versions.cte)
     .update(aiReviewFindings)
     .set(values)
     .where(

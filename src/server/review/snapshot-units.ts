@@ -433,18 +433,19 @@ export function pullRequestsOfUnits(
 
 /**
  * The `review_unit_version` a unit is in its snapshot, as an expression a
- * statement that writes review state can store beside the unit's id.
+ * statement that writes review state for one unit can store beside the unit's
+ * id.
  *
  * It is the version the unit's snapshot file lists with the unit's stable key
  * and semantic hash, and null for a unit of a snapshot stored without
- * versions.
+ * versions. A statement that writes many units resolves them together with
+ * {@link unitVersionsOfUnits}.
  */
-export function unitVersionIdOfUnit(unitId: SQLWrapper | string): SQL {
+export function unitVersionIdOfUnit(unitId: string): SQL {
   const unitTable = sql.identifier(getTableName(reviewUnits));
   const snapshotTable = sql.identifier(getTableName(reviewSnapshots));
   const fileTable = sql.identifier(getTableName(snapshotFiles));
   const versionTable = sql.identifier(getTableName(reviewUnitVersions));
-  const id = typeof unitId === "string" ? sql`${unitId}::uuid` : unitId;
   return sql`(
     select version.id
     from ${unitTable} unit
@@ -456,9 +457,80 @@ export function unitVersionIdOfUnit(unitId: SQLWrapper | string): SQL {
       and version."stableKey" = unit."stableKey"
       and version."semanticHash" = unit."semanticHash"
       and version.id = any(file."unitIds")
-    where unit.id = ${id}
+    where unit.id = ${unitId}::uuid
     limit 1
   )`;
+}
+
+/** The name of the CTE {@link unitVersionsOfUnits} attaches. */
+const UNIT_VERSION_CTE = "unit_version";
+
+/**
+ * The `review_unit_version` each of these units is in its snapshot, for a
+ * statement that writes review state for many units at once.
+ *
+ * `cte` goes on the statement through `.with(...)`; it reads each snapshot
+ * file holding one of the units once, however many of its units are named.
+ * `of(unitId)` is then the version of one of those units: the one its file
+ * lists with its stable key and semantic hash, and null for a unit of a
+ * snapshot stored without versions or for a null unit.
+ */
+export function unitVersionsOfUnits(
+  db: Pick<Reader, "$with">,
+  unitIds: readonly (string | null)[],
+) {
+  const unitTable = sql.identifier(getTableName(reviewUnits));
+  const snapshotTable = sql.identifier(getTableName(reviewSnapshots));
+  const fileTable = sql.identifier(getTableName(snapshotFiles));
+  const versionTable = sql.identifier(getTableName(reviewUnitVersions));
+  const ids = [...new Set(unitIds.filter((id): id is string => id !== null))];
+  const cte = db
+    .$with(UNIT_VERSION_CTE, {
+      unitId: sql<string>`unit_id`,
+      versionId: sql<string>`version_id`,
+    })
+    .as(sql`
+      with named as materialized (
+        select
+          unit.id,
+          unit."snapshotId",
+          unit.path,
+          unit."stableKey",
+          unit."semanticHash",
+          snapshot."pullRequestId"
+        from ${unitTable} unit
+        join ${snapshotTable} snapshot on snapshot.id = unit."snapshotId"
+        where unit.id = any(${sql.param(ids)}::uuid[])
+      ),
+      listed as materialized (
+        select file."snapshotId", file.path, member.id
+        from ${fileTable} file
+        cross join lateral unnest(file."unitIds") as member(id)
+        where (file."snapshotId", file.path) in (
+          select "snapshotId", path from named
+        )
+      )
+      select distinct on (named.id)
+        named.id as unit_id,
+        version.id as version_id
+      from named
+      join ${versionTable} version
+        on version."pullRequestId" = named."pullRequestId"
+        and version."stableKey" = named."stableKey"
+        and version."semanticHash" = named."semanticHash"
+      join listed
+        on listed."snapshotId" = named."snapshotId"
+        and listed.path = named.path
+        and listed.id = version.id
+      order by named.id`);
+  const name = sql.identifier(UNIT_VERSION_CTE);
+  return {
+    cte,
+    of: (unitId: string | null): SQL =>
+      unitId === null
+        ? sql`null::uuid`
+        : sql`(select version_id from ${name} where unit_id = ${unitId}::uuid)`,
+  };
 }
 
 /**

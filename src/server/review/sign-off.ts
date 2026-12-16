@@ -48,7 +48,7 @@ import {
   resolveUnitsWithProviderForMember,
   signOffTarget,
   unitsWithStableKeys,
-  unitVersionIdOfUnit,
+  unitVersionsOfUnits,
   waitingUnitIds,
 } from "./snapshot-units";
 import {
@@ -696,7 +696,12 @@ export async function persistSignOffs(
         ),
       )
       .returning({ id: signOffs.id });
+    const versions = unitVersionsOfUnits(
+      tx,
+      pendingInserts.map(({ unit }) => unit.id),
+    );
     const written = await tx
+      .with(versions.cte)
       .insert(signOffs)
       .values(
         pendingInserts.map(({ input, pullRequestId, stableKey, unit }) => ({
@@ -705,7 +710,7 @@ export async function persistSignOffs(
           semanticHash: unit.semanticHash,
           pullRequestId,
           stableKey,
-          unitVersionId: unitVersionIdOfUnit(unit.id),
+          unitVersionId: versions.of(unit.id),
           note: input.note,
           durationSeconds: input.durationSeconds,
         })),

@@ -61,16 +61,20 @@ async function signOffFixture(options: {
     ) {
       return { rows: options.waiting ? [["new-unit"]] : [] };
     }
-    if (sql.startsWith('insert into "open_review_duck_sign_off"')) {
-      // The generated insert supplies defaults for id and signedOffAt.
-      written.push(params);
+    if (sql.includes('insert into "open_review_duck_sign_off"')) {
+      // The first parameter lists the units whose versions the insert
+      // resolves; the generated insert supplies defaults for id and
+      // signedOffAt.
+      expect(sql).toMatch(/^with "unit_version" as /);
+      const values = params.slice(1);
+      written.push(values);
       return {
         rows: [
           [
             "sign-off",
-            params[0],
+            values[0],
             "user",
-            params[2],
+            values[2],
             null,
             5,
             "2026-09-14T00:00:00Z",
