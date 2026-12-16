@@ -24,6 +24,7 @@ import {
   reviewUnitContainsLine,
 } from "~/server/review/provider-thread";
 import { holdPublishedUnits } from "~/server/review/published-snapshots";
+import { unitVersionIdOfUnit } from "~/server/review/snapshot-units";
 import { providerSyncErrorMessage } from "~/server/sync/error";
 import type { publishReviewCommentSchema } from "~/validators/review";
 
@@ -169,6 +170,9 @@ export async function publishReviewComment(
         .insert(reviewComments)
         .values({
           unitId: scope.unitId,
+          pullRequestId: scope.pullRequestId,
+          path: scope.path,
+          unitVersionId: unitVersionIdOfUnit(scope.unitId),
           userId,
           aiJobId: input.aiJobId,
           aiFindingIndex: aiResultIndex,

@@ -155,6 +155,7 @@ import {
   reviewStateForMembers,
   signedOffSinceSnapshot,
   unitsWithStableKeys,
+  unitVersionIdOfUnit,
   waitingUnitIds,
 } from "~/server/review/snapshot-units";
 import {
@@ -2374,6 +2375,9 @@ export const reviewRouter = createTRPCRouter({
           .insert(reviewComments)
           .values({
             unitId: input.unitId,
+            pullRequestId: scope.pullRequestId,
+            path: scope.path,
+            unitVersionId: unitVersionIdOfUnit(input.unitId),
             userId: ctx.auth.userId,
             source: "user",
             body: input.body,
