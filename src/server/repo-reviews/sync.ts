@@ -36,7 +36,14 @@ import {
 import {
   persistSnapshotAnalysis,
   prepareSnapshotAnalysis,
+  publishUnitVersions,
+  snapshotFileUnitColumns,
+  snapshotUnitVersionsByDigest,
 } from "~/server/sync/persist-snapshot-analysis";
+import {
+  lockSnapshotPublication,
+  repositoryBranchExternalId,
+} from "~/server/sync/publication-lock";
 import { pruneReviewSnapshotsAndDrain } from "~/server/workflows/retention-drain-start";
 import { analyzeRepository } from "./isolated-analysis";
 
@@ -750,9 +757,10 @@ export async function syncRepositoryBranch(
     files,
     options?.onProgress,
   );
-  const previousUnits = previousSnapshot
-    ? await previousReviewUnits(db, previousSnapshot.id)
-    : [];
+  const [previousUnits, previousVersions] = await Promise.all([
+    previousSnapshot ? previousReviewUnits(db, previousSnapshot.id) : [],
+    snapshotUnitVersionsByDigest(db, previousSnapshot?.id),
+  ]);
   const priorByKey = new Map(
     previousUnits.map((unit) => [unit.stableKey, unit]),
   );
@@ -803,9 +811,7 @@ export async function syncRepositoryBranch(
   );
   await options?.onProgress?.(REPOSITORY_SYNC_PROGRESS.saving);
   return db.transaction(async (tx) => {
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtext(${`repository-branch:${monitorId}`}))`,
-    );
+    await lockSnapshotPublication(tx, repositoryBranchExternalId(monitorId));
     const latestMonitor = await tx.query.repositoryBranchMonitors.findFirst({
       where: eq(repositoryBranchMonitors.id, monitorId),
     });
@@ -884,6 +890,15 @@ export async function syncRepositoryBranch(
       .returning();
     if (!pullRequest) throw new Error("Repository review subject not found");
 
+    const versions = await publishUnitVersions(tx, {
+      pullRequestId: pullRequest.id,
+      units: analysis.units,
+      prepared: preparedAnalysis,
+      storedFileByPath,
+      priorByKey,
+      reviewImpact,
+      previousVersions,
+    });
     const [snapshot] = await tx
       .insert(reviewSnapshots)
       .values({
@@ -892,6 +907,8 @@ export async function syncRepositoryBranch(
         baseSha: previousSnapshot?.headSha ?? confirmed.sha,
         version: (currentSnapshot?.version ?? 0) + 1,
         analysisVersion: CURRENT_ANALYSIS_VERSION,
+        unitStorage: 2,
+        ...versions.counts,
       })
       .returning();
     if (!snapshot) throw new Error("Could not create repository snapshot");
@@ -899,6 +916,7 @@ export async function syncRepositoryBranch(
     const snapshotFileValues = snapshotFileFacts.map((facts) => ({
       snapshotId: snapshot.id,
       ...facts,
+      ...snapshotFileUnitColumns(versions, facts.path),
     }));
     const snapshotFileRows: (typeof snapshotFiles.$inferSelect)[] = [];
     for (
@@ -923,8 +941,10 @@ export async function syncRepositoryBranch(
     );
     const insertedUnits = await persistSnapshotAnalysis(tx, {
       snapshotId: snapshot.id,
+      pullRequestId: pullRequest.id,
       units: analysis.units,
       prepared: preparedAnalysis,
+      versions,
       snapshotFileByPath,
       storedFileByPath,
       priorByKey,

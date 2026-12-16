@@ -34,7 +34,14 @@ import { analyzeFilesIncrementally } from "./incremental-analysis";
 import {
   persistSnapshotAnalysis,
   prepareSnapshotAnalysis,
+  publishUnitVersions,
+  snapshotFileUnitColumns,
+  snapshotUnitVersionsByDigest,
 } from "./persist-snapshot-analysis";
+import {
+  lockSnapshotPublication,
+  snapshotPublicationLockKey,
+} from "./publication-lock";
 import {
   assertCompleteChangedFileSet,
   reviewSnapshotCanBeReused,
@@ -287,12 +294,15 @@ export async function syncPullRequest(
     elapsedMilliseconds: Math.round(performance.now() - startedAt),
   });
   const changedFileCount = Math.max(confirmedRemote.changedFiles, files.length);
-  if (preexistingSnapshot && preexistingUnits === undefined) {
-    preexistingUnits = await db.query.reviewUnits.findMany({
-      where: eq(reviewUnits.snapshotId, preexistingSnapshot.id),
-    });
-  }
-  preexistingUnits ??= [];
+  const [loadedUnits, previousVersions] = await Promise.all([
+    preexistingSnapshot && preexistingUnits === undefined
+      ? db.query.reviewUnits.findMany({
+          where: eq(reviewUnits.snapshotId, preexistingSnapshot.id),
+        })
+      : preexistingUnits,
+    snapshotUnitVersionsByDigest(db, preexistingSnapshot?.id),
+  ]);
+  preexistingUnits = loadedUnits ?? [];
   preexistingSourcesAvailable ??= false;
 
   const storedFileByPath = new Map(
@@ -308,8 +318,13 @@ export async function syncPullRequest(
   );
   await options?.onProgress?.(SYNC_PROGRESS.savingSnapshot);
   const result = await db.transaction(async (tx) => {
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtext(${`${repositoryId}:${number}`}))`,
+    await lockSnapshotPublication(
+      tx,
+      snapshotPublicationLockKey({
+        repositoryId,
+        number,
+        externalId: confirmedRemote.externalId,
+      }),
     );
     const latestPullRequest = await tx.query.pullRequests.findFirst({
       where: and(
@@ -458,6 +473,15 @@ export async function syncPullRequest(
       signOffsByUnit.set(signOff.unitId, collection);
     }
 
+    const versions = await publishUnitVersions(tx, {
+      pullRequestId: pullRequest.id,
+      units: analysis.units,
+      prepared: preparedAnalysis,
+      storedFileByPath,
+      priorByKey,
+      reviewImpact,
+      previousVersions,
+    });
     const [snapshot] = await tx
       .insert(reviewSnapshots)
       .values({
@@ -466,6 +490,8 @@ export async function syncPullRequest(
         baseSha: confirmedRemote.baseSha,
         version: (currentSnapshot?.version ?? 0) + 1,
         analysisVersion: CURRENT_ANALYSIS_VERSION,
+        unitStorage: 2,
+        ...versions.counts,
       })
       .returning();
     if (!snapshot) throw new Error("Could not create review snapshot");
@@ -488,6 +514,7 @@ export async function syncPullRequest(
             ...lineCounts.get(file.path),
             isBinary: file.isBinary ?? false,
             skipReason: file.skipReason,
+            ...snapshotFileUnitColumns(versions, file.path),
           };
         }),
       )
@@ -504,12 +531,14 @@ export async function syncPullRequest(
     }
     const insertedUnits = await persistSnapshotAnalysis(tx, {
       snapshotId: snapshot.id,
+      pullRequestId: pullRequest.id,
       units: analysis.units,
       snapshotFileByPath,
       storedFileByPath,
       prepared: preparedAnalysis,
       priorByKey,
       reviewImpact,
+      versions,
       signOffsByUnit,
       waitsByUnit,
       partitionFiles: budgetedFiles,

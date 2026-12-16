@@ -1,7 +1,11 @@
 import { performance } from "node:perf_hooks";
 import { describe, expect, it } from "vitest";
 import type { AnalyzedUnit, SourceFile } from "~/server/analysis/types";
-import { prepareSnapshotAnalysis } from "./persist-snapshot-analysis";
+import {
+  prepareSnapshotAnalysis,
+  snapshotUnitMembership,
+  UNIT_FLAGS,
+} from "./persist-snapshot-analysis";
 
 /** Builds one single-function file per unit, each calling the unit `next` names. */
 function callingUnits(
@@ -121,5 +125,105 @@ describe("snapshot analysis preparation", () => {
     expect(conceptDefinitions.at(-1)?.memberStableKeys).toEqual([
       units[0]?.stableKey,
     ]);
+  });
+});
+
+describe("snapshot unit membership", () => {
+  /** Builds a unit of one file with the fields membership reads. */
+  const unit = (
+    path: string,
+    name: string,
+    reviewOrder: number,
+    extra: Partial<AnalyzedUnit> = {},
+  ): AnalyzedUnit => ({
+    stableKey: `${path}:function:${name}`,
+    path,
+    language: "typescript",
+    kind: "function",
+    name,
+    startLine: 1,
+    endLine: 2,
+    source: "",
+    contentHash: `content-${name}`,
+    semanticHash: `semantic-${name}`,
+    changeType: "modified",
+    complexity: 1,
+    changedLineCount: 1,
+    dependencies: [],
+    depth: reviewOrder % 2,
+    reviewOrder,
+    ...extra,
+  });
+
+  it("lists each file's versions in review order with their flags and counts", () => {
+    const units = [
+      unit("a.ts", "late", 3),
+      unit("a.ts", "file", 0, { kind: "file", stableKey: "a.ts:file" }),
+      unit("a.ts", "early", 1),
+      unit("b.ts", "file", 2, { kind: "file", stableKey: "b.ts:file" }),
+      unit("c.ts", "impacted", 4),
+    ];
+    const versionIdByKey = new Map(
+      units.map((item) => [item.stableKey, `version-${item.name}`]),
+    );
+    const priorByKey = new Map([
+      ["a.ts:function:late", { semanticHash: "semantic-late" }],
+      ["a.ts:function:early", { semanticHash: "older" }],
+      ["a.ts:file", { semanticHash: "older" }],
+      ["c.ts:function:impacted", { semanticHash: "semantic-impacted" }],
+    ]);
+    const reviewImpact = new Map([["c.ts:function:impacted", true]]);
+
+    const { filesByPath, counts } = snapshotUnitMembership(
+      units,
+      versionIdByKey,
+      priorByKey,
+      reviewImpact,
+    );
+
+    expect(Object.fromEntries(filesByPath)).toEqual({
+      "a.ts": {
+        unitIds: ["version-file", "version-early", "version-late"],
+        unitReviewOrders: [0, 1, 3],
+        unitDepths: [0, 1, 1],
+        unitFlags: [
+          UNIT_FLAGS.fileContext |
+            UNIT_FLAGS.existedBefore |
+            UNIT_FLAGS.requiresReReview,
+          UNIT_FLAGS.existedBefore | UNIT_FLAGS.requiresReReview,
+          UNIT_FLAGS.existedBefore,
+        ],
+      },
+      "b.ts": {
+        unitIds: ["version-file"],
+        unitReviewOrders: [2],
+        unitDepths: [0],
+        unitFlags: [UNIT_FLAGS.fileContext],
+      },
+      "c.ts": {
+        unitIds: ["version-impacted"],
+        unitReviewOrders: [4],
+        unitDepths: [0],
+        unitFlags: [UNIT_FLAGS.existedBefore | UNIT_FLAGS.requiresReReview],
+      },
+    });
+    // File context units are neither reviewable nor changed, and a file with
+    // only a context unit is not a reviewable file.
+    expect(counts).toEqual({
+      reviewableUnitCount: 3,
+      changedUnitCount: 2,
+      reviewableFileCount: 2,
+    });
+  });
+
+  it("refuses a unit without a version", () => {
+    expect(() =>
+      snapshotUnitMembership(
+        [unit("a.ts", "orphan", 0)],
+        new Map(),
+        new Map(),
+        new Map(),
+      ),
+    ).toThrow(/missing/);
   });
 });

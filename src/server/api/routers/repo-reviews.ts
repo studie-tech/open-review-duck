@@ -37,6 +37,7 @@ import {
   snapshotReviewProgress,
 } from "~/server/review/progress";
 import { enforceRateLimit } from "~/server/security/rate-limit";
+import { repositoryBranchExternalId } from "~/server/sync/publication-lock";
 import { startRepositoryBranchSync } from "~/server/workflows/service";
 import { ensurePersonalWorkspace } from "~/server/workspaces/service";
 import {
@@ -507,7 +508,7 @@ export const repoReviewsRouter = createTRPCRouter({
         await tx.insert(pullRequests).values({
           id: pullRequestId,
           repositoryId: scope.repository.id,
-          externalId: `repository-branch:${monitorId}`,
+          externalId: repositoryBranchExternalId(monitorId),
           number: 0,
           title: `${scope.repository.owner}/${scope.repository.name} · ${branch.name}`,
           description: `Monitored repository branch ${branch.name}`,

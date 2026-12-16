@@ -137,6 +137,7 @@ export async function createMovedCodeFixture(
       .returning();
     await persistSnapshotAnalysis(tx, {
       snapshotId,
+      pullRequestId,
       units: analyzed.units,
       snapshotFileByPath: new Map(rows.map((file) => [file.path, file])),
       storedFileByPath: new Map(stored.map((file) => [file.file.path, file])),
