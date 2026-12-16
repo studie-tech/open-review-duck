@@ -725,7 +725,11 @@ export const reviewSnapshots = createTable(
      * units. Null when the snapshot was published without counting them.
      */
     reviewableUnitCount: integer(),
-    /** Reviewable units whose semantics differ from the previous snapshot's. */
+    /**
+     * Reviewable units flagged as requiring re-review: units a later revision
+     * changed after they were first reviewed. Units new in this snapshot are
+     * not counted. It is the `changed` figure of a snapshot's review progress.
+     */
     changedUnitCount: integer(),
     /** Files that hold at least one reviewable unit. */
     reviewableFileCount: integer(),
