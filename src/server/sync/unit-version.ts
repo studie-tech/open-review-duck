@@ -163,7 +163,10 @@ export function unitVersionDigest(payload: UnitVersionPayload) {
 /** Writes a JSON value with every object's keys in code-unit order. */
 function canonicalJson(value: unknown): string {
   if (value === undefined || value === null) return "null";
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (Array.isArray(value)) {
+    // Array.from visits holes in a sparse array, which map skips.
+    return `[${Array.from(value, (item) => canonicalJson(item)).join(",")}]`;
+  }
   if (typeof value !== "object") return JSON.stringify(value);
   const members = Object.entries(value)
     .filter(([, member]) => member !== undefined)

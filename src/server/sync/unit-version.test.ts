@@ -144,7 +144,7 @@ describe("review unit version payload", () => {
     const deleted = unitVersionPayload(
       { ...unit, changeType: "deleted" },
       { ...source, objectSide: "previous" },
-      { currentBlob: null, previousBlob: storedFile.previousBlob },
+      storedFile,
     );
     expect(deleted.currentBlobId).toBe(storedFile.previousBlob.id);
     expect(deleted.previousBlobId).toBe(storedFile.previousBlob.id);
@@ -187,6 +187,47 @@ describe("review unit version digest", () => {
     expect(
       unitVersionDigest(unitVersionPayload(unit, source, storedFile)),
     ).toEqual(digest);
+  });
+
+  it("keeps the encoding of digest format 1", () => {
+    // The expected value is the SHA-256 of this payload's encoding written
+    // out by hand, so a change to the encoding that keeps DIGEST_FORMAT fails.
+    const fixed: UnitVersionPayload = {
+      analysisVersion: 49,
+      stableKey: "src/a.ts:function:alpha",
+      path: "src/a.ts",
+      language: "typescript",
+      kind: "function",
+      name: "alpha",
+      signature: null,
+      startLine: 3,
+      endLine: 9,
+      startByte: 40,
+      endByte: 120,
+      previousStartByte: null,
+      previousEndByte: null,
+      relatedRanges: [{ startLine: 12, endLine: 14 }],
+      contentHash: "c",
+      semanticHash: "s",
+      changeType: "added",
+      complexity: 2,
+      changedLineCount: 4,
+      currentBlobId: "00000000-0000-4000-8000-000000000001",
+      previousBlobId: null,
+    };
+    expect(unitVersionDigest(fixed).toString("hex")).toBe(
+      "daea898ca4a1956a0dbb79102283b3a1d72b2406ad12b8d214048aa6149f55c8",
+    );
+  });
+
+  it("encodes a hole in related ranges as null, as JSON does", () => {
+    const sparse = { ...payload, relatedRanges: new Array(1) };
+    expect(unitVersionDigest(sparse)).not.toEqual(
+      unitVersionDigest({ ...payload, relatedRanges: [] }),
+    );
+    expect(unitVersionDigest(sparse)).toEqual(
+      unitVersionDigest({ ...payload, relatedRanges: JSON.parse("[null]") }),
+    );
   });
 
   it("ignores the order of the payload's keys and of keys inside related ranges", () => {

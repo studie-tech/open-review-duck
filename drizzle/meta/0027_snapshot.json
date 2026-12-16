@@ -1,5 +1,5 @@
 {
-  "id": "d014cd29-7cc6-431d-8552-3c034a14c116",
+  "id": "a823cd18-8fe1-46fa-85d5-a50bb10191f9",
   "prevId": "566660f9-36ba-4885-a43c-22ce0107bb08",
   "version": "7",
   "dialect": "postgresql",
@@ -5230,19 +5230,6 @@
           "onDelete": "set null",
           "onUpdate": "no action"
         },
-        "review_comment_pull_request_fk": {
-          "name": "review_comment_pull_request_fk",
-          "tableFrom": "open_review_duck_review_comment",
-          "tableTo": "open_review_duck_pull_request",
-          "columnsFrom": [
-            "pullRequestId"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
         "review_comment_unit_version_fk": {
           "name": "review_comment_unit_version_fk",
           "tableFrom": "open_review_duck_review_comment",
@@ -5537,19 +5524,6 @@
           "tableTo": "open_review_duck_user",
           "columnsFrom": [
             "userId"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "review_concept_layout_base_fk": {
-          "name": "review_concept_layout_base_fk",
-          "tableFrom": "open_review_duck_review_concept_layout",
-          "tableTo": "open_review_duck_review_concept_layout",
-          "columnsFrom": [
-            "baseLayoutId"
           ],
           "columnsTo": [
             "id"
@@ -7422,19 +7396,6 @@
           ],
           "onDelete": "cascade",
           "onUpdate": "no action"
-        },
-        "review_wait_pull_request_fk": {
-          "name": "review_wait_pull_request_fk",
-          "tableFrom": "open_review_duck_review_wait",
-          "tableTo": "open_review_duck_pull_request",
-          "columnsFrom": [
-            "pullRequestId"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -7834,19 +7795,6 @@
           ],
           "onDelete": "cascade",
           "onUpdate": "no action"
-        },
-        "sign_off_pull_request_fk": {
-          "name": "sign_off_pull_request_fk",
-          "tableFrom": "open_review_duck_sign_off",
-          "tableTo": "open_review_duck_pull_request",
-          "columnsFrom": [
-            "pullRequestId"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -8068,7 +8016,7 @@
       "checkConstraints": {
         "snapshot_file_unit_arrays_check": {
           "name": "snapshot_file_unit_arrays_check",
-          "value": "cardinality(\"open_review_duck_snapshot_file\".\"unitIds\") = cardinality(\"open_review_duck_snapshot_file\".\"unitReviewOrders\") and cardinality(\"open_review_duck_snapshot_file\".\"unitIds\") = cardinality(\"open_review_duck_snapshot_file\".\"unitDepths\") and cardinality(\"open_review_duck_snapshot_file\".\"unitIds\") = cardinality(\"open_review_duck_snapshot_file\".\"unitFlags\")"
+          "value": "cardinality(\"open_review_duck_snapshot_file\".\"unitIds\") is not distinct from cardinality(\"open_review_duck_snapshot_file\".\"unitReviewOrders\") and cardinality(\"open_review_duck_snapshot_file\".\"unitIds\") is not distinct from cardinality(\"open_review_duck_snapshot_file\".\"unitDepths\") and cardinality(\"open_review_duck_snapshot_file\".\"unitIds\") is not distinct from cardinality(\"open_review_duck_snapshot_file\".\"unitFlags\") and coalesce(array_ndims(\"open_review_duck_snapshot_file\".\"unitIds\"), 1) = 1 and coalesce(array_ndims(\"open_review_duck_snapshot_file\".\"unitReviewOrders\"), 1) = 1 and coalesce(array_ndims(\"open_review_duck_snapshot_file\".\"unitDepths\"), 1) = 1 and coalesce(array_ndims(\"open_review_duck_snapshot_file\".\"unitFlags\"), 1) = 1"
         }
       },
       "isRLSEnabled": false
