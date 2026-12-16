@@ -99,7 +99,7 @@ async function seedSnapshot(
   await db.insert(reviewSnapshots).values({
     id: snapshotId,
     pullRequestId,
-    headSha: String(version).repeat(40),
+    headSha: version.toString(16).padStart(40, "0"),
     baseSha: "0".repeat(40),
     version,
   });
@@ -355,6 +355,7 @@ describe.skipIf(UNITS === 0)("unit storage backfill bench", () => {
     const swept = await timedRun(() =>
       pruneUnlistedUnitVersions(db, Date.now() + 600_000, {
         createdBefore: new Date(Date.now() + 60_000),
+        pullRequestIds: [pullRequestId],
       }),
     );
     report(

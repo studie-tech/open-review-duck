@@ -27,6 +27,7 @@ export async function backfillUnitStorageAndContinue(
   try {
     const sweep = await backfillUnitStorage(db, deadline, {
       phases: UNIT_STORAGE_BACKFILL_PHASES,
+      leaseGeneration: generation,
     });
     if (sweep.more && (await unitStorageBackfillLease.renew(db, generation))) {
       try {

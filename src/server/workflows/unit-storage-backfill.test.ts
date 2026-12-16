@@ -105,6 +105,7 @@ describe("starting the unit storage backfill", () => {
     ).resolves.toEqual({ ...idle, snapshots: 2, continuing: false });
     expect(mocks.backfill).toHaveBeenCalledWith({}, 1, {
       phases: ["concepts", "units", "graphs", "reviewKeys"],
+      leaseGeneration: 4,
     });
     expect(mocks.start).not.toHaveBeenCalled();
     expect(mocks.release).toHaveBeenCalledWith({}, 4);
