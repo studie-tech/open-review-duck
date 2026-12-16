@@ -298,8 +298,11 @@ describe.skipIf(UNITS === 0 && !GRAPH_FILE)("unit dependency storage", () => {
     const backfill = await timed(() =>
       backfillUnitStorage(db, Date.now() + 600_000, {
         phases: ["graphs"],
+        pullRequestIds: [pullRequestId],
         idleRatio: 0,
-        observe: (slice) => slices.push(slice),
+        observe: (slice) => {
+          slices.push(slice);
+        },
       }),
     );
     expect(backfill.value).toMatchObject({ graphs: 1, more: false });

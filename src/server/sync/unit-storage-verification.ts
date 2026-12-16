@@ -1,4 +1,4 @@
-import { and, asc, eq, getTableName, inArray, sql } from "drizzle-orm";
+import { and, asc, type Column, eq, getTableName, sql } from "drizzle-orm";
 import {
   aiJobs,
   aiReviewFindings,
@@ -14,6 +14,7 @@ import {
   snapshotFiles,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import { isStatementTimeout } from "~/server/db/adaptive-batches";
 import {
   boundedTransactions,
   SweepDeadlineReached,
@@ -38,6 +39,9 @@ const DEFAULT_VERIFICATION_MILLISECONDS = 25_000;
 /** About how many units one step of a verification reads. */
 const UNITS_PER_STEP = 2_000;
 
+/** The most files one step of a verification reads. */
+const FILES_PER_STEP = 500;
+
 /** How many concepts one step of a verification reads. */
 const CONCEPTS_PER_STEP = 500;
 
@@ -54,6 +58,9 @@ const MAXIMUM_EXAMPLES = 20;
  * - `reviewOrder`, `depth`, `requiresReReview`, `fileContext`: a file's
  *   arrays differ from the unit row on that per-snapshot fact.
  * - `arrayOrder`: a file's arrays are not in review order.
+ * - `existedBefore`: a file's flags say a unit was or was not in the
+ *   snapshot published right before, and that snapshot says otherwise.
+ *   Checked only while that snapshot is kept.
  * - `counts`: the snapshot's stored counts differ from its unit rows'.
  * - `conceptMembers`: a concept's member array differs from its members.
  * - `unitState`: review state on a unit names another version, or lacks or
@@ -68,6 +75,7 @@ export type UnitStorageMismatchKind =
   | "requiresReReview"
   | "fileContext"
   | "arrayOrder"
+  | "existedBefore"
   | "counts"
   | "conceptMembers"
   | "unitState";
@@ -156,6 +164,7 @@ type VerifiedSnapshot = Pick<
   typeof reviewSnapshots.$inferSelect,
   | "id"
   | "pullRequestId"
+  | "version"
   | "analysisVersion"
   | "reviewableUnitCount"
   | "changedUnitCount"
@@ -219,6 +228,7 @@ export async function verifyUnitStorage(
   const columns = {
     id: reviewSnapshots.id,
     pullRequestId: reviewSnapshots.pullRequestId,
+    version: reviewSnapshots.version,
     analysisVersion: reviewSnapshots.analysisVersion,
     reviewableUnitCount: reviewSnapshots.reviewableUnitCount,
     changedUnitCount: reviewSnapshots.changedUnitCount,
@@ -233,7 +243,7 @@ export async function verifyUnitStorage(
       const query = tx.select(columns).from(reviewSnapshots);
       if (snapshotIds) {
         return query.where(
-          and(versioned, inArray(reviewSnapshots.id, [...snapshotIds])),
+          and(versioned, anyOf(reviewSnapshots.id, snapshotIds, "uuid")),
         );
       }
       if (sample === "all") {
@@ -249,16 +259,37 @@ export async function verifyUnitStorage(
       return query.where(versioned).orderBy(sql`random()`).limit(sample);
     });
     for (const snapshot of chosen) {
-      report.units += await verifySnapshot(read, snapshot, (kind, detail) =>
-        mismatch(snapshot.id, kind, detail),
+      // A snapshot retention deletes while it is checked loses rows and
+      // files mid-check, so what it shows counts only if it is still
+      // published once the check is done.
+      const found: [UnitStorageMismatchKind, string][] = [];
+      const units = await verifySnapshot(read, snapshot, (kind, detail) =>
+        found.push([kind, detail]),
       );
-      report.snapshots += 1;
+      const [still] = await read((tx) =>
+        tx
+          .select({ id: reviewSnapshots.id })
+          .from(reviewSnapshots)
+          .where(and(eq(reviewSnapshots.id, snapshot.id), versioned)),
+      );
+      if (still) {
+        for (const [kind, detail] of found) mismatch(snapshot.id, kind, detail);
+        report.units += units;
+        report.snapshots += 1;
+      }
       if (sample === "all" && !snapshotIds) report.next = snapshot.id;
     }
     report.complete = true;
     delete report.next;
   } catch (cause) {
-    if (!(cause instanceof SweepDeadlineReached)) throw cause;
+    if (isStatementTimeout(cause)) {
+      console.warn(
+        "Unit storage verification stopped early: a read timed out",
+        cause,
+      );
+    } else if (!(cause instanceof SweepDeadlineReached)) {
+      throw cause;
+    }
   }
   const found = Object.values(report.mismatches).reduce(
     (sum, count) => sum + (count ?? 0),
@@ -278,6 +309,15 @@ export async function verifyUnitStorage(
     });
   }
   return report;
+}
+
+/** Matches a column against a list passed as one array parameter. */
+function anyOf(
+  column: Column,
+  values: readonly string[],
+  type: "uuid" | "text",
+) {
+  return sql`${column} = any(${sql.param([...values])}::${sql.raw(type)}[])`;
 }
 
 /** Runs one bounded read of a verification. */
@@ -364,6 +404,20 @@ async function verifySnapshot(
     );
   }
 
+  // Whether a unit existed before is told by the snapshot published right
+  // before this one, so it is only checked while that snapshot is kept.
+  const [adjacent] = await read((tx) =>
+    tx
+      .select({ id: reviewSnapshots.id })
+      .from(reviewSnapshots)
+      .where(
+        and(
+          eq(reviewSnapshots.pullRequestId, snapshot.pullRequestId),
+          eq(reviewSnapshots.version, snapshot.version - 1),
+          sql`${reviewSnapshots.version} > 0`,
+        ),
+      ),
+  );
   const expectedByUnit = new Map<string, ExpectedLink>();
   const seenVersions = new Set<string>();
   let unitsRead = 0;
@@ -373,7 +427,12 @@ async function verifySnapshot(
     while (offset < files.length) {
       const file = files[offset] as VerifiedFile;
       const length = file.unitIds?.length ?? 0;
-      if (batch.length > 0 && listed + length > UNITS_PER_STEP) break;
+      if (
+        batch.length > 0 &&
+        (listed + length > UNITS_PER_STEP || batch.length >= FILES_PER_STEP)
+      ) {
+        break;
+      }
       batch.push(file);
       listed += length;
       offset += 1;
@@ -382,7 +441,7 @@ async function verifySnapshot(
       read,
       snapshot,
       batch,
-      { expectedByUnit, seenVersions },
+      { expectedByUnit, seenVersions, predecessorId: adjacent?.id },
       mismatch,
     );
   }
@@ -408,31 +467,51 @@ async function verifyFiles(
   state: {
     expectedByUnit: Map<string, ExpectedLink>;
     seenVersions: Set<string>;
+    /** The snapshot published right before, while it is kept. */
+    predecessorId: string | undefined;
   },
   mismatch: (kind: UnitStorageMismatchKind, detail: string) => void,
 ) {
   const paths = files.map(({ path }) => path);
   const ids = files.flatMap(({ unitIds }) => unitIds ?? []);
-  const [units, versions] = await read(
-    async (tx) =>
-      [
-        await tx
-          .select()
-          .from(reviewUnits)
-          .where(
-            and(
-              eq(reviewUnits.snapshotId, snapshot.id),
-              inArray(reviewUnits.path, paths),
-            ),
-          ),
-        ids.length === 0
-          ? []
-          : await tx
-              .select()
-              .from(reviewUnitVersions)
-              .where(inArray(reviewUnitVersions.id, ids)),
-      ] as const,
-  );
+  const [units, versions, earlier] = await read(async (tx) => {
+    const rows = await tx
+      .select()
+      .from(reviewUnits)
+      .where(
+        and(
+          eq(reviewUnits.snapshotId, snapshot.id),
+          anyOf(reviewUnits.path, paths, "text"),
+        ),
+      );
+    return [
+      rows,
+      ids.length === 0
+        ? []
+        : await tx
+            .select()
+            .from(reviewUnitVersions)
+            .where(anyOf(reviewUnitVersions.id, ids, "uuid")),
+      state.predecessorId && rows.length > 0
+        ? await tx
+            .select({ stableKey: reviewUnits.stableKey })
+            .from(reviewUnits)
+            .where(
+              and(
+                eq(reviewUnits.snapshotId, state.predecessorId),
+                anyOf(
+                  reviewUnits.stableKey,
+                  rows.map(({ stableKey }) => stableKey),
+                  "text",
+                ),
+              ),
+            )
+        : undefined,
+    ] as const;
+  });
+  const existedBefore = earlier
+    ? new Set(earlier.map(({ stableKey }) => stableKey))
+    : undefined;
   const versionById = new Map(versions.map((version) => [version.id, version]));
   const unitsByPath = new Map<string, (typeof units)[number][]>();
   for (const unit of units) {
@@ -522,6 +601,16 @@ async function verifyFiles(
           `${row.stableKey} is flagged ${Boolean(flags & UNIT_FLAGS.requiresReReview)}, its row says ${row.requiresReReview}`,
         );
       }
+      if (
+        existedBefore &&
+        Boolean(flags & UNIT_FLAGS.existedBefore) !==
+          existedBefore.has(row.stableKey)
+      ) {
+        mismatch(
+          "existedBefore",
+          `${row.stableKey} is flagged ${Boolean(flags & UNIT_FLAGS.existedBefore)} for existing before, the snapshot before says ${existedBefore.has(row.stableKey)}`,
+        );
+      }
       if (Boolean(flags & UNIT_FLAGS.fileContext) !== (row.kind === "file")) {
         mismatch(
           "fileContext",
@@ -581,7 +670,7 @@ async function verifyUnitState(
           stableKey: signOffs.stableKey,
         })
         .from(signOffs)
-        .where(inArray(signOffs.unitId, batch)),
+        .where(anyOf(signOffs.unitId, batch, "uuid")),
       waits: await tx
         .select({
           id: reviewWaits.id,
@@ -591,7 +680,7 @@ async function verifyUnitState(
           contentHash: reviewWaits.contentHash,
         })
         .from(reviewWaits)
-        .where(inArray(reviewWaits.unitId, batch)),
+        .where(anyOf(reviewWaits.unitId, batch, "uuid")),
       comments: await tx
         .select({
           id: reviewComments.id,
@@ -601,7 +690,7 @@ async function verifyUnitState(
           path: reviewComments.path,
         })
         .from(reviewComments)
-        .where(inArray(reviewComments.unitId, batch)),
+        .where(anyOf(reviewComments.unitId, batch, "uuid")),
       jobs: await tx
         .select({
           id: aiJobs.id,
@@ -609,7 +698,7 @@ async function verifyUnitState(
           unitVersionId: aiJobs.unitVersionId,
         })
         .from(aiJobs)
-        .where(inArray(aiJobs.unitId, batch)),
+        .where(anyOf(aiJobs.unitId, batch, "uuid")),
       findings: await tx
         .select({
           id: aiReviewFindings.id,
@@ -617,7 +706,7 @@ async function verifyUnitState(
           unitVersionId: aiReviewFindings.unitVersionId,
         })
         .from(aiReviewFindings)
-        .where(inArray(aiReviewFindings.unitId, batch)),
+        .where(anyOf(aiReviewFindings.unitId, batch, "uuid")),
     }));
     for (const row of state.signOffs) {
       check("sign_off", row, (link) => ({
@@ -685,9 +774,10 @@ async function verifyConcepts(
         })
         .from(reviewConceptMembers)
         .where(
-          inArray(
+          anyOf(
             reviewConceptMembers.conceptId,
             batch.map(({ id }) => id),
+            "uuid",
           ),
         )
         .orderBy(

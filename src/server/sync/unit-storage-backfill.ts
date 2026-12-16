@@ -7,6 +7,9 @@ import {
   gt,
   inArray,
   isNull,
+  like,
+  ne,
+  or,
   type SQL,
   sql,
 } from "drizzle-orm";
@@ -31,7 +34,9 @@ import {
 import type { db as database } from "~/server/db";
 import {
   adaptiveBatchSizes,
+  isStatementTimeout,
   runAdaptiveBatch,
+  type SavedBatchSize,
 } from "~/server/db/adaptive-batches";
 import {
   encodeUnitDependencyGraph,
@@ -73,16 +78,28 @@ const GRAPH_UNIT_READ_SIZE = 5_000;
 const SET_ASIDE_DAYS = 7;
 
 /**
+ * In how many sweeps a snapshot's work may time out or outlast the sweep
+ * before the snapshot is set aside.
+ */
+const MAXIMUM_STALLS = 3;
+
+/** How long the record of what a conversion compared with is kept. */
+const COMPARISON_DAYS = 30;
+
+/**
  * How many rows each kind of backfill step handles at once; see
  * {@link adaptiveBatchSizes}.
  *
  * - `units`: units one conversion step writes as versions and file arrays.
+ * - `reviewState`: units whose sign-offs and waits, or whose flags, one
+ *   statement rewrites.
  * - `concepts`: concepts whose member arrays one step fills.
  * - `graphEdges`: units whose dependency edges one read returns.
  * - `reviewKeys`: review state rows one statement gives subject keys.
  */
 const batchSizes = adaptiveBatchSizes({
   units: { start: 2_000, min: 100, max: 2_000 },
+  reviewState: { start: 2_000, min: 100, max: 10_000 },
   concepts: { start: 250, min: 10, max: 1_000 },
   graphEdges: { start: 2_000, min: 100, max: 10_000 },
   reviewKeys: { start: 1_000, min: 100, max: 5_000 },
@@ -112,6 +129,8 @@ export interface UnitStorageBackfillSlice {
     | "plan"
     | "readUnits"
     | "writeVersions"
+    | "compare"
+    | "linkReviewState"
     | "concepts"
     | "publish"
     | "readGraph"
@@ -138,8 +157,8 @@ export interface UnitStorageBackfillOptions {
   maxSlices?: number;
   /** The most units one conversion step writes, below the learned size. */
   unitsPerSlice?: number;
-  /** Called after each transaction. */
-  observe?: (slice: UnitStorageBackfillSlice) => void;
+  /** Called after each transaction; the sweep waits for it. */
+  observe?: (slice: UnitStorageBackfillSlice) => void | Promise<void>;
 }
 
 /** What one backfill sweep did. */
@@ -165,8 +184,9 @@ class SliceLimitReached extends Error {}
 class SnapshotUnavailable extends Error {}
 
 /**
- * Raised when the snapshot a conversion compares with is retired, so the
- * conversion has to start over against the one before it.
+ * Raised when the snapshot a conversion compares with is retired. A later
+ * sweep plans the conversion again against the snapshot before it, and
+ * compares the files already converted with that one too.
  */
 class PredecessorRetired extends Error {}
 
@@ -237,12 +257,12 @@ function textArray(values: readonly string[]) {
 }
 
 /** The key under which a snapshot one part of the backfill skips is set aside. */
-function setAsideKey(phase: "units" | "graphs", snapshotId: string) {
+function setAsideKey(phase: BackfillPart, snapshotId: string) {
   return `unit-storage-backfill:${phase}:set-aside:${snapshotId}`;
 }
 
 /** Excludes the snapshots one part of the backfill set aside. */
-function notSetAside(phase: "units" | "graphs", snapshotId: SQL) {
+function notSetAside(phase: BackfillPart, snapshotId: SQL) {
   const limits = sql.identifier(getTableName(rateLimits));
   return sql`not exists (
     select 1 from ${limits} aside
@@ -287,13 +307,15 @@ function takeFiles(queue: PlannedFile[], size: number) {
  * - `units`: each snapshot with `unitStorage = 1`, newest first within its
  *   pull request, gets versions for its units (a new version takes the id of
  *   the newest unit row it stands for, so ids held by clients keep naming
- *   it), unit arrays on its files, member arrays on every concept of every
- *   layout, version ids on the review state of its units, and its counts.
- *   `unitStorage = 2` is written last, with the counts.
+ *   it), unit arrays on its files, version ids on the review state of its
+ *   units, member arrays on every concept of every layout, and its counts.
+ *   `unitStorage = 2` is written last, with the counts. Concepts of
+ *   snapshots stored both ways that still lack member arrays get them too.
  * - `graphs`: each snapshot whose unit dependencies are only rows of
  *   `review_unit_dependency` gets its encoded graph. The rows stay.
- * - `reviewKeys`: sign-offs, waits and comments still without their review
- *   subject's keys get them from their unit.
+ * - `reviewKeys`: once no snapshot waits for `units`, sign-offs, waits and
+ *   comments still without their review subject's keys get them from their
+ *   unit.
  *
  * Versions and file arrays are written together under the subject's
  * publication lock, so a version is listed by the moment it is committed and
@@ -302,7 +324,13 @@ function takeFiles(queue: PlannedFile[], size: number) {
  * snapshot older than one the sweep had to leave, so versions keep being
  * created newest first. Every statement is bounded, batched ones shrink when
  * they time out, and the sweep idles after each transaction for as long as
- * it took.
+ * it took, whether it succeeded or not. The batch sizes learned are kept in
+ * the database, so a new process starts from them.
+ *
+ * A snapshot or graph whose step keeps timing out is left for a later sweep
+ * and set aside after {@link MAXIMUM_STALLS} such sweeps; one whose
+ * conversion fails otherwise is set aside at once with the error, and the
+ * sweep goes on with the rest.
  */
 export async function backfillUnitStorage(
   db: Database,
@@ -312,6 +340,7 @@ export async function backfillUnitStorage(
   const bounded = boundedTransactions(db, deadline);
   const phases = new Set(options.phases ?? UNIT_STORAGE_BACKFILL_PHASES);
   const idleRatio = options.idleRatio ?? 1;
+  const startedAt = Date.now();
   const sweep: UnitStorageBackfillSweep = {
     snapshots: 0,
     versions: 0,
@@ -324,7 +353,7 @@ export async function backfillUnitStorage(
 
   /**
    * Runs one transaction of the backfill, under the subject's publication
-   * lock when `lockKey` is given, then idles.
+   * lock when `lockKey` is given, then idles for as long as it took.
    */
   const slice = async <T>(
     step: UnitStorageBackfillSlice["step"],
@@ -344,19 +373,31 @@ export async function backfillUnitStorage(
     }
     slices += 1;
     const started = performance.now();
-    const result = await bounded(work, {
-      statementMilliseconds: BACKFILL_STATEMENT_MILLISECONDS,
-      ...(lockKey ? { lockKey, skipIfLocked: true } : {}),
-    });
+    /** Idles for as long as the transaction took, within the deadline. */
+    const idle = async (milliseconds: number) => {
+      const pause = Math.min(milliseconds * idleRatio, deadline - Date.now());
+      if (pause > 0) await sleep(pause);
+    };
+    let result: T;
+    try {
+      result = await bounded(work, {
+        statementMilliseconds: BACKFILL_STATEMENT_MILLISECONDS,
+        ...(lockKey ? { lockKey, skipIfLocked: true } : {}),
+      });
+    } catch (cause) {
+      if (!(cause instanceof SweepDeadlineReached)) {
+        await idle(performance.now() - started);
+      }
+      throw cause;
+    }
     const milliseconds = performance.now() - started;
-    options.observe?.({
+    await options.observe?.({
       step,
       snapshotId,
       rows: rows ? rows(result) : 0,
       milliseconds,
     });
-    const idle = Math.min(milliseconds * idleRatio, deadline - Date.now());
-    if (idle > 0) await sleep(idle);
+    await idle(milliseconds);
     return result;
   };
 
@@ -376,12 +417,12 @@ export async function backfillUnitStorage(
 
   /** Sets a snapshot aside for one part of the backfill. */
   const setAside = async (
-    phase: "units" | "graphs",
+    phase: BackfillPart,
     snapshotId: string,
     reason: string,
   ) => {
     console.warn(
-      `The unit storage backfill set snapshot ${snapshotId} aside: ${reason}`,
+      `The unit storage backfill set snapshot ${snapshotId} aside from ${phase}: ${reason}`,
     );
     sweep.setAside += 1;
     await slice("plan", (tx) =>
@@ -399,21 +440,107 @@ export async function backfillUnitStorage(
     );
   };
 
+  /**
+   * Handles what stopped one snapshot's work in a part of the backfill:
+   * work that must wait is left for a later sweep, a step that keeps timing
+   * out counts a stall, and any other error sets the snapshot aside. The
+   * sweep's own limits pass through. Returns whether the snapshot's pull
+   * request should wait as well.
+   */
+  const settle = async (
+    phase: BackfillPart,
+    snapshotId: string,
+    cause: unknown,
+  ) => {
+    if (
+      cause instanceof SweepDeadlineReached ||
+      cause instanceof SliceLimitReached
+    ) {
+      throw cause;
+    }
+    sweep.more = true;
+    if (
+      cause instanceof PublicationBusy ||
+      cause instanceof PredecessorRetired
+    ) {
+      return;
+    }
+    if (cause instanceof BackfillStalled || isStatementTimeout(cause)) {
+      await stalled(phase, snapshotId, "a step kept timing out", cause);
+      return;
+    }
+    console.error(
+      `The unit storage backfill could not convert snapshot ${snapshotId}`,
+      cause,
+    );
+    await setAside(
+      phase,
+      snapshotId,
+      cause instanceof Error ? cause.message : String(cause),
+    );
+  };
+
+  /**
+   * Counts one sweep in which a snapshot's work could not finish, and sets
+   * the snapshot aside once that has happened {@link MAXIMUM_STALLS} times.
+   */
+  const stalled = async (
+    phase: BackfillPart,
+    snapshotId: string,
+    reason: string,
+    cause?: unknown,
+  ) => {
+    console.warn(
+      `The unit storage backfill left snapshot ${snapshotId} for now: ${reason}`,
+      ...(cause ? [cause] : []),
+    );
+    const stalls = await slice("plan", async (tx) => {
+      const [row] = await tx
+        .insert(rateLimits)
+        .values({
+          key: stallKey(phase, snapshotId),
+          count: 1,
+          expiresAt: sql`now() + ${`${SET_ASIDE_DAYS} days`}::interval`,
+        })
+        .onConflictDoUpdate({
+          target: rateLimits.key,
+          set: {
+            count: sql`${rateLimits.count} + 1`,
+            expiresAt: sql`excluded."expiresAt"`,
+          },
+        })
+        .returning({ count: rateLimits.count });
+      return row?.count ?? 1;
+    });
+    if (stalls >= MAXIMUM_STALLS) {
+      await setAside(phase, snapshotId, `${reason} in ${stalls} sweeps`);
+    }
+  };
+
+  const context: SweepContext = {
+    slice,
+    batched,
+    setAside,
+    settle,
+    stalled,
+    sweep,
+    options,
+    deadline,
+    startedAt,
+  };
   try {
+    await restoreBatchSizes(bounded);
     if (phases.has("units")) {
-      await convertSnapshots({ slice, batched, setAside, sweep, options });
+      await convertSnapshots(context);
+      await fillPublishedConcepts(context);
     }
-    if (phases.has("graphs")) {
-      await convertDependencyGraphs({
-        slice,
-        batched,
-        setAside,
-        sweep,
-        options,
-      });
-    }
+    const unitsWaiting = phases.has("units") && sweep.more;
+    if (phases.has("graphs")) await convertDependencyGraphs(context);
     if (phases.has("reviewKeys")) {
-      await keyReviewState({ slice, batched, sweep, options });
+      // Converting a snapshot keys its review state itself, so the separate
+      // pass waits until no snapshot is left to convert.
+      if (unitsWaiting) sweep.more = true;
+      else await keyReviewState(context);
     }
   } catch (cause) {
     if (
@@ -422,9 +549,117 @@ export async function backfillUnitStorage(
     ) {
       return { ...sweep, more: true };
     }
+    if (isStatementTimeout(cause)) {
+      console.warn(
+        "The unit storage backfill stopped this sweep early: a statement timed out",
+        cause,
+      );
+      return { ...sweep, more: true };
+    }
     throw cause;
+  } finally {
+    await saveBatchSizes(db);
   }
   return sweep;
+}
+
+/** The parts of the backfill that set snapshots aside. */
+type BackfillPart = "units" | "graphs" | "concepts";
+
+/** The key counting the sweeps in which a snapshot's work could not finish. */
+function stallKey(phase: BackfillPart, snapshotId: string) {
+  return `unit-storage-backfill:${phase}:stalls:${snapshotId}`;
+}
+
+/** The prefix of the keys under which learned batch sizes are kept. */
+const BATCH_SIZE_KEY = "unit-storage-backfill:batch:";
+
+/** The prefix of the keys under which sizes that timed out are kept. */
+const CEILING_KEY = "unit-storage-backfill:ceiling:";
+
+/** How long a learned batch size is kept for the next process. */
+const BATCH_SIZE_DAYS = 2;
+
+/**
+ * Takes over the batch sizes earlier sweeps learned, so a new process does
+ * not learn them again by timing out.
+ */
+async function restoreBatchSizes(
+  bounded: ReturnType<typeof boundedTransactions>,
+) {
+  const rows = await bounded(
+    (tx) =>
+      tx
+        .select({
+          key: rateLimits.key,
+          count: rateLimits.count,
+          expiresAt: rateLimits.expiresAt,
+        })
+        .from(rateLimits)
+        .where(
+          and(
+            or(
+              like(rateLimits.key, `${BATCH_SIZE_KEY}%`),
+              like(rateLimits.key, `${CEILING_KEY}%`),
+            ),
+            gt(rateLimits.expiresAt, sql`now()`),
+          ),
+        ),
+    { statementMilliseconds: BACKFILL_STATEMENT_MILLISECONDS },
+  );
+  const saved = new Map<string, SavedBatchSize<string>>();
+  for (const { key, count, expiresAt } of rows) {
+    const ceiling = key.startsWith(CEILING_KEY);
+    const kind = key.slice((ceiling ? CEILING_KEY : BATCH_SIZE_KEY).length);
+    const entry = saved.get(kind) ?? { kind, size: count };
+    if (ceiling) {
+      entry.ceiling = { size: count, until: expiresAt.getTime() };
+    } else {
+      entry.size = count;
+    }
+    saved.set(kind, entry);
+  }
+  batchSizes.restore([...saved.values()]);
+}
+
+/** Keeps the batch sizes this process learned for the next one. */
+async function saveBatchSizes(db: Database) {
+  const saved = batchSizes.saved();
+  if (saved.length === 0) return;
+  try {
+    await db
+      .insert(rateLimits)
+      .values(
+        saved.flatMap(({ kind, size, ceiling }) => [
+          {
+            key: `${BATCH_SIZE_KEY}${kind}`,
+            count: size,
+            expiresAt: sql`now() + ${`${BATCH_SIZE_DAYS} days`}::interval`,
+          },
+          ...(ceiling
+            ? [
+                {
+                  key: `${CEILING_KEY}${kind}`,
+                  count: ceiling.size,
+                  expiresAt: new Date(ceiling.until),
+                },
+              ]
+            : []),
+        ]),
+      )
+      .onConflictDoUpdate({
+        target: rateLimits.key,
+        set: {
+          count: sql`excluded.count`,
+          expiresAt: sql`excluded."expiresAt"`,
+        },
+      });
+  } catch (cause) {
+    console.warn(
+      "The unit storage backfill could not keep its batch sizes",
+      cause,
+    );
+  }
 }
 
 /** The transaction runner one sweep shares among its parts. */
@@ -449,20 +684,32 @@ interface SweepContext {
   slice: Slice;
   batched: Batched;
   setAside: (
-    phase: "units" | "graphs",
+    phase: BackfillPart,
     snapshotId: string,
     reason: string,
   ) => Promise<void>;
+  settle: (
+    phase: BackfillPart,
+    snapshotId: string,
+    cause: unknown,
+  ) => Promise<void>;
+  stalled: (
+    phase: BackfillPart,
+    snapshotId: string,
+    reason: string,
+    cause?: unknown,
+  ) => Promise<void>;
   sweep: UnitStorageBackfillSweep;
+  options: UnitStorageBackfillOptions;
+  deadline: number;
+  startedAt: number;
 }
 
 /**
  * Converts every snapshot still stored as unit rows only, one pull request at
  * a time and newest snapshot first.
  */
-async function convertSnapshots(
-  context: SweepContext & { options: UnitStorageBackfillOptions },
-) {
+async function convertSnapshots(context: SweepContext) {
   const snapshotTable = sql.identifier(getTableName(reviewSnapshots));
   const pullRequestTable = sql.identifier(getTableName(pullRequests));
   const pending = await context.slice(
@@ -491,22 +738,15 @@ async function convertSnapshots(
       const outcome = await convertSnapshot(context, snapshot);
       if (outcome === "converted") context.sweep.snapshots += 1;
     } catch (cause) {
+      await context.settle("units", snapshot.id, cause);
       if (
         cause instanceof PublicationBusy ||
         cause instanceof PredecessorRetired ||
-        cause instanceof BackfillStalled
+        cause instanceof BackfillStalled ||
+        isStatementTimeout(cause)
       ) {
-        if (cause instanceof BackfillStalled) {
-          console.warn(
-            `The unit storage backfill left snapshot ${snapshot.id} for now: a step kept timing out`,
-            cause,
-          );
-        }
-        context.sweep.more = true;
         leftBehind = snapshot.pullRequestId;
-        continue;
       }
-      throw cause;
     }
   }
 }
@@ -517,7 +757,7 @@ async function convertSnapshots(
  * units cannot be stored as versions.
  */
 async function convertSnapshot(
-  context: SweepContext & { options: UnitStorageBackfillOptions },
+  context: SweepContext,
   snapshot: PendingSnapshot,
 ): Promise<"converted" | "gone" | "setAside"> {
   const { slice, batched } = context;
@@ -540,36 +780,54 @@ async function convertSnapshot(
     Math.min(size, context.options.unitsPerSlice ?? size);
 
   try {
-    // Files an earlier sweep converted are done, review state included.
+    // Files converted while another snapshot was compared with are compared
+    // again, so every file's flags name the same previous snapshot.
+    if (plan.comparedWith !== plan.predecessorId) {
+      await compareAgain(context, snapshot, plan);
+    }
     const pending = plan.files.filter((file) => !file.converted);
     while (pending.length > 0) {
       await batched(
         "units",
         async (size) => {
           const { files, units } = takeFiles([...pending], sliceUnits(size));
-          const rows = await slice(
-            "readUnits",
-            (tx) => readUnits(tx, snapshot, plan.predecessorId, files),
-            { snapshotId, rows: (rows) => rows.length },
-          );
-          const created = await slice(
-            "writeVersions",
-            (tx) =>
-              writeVersions(tx, snapshot, plan.predecessorId, files, rows),
-            { lockKey, snapshotId, rows: () => rows.length },
-          );
-          context.sweep.versions += created;
+          try {
+            const rows = await slice(
+              "readUnits",
+              (tx) => readUnits(tx, snapshot, plan.predecessorId, files),
+              { snapshotId, rows: (rows) => rows.length },
+            );
+            const created = await slice(
+              "writeVersions",
+              (tx) =>
+                writeVersions(tx, snapshot, plan.predecessorId, files, rows),
+              { lockKey, snapshotId, rows: () => rows.length },
+            );
+            context.sweep.versions += created;
+          } catch (cause) {
+            // A file is never split, so a smaller batch would time out on
+            // the same file again.
+            if (files.length === 1 && isStatementTimeout(cause)) {
+              throw new BackfillStalled(
+                `${files[0]?.path} with ${units} units timed out on its own`,
+                { cause },
+              );
+            }
+            throw cause;
+          }
           pending.splice(0, files.length);
           return units;
         },
         (units, size) => units >= sliceUnits(size),
       );
     }
+    await linkReviewState(context, snapshot, plan.files);
     await fillConceptMembers(context, snapshotId);
-    await slice("publish", (tx) => publishSnapshot(tx, snapshotId), {
-      lockKey,
-      snapshotId,
-    });
+    await slice(
+      "publish",
+      (tx) => publishSnapshot(tx, snapshot, plan.predecessorId),
+      { lockKey, snapshotId },
+    );
   } catch (cause) {
     if (cause instanceof SnapshotUnavailable) return "gone";
     throw cause;
@@ -578,15 +836,48 @@ async function convertSnapshot(
 }
 
 /** What a conversion knows about a snapshot before it reads any unit. */
-type SnapshotPlan =
-  | "gone"
-  | { unlisted: string }
-  | { predecessorId: string | undefined; files: PlannedFile[] };
+type SnapshotPlan = "gone" | { unlisted: string } | ConversionPlan;
+
+interface ConversionPlan {
+  /** The snapshot published before, which decides which units existed before. */
+  predecessorId: string | undefined;
+  /**
+   * The previous snapshot the files converted so far were compared with:
+   * the predecessor when none was converted, and {@link UNKNOWN_COMPARISON}
+   * when no record of it is left.
+   */
+  comparedWith: string | undefined;
+  files: PlannedFile[];
+}
+
+/** Marks that no record says what converted files were compared with. */
+const UNKNOWN_COMPARISON = "unknown";
+
+/**
+ * The key recording which previous snapshot a snapshot's converted files
+ * were compared with; `none` when it had none.
+ */
+function comparisonKey(snapshotId: string, predecessorId?: string) {
+  return `${comparisonPrefix(snapshotId)}${predecessorId ?? "none"}`;
+}
+
+/** What every {@link comparisonKey} of a snapshot starts with. */
+function comparisonPrefix(snapshotId: string) {
+  return `unit-storage-backfill:units:compared:${snapshotId}:`;
+}
+
+/** The keys a snapshot's conversion keeps while it is under way. */
+function conversionKeys(snapshotId: string) {
+  return or(
+    like(rateLimits.key, `${comparisonPrefix(snapshotId)}%`),
+    eq(rateLimits.key, stallKey("units", snapshotId)),
+  );
+}
 
 /**
  * Reads what converting a snapshot takes: the snapshot published before it,
- * which decides which units existed before, and its files with the number
- * of units each holds.
+ * which decides which units existed before, its files with the number of
+ * units each holds, and what the files converted so far were compared with.
  */
 async function planSnapshot(
   tx: Transaction,
@@ -627,8 +918,25 @@ async function planSnapshot(
   const paths = new Set(files.map(({ path }) => path));
   const unlisted = counts.find(({ path }) => !paths.has(path));
   if (unlisted) return { unlisted: unlisted.path };
+  let comparedWith = predecessor?.id;
+  if (files.some(({ converted }) => converted)) {
+    const prefix = comparisonPrefix(snapshot.id);
+    const [record] = await tx
+      .select({ key: rateLimits.key })
+      .from(rateLimits)
+      .where(like(rateLimits.key, `${prefix}%`))
+      .limit(1);
+    const recorded = record?.key.slice(prefix.length);
+    comparedWith =
+      recorded === undefined
+        ? UNKNOWN_COMPARISON
+        : recorded === "none"
+          ? undefined
+          : recorded;
+  }
   return {
     predecessorId: predecessor?.id,
+    comparedWith,
     files: files
       .map((file) => ({ ...file, units: unitsByPath.get(file.path) ?? 0 }))
       .sort((left, right) =>
@@ -837,6 +1145,7 @@ async function writeVersions(
     };
   });
   await linkUnitState(tx, snapshot.pullRequestId, units);
+  await recordComparison(tx, snapshot.id, predecessorId);
   const fileTable = sql.identifier(getTableName(snapshotFiles));
   await tx.execute(sql`
     update ${fileTable} as file set
@@ -856,10 +1165,12 @@ async function writeVersions(
 }
 
 /**
- * Points the review state of these units at their versions: the version id
- * on sign-offs, comments, AI jobs and findings, and the subject keys on
- * sign-offs, waits and comments that lack them. Rows that already name a
- * version or key keep it. Returns how many rows it changed.
+ * Points the review state of these units that is written without the
+ * publication lock at their versions: the version id on comments, AI jobs
+ * and findings, and the subject keys on comments that lack them. Rows that
+ * already name a version or key keep it. Returns how many rows it changed.
+ * Sign-offs and waits, of which there are many more, are linked once the
+ * whole snapshot is converted; see {@link linkReviewState}.
  */
 async function linkUnitState(
   tx: Transaction,
@@ -870,31 +1181,11 @@ async function linkUnitState(
   const link = sql`unnest(
     ${uuidArray(units.map(({ id }) => id))},
     ${uuidArray(units.map(({ versionId }) => versionId))},
-    ${textArray(units.map(({ stableKey }) => stableKey))},
-    ${textArray(units.map(({ path }) => path))},
-    ${textArray(units.map(({ contentHash }) => contentHash))}
-  ) as link("unitId", "versionId", "stableKey", path, "contentHash")`;
+    ${textArray(units.map(({ path }) => path))}
+  ) as link("unitId", "versionId", path)`;
   const subject = sql`${pullRequestId}::uuid`;
   let linked = 0;
   for (const statement of [
-    sql`
-      update ${sql.identifier(getTableName(signOffs))} as row set
-        "unitVersionId" = coalesce(row."unitVersionId", link."versionId"),
-        "pullRequestId" = coalesce(row."pullRequestId", ${subject}),
-        "stableKey" = coalesce(row."stableKey", link."stableKey")
-      from ${link}
-      where row."unitId" = link."unitId"
-        and (row."unitVersionId" is null or row."pullRequestId" is null
-          or row."stableKey" is null)`,
-    sql`
-      update ${sql.identifier(getTableName(reviewWaits))} as row set
-        "pullRequestId" = coalesce(row."pullRequestId", ${subject}),
-        "stableKey" = coalesce(row."stableKey", link."stableKey"),
-        "contentHash" = coalesce(row."contentHash", link."contentHash")
-      from ${link}
-      where row."unitId" = link."unitId"
-        and (row."pullRequestId" is null or row."stableKey" is null
-          or row."contentHash" is null)`,
     sql`
       update ${sql.identifier(getTableName(reviewComments))} as row set
         "unitVersionId" = coalesce(row."unitVersionId", link."versionId"),
@@ -918,6 +1209,174 @@ async function linkUnitState(
     linked += (await tx.execute(statement)).rowCount ?? 0;
   }
   return linked;
+}
+
+/**
+ * Records which previous snapshot a snapshot's converted files were
+ * compared with, in the transaction that converts them.
+ */
+async function recordComparison(
+  tx: Transaction,
+  snapshotId: string,
+  predecessorId: string | undefined,
+) {
+  const key = comparisonKey(snapshotId, predecessorId);
+  await tx
+    .delete(rateLimits)
+    .where(
+      and(
+        like(rateLimits.key, `${comparisonPrefix(snapshotId)}%`),
+        ne(rateLimits.key, key),
+      ),
+    );
+  await tx
+    .insert(rateLimits)
+    .values({
+      key,
+      count: 0,
+      expiresAt: sql`now() + ${`${COMPARISON_DAYS} days`}::interval`,
+    })
+    .onConflictDoNothing({ target: rateLimits.key });
+}
+
+/**
+ * Compares the files a snapshot converted so far with its current previous
+ * snapshot again, rewriting whether each unit existed before, a batch of
+ * files at a time, and then records the comparison. A conversion that
+ * resumes after the snapshot it compared with was retired, or without a
+ * record of it, does this before converting more files.
+ */
+async function compareAgain(
+  context: SweepContext,
+  snapshot: PendingSnapshot,
+  plan: ConversionPlan,
+) {
+  const fileTable = sql.identifier(getTableName(snapshotFiles));
+  const unitTable = sql.identifier(getTableName(reviewUnits));
+  const versionTable = sql.identifier(getTableName(reviewUnitVersions));
+  const converted = plan.files.filter(
+    ({ converted, units }) => converted && units > 0,
+  );
+  const previous = plan.predecessorId
+    ? sql`exists (
+        select 1 from ${unitTable} before
+        where before."snapshotId" = ${plan.predecessorId}
+          and before."stableKey" = version."stableKey")`
+    : sql`false`;
+  while (converted.length > 0) {
+    await context.batched(
+      "reviewState",
+      async (size) => {
+        const { files, units } = takeFiles([...converted], size);
+        await context.slice(
+          "compare",
+          (tx) =>
+            tx.execute(sql`
+              update ${fileTable} as file set "unitFlags" = compared.flags
+              from (
+                select file.id, array_agg(
+                  ((member.flag & ${UNIT_FLAGS.requiresReReview | UNIT_FLAGS.fileContext})
+                    | case when ${previous} then ${UNIT_FLAGS.existedBefore} else 0 end
+                  )::smallint
+                  order by member.position) as flags
+                from ${fileTable} file
+                cross join lateral unnest(file."unitIds", file."unitFlags")
+                  with ordinality as member(id, flag, position)
+                join ${versionTable} version on version.id = member.id
+                where file.id = any(${uuidArray(files.map(({ id }) => id))})
+                group by file.id
+              ) as compared
+              where file.id = compared.id`),
+          { snapshotId: snapshot.id, rows: () => units },
+        );
+        converted.splice(0, files.length);
+        return units;
+      },
+      (units, size) => units >= size,
+    );
+  }
+  await context.slice(
+    "compare",
+    (tx) => recordComparison(tx, snapshot.id, plan.predecessorId),
+    { snapshotId: snapshot.id },
+  );
+  plan.comparedWith = plan.predecessorId;
+}
+
+/**
+ * Points the sign-offs and waits on a converted snapshot's units at their
+ * versions and gives them their subject keys, a batch of files' units per
+ * statement. It runs once every file of the snapshot lists its versions, so
+ * the sign-off writers, which hold publication off and read the versions
+ * from the files, already name the version of anything they write
+ * meanwhile, and no lock is needed. Rows that already name a version or key
+ * keep it.
+ */
+async function linkReviewState(
+  context: SweepContext,
+  snapshot: PendingSnapshot,
+  planned: readonly PlannedFile[],
+) {
+  const fileTable = sql.identifier(getTableName(snapshotFiles));
+  const unitTable = sql.identifier(getTableName(reviewUnits));
+  const versionTable = sql.identifier(getTableName(reviewUnitVersions));
+  const signOffTable = sql.identifier(getTableName(signOffs));
+  const waitTable = sql.identifier(getTableName(reviewWaits));
+  const subject = sql`${snapshot.pullRequestId}::uuid`;
+  const pending = planned.filter(({ units }) => units > 0);
+  while (pending.length > 0) {
+    await context.batched(
+      "reviewState",
+      async (size) => {
+        const { files, units } = takeFiles([...pending], size);
+        const target = sql`(
+          with listed as materialized (
+            select file.path, version."stableKey", version.id
+            from ${fileTable} file
+            cross join lateral unnest(file."unitIds") as listed(id)
+            join ${versionTable} version on version.id = listed.id
+            where file.id = any(${uuidArray(files.map(({ id }) => id))})
+          )
+          select unit.id, unit."stableKey", unit."contentHash",
+                 listed.id as "versionId"
+          from ${unitTable} unit
+          left join listed
+            on listed.path = unit.path and listed."stableKey" = unit."stableKey"
+          where unit."snapshotId" = ${snapshot.id}
+            and unit.path = any(${textArray(files.map(({ path }) => path))})
+        ) as unit`;
+        const linked = await context.slice(
+          "linkReviewState",
+          async (tx) => {
+            const signed = await tx.execute(sql`
+              update ${signOffTable} as row set
+                "unitVersionId" = coalesce(row."unitVersionId", unit."versionId"),
+                "pullRequestId" = coalesce(row."pullRequestId", ${subject}),
+                "stableKey" = coalesce(row."stableKey", unit."stableKey")
+              from ${target}
+              where row."unitId" = unit.id
+                and (row."unitVersionId" is null or row."pullRequestId" is null
+                  or row."stableKey" is null)`);
+            const waited = await tx.execute(sql`
+              update ${waitTable} as row set
+                "pullRequestId" = coalesce(row."pullRequestId", ${subject}),
+                "stableKey" = coalesce(row."stableKey", unit."stableKey"),
+                "contentHash" = coalesce(row."contentHash", unit."contentHash")
+              from ${target}
+              where row."unitId" = unit.id
+                and (row."pullRequestId" is null or row."stableKey" is null
+                  or row."contentHash" is null)`);
+            return (signed.rowCount ?? 0) + (waited.rowCount ?? 0);
+          },
+          { snapshotId: snapshot.id, rows: (rows) => rows },
+        );
+        context.sweep.reviewKeys += linked;
+        pending.splice(0, files.length);
+        return units;
+      },
+      (units, size) => units >= size,
+    );
+  }
 }
 
 /**
@@ -1052,12 +1511,19 @@ async function writeConceptMembers(
 }
 
 /**
- * Completes a snapshot's conversion under the publication lock: fills the
- * member arrays of any concept written since they were filled, stores the
- * counts its file arrays give, and marks it as stored both ways.
+ * Completes a snapshot's conversion under the publication lock, once the
+ * snapshot it was compared with is still published: fills the member arrays
+ * of any concept written since they were filled, points the comments, AI
+ * jobs and findings written meanwhile at their versions, stores the counts
+ * its file arrays give, and marks it as stored both ways.
  */
-async function publishSnapshot(tx: Transaction, snapshotId: string) {
-  await assertConvertible(tx, snapshotId, undefined);
+async function publishSnapshot(
+  tx: Transaction,
+  snapshot: PendingSnapshot,
+  predecessorId: string | undefined,
+) {
+  const snapshotId = snapshot.id;
+  await assertConvertible(tx, snapshotId, predecessorId);
   const fileTable = sql.identifier(getTableName(snapshotFiles));
   const snapshotTable = sql.identifier(getTableName(reviewSnapshots));
   const layoutTable = sql.identifier(getTableName(reviewConceptLayouts));
@@ -1082,6 +1548,8 @@ async function publishSnapshot(tx: Transaction, snapshotId: string) {
     snapshotId,
     unfilled.map(({ id }) => id),
   );
+  await repairUnitState(tx, snapshot);
+  await tx.delete(rateLimits).where(conversionKeys(snapshotId));
   await tx.execute(sql`
     update ${snapshotTable} as snapshot set
       "unitStorage" = 2,
@@ -1106,25 +1574,86 @@ async function publishSnapshot(tx: Transaction, snapshotId: string) {
 }
 
 /**
+ * Points comments, AI jobs and findings on a snapshot's units that name no
+ * version at the version their file lists. Those writers do not hold
+ * publication off, so one that read the files before they listed versions
+ * can commit a row without one while the snapshot converts. The rows are
+ * found through the snapshot's AI jobs and the pull request's comments, not
+ * through every unit.
+ */
+async function repairUnitState(tx: Transaction, snapshot: PendingSnapshot) {
+  const fileTable = sql.identifier(getTableName(snapshotFiles));
+  const unitTable = sql.identifier(getTableName(reviewUnits));
+  const versionTable = sql.identifier(getTableName(reviewUnitVersions));
+  const jobTable = sql.identifier(getTableName(aiJobs));
+  const findingTable = sql.identifier(getTableName(aiReviewFindings));
+  const commentTable = sql.identifier(getTableName(reviewComments));
+  /** The version a snapshot's file lists for the unit `unit`. */
+  const versionOf = sql`(
+    select version.id
+    from ${fileTable} file
+    cross join lateral unnest(file."unitIds") as listed(id)
+    join ${versionTable} version on version.id = listed.id
+    where file."snapshotId" = ${snapshot.id} and file.path = unit.path
+      and version."stableKey" = unit."stableKey"
+    limit 1)`;
+  for (const { table, candidates } of [
+    {
+      table: jobTable,
+      candidates: sql`
+        select row.id, row."unitId" from ${jobTable} row
+        where row."snapshotId" = ${snapshot.id}
+          and row."unitId" is not null and row."unitVersionId" is null`,
+    },
+    {
+      table: findingTable,
+      candidates: sql`
+        select row.id, row."unitId" from ${findingTable} row
+        join ${jobTable} job on job.id = row."jobId"
+        where job."snapshotId" = ${snapshot.id}
+          and row."unitId" is not null and row."unitVersionId" is null`,
+    },
+    {
+      table: commentTable,
+      candidates: sql`
+        select row.id, row."unitId" from ${commentTable} row
+        where row."pullRequestId" = ${snapshot.pullRequestId}
+          and row."unitVersionId" is null`,
+    },
+  ]) {
+    await tx.execute(sql`
+      update ${table} as target set "unitVersionId" = resolved."versionId"
+      from (
+        select candidate.id, ${versionOf} as "versionId"
+        from (${candidates}) as candidate
+        join ${unitTable} unit
+          on unit.id = candidate."unitId" and unit."snapshotId" = ${snapshot.id}
+      ) as resolved
+      where target.id = resolved.id and resolved."versionId" is not null`);
+  }
+}
+
+/**
  * Stores an encoded dependency graph for every published snapshot whose
  * dependencies are only `review_unit_dependency` rows, newest first. A
  * snapshot with an edge to a unit outside it cannot be numbered; it is set
  * aside and keeps reading its rows.
  */
-async function convertDependencyGraphs(
-  context: SweepContext & { options: UnitStorageBackfillOptions },
-) {
+async function convertDependencyGraphs(context: SweepContext) {
   const snapshotTable = sql.identifier(getTableName(reviewSnapshots));
   const graphTable = sql.identifier(
     getTableName(reviewSnapshotDependencyGraphs),
   );
   const unitTable = sql.identifier(getTableName(reviewUnits));
+  const limits = sql.identifier(getTableName(rateLimits));
   const pending = await context.slice(
     "plan",
     async (tx) =>
       (
         await tx.execute<{ id: string }>(sql`
           select snapshot.id from ${snapshotTable} snapshot
+          left join ${limits} attempts
+            on attempts.key = ${stallKey("graphs", "")} || snapshot.id::text
           where snapshot.version > 0
             and ${inSubjects(context.options.pullRequestIds, sql`snapshot."pullRequestId"`)}
             and not exists (
@@ -1132,20 +1661,108 @@ async function convertDependencyGraphs(
             and exists (
               select 1 from ${unitTable} unit where unit."snapshotId" = snapshot.id)
             and ${notSetAside("graphs", sql`snapshot.id`)}
-          order by snapshot."createdAt" desc, snapshot.id desc`)
+          order by coalesce(attempts.count, 0), snapshot."createdAt" desc,
+                   snapshot.id desc`)
       ).rows,
     { rows: (rows) => rows.length },
   );
+  const budget = context.deadline - context.startedAt;
   for (const { id: snapshotId } of pending) {
+    // A graph is read whole before it is stored, so one is only started
+    // with at least half the sweep ahead; the rest wait for the next sweep.
+    if (context.deadline - Date.now() < budget / 2) {
+      context.sweep.more = true;
+      return;
+    }
+    // Each attempt is counted before it starts and forgotten once it
+    // stores the graph, so a graph that never fits in a sweep, or keeps
+    // timing out, is set aside instead of being read again every sweep.
+    const attempts = await context.slice("plan", async (tx) => {
+      const [row] = await tx
+        .insert(rateLimits)
+        .values({
+          key: stallKey("graphs", snapshotId),
+          count: 1,
+          expiresAt: sql`now() + ${`${SET_ASIDE_DAYS} days`}::interval`,
+        })
+        .onConflictDoUpdate({
+          target: rateLimits.key,
+          set: { count: sql`${rateLimits.count} + 1` },
+        })
+        .returning({ count: rateLimits.count });
+      return row?.count ?? 1;
+    });
+    if (attempts > MAXIMUM_STALLS) {
+      await context.setAside(
+        "graphs",
+        snapshotId,
+        `its graph did not finish in ${MAXIMUM_STALLS} sweeps`,
+      );
+      continue;
+    }
     try {
       await convertDependencyGraph(context, snapshotId);
+      await context.slice("writeGraph", (tx) =>
+        tx
+          .delete(rateLimits)
+          .where(eq(rateLimits.key, stallKey("graphs", snapshotId))),
+      );
     } catch (cause) {
-      if (!(cause instanceof BackfillStalled)) throw cause;
-      console.warn(
-        `The unit storage backfill left the graph of snapshot ${snapshotId} for now: a read kept timing out`,
+      if (
+        cause instanceof SweepDeadlineReached ||
+        cause instanceof SliceLimitReached
+      ) {
+        throw cause;
+      }
+      context.sweep.more = true;
+      if (cause instanceof BackfillStalled || isStatementTimeout(cause)) {
+        console.warn(
+          `The unit storage backfill left the graph of snapshot ${snapshotId} for now: a step timed out`,
+          cause,
+        );
+        continue;
+      }
+      console.error(
+        `The unit storage backfill could not store the graph of snapshot ${snapshotId}`,
         cause,
       );
-      context.sweep.more = true;
+      await context.setAside(
+        "graphs",
+        snapshotId,
+        cause instanceof Error ? cause.message : String(cause),
+      );
+    }
+  }
+}
+
+/**
+ * Fills the member arrays of concepts on snapshots stored both ways that
+ * still lack them, which only a writer racing a conversion could leave.
+ */
+async function fillPublishedConcepts(context: SweepContext) {
+  const snapshotTable = sql.identifier(getTableName(reviewSnapshots));
+  const layoutTable = sql.identifier(getTableName(reviewConceptLayouts));
+  const conceptTable = sql.identifier(getTableName(reviewConcepts));
+  const unfilled = await context.slice(
+    "concepts",
+    async (tx) =>
+      (
+        await tx.execute<{ id: string }>(sql`
+          select distinct snapshot.id from ${conceptTable} concept
+          join ${layoutTable} layout on layout.id = concept."layoutId"
+          join ${snapshotTable} snapshot on snapshot.id = layout."snapshotId"
+          where concept."memberUnitIds" is null
+            and snapshot."unitStorage" = 2 and snapshot.version > 0
+            and ${inSubjects(context.options.pullRequestIds, sql`snapshot."pullRequestId"`)}
+            and ${notSetAside("concepts", sql`snapshot.id`)}`)
+      ).rows,
+    { rows: (rows) => rows.length },
+  );
+  for (const { id } of unfilled) {
+    try {
+      await fillConceptMembers(context, id);
+    } catch (cause) {
+      await context.settle("concepts", id, cause);
     }
   }
 }
@@ -1324,10 +1941,19 @@ async function keyReviewState(
 }
 
 /**
+ * The format of what the backfill writes. Raise it with every change to
+ * what it writes, so a durable backfill still running the code before the
+ * change stops when the next maintenance run takes the lease.
+ */
+export const UNIT_STORAGE_BACKFILL_FORMAT = 1;
+
+/**
  * The lease that lets one unit storage backfill run at a time, whether in a
  * maintenance run or in its durable workflow; see {@link drainLease}.
  */
-export const unitStorageBackfillLease = drainLease("unit-storage-backfill");
+export const unitStorageBackfillLease = drainLease("unit-storage-backfill", {
+  format: UNIT_STORAGE_BACKFILL_FORMAT,
+});
 
 /** How long each sweep of the durable backfill may run. */
 export const UNIT_STORAGE_BACKFILL_SWEEP_MILLISECONDS = 30_000;

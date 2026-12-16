@@ -29,7 +29,7 @@ const CEILING_MILLISECONDS = 10 * 60 * 1_000;
  * full batches, up to its `max`, and halves after a statement timeout, down
  * to its `min`. A size that timed out is not tried again for a while. The
  * sizes live as long as the process, so later work starts from what earlier
- * work learned.
+ * work learned; `saved` and `restore` carry them over to another process.
  */
 export function adaptiveBatchSizes<Kind extends string>(
   limits: Record<Kind, BatchLimits>,
@@ -42,6 +42,38 @@ export function adaptiveBatchSizes<Kind extends string>(
     /** The batch size a kind of step uses next. */
     size(kind: Kind) {
       return learnedSizes.get(kind) ?? limits[kind].start;
+    },
+    /**
+     * The sizes learned so far, and the sizes that timed out with when they
+     * may be tried again, for {@link restore} in another process.
+     */
+    saved(): SavedBatchSize<Kind>[] {
+      const now = Date.now();
+      return (Object.keys(limits) as Kind[]).flatMap((kind) => {
+        const size = learnedSizes.get(kind);
+        const ceiling = ceilings.get(kind);
+        if (size === undefined && !(ceiling && ceiling.until > now)) return [];
+        return [
+          {
+            kind,
+            size: size ?? limits[kind].start,
+            ...(ceiling && ceiling.until > now ? { ceiling } : {}),
+          },
+        ];
+      });
+    },
+    /** Takes over sizes another process learned, within this one's limits. */
+    restore(saved: readonly SavedBatchSize<string>[]) {
+      for (const entry of saved) {
+        if (!Object.hasOwn(limits, entry.kind)) continue;
+        const kind = entry.kind as Kind;
+        const bounds: BatchLimits = limits[kind];
+        learnedSizes.set(
+          kind,
+          Math.min(bounds.max, Math.max(bounds.min, Math.floor(entry.size))),
+        );
+        if (entry.ceiling) ceilings.set(kind, { ...entry.ceiling });
+      }
     },
     /** Forgets every size learned, as a new process would. */
     forget() {
@@ -72,6 +104,14 @@ export function adaptiveBatchSizes<Kind extends string>(
       learnedSizes.set(kind, grown);
     },
   };
+}
+
+/** One kind's learned batch size, as {@link adaptiveBatchSizes} saves it. */
+export interface SavedBatchSize<Kind extends string> {
+  kind: Kind;
+  size: number;
+  /** A size that timed out, and until when it stays out of reach. */
+  ceiling?: { size: number; until: number };
 }
 
 /** The batch sizes one {@link adaptiveBatchSizes} call learns. */

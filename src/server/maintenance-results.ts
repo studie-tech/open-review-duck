@@ -30,8 +30,9 @@ export async function settleMaintenanceTasks(
 
 /**
  * Keeps only the tasks a comma-separated `only` list names, or every task
- * when there is no list. Naming a task that does not exist is an error, so
- * a mistyped request does not silently run nothing.
+ * when there is no list. A list that names no task, or names a task that
+ * does not exist, is an error, so a mistyped request does not silently run
+ * nothing or everything.
  */
 export function selectMaintenanceTasks(
   tasks: Record<string, MaintenanceTask>,
@@ -42,6 +43,7 @@ export function selectMaintenanceTasks(
     .split(",")
     .map((name) => name.trim())
     .filter(Boolean);
+  if (names.length === 0) throw new Error("The task list names no tasks");
   const unknown = names.filter((name) => !Object.hasOwn(tasks, name));
   if (unknown.length > 0) {
     throw new Error(`Unknown maintenance tasks: ${unknown.join(", ")}`);

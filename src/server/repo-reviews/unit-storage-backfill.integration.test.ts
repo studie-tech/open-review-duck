@@ -1,5 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, like, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  getTableName,
+  inArray,
+  like,
+  sql,
+} from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   aiJobs,
@@ -32,9 +41,11 @@ import {
   snapshotUnitDependencies,
   snapshotUnitOrder,
 } from "~/server/review/unit-dependency-graph";
+import { drainLease } from "~/server/sync/drain-lease";
 import { digestKey } from "~/server/sync/persist-snapshot-analysis";
 import {
   backfillUnitStorage,
+  forgetUnitStorageBackfillBatchSizes,
   type UnitStorageBackfillOptions,
 } from "~/server/sync/unit-storage-backfill";
 import { verifyUnitStorage } from "~/server/sync/unit-storage-verification";
@@ -713,8 +724,8 @@ describe("unit storage backfill", () => {
       .where(
         eq(reviewSnapshotDependencyGraphs.snapshotId, rowGraph.snapshotId),
       );
-    // Each sweep stops after five transactions, between any two steps.
-    const sweeps = await backfillToTheEnd({ ...quick, maxSlices: 5 });
+    // Each sweep stops after ten transactions, between any two steps.
+    const sweeps = await backfillToTheEnd({ ...quick, maxSlices: 10 });
     expect(sweeps.length).toBeGreaterThan(10);
     expect(sweeps.slice(0, -1).every(({ more }) => more)).toBe(true);
     expect(await describeSubject()).toEqual(published);
@@ -808,10 +819,16 @@ describe("unit storage backfill", () => {
       .limit(1);
     if (!file?.unitIds) throw new Error("expected a file with units");
     const [firstId, secondId, ...rest] = file.unitIds;
-    // The first two units trade places but keep their review orders.
+    // The first two units trade places but keep their review orders, and
+    // the last one claims the opposite of whether it existed before.
+    const flags = [...(file.unitFlags ?? [])];
+    flags[flags.length - 1] = (flags.at(-1) ?? 0) ^ 2;
     await db
       .update(snapshotFiles)
-      .set({ unitIds: [secondId, firstId, ...rest] as string[] })
+      .set({
+        unitIds: [secondId, firstId, ...rest] as string[],
+        unitFlags: flags,
+      })
       .where(eq(snapshotFiles.id, file.id));
     const [concept] = await db
       .select({
@@ -839,13 +856,14 @@ describe("unit storage backfill", () => {
       expect(report.snapshots).toBe(1);
       expect(report.mismatches.reviewOrder).toBeGreaterThanOrEqual(2);
       expect(report.mismatches.conceptMembers).toBe(1);
+      expect(report.mismatches.existedBefore).toBe(1);
       expect(
         report.examples.find(({ kind }) => kind === "reviewOrder"),
       ).toMatchObject({ snapshotId });
     } finally {
       await db
         .update(snapshotFiles)
-        .set({ unitIds: file.unitIds })
+        .set({ unitIds: file.unitIds, unitFlags: file.unitFlags })
         .where(eq(snapshotFiles.id, file.id));
       await db
         .update(reviewConcepts)
@@ -904,5 +922,313 @@ describe("unit storage backfill", () => {
       snapshotIds: (await snapshotsNewestFirst()).map(({ id }) => id),
     });
     expect(report).toMatchObject({ snapshots: 5, mismatches: {} });
+  });
+
+  /** The storage of each of the fixture's snapshots, by id. */
+  async function storageById() {
+    const rows = await db
+      .select({
+        id: reviewSnapshots.id,
+        unitStorage: reviewSnapshots.unitStorage,
+      })
+      .from(reviewSnapshots)
+      .where(eq(reviewSnapshots.pullRequestId, fixture.pullRequestId));
+    return new Map(rows.map(({ id, unitStorage }) => [id, unitStorage]));
+  }
+
+  /**
+   * Makes every update of a snapshot's files fail, with a statement timeout
+   * when `code` is 57014, until the returned function is called.
+   */
+  async function failFileWrites(snapshotId: string, code: string) {
+    const name = `unit_storage_fail_${randomUUID().replaceAll("-", "")}`;
+    const fileTable = sql.identifier(getTableName(snapshotFiles));
+    await db.execute(
+      sql.raw(`
+        create function ${name}() returns trigger language plpgsql as $$
+        begin
+          raise exception 'file writes refused' using errcode = '${code}';
+        end $$`),
+    );
+    await db.execute(sql`
+      create trigger ${sql.identifier(name)} before update on ${fileTable}
+      for each row when (new."snapshotId" = ${sql.raw(`'${snapshotId}'`)}::uuid)
+      execute function ${sql.identifier(name)}()`);
+    return async () => {
+      await db.execute(
+        sql`drop trigger ${sql.identifier(name)} on ${fileTable}`,
+      );
+      await db.execute(sql`drop function ${sql.identifier(name)}()`);
+    };
+  }
+
+  /** Forgets what the backfill kept about the fixture between sweeps. */
+  async function forgetBackfillState() {
+    await db
+      .delete(rateLimits)
+      .where(like(rateLimits.key, "unit-storage-backfill:%"));
+    forgetUnitStorageBackfillBatchSizes();
+  }
+
+  it("sets a snapshot that keeps timing out aside after three sweeps", async () => {
+    await storeAsRowsOnly();
+    const [newest] = await snapshotsNewestFirst();
+    const newestId = newest?.id ?? "";
+    const restore = await failFileWrites(newestId, "57014");
+    try {
+      const options = {
+        idleRatio: 0,
+        pullRequestIds: [fixture.pullRequestId],
+        phases: ["units" as const],
+      };
+      const sweeps = await backfillToTheEnd(options);
+      // Two sweeps leave the subject waiting, the third sets the snapshot
+      // aside, and the fourth converts the older snapshots.
+      expect(sweeps.map(({ setAside }) => setAside)).toEqual([0, 0, 1, 0]);
+      expect(sweeps.map(({ snapshots }) => snapshots)).toEqual([0, 0, 0, 4]);
+      const storage = await storageById();
+      expect(storage.get(newestId)).toBe(1);
+      expect([...storage.values()].filter((value) => value === 2)).toHaveLength(
+        4,
+      );
+      // The batch size it learned by timing out outlives the process.
+      const [kept] = await db
+        .select({ count: rateLimits.count })
+        .from(rateLimits)
+        .where(eq(rateLimits.key, "unit-storage-backfill:batch:units"));
+      expect(kept?.count).toBe(100);
+    } finally {
+      await restore();
+      await forgetBackfillState();
+    }
+    await backfillToTheEnd(quick);
+    expect((await storageById()).get(newestId)).toBe(2);
+  });
+
+  it("sets a snapshot that fails aside at once and converts the others", async () => {
+    await storeAsRowsOnly();
+    const [, , middle] = await snapshotsNewestFirst();
+    const middleId = middle?.id ?? "";
+    const restore = await failFileWrites(middleId, "P0001");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const sweeps = await backfillToTheEnd({ ...quick, phases: ["units"] });
+      expect(sweeps.reduce((sum, sweep) => sum + sweep.setAside, 0)).toBe(1);
+      expect(sweeps.reduce((sum, sweep) => sum + sweep.snapshots, 0)).toBe(4);
+      const storage = await storageById();
+      expect(storage.get(middleId)).toBe(1);
+      expect(error).toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+      await restore();
+      await forgetBackfillState();
+    }
+    await backfillToTheEnd(quick);
+    expect((await storageById()).get(middleId)).toBe(2);
+  });
+
+  it("points review state written during a conversion at its version", async () => {
+    await storeAsRowsOnly();
+    const [newest, older] = await snapshotsNewestFirst();
+    const asked = await unitNamed(newest?.id ?? "", "Store4");
+    const [comment] = await db
+      .select({ id: reviewComments.id, unitId: reviewComments.unitId })
+      .from(reviewComments)
+      .where(inArray(reviewComments.unitId, subjectUnits()))
+      .limit(1);
+    const commentSnapshot = (
+      await db.query.reviewUnits.findFirst({
+        where: eq(reviewUnits.id, comment?.unitId ?? ""),
+      })
+    )?.snapshotId;
+    let jobId: string | undefined;
+    const written = new Set<string>();
+    await backfillToTheEnd({
+      ...quick,
+      phases: ["units"],
+      // Once the snapshot's files list their versions, and before it is
+      // marked converted, a writer that read the files earlier commits rows
+      // without a version.
+      observe: async ({ step, snapshotId }) => {
+        if (step !== "concepts" || !snapshotId || written.has(snapshotId)) {
+          return;
+        }
+        written.add(snapshotId);
+        if (snapshotId === newest?.id) {
+          const [job] = await db
+            .insert(aiJobs)
+            .values({
+              workspaceId: fixture.workspaceId,
+              pullRequestId: fixture.pullRequestId,
+              snapshotId,
+              unitId: asked.id,
+              userId: fixture.userId,
+              kind: "explain",
+            })
+            .returning({ id: aiJobs.id });
+          jobId = job?.id;
+        }
+        if (snapshotId === commentSnapshot) {
+          await db
+            .update(reviewComments)
+            .set({ unitVersionId: null })
+            .where(eq(reviewComments.id, comment?.id ?? ""));
+        }
+      },
+    });
+    expect(written.has(newest?.id ?? "")).toBe(true);
+    expect(older).toBeDefined();
+    const job = await db.query.aiJobs.findFirst({
+      where: eq(aiJobs.id, jobId ?? ""),
+    });
+    const [resolved] = await db
+      .execute<{ id: string | null }>(
+        sql`select ${unitVersionIdOfUnit(asked.id)} as id`,
+      )
+      .then(({ rows }) => rows);
+    expect(job?.unitVersionId).toBe(resolved?.id);
+    expect(job?.unitVersionId).not.toBeNull();
+    const repaired = await db.query.reviewComments.findFirst({
+      where: eq(reviewComments.id, comment?.id ?? ""),
+    });
+    expect(repaired?.unitVersionId).not.toBeNull();
+    await db.delete(aiJobs).where(eq(aiJobs.id, jobId ?? ""));
+    expect(
+      (
+        await verifyUnitStorage(db, {
+          snapshotIds: (await snapshotsNewestFirst()).map(({ id }) => id),
+        })
+      ).mismatches,
+    ).toEqual({});
+  });
+
+  it("fills concepts a stored snapshot still lacks the member arrays of", async () => {
+    const [newest] = await snapshotsNewestFirst();
+    const before = await describeSnapshot(newest?.id ?? "");
+    await db
+      .update(reviewConcepts)
+      .set({ memberUnitIds: null })
+      .where(
+        inArray(
+          reviewConcepts.layoutId,
+          db
+            .select({ id: reviewConceptLayouts.id })
+            .from(reviewConceptLayouts)
+            .where(eq(reviewConceptLayouts.snapshotId, newest?.id ?? "")),
+        ),
+      );
+    await backfillToTheEnd({ ...quick, phases: ["units"] });
+    expect(await describeSnapshot(newest?.id ?? "")).toEqual(before);
+  });
+
+  it("compares every file with the same previous snapshot when the one it compared with is retired", async () => {
+    await storeAsRowsOnly();
+    const [newest, previous, before] = await snapshotsNewestFirst();
+    if (!newest || !previous || !before) throw new Error("expected snapshots");
+    // A unit the two newest snapshots have and the one before them lacks.
+    const template = await unitNamed(newest.id, "read0");
+    const extra = [];
+    for (const snapshotId of [newest.id, previous.id]) {
+      const {
+        id: _id,
+        createdAt: _createdAt,
+        ...unit
+      } = snapshotId === newest.id
+        ? template
+        : await unitNamed(previous.id, "read0");
+      const [row] = await db
+        .insert(reviewUnits)
+        .values({
+          ...unit,
+          stableKey: `${unit.stableKey}#extra`,
+          name: "extra",
+          reviewOrder: unit.reviewOrder,
+        })
+        .returning({ id: reviewUnits.id });
+      extra.push(row?.id ?? "");
+    }
+    const steps: string[] = [];
+    let retired = false;
+    try {
+      await backfillToTheEnd({
+        ...quick,
+        phases: ["units"],
+        observe: async ({ step, snapshotId }) => {
+          if (snapshotId === newest.id) steps.push(step);
+          if (
+            step === "writeVersions" &&
+            snapshotId === newest.id &&
+            !retired
+          ) {
+            retired = true;
+            await db
+              .update(reviewSnapshots)
+              .set({ version: -previous.version })
+              .where(eq(reviewSnapshots.id, previous.id));
+          }
+        },
+      });
+      expect(steps).toContain("compare");
+      const files = await db
+        .select()
+        .from(snapshotFiles)
+        .where(eq(snapshotFiles.snapshotId, newest.id));
+      const versions = await versionsOfSubject();
+      const earlier = new Set(
+        (
+          await db
+            .select({ stableKey: reviewUnits.stableKey })
+            .from(reviewUnits)
+            .where(eq(reviewUnits.snapshotId, before.id))
+        ).map(({ stableKey }) => stableKey),
+      );
+      let checked = 0;
+      for (const file of files) {
+        file.unitIds?.forEach((id, index) => {
+          const stableKey = versions.get(id)?.stableKey ?? "";
+          const flag = file.unitFlags?.[index] ?? 0;
+          expect([stableKey, (flag & 2) !== 0]).toEqual([
+            stableKey,
+            earlier.has(stableKey),
+          ]);
+          checked += 1;
+        });
+      }
+      expect(checked).toBeGreaterThan(MODULES);
+    } finally {
+      await db
+        .update(reviewSnapshots)
+        .set({ version: previous.version })
+        .where(eq(reviewSnapshots.id, previous.id));
+      await db.delete(reviewUnits).where(inArray(reviewUnits.id, extra));
+      await storeAsRowsOnly();
+      await forgetBackfillState();
+    }
+    await backfillToTheEnd(quick);
+    expect(
+      (
+        await verifyUnitStorage(db, {
+          snapshotIds: (await snapshotsNewestFirst()).map(({ id }) => id),
+        })
+      ).mismatches,
+    ).toEqual({});
+  });
+
+  it("lets a drain of a newer format take the lease from an older one", async () => {
+    const key = `unit-storage-lease-${randomUUID()}`;
+    const older = drainLease(key, { format: 1 });
+    const newer = drainLease(key, { format: 2 });
+    try {
+      const first = await older.claim(db);
+      expect(first).toBeDefined();
+      expect(await older.claim(db)).toBeUndefined();
+      const second = await newer.claim(db);
+      expect(second).toBeDefined();
+      expect(await older.renew(db, first ?? 0)).toBe(false);
+      expect(await older.claim(db)).toBeUndefined();
+      expect(await newer.renew(db, second ?? 0)).toBe(true);
+    } finally {
+      await db.delete(rateLimits).where(eq(rateLimits.key, key));
+    }
   });
 });
