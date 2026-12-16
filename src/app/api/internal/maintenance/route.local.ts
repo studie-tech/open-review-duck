@@ -11,6 +11,7 @@ import { reconcileReviewStats } from "~/server/review/experience";
 import { hasBearerToken } from "~/server/security/bearer-token";
 import { pruneExpiredRateLimits } from "~/server/security/rate-limit";
 import { pruneAllOrphanSourceBlobs } from "~/server/storage/source-blobs";
+import { pruneUnlistedUnitVersions } from "~/server/sync/retention";
 import {
   recoverAbandonedAiJobs,
   recoverAbandonedPullRequestSyncs,
@@ -37,6 +38,7 @@ export async function POST(request: Request) {
     repositorySyncMaintenance: () => maintainDueRepositories(db, { deadline }),
     aiRuns: () => recoverAbandonedAiJobs(db),
     snapshots: () => pruneReviewSnapshotsAndDrain(db, undefined, deadline),
+    unitVersions: () => pruneUnlistedUnitVersions(db, deadline),
     reviewStats: () => reconcileReviewStats(db, { deadline }),
     rateLimits: () => pruneExpiredRateLimits(db),
     streamLeases: () => pruneExpiredAiStreamLeases(db),

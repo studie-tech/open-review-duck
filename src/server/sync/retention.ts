@@ -1,4 +1,14 @@
-import { and, desc, eq, getTableName, gt, or, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  exists,
+  getTableName,
+  gt,
+  lt,
+  or,
+  sql,
+} from "drizzle-orm";
 import {
   aiJobs,
   pullRequests,
@@ -6,9 +16,12 @@ import {
   reviewComments,
   reviewSnapshots,
   reviewUnits,
+  reviewUnitVersions,
   signOffs,
+  snapshotFiles,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import { snapshotPublicationLockKey } from "./publication-lock";
 import {
   deleteReviewSnapshot,
   isStatementTimeout,
@@ -349,6 +362,55 @@ const STATEMENT_MILLISECONDS = 15_000;
 const DELETION_STATEMENT_MILLISECONDS = 5_000;
 
 /**
+ * Makes a runner of bounded units of work: each runs in a transaction that
+ * cannot outlive the deadline, optionally under an advisory lock.
+ *
+ * A statement that reaches its own limit before the deadline fails with its
+ * timeout, for the caller to handle; reaching the deadline raises
+ * {@link SweepDeadlineReached}, which ends the sweep.
+ */
+function boundedTransactions(db: Database, deadline: number) {
+  return async <T>(
+    work: (tx: Transaction) => Promise<T>,
+    options: {
+      lockKey?: string;
+      repeatableRead?: boolean;
+      statementMilliseconds?: number;
+    } = {},
+  ) => {
+    const remainingMilliseconds = deadline - Date.now();
+    if (remainingMilliseconds <= 0) throw new SweepDeadlineReached();
+    const statementMilliseconds = Math.min(
+      remainingMilliseconds,
+      options.statementMilliseconds ?? STATEMENT_MILLISECONDS,
+    );
+    try {
+      return await db.transaction(
+        async (tx) => {
+          await tx.execute(
+            sql`select set_config('statement_timeout', ${`${statementMilliseconds}ms`}, true), set_config('transaction_timeout', ${`${remainingMilliseconds + TRANSACTION_GRACE_MILLISECONDS}ms`}, true)`,
+          );
+          if (options.lockKey) {
+            await tx.execute(
+              sql`select pg_advisory_xact_lock(hashtext(${options.lockKey}))`,
+            );
+          }
+          return work(tx);
+        },
+        options.repeatableRead
+          ? { isolationLevel: "repeatable read" }
+          : undefined,
+      );
+    } catch (cause) {
+      // A session ended at the transaction limit fails with a lost
+      // connection rather than a timeout code, so the clock decides.
+      if (Date.now() >= deadline) throw new SweepDeadlineReached();
+      throw cause;
+    }
+  };
+}
+
+/**
  * How long a pull request whose deletion stalled goes to the back of later
  * sweeps in this process, so the pull requests behind it get their turns.
  */
@@ -404,16 +466,13 @@ interface RetentionScope {
   retentionSnapshots: number;
 }
 
-/**
- * The advisory lock that serializes a pull request's snapshot publication.
- *
- * A monitored repository branch publishes under its review subject's external
- * id; a pull request under its repository and number.
- */
+/** The publication lock of a retention scope's pull request. */
 function publicationLockKey(scope: RetentionScope) {
-  return scope.pullRequestExternalId.startsWith("repository-branch:")
-    ? scope.pullRequestExternalId
-    : `${scope.repositoryId}:${scope.pullRequestNumber}`;
+  return snapshotPublicationLockKey({
+    repositoryId: scope.repositoryId,
+    number: scope.pullRequestNumber,
+    externalId: scope.pullRequestExternalId,
+  });
 }
 
 /** The next snapshot one pull request's retention would delete, if any. */
@@ -534,59 +593,17 @@ export async function pruneExpiredReviewSnapshots(
     deletionStatementMilliseconds = DELETION_STATEMENT_MILLISECONDS,
   }: { deletionStatementMilliseconds?: number } = {},
 ): Promise<RetentionSweep> {
-  /**
-   * Runs one unit of work in a transaction that cannot outlive the deadline.
-   *
-   * A statement that reaches its own limit before the deadline fails with
-   * its timeout, for the caller to handle; only the deadline ends the sweep.
-   */
-  const bounded = async <T>(
-    work: (tx: Transaction) => Promise<T>,
-    options: {
-      lockKey?: string;
-      repeatableRead?: boolean;
-      statementMilliseconds?: number;
-    } = {},
-  ) => {
-    const remainingMilliseconds = deadline - Date.now();
-    if (remainingMilliseconds <= 0) throw new SweepDeadlineReached();
-    const statementMilliseconds = Math.min(
-      remainingMilliseconds,
-      options.statementMilliseconds ?? STATEMENT_MILLISECONDS,
-    );
-    try {
-      return await db.transaction(
-        async (tx) => {
-          await tx.execute(
-            sql`select set_config('statement_timeout', ${`${statementMilliseconds}ms`}, true), set_config('transaction_timeout', ${`${remainingMilliseconds + TRANSACTION_GRACE_MILLISECONDS}ms`}, true)`,
-          );
-          if (options.lockKey) {
-            await tx.execute(
-              sql`select pg_advisory_xact_lock(hashtext(${options.lockKey}))`,
-            );
-          }
-          return work(tx);
-        },
-        options.repeatableRead
-          ? { isolationLevel: "repeatable read" }
-          : undefined,
-      );
-    } catch (cause) {
-      // A session ended at the transaction limit fails with a lost
-      // connection rather than a timeout code, so the clock decides.
-      if (Date.now() >= deadline) throw new SweepDeadlineReached();
-      throw cause;
-    }
-  };
+  const bounded = boundedTransactions(db, deadline);
   /**
    * Runs the deletion steps of one snapshot. A retired snapshot needs no
    * publication lock, but each step claims the snapshot, and a sweep that
    * finds another deleting it leaves the snapshot to that one. Only batched
-   * steps, which shrink when they time out, run under the deletion limit.
+   * steps, which shrink when they time out, run under the deletion limit,
+   * and only the steps that delete unit versions take the publication lock.
    */
   const deletionSteps =
-    (snapshotId: string): SnapshotDeletionStep =>
-    (work, { batched = false } = {}) =>
+    (snapshotId: string, lockKey: string): SnapshotDeletionStep =>
+    (work, { batched = false, publication = false } = {}) =>
       bounded(
         async (tx) => {
           const [claim] = await tx
@@ -597,7 +614,12 @@ export async function pruneExpiredReviewSnapshots(
           if (!claim?.claimed) throw new SnapshotBusy();
           return work(tx);
         },
-        batched ? { statementMilliseconds: deletionStatementMilliseconds } : {},
+        {
+          ...(batched
+            ? { statementMilliseconds: deletionStatementMilliseconds }
+            : {}),
+          ...(publication ? { lockKey } : {}),
+        },
       );
 
   let deleted = 0;
@@ -651,7 +673,7 @@ export async function pruneExpiredReviewSnapshots(
         }
         if (
           await deleteReviewSnapshot(
-            deletionSteps(plan.snapshotId),
+            deletionSteps(plan.snapshotId, publicationLockKey(current)),
             plan.snapshotId,
           )
         ) {
@@ -693,4 +715,131 @@ export async function pruneExpiredReviewSnapshots(
     throw cause;
   }
   return { deleted, more: stalled };
+}
+
+/** How old an unlisted unit version must be before the sweep deletes it. */
+const UNLISTED_VERSION_MINIMUM_AGE_MILLISECONDS = 24 * 60 * 60 * 1_000;
+
+/** How many unit versions one sweep statement deletes at most. */
+const UNLISTED_VERSION_BATCH_SIZE = 1_000;
+
+/**
+ * Deletes up to `limit` of a pull request's unit versions created before
+ * `createdBefore` that none of its snapshots lists. Returns how many it
+ * deleted.
+ */
+async function deleteUnlistedUnitVersions(
+  tx: Transaction,
+  pullRequestId: string,
+  createdBefore: Date,
+  limit: number,
+) {
+  const snapshotTable = sql.identifier(getTableName(reviewSnapshots));
+  const fileTable = sql.identifier(getTableName(snapshotFiles));
+  const versionTable = sql.identifier(getTableName(reviewUnitVersions));
+  const result = await tx.execute(sql`
+    with listed as materialized (
+      select member.id
+      from ${snapshotTable} snapshot
+      join ${fileTable} file on file."snapshotId" = snapshot.id
+      cross join lateral unnest(file."unitIds") as member(id)
+      where snapshot."pullRequestId" = ${pullRequestId}
+    )
+    delete from ${versionTable}
+    where id in (
+      select version.id from ${versionTable} version
+      where version."pullRequestId" = ${pullRequestId}
+        and version."createdAt" < ${createdBefore.toISOString()}
+        and not exists (select 1 from listed where listed.id = version.id)
+      limit ${limit}
+    )`);
+  return result.rowCount ?? 0;
+}
+
+/** What one sweep of unlisted unit versions did. */
+export interface UnitVersionSweep {
+  /** Unit versions the sweep deleted. */
+  deleted: number;
+  /** Whether the sweep left pull requests that a later one should visit. */
+  more: boolean;
+}
+
+/**
+ * Deletes the unit versions that no snapshot of their pull request lists,
+ * once they are a day old.
+ *
+ * Deleting a snapshot deletes the versions only it listed, so this finds
+ * those whose snapshot deletion stopped before it got to them. Each pull
+ * request is swept under its publication lock, so a version a snapshot is
+ * being published with is never taken. Pull requests are visited in random
+ * order until the deadline, so a backlog one run cannot finish is covered by
+ * later runs; one whose statement times out is left for a later run too.
+ */
+export async function pruneUnlistedUnitVersions(
+  db: Database,
+  deadline = Date.now() + DEFAULT_SWEEP_MILLISECONDS,
+  {
+    createdBefore = new Date(
+      Date.now() - UNLISTED_VERSION_MINIMUM_AGE_MILLISECONDS,
+    ),
+  }: { createdBefore?: Date } = {},
+): Promise<UnitVersionSweep> {
+  const bounded = boundedTransactions(db, deadline);
+  let deleted = 0;
+  let more = false;
+  try {
+    const subjects = await bounded((tx) =>
+      tx
+        .select({
+          pullRequestId: pullRequests.id,
+          repositoryId: pullRequests.repositoryId,
+          number: pullRequests.number,
+          externalId: pullRequests.externalId,
+        })
+        .from(pullRequests)
+        .where(
+          exists(
+            tx
+              .select({ id: reviewUnitVersions.id })
+              .from(reviewUnitVersions)
+              .where(
+                and(
+                  eq(reviewUnitVersions.pullRequestId, pullRequests.id),
+                  lt(reviewUnitVersions.createdAt, createdBefore),
+                ),
+              ),
+          ),
+        )
+        .orderBy(sql`random()`),
+    );
+    for (const subject of subjects) {
+      try {
+        for (;;) {
+          const removed = await bounded(
+            (tx) =>
+              deleteUnlistedUnitVersions(
+                tx,
+                subject.pullRequestId,
+                createdBefore,
+                UNLISTED_VERSION_BATCH_SIZE,
+              ),
+            { lockKey: snapshotPublicationLockKey(subject) },
+          );
+          deleted += removed;
+          if (removed < UNLISTED_VERSION_BATCH_SIZE) break;
+        }
+      } catch (cause) {
+        if (!isStatementTimeout(cause)) throw cause;
+        more = true;
+        console.warn(
+          `Unit version sweep skipped pull request ${subject.pullRequestId} for now: its statement timed out`,
+          cause,
+        );
+      }
+    }
+  } catch (cause) {
+    if (cause instanceof SweepDeadlineReached) return { deleted, more: true };
+    throw cause;
+  }
+  return { deleted, more };
 }
