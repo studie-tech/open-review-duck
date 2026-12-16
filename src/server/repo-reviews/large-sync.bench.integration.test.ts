@@ -9,6 +9,7 @@ import {
   repositoryBranchMonitors,
   reviewSnapshots,
   reviewUnits,
+  reviewUnitVersions,
   signOffs,
   users,
   workspaces,
@@ -18,7 +19,9 @@ import { db } from "~/server/db";
 /**
  * Measures a whole-branch synchronization at production scale: time, memory
  * and the longest event-loop block of each stage, for a first capture and for
- * one that carries review state forward. It only runs when asked for:
+ * two that carry review state forward, and the write-ahead log each one
+ * writes, which is what publication costs the database. It only runs when
+ * asked for:
  *
  *   LARGE_SYNC_FILES=6000 LARGE_SYNC_REPORT=/tmp/large-sync.txt \
  *     pnpm test:integration src/server/repo-reviews/large-sync.bench.integration.test.ts
@@ -217,6 +220,26 @@ afterAll(async () => {
 /** Converts bytes to whole mebibytes. */
 const mb = (bytes: number) => Math.round(bytes / 1024 / 1024);
 
+/** Reads the database's current write-ahead log position. */
+async function walPosition() {
+  const {
+    rows: [row],
+  } = await db.execute<{ position: string }>(
+    sql`select pg_current_wal_lsn()::text as position`,
+  );
+  return row?.position ?? "0/0";
+}
+
+/** Counts the write-ahead log bytes written since a position. */
+async function walSince(position: string) {
+  const {
+    rows: [row],
+  } = await db.execute<{ bytes: string }>(
+    sql`select pg_wal_lsn_diff(pg_current_wal_lsn(), ${position}::pg_lsn)::text as bytes`,
+  );
+  return Number(row?.bytes ?? 0);
+}
+
 /** Formats one memory reading and the peaks of the stage it closes. */
 function memoryText(
   memory: NodeJS.MemoryUsage,
@@ -316,6 +339,7 @@ async function measuredSync(label: string, force = false) {
     88: "saving",
   };
   stageMarks.onPrepare = () => close("preparing");
+  const walBefore = await walPosition();
   let result: Awaited<ReturnType<typeof syncRepositoryBranch>>;
   try {
     result = await syncRepositoryBranch(db, fixture.monitorId, {
@@ -335,8 +359,14 @@ async function measuredSync(label: string, force = false) {
     ({ name, ms, text }) =>
       `${label} ${name.padEnd(12)} ${String(ms).padStart(7)}ms maxBlock=${String(Math.round(blocks.get(name) ?? 0)).padStart(6)}ms ${text}`,
   );
+  const totalMs = Math.round(performance.now() - started);
+  const walBytes = await walSince(walBefore);
+  const versions = await db.$count(
+    reviewUnitVersions,
+    eq(reviewUnitVersions.pullRequestId, fixture.pullRequestId),
+  );
   rows.push(
-    `${label} total ${Math.round(performance.now() - started)}ms maxRSS=${Math.round(process.resourceUsage().maxRSS / 1024)}MB units=${result.unitCount}`,
+    `${label} total ${totalMs}ms maxRSS=${Math.round(process.resourceUsage().maxRSS / 1024)}MB units=${result.unitCount} wal=${mb(walBytes)}MB versions=${versions}`,
   );
   appendFileSync(
     process.env.LARGE_SYNC_REPORT ?? "/dev/stderr",
@@ -346,7 +376,7 @@ async function measuredSync(label: string, force = false) {
 }
 
 describe.skipIf(FILES === 0)("large repository synchronization", () => {
-  it("synchronizes a large branch twice", async () => {
+  it("synchronizes a large branch three times", async () => {
     const baseline = process.memoryUsage();
     appendFileSync(
       process.env.LARGE_SYNC_REPORT ?? "/dev/stderr",
@@ -364,10 +394,15 @@ describe.skipIf(FILES === 0)("large repository synchronization", () => {
     writeTree(2, 20);
     const second = await measuredSync("update");
     expect(second.snapshotCreated).toBe(true);
+    // The first update compares every file with a first capture that had no
+    // previous source; the next one is the steady state of a branch.
+    writeTree(3, 20);
+    const third = await measuredSync("steady");
+    expect(third.snapshotCreated).toBe(true);
     const snapshots = await db.$count(
       reviewSnapshots,
       eq(reviewSnapshots.pullRequestId, fixture.pullRequestId),
     );
-    expect(snapshots).toBe(2);
+    expect(snapshots).toBe(3);
   }, 3_600_000);
 });
