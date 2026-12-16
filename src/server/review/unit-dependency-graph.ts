@@ -8,9 +8,6 @@ import { gunzipSync, gzipSync } from "node:zlib";
  * 1])` holds the nodes `node` depends on, ascending and without repeats.
  * Four bytes an edge keep a repository snapshot's million edges cheap to hold
  * and to cache, where arrays of unit-id strings would not be.
- *
- * This module imports nothing from the application, so the backfill script can
- * load it with Node's own TypeScript support.
  */
 export interface UnitDependencyGraph {
   readonly nodeCount: number;

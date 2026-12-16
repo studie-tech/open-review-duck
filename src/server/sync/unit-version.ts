@@ -144,6 +144,42 @@ export function unitVersionPayload(
 }
 
 /**
+ * Reads the version payload of a unit stored as a `review_unit` row.
+ *
+ * The row holds every payload column but the analysis version, which its
+ * snapshot records. A row written by publication yields the payload
+ * {@link unitVersionPayload} built for it, so both digest alike.
+ */
+export function unitVersionPayloadOfRow(
+  row: Omit<UnitVersionPayload, "analysisVersion">,
+  analysisVersion: number,
+): UnitVersionPayload {
+  return {
+    analysisVersion,
+    stableKey: row.stableKey,
+    path: row.path,
+    language: row.language,
+    kind: row.kind,
+    name: row.name,
+    signature: row.signature ?? null,
+    startLine: row.startLine,
+    endLine: row.endLine,
+    startByte: row.startByte,
+    endByte: row.endByte,
+    previousStartByte: row.previousStartByte ?? null,
+    previousEndByte: row.previousEndByte ?? null,
+    relatedRanges: row.relatedRanges ?? null,
+    contentHash: row.contentHash,
+    semanticHash: row.semanticHash,
+    changeType: row.changeType,
+    complexity: row.complexity,
+    changedLineCount: row.changedLineCount,
+    currentBlobId: row.currentBlobId ?? null,
+    previousBlobId: row.previousBlobId ?? null,
+  };
+}
+
+/**
  * Returns the SHA-256 of a payload's canonical JSON, 32 bytes.
  *
  * The encoding is `[DIGEST_FORMAT, [[column, value], ...]]` with the columns

@@ -27,3 +27,27 @@ export async function settleMaintenanceTasks(
   );
   return { failed, results };
 }
+
+/**
+ * Keeps only the tasks a comma-separated `only` list names, or every task
+ * when there is no list. Naming a task that does not exist is an error, so
+ * a mistyped request does not silently run nothing.
+ */
+export function selectMaintenanceTasks(
+  tasks: Record<string, MaintenanceTask>,
+  only: string | null,
+) {
+  if (!only) return tasks;
+  const names = only
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+  const unknown = names.filter((name) => !Object.hasOwn(tasks, name));
+  if (unknown.length > 0) {
+    throw new Error(`Unknown maintenance tasks: ${unknown.join(", ")}`);
+  }
+  return Object.fromEntries(names.map((name) => [name, tasks[name]])) as Record<
+    string,
+    MaintenanceTask
+  >;
+}
