@@ -12,7 +12,6 @@ import {
   aiJobToolCalls,
   managedAiModels,
   pullRequests,
-  reviewUnits,
 } from "@/drizzle/schema";
 import { reviewDuckAgentPrompt } from "~/config/prompts";
 import { env } from "~/env";
@@ -23,6 +22,7 @@ import {
 } from "~/server/ai/prompt-store";
 import type { db as database } from "~/server/db";
 import { observeOperation } from "~/server/observability/sentry";
+import { loadSnapshotUnits } from "~/server/review/snapshot-units";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
 import { aiResultSchema } from "~/validators/ai";
@@ -145,23 +145,21 @@ export async function executeAiTurn(
   let messages = await loadAiMessages(db, job);
   const storedUnits = await hydrateReviewUnits(
     db,
-    await db.query.reviewUnits.findMany({
-      where: eq(reviewUnits.snapshotId, job.snapshotId),
-      orderBy: [asc(reviewUnits.reviewOrder)],
-      limit: 5_000,
-    }),
+    await loadSnapshotUnits(
+      db,
+      { snapshotId: job.snapshotId },
+      { limit: 5_000 },
+    ),
   );
   const storedSelectedUnit = job.unitId
     ? (
         await hydrateReviewUnits(
           db,
-          await db.query.reviewUnits.findMany({
-            where: and(
-              eq(reviewUnits.snapshotId, job.snapshotId),
-              eq(reviewUnits.id, job.unitId),
-            ),
-            limit: 1,
-          }),
+          await loadSnapshotUnits(
+            db,
+            { snapshotId: job.snapshotId },
+            { ids: [job.unitId], order: "none", limit: 1 },
+          ),
         )
       ).at(0)
     : undefined;

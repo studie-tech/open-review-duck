@@ -6,12 +6,14 @@ import {
   reviewComments,
   reviewSessions,
   reviewSnapshots,
-  reviewUnits,
-  reviewWaits,
-  signOffs,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import { publishedSnapshot } from "~/server/review/published-snapshots";
+import {
+  loadSnapshotUnits,
+  type ReviewUnitRow,
+  reviewRecordsOfUnits,
+} from "~/server/review/snapshot-units";
 import { snapshotDependencies } from "~/server/review/unit-dependencies";
 
 type Database = typeof database;
@@ -44,30 +46,19 @@ export async function exportRepositoryReviewData(
     : [];
   const snapshotIds = snapshots.map(({ id }) => id);
   const units = snapshotIds.length
-    ? await db
-        .select()
-        .from(reviewUnits)
-        .where(inArray(reviewUnits.snapshotId, snapshotIds))
+    ? await loadSnapshotUnits(db, { snapshotIds }, { order: "none" })
     : [];
   const unitIds = units.map(({ id }) => id);
 
-  const [dependencies, signOffRecords, comments, waits, sessions, jobs] =
+  const [dependencies, reviewRecords, comments, sessions, jobs] =
     await Promise.all([
       exportedDependencies(db, snapshotIds, units),
-      unitIds.length
-        ? db.select().from(signOffs).where(inArray(signOffs.unitId, unitIds))
-        : [],
+      reviewRecordsOfUnits(db, unitIds),
       unitIds.length
         ? db
             .select()
             .from(reviewComments)
             .where(inArray(reviewComments.unitId, unitIds))
-        : [],
-      unitIds.length
-        ? db
-            .select()
-            .from(reviewWaits)
-            .where(inArray(reviewWaits.unitId, unitIds))
         : [],
       pullRequestIds.length
         ? db
@@ -90,9 +81,9 @@ export async function exportRepositoryReviewData(
     snapshots,
     units,
     dependencies,
-    signOffs: signOffRecords,
+    signOffs: reviewRecords.signOffs,
     comments,
-    waits,
+    waits: reviewRecords.waits,
     sessions,
     aiJobs: jobs,
   };
@@ -102,7 +93,7 @@ export async function exportRepositoryReviewData(
 async function exportedDependencies(
   db: Database,
   snapshotIds: readonly string[],
-  units: readonly (typeof reviewUnits.$inferSelect)[],
+  units: readonly ReviewUnitRow[],
 ) {
   const unitsBySnapshot = new Map<string, (typeof units)[number][]>();
   for (const unit of units) {

@@ -1,9 +1,10 @@
 import "server-only";
 
 import { and, desc, eq, inArray } from "drizzle-orm";
-import { reviewSnapshots, reviewUnits, sourceBlobs } from "@/drizzle/schema";
+import { reviewSnapshots, sourceBlobs } from "@/drizzle/schema";
 import { mapWithLimit } from "~/lib/concurrency";
 import type { db as database } from "~/server/db";
+import { loadSnapshotUnits } from "~/server/review/snapshot-units";
 import { sourceObjectStore } from "./index";
 import { readyBlobIsUsable } from "./source-blobs";
 
@@ -20,10 +21,14 @@ export async function reviewSnapshotSourcesAvailable(
   snapshotId: string,
   options?: { trustRecentVerification?: boolean },
 ) {
-  const units = await db.query.reviewUnits.findMany({
-    where: eq(reviewUnits.snapshotId, snapshotId),
-    columns: { currentBlobId: true, previousBlobId: true },
-  });
+  const units = await loadSnapshotUnits(
+    db,
+    { snapshotId },
+    {
+      columns: { currentBlobId: true, previousBlobId: true },
+      order: "none",
+    },
+  );
   const blobIds = [
     ...new Set(
       units.flatMap((unit) =>
@@ -101,13 +106,14 @@ export async function pullRequestsMissingSnapshotSources(
     .orderBy(reviewSnapshots.pullRequestId, desc(reviewSnapshots.version));
   if (snapshots.length === 0) return missing;
 
-  const units = await db.query.reviewUnits.findMany({
-    where: inArray(
-      reviewUnits.snapshotId,
-      snapshots.map((snapshot) => snapshot.id),
-    ),
-    columns: { snapshotId: true, currentBlobId: true, previousBlobId: true },
-  });
+  const units = await loadSnapshotUnits(
+    db,
+    { snapshotIds: snapshots.map((snapshot) => snapshot.id) },
+    {
+      columns: { snapshotId: true, currentBlobId: true, previousBlobId: true },
+      order: "none",
+    },
+  );
   const snapshotEntries = new Map(
     snapshots.map((snapshot) => [
       snapshot.id,

@@ -10,12 +10,13 @@ import {
   notExists,
   or,
 } from "drizzle-orm";
-import { reviewComments, reviewSnapshots, reviewUnits } from "@/drizzle/schema";
+import { reviewComments } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import type {
   ProviderName,
   ProviderReviewThread,
 } from "~/server/providers/types";
+import { pullRequestUnitIds } from "~/server/review/snapshot-units";
 
 type Database = typeof database;
 
@@ -144,34 +145,6 @@ export function commentLedgerScope(scope: {
     provider: scope.connection.provider,
     pullRequestId: scope.pullRequestId,
   };
-}
-
-/**
- * Selects every review unit any revision of one pull request has held,
- * optionally only those of one file.
- *
- * A comment stays published when the pull request moves on, but the unit it
- * was recorded against belongs to the revision it was written on. Who wrote a
- * provider comment is therefore a question about the pull request, never
- * about whichever revision happens to be current.
- */
-export function pullRequestUnitIds(
-  db: Database,
-  pullRequestId: string,
-  path?: string,
-) {
-  return db
-    .select({ id: reviewUnits.id })
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
-    .where(
-      path === undefined
-        ? eq(reviewSnapshots.pullRequestId, pullRequestId)
-        : and(
-            eq(reviewSnapshots.pullRequestId, pullRequestId),
-            eq(reviewUnits.path, path),
-          ),
-    );
 }
 
 /**

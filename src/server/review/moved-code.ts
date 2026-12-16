@@ -1,10 +1,11 @@
 import "server-only";
 
-import { and, eq } from "drizzle-orm";
-import { reviewUnits, snapshotFiles } from "@/drizzle/schema";
+import { eq } from "drizzle-orm";
+import { snapshotFiles } from "@/drizzle/schema";
 import { mapWithLimit } from "~/lib/concurrency";
 import { type MovedCodeFileRanges, movedCodeRanges } from "~/lib/moved-code";
 import type { db as database } from "~/server/db";
+import { loadSnapshotUnits } from "~/server/review/snapshot-units";
 import {
   hydrateReviewUnitsFromBlobs,
   reviewUnitSourceBlobs,
@@ -30,22 +31,24 @@ async function computeSnapshotMovedCode(
   snapshotId: string,
 ) {
   const [contexts, files] = await Promise.all([
-    db.query.reviewUnits.findMany({
-      where: and(
-        eq(reviewUnits.snapshotId, snapshotId),
-        eq(reviewUnits.kind, "file"),
-      ),
-      columns: {
-        path: true,
-        changeType: true,
-        currentBlobId: true,
-        previousBlobId: true,
-        startByte: true,
-        endByte: true,
-        previousStartByte: true,
-        previousEndByte: true,
+    loadSnapshotUnits(
+      db,
+      { snapshotId },
+      {
+        columns: {
+          path: true,
+          changeType: true,
+          currentBlobId: true,
+          previousBlobId: true,
+          startByte: true,
+          endByte: true,
+          previousStartByte: true,
+          previousEndByte: true,
+        },
+        include: "fileContexts",
+        order: "none",
       },
-    }),
+    ),
     db.query.snapshotFiles.findMany({
       where: eq(snapshotFiles.snapshotId, snapshotId),
       columns: {

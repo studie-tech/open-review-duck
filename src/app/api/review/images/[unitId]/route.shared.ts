@@ -1,13 +1,4 @@
-import { and, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
-import {
-  providerConnections,
-  pullRequests,
-  repositories,
-  reviewSnapshots,
-  reviewUnits,
-  workspaceMembers,
-} from "@/drizzle/schema";
 import {
   isPreviewableReviewImage,
   REVIEW_IMAGE_PREVIEW_MAXIMUM_BYTES,
@@ -16,6 +7,7 @@ import {
 import { applicationAuth } from "~/server/auth";
 import { db } from "~/server/db";
 import { providerForConnection } from "~/server/providers/credentials";
+import { resolveUnitsWithProviderForMember } from "~/server/review/snapshot-units";
 
 export const dynamic = "force-dynamic";
 
@@ -29,35 +21,21 @@ export async function GET(
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
   const { unitId } = await params;
-  const [scope] = await db
-    .select({
-      path: reviewUnits.path,
-      changeType: reviewUnits.changeType,
-      headSha: reviewSnapshots.headSha,
-      baseSha: reviewSnapshots.baseSha,
-      repositoryExternalId: repositories.externalId,
-      connection: providerConnections,
-    })
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
-    .innerJoin(pullRequests, eq(reviewSnapshots.pullRequestId, pullRequests.id))
-    .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))
-    .innerJoin(
-      providerConnections,
-      eq(repositories.connectionId, providerConnections.id),
-    )
-    .innerJoin(
-      workspaceMembers,
-      eq(repositories.workspaceId, workspaceMembers.workspaceId),
-    )
-    .where(
-      and(
-        eq(reviewUnits.id, unitId),
-        eq(workspaceMembers.userId, authentication.userId),
-      ),
-    )
-    .limit(1);
-  if (!scope || !isPreviewableReviewImage(scope.path)) {
+  const [scope] = await resolveUnitsWithProviderForMember(
+    db,
+    authentication.userId,
+    [unitId],
+    ({ unit, snapshot, repository, connection }) => ({
+      path: unit.path,
+      changeType: unit.changeType,
+      headSha: snapshot.headSha,
+      baseSha: snapshot.baseSha,
+      repositoryExternalId: repository.externalId,
+      connection,
+    }),
+    { limit: 1 },
+  );
+  if (!scope?.connection || !isPreviewableReviewImage(scope.path)) {
     return NextResponse.json({ error: "Not found" }, { status: 404 });
   }
   const provider = await providerForConnection(db, scope.connection);
