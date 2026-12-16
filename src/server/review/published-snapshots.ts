@@ -1,7 +1,8 @@
 import { TRPCError } from "@trpc/server";
-import { type AnyColumn, eq, gt, inArray } from "drizzle-orm";
-import { reviewSnapshots, reviewUnits } from "@/drizzle/schema";
+import { type AnyColumn, gt } from "drizzle-orm";
+import { reviewSnapshots } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import { lockSnapshotsOfUnits } from "./snapshot-units";
 
 type Database = typeof database;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -35,12 +36,7 @@ export async function holdPublishedUnits(
   unitIds: readonly string[],
 ) {
   if (unitIds.length === 0) return;
-  const snapshots = await tx
-    .select({ version: reviewSnapshots.version })
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewSnapshots.id, reviewUnits.snapshotId))
-    .where(inArray(reviewUnits.id, [...new Set(unitIds)]))
-    .for("share", { of: reviewSnapshots });
+  const snapshots = await lockSnapshotsOfUnits(tx, unitIds);
   if (snapshots.some(({ version }) => version <= 0)) {
     throw new TRPCError({
       code: "CONFLICT",

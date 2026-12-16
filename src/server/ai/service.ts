@@ -12,7 +12,6 @@ import {
   pullRequests,
   repositories,
   reviewSnapshots,
-  reviewUnits,
   workspaceMembers,
   workspaces,
 } from "@/drizzle/schema";
@@ -31,6 +30,7 @@ import {
 } from "~/server/ai/plan";
 import type { db as database } from "~/server/db";
 import { isLocalDeployment } from "~/server/deployment";
+import { loadSnapshotUnits } from "~/server/review/snapshot-units";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
 import { reviewJobTokenReservation } from "./turn-guards";
 import { nonReducingAiUsage, type TokenUsage } from "./usage";
@@ -288,15 +288,15 @@ export async function createAiJob(
     );
     await recoverAbandonedAiJobs(db, { pullRequestId: input.pullRequestId });
   }
-  const storedUnits = await db.query.reviewUnits.findMany({
-    where: input.unitId
-      ? and(
-          eq(reviewUnits.snapshotId, scope.snapshot.id),
-          eq(reviewUnits.id, input.unitId),
-        )
-      : eq(reviewUnits.snapshotId, scope.snapshot.id),
-    columns: { id: true },
-  });
+  const storedUnits = await loadSnapshotUnits(
+    db,
+    { snapshotId: scope.snapshot.id },
+    {
+      columns: { id: true },
+      ids: input.unitId ? [input.unitId] : undefined,
+      order: "none",
+    },
+  );
   if (storedUnits.length === 0) throw new Error("No review context found");
   if (scope.useManagedQuota) {
     await managedReservationPricing(db, scope.model);
@@ -533,10 +533,11 @@ export async function acceptAiJobResult(
   if (job?.kind === "explain" && job.unitId) {
     const [unit] = await hydrateReviewUnits(
       db,
-      await db.query.reviewUnits.findMany({
-        where: eq(reviewUnits.id, job.unitId),
-        limit: 1,
-      }),
+      await loadSnapshotUnits(
+        db,
+        { unitIds: [job.unitId] },
+        { order: "none", limit: 1 },
+      ),
     );
     if (!unit) throw new Error("AI explanation unit not found");
     const ranges = explanationChangedLineRanges(unit);

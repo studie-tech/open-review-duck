@@ -221,23 +221,12 @@ export interface SnapshotMember {
   fileContext: boolean;
 }
 
-const MEMBER_COLUMNS = {
-  id: true,
-  stableKey: true,
-  path: true,
-  snapshotFileId: true,
-  reviewOrder: true,
-  depth: true,
-  requiresReReview: true,
-  kind: true,
-} as const;
-
 /**
  * Lists a snapshot's members, optionally only those of some paths, in
  * review order unless asked otherwise.
  */
 export async function loadSnapshotMembers(
-  db: Pick<Reader, "query">,
+  db: SelectReader,
   snapshotId: string,
   options: {
     paths?: readonly string[];
@@ -245,16 +234,30 @@ export async function loadSnapshotMembers(
     order?: "review" | "none";
   } = {},
 ): Promise<SnapshotMember[]> {
-  const rows = await loadSnapshotUnits(
-    db,
-    { snapshotId },
-    {
-      columns: MEMBER_COLUMNS,
-      paths: options.paths,
-      include: options.includeFileContexts === false ? "reviewable" : "all",
-      order: options.order,
-    },
-  );
+  const filtered = db
+    .select({
+      id: reviewUnits.id,
+      stableKey: reviewUnits.stableKey,
+      path: reviewUnits.path,
+      snapshotFileId: reviewUnits.snapshotFileId,
+      reviewOrder: reviewUnits.reviewOrder,
+      depth: reviewUnits.depth,
+      requiresReReview: reviewUnits.requiresReReview,
+      kind: reviewUnits.kind,
+    })
+    .from(reviewUnits)
+    .where(
+      and(
+        eq(reviewUnits.snapshotId, snapshotId),
+        options.paths ? oneOf(reviewUnits.path, options.paths) : undefined,
+        options.includeFileContexts === false
+          ? sql`${reviewUnits.kind} <> 'file'`
+          : undefined,
+      ),
+    );
+  const rows = await (options.order === "none"
+    ? filtered
+    : filtered.orderBy(reviewUnits.reviewOrder));
   return rows.map(({ kind, ...member }) => ({
     ...member,
     fileContext: kind === "file",
@@ -586,13 +589,23 @@ export function pullRequestUnitIds(
 }
 
 /**
- * Joins the unit a sign-off, wait or comment names into a caller's
- * statement. Read the unit's columns through `columns`.
+ * Joins the unit a sign-off, wait, comment or dependency names into a
+ * caller's statement, optionally only when it belongs to one snapshot. Read
+ * the unit's columns through `columns`.
  */
-export function joinedUnit(unitId: AnyPgColumn) {
+export function joinedUnit(
+  unitId: AnyPgColumn,
+  options: { snapshotId?: string } = {},
+) {
   return {
     table: reviewUnits,
-    on: eq(reviewUnits.id, unitId),
+    on:
+      options.snapshotId === undefined
+        ? eq(reviewUnits.id, unitId)
+        : and(
+            eq(reviewUnits.id, unitId),
+            eq(reviewUnits.snapshotId, options.snapshotId),
+          ),
     columns: reviewUnits,
   } as const;
 }
@@ -687,8 +700,7 @@ export function activeSignOffsOnUnits(
         inArray(signOffs.unitId, [...unitIds]),
         isNull(signOffs.invalidatedAt),
       ),
-    )
-    .$dynamic();
+    );
   return options.newestFirst
     ? query.orderBy(desc(signOffs.signedOffAt))
     : query;
@@ -744,8 +756,7 @@ export async function waitingUnitIds(
         eq(reviewWaits.userId, userId),
         inArray(reviewWaits.unitId, [...unitIds]),
       ),
-    )
-    .$dynamic();
+    );
   const rows = await (options.limit === undefined
     ? query
     : query.limit(options.limit));

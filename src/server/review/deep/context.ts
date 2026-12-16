@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, asc, eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
   type aiJobs,
@@ -8,7 +8,6 @@ import {
   pullRequests,
   repositories,
   reviewSnapshots,
-  reviewUnits,
   snapshotFiles,
   sourceBlobs,
 } from "@/drizzle/schema";
@@ -20,6 +19,10 @@ import {
 } from "~/server/ai/source-policy";
 import type { db as database } from "~/server/db";
 import { providerForConnection } from "~/server/providers/credentials";
+import {
+  loadSnapshotUnits,
+  type ReviewUnitRow,
+} from "~/server/review/snapshot-units";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
 import {
   persistSourceBlob,
@@ -52,7 +55,7 @@ const MAX_CACHED_SOURCE_BYTES = 4 * 1024 * 1024;
 const CONTEXT_IDLE_MS = 15 * 60 * 1000;
 const MAX_CACHED_RUNS = 8;
 
-type DeepReviewUnit = typeof reviewUnits.$inferSelect & {
+type DeepReviewUnit = ReviewUnitRow & {
   blobDigest: string | null;
   source: string;
   previousSource: string | null;
@@ -363,13 +366,11 @@ async function buildDeepReviewContext(
 
   /** Hydrates the snapshot's units once, not once per child agent turn. */
   const units = () => {
-    hydratedUnits ??= db.query.reviewUnits
-      .findMany({
-        where: eq(reviewUnits.snapshotId, snapshotId),
-        orderBy: [asc(reviewUnits.reviewOrder)],
-        limit: MAX_UNITS,
-      })
-      .then((stored) => hydrateReviewUnits(db, stored));
+    hydratedUnits ??= loadSnapshotUnits(
+      db,
+      { snapshotId },
+      { limit: MAX_UNITS },
+    ).then((stored) => hydrateReviewUnits(db, stored));
     return hydratedUnits;
   };
 

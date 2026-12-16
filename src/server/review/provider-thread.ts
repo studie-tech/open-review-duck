@@ -7,7 +7,6 @@ import {
   pullRequests,
   repositories,
   reviewSnapshots,
-  reviewUnits,
   workspaceMembers,
 } from "@/drizzle/schema";
 import { providerLabel } from "~/lib/provider-labels";
@@ -24,6 +23,10 @@ import {
   type PullRequestProvider,
 } from "~/server/providers/types";
 import { providerForReviewDecision } from "~/server/providers/user-credentials";
+import {
+  type ReviewUnitRow,
+  resolveUnitsWithProviderForMember,
+} from "~/server/review/snapshot-units";
 import { enforceRateLimit } from "~/server/security/rate-limit";
 import { providerSyncErrorMessage } from "~/server/sync/error";
 
@@ -106,7 +109,7 @@ export function providerThreadError(provider: ProviderName, cause: unknown) {
 /** Checks one provider-side line against a unit's disjoint review ranges. */
 export function reviewUnitContainsLine(
   unit: Pick<
-    typeof reviewUnits.$inferSelect,
+    ReviewUnitRow,
     "changeType" | "endLine" | "relatedRanges" | "startLine"
   >,
   line: number,
@@ -133,39 +136,32 @@ export async function providerScopeForUnit(
   unitId: string,
   staleRevisionMessage = "Synchronize the pull request before changing its conversations",
 ) {
-  const [scope] = await db
-    .select({
-      unitId: reviewUnits.id,
-      path: reviewUnits.path,
-      startLine: reviewUnits.startLine,
-      endLine: reviewUnits.endLine,
-      relatedRanges: reviewUnits.relatedRanges,
-      changeType: reviewUnits.changeType,
-      snapshotId: reviewUnits.snapshotId,
-      snapshotHeadSha: reviewSnapshots.headSha,
-      snapshotBaseSha: reviewSnapshots.baseSha,
-      pullRequestId: pullRequests.id,
-      pullRequestNumber: pullRequests.number,
-      headSha: pullRequests.headSha,
-      baseSha: pullRequests.baseSha,
-      repositoryExternalId: repositories.externalId,
-      connection: providerConnections,
-    })
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
-    .innerJoin(pullRequests, eq(reviewSnapshots.pullRequestId, pullRequests.id))
-    .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))
-    .innerJoin(
-      providerConnections,
-      eq(repositories.connectionId, providerConnections.id),
-    )
-    .innerJoin(
-      workspaceMembers,
-      eq(repositories.workspaceId, workspaceMembers.workspaceId),
-    )
-    .where(and(eq(reviewUnits.id, unitId), eq(workspaceMembers.userId, userId)))
-    .limit(1);
-  if (!scope) throw new TRPCError({ code: "NOT_FOUND" });
+  const [resolved] = await resolveUnitsWithProviderForMember(
+    db,
+    userId,
+    [unitId],
+    ({ unit, snapshot, pullRequest, repository, connection }) => ({
+      unitId: unit.id,
+      path: unit.path,
+      startLine: unit.startLine,
+      endLine: unit.endLine,
+      relatedRanges: unit.relatedRanges,
+      changeType: unit.changeType,
+      snapshotId: unit.snapshotId,
+      snapshotHeadSha: snapshot.headSha,
+      snapshotBaseSha: snapshot.baseSha,
+      pullRequestId: pullRequest.id,
+      pullRequestNumber: pullRequest.number,
+      headSha: pullRequest.headSha,
+      baseSha: pullRequest.baseSha,
+      repositoryExternalId: repository.externalId,
+      connection,
+    }),
+    { limit: 1 },
+  );
+  // A unit of a repository without a provider has no conversations.
+  if (!resolved?.connection) throw new TRPCError({ code: "NOT_FOUND" });
+  const scope = { ...resolved, connection: resolved.connection };
   if (
     scope.snapshotHeadSha !== scope.headSha ||
     scope.snapshotBaseSha !== scope.baseSha

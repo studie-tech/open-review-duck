@@ -1,11 +1,15 @@
 import "server-only";
 
-import { and, eq } from "drizzle-orm";
-import { aiJobs, aiPreferences, reviewUnits } from "@/drizzle/schema";
+import { eq } from "drizzle-orm";
+import { aiJobs, aiPreferences } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import { deepReviewRunPayload } from "~/server/review/deep/payload";
 import { reviewUnitContainsLine } from "~/server/review/provider-thread";
 import { publishReviewComment } from "~/server/review/publish-comment";
+import {
+  loadSnapshotUnits,
+  type ReviewUnitRow,
+} from "~/server/review/snapshot-units";
 
 type Database = typeof database;
 
@@ -20,8 +24,8 @@ interface SnapshotUnit {
   path: string;
   startLine: number;
   endLine: number;
-  changeType: (typeof reviewUnits.$inferSelect)["changeType"];
-  relatedRanges: (typeof reviewUnits.$inferSelect)["relatedRanges"] | null;
+  changeType: ReviewUnitRow["changeType"];
+  relatedRanges: ReviewUnitRow["relatedRanges"] | null;
 }
 
 /**
@@ -110,17 +114,21 @@ export async function autoPublishDeepReviewFindings(
   );
   if (findings.length === 0) return { published: 0, failed: 0 };
 
-  const units = await db.query.reviewUnits.findMany({
-    columns: {
-      id: true,
-      path: true,
-      startLine: true,
-      endLine: true,
-      changeType: true,
-      relatedRanges: true,
+  const units = await loadSnapshotUnits(
+    db,
+    { snapshotId: job.snapshotId },
+    {
+      columns: {
+        id: true,
+        path: true,
+        startLine: true,
+        endLine: true,
+        changeType: true,
+        relatedRanges: true,
+      },
+      order: "none",
     },
-    where: and(eq(reviewUnits.snapshotId, job.snapshotId)),
-  });
+  );
 
   let published = 0;
   let failed = 0;

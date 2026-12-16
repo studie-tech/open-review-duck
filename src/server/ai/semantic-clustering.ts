@@ -1,19 +1,22 @@
 import "server-only";
 
 import { generateText, Output } from "ai";
-import { and, eq, gte, inArray, isNull, or } from "drizzle-orm";
+import { and, eq, isNull, or } from "drizzle-orm";
 import {
   aiJobs,
   pullRequests,
   reviewConceptLayouts,
-  reviewConceptMembers,
   reviewConcepts,
   reviewSnapshots,
-  reviewUnits,
-  signOffs,
 } from "@/drizzle/schema";
 import { renderAiPromptTemplate } from "~/config/ai-prompt-template";
 import type { db as database } from "~/server/db";
+import {
+  hasSignOffSinceSnapshot,
+  layoutMemberUnitIds,
+  loadLayoutMemberIds,
+  loadSnapshotUnits,
+} from "~/server/review/snapshot-units";
 import { loadSnapshotDependencies } from "~/server/review/unit-dependencies";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
 import { resolveAiModel } from "./models";
@@ -97,54 +100,21 @@ export async function proposeSemanticConceptLayout(
     if (active?.id !== layout.id) {
       throw new Error("A newer personal review concept layout is active");
     }
-    const newSignOff = await db
-      .select({ id: signOffs.id })
-      .from(signOffs)
-      .innerJoin(reviewUnits, eq(signOffs.unitId, reviewUnits.id))
-      .where(
-        and(
-          eq(reviewUnits.snapshotId, snapshot.id),
-          eq(signOffs.userId, input.userId),
-          isNull(signOffs.invalidatedAt),
-          gte(signOffs.signedOffAt, snapshot.createdAt),
-        ),
-      )
-      .limit(1);
-    if (newSignOff.length > 0) {
+    if (await hasSignOffSinceSnapshot(db, input.userId, snapshot)) {
       throw new Error("The review concept layout changed or is locked");
     }
-    const storedUnits = await db.query.reviewUnits.findMany({
-      where: and(
-        eq(reviewUnits.snapshotId, snapshot.id),
-        inArray(
-          reviewUnits.id,
-          db
-            .select({ id: reviewConceptMembers.unitId })
-            .from(reviewConceptMembers)
-            .where(eq(reviewConceptMembers.layoutId, layout.id)),
-        ),
-      ),
-      orderBy: [reviewUnits.reviewOrder],
-    });
+    const storedUnits = await loadSnapshotUnits(
+      db,
+      { snapshotId: snapshot.id },
+      { ids: layoutMemberUnitIds(db, layout.id) },
+    );
     const hydratedUnits = await hydrateReviewUnits(db, storedUnits);
     const dependencies = await loadSnapshotDependencies(db, snapshot.id);
     const concepts = await db.query.reviewConcepts.findMany({
       where: eq(reviewConcepts.layoutId, layout.id),
       orderBy: [reviewConcepts.reviewOrder],
     });
-    const memberships = await db
-      .select()
-      .from(reviewConceptMembers)
-      .where(eq(reviewConceptMembers.layoutId, layout.id));
-    const membersByConcept = new Map<string, string[]>();
-    for (const member of memberships.sort(
-      (left, right) => left.memberOrder - right.memberOrder,
-    )) {
-      membersByConcept.set(member.conceptId, [
-        ...(membersByConcept.get(member.conceptId) ?? []),
-        member.unitId,
-      ]);
-    }
+    const membersByConcept = await loadLayoutMemberIds(db, layout.id);
     let excerptBudget = 80_000;
     const manifestUnits = hydratedUnits.map((unit) => {
       const excerpt = unit.source.slice(

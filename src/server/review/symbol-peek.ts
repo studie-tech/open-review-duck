@@ -1,8 +1,7 @@
 import "server-only";
 
-import { and, eq, inArray, notInArray } from "drizzle-orm";
 import type { z } from "zod";
-import { type providerConnections, reviewUnits } from "@/drizzle/schema";
+import type { providerConnections } from "@/drizzle/schema";
 import { mapWithLimit } from "~/lib/concurrency";
 import { importPathCandidates } from "~/lib/import-navigation";
 import { SYMBOL_PEEK_MAXIMUM_LINES } from "~/lib/symbol-peek";
@@ -25,6 +24,7 @@ import {
   type PullRequestProvider,
 } from "~/server/providers/types";
 import { projectImportMaps } from "~/server/review/project-import-maps";
+import { loadSnapshotUnits } from "~/server/review/snapshot-units";
 import { enforceRateLimit } from "~/server/security/rate-limit";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
 import type { symbolDefinitionSchema } from "~/validators/review";
@@ -119,15 +119,15 @@ export async function declaredSymbolInSnapshot(
   snapshotId: string,
   input: SymbolDefinitionInput,
 ) {
-  const matches = await db.query.reviewUnits.findMany({
-    where: and(
-      eq(reviewUnits.snapshotId, snapshotId),
-      eq(reviewUnits.name, input.symbol),
-      notInArray(reviewUnits.kind, ["file", "module", "binary"]),
-    ),
-    orderBy: [reviewUnits.reviewOrder],
-    limit: 25,
-  });
+  const matches = await loadSnapshotUnits(
+    db,
+    { snapshotId },
+    {
+      names: [input.symbol],
+      excludeKinds: ["file", "module", "binary"],
+      limit: 25,
+    },
+  );
   const own = matches.filter(({ path }) => path === input.sourcePath);
   const chosen = own[0] ?? (matches.length === 1 ? matches[0] : undefined);
   if (!chosen) return undefined;
@@ -335,14 +335,16 @@ export async function parsedSymbolFile(
 
   const [file] = await hydrateReviewUnits(
     db,
-    await db.query.reviewUnits.findMany({
-      where: and(
-        eq(reviewUnits.snapshotId, snapshotId),
-        eq(reviewUnits.path, input.sourcePath),
-        eq(reviewUnits.kind, "file"),
-      ),
-      limit: 1,
-    }),
+    await loadSnapshotUnits(
+      db,
+      { snapshotId },
+      {
+        paths: [input.sourcePath],
+        include: "fileContexts",
+        order: "none",
+        limit: 1,
+      },
+    ),
   );
   if (!file?.source) return undefined;
   // A parse failure must not take the lookup down: the snapshot often already
@@ -456,26 +458,20 @@ async function followImportedDefinition(
 
   const stored = await hydrateReviewUnits(
     db,
-    await db.query.reviewUnits.findMany({
-      where: and(
-        eq(reviewUnits.snapshotId, snapshot.id),
-        inArray(reviewUnits.path, candidates),
-        eq(reviewUnits.name, imported),
-      ),
-      orderBy: [reviewUnits.reviewOrder],
-      limit: 1,
-    }),
+    await loadSnapshotUnits(
+      db,
+      { snapshotId: snapshot.id },
+      { paths: candidates, names: [imported], limit: 1 },
+    ),
   );
   const [known] = stored;
   if (known) return symbolDefinitionOf(known, known.startLine, known.id);
 
-  const storedFiles = await db.query.reviewUnits.findMany({
-    where: and(
-      eq(reviewUnits.snapshotId, snapshot.id),
-      inArray(reviewUnits.path, candidates),
-      eq(reviewUnits.kind, "file"),
-    ),
-  });
+  const storedFiles = await loadSnapshotUnits(
+    db,
+    { snapshotId: snapshot.id },
+    { paths: candidates, include: "fileContexts", order: "none" },
+  );
   const preferredFile = storedFiles.sort(
     (left, right) =>
       candidates.indexOf(left.path) - candidates.indexOf(right.path),

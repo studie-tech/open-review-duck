@@ -1,10 +1,10 @@
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import {
   reviewSnapshotDependencyGraphs,
   reviewUnitDependencies,
-  reviewUnits,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import { joinedUnit, loadSnapshotMembers } from "./snapshot-units";
 import {
   buildSnapshotDependencyGraph,
   decodeUnitDependencyGraph,
@@ -76,19 +76,14 @@ export async function snapshotDependencies(
       ? await readSnapshotDependencyGraph(db, snapshotId)
       : graph;
   if (stored) return snapshotUnitDependencies(snapshotUnitOrder(units), stored);
+  const unit = joinedUnit(reviewUnitDependencies.unitId, { snapshotId });
   const rows = await db
     .select({
       unitId: reviewUnitDependencies.unitId,
       dependencyId: reviewUnitDependencies.dependencyId,
     })
     .from(reviewUnitDependencies)
-    .innerJoin(
-      reviewUnits,
-      and(
-        eq(reviewUnits.id, reviewUnitDependencies.unitId),
-        eq(reviewUnits.snapshotId, snapshotId),
-      ),
-    );
+    .innerJoin(unit.table, unit.on);
   const dependencyIds = new Map<string, string[]>();
   for (const { unitId, dependencyId } of rows) {
     const list = dependencyIds.get(unitId);
@@ -107,14 +102,7 @@ export async function loadSnapshotDependencies(
   snapshotId: string,
 ): Promise<SnapshotUnitDependencies> {
   const [units, graph] = await Promise.all([
-    db
-      .select({
-        id: reviewUnits.id,
-        reviewOrder: reviewUnits.reviewOrder,
-        stableKey: reviewUnits.stableKey,
-      })
-      .from(reviewUnits)
-      .where(eq(reviewUnits.snapshotId, snapshotId)),
+    loadSnapshotMembers(db, snapshotId, { order: "none" }),
     readSnapshotDependencyGraph(db, snapshotId),
   ]);
   return snapshotDependencies(db, snapshotId, units, graph);
