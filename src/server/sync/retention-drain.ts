@@ -1,86 +1,36 @@
-import { and, eq, sql } from "drizzle-orm";
-import { rateLimits } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import { drainLease } from "./drain-lease";
 import { pruneExpiredReviewSnapshots, type RetentionSweep } from "./retention";
 
 type Database = typeof database;
 
 /**
- * The key of the lease that lets one retention drain run at a time.
- *
- * The lease is a row of the expiring-key table the rate limiter uses: its
- * count holds the generation of the drain that owns it, and expired rows are
- * pruned with the limiter's.
+ * The key of the lease that lets one retention drain run at a time; see
+ * {@link drainLease}.
  */
 export const RETENTION_DRAIN_LEASE_KEY = "retention-drain";
 
-/**
- * How long a drain owns the lease without renewing it. It renews it before
- * every pause, so this covers one sweep, one pause and a late wake-up; a
- * drain that died gives way to the next one after it.
- */
-const LEASE_MINUTES = 5;
+const lease = drainLease(RETENTION_DRAIN_LEASE_KEY);
 
 /** How long each sweep of a drain may run. */
 export const RETENTION_DRAIN_SWEEP_MILLISECONDS = 20_000;
-
-/** Picks the generation that identifies one drain's ownership of the lease. */
-function newGeneration() {
-  return 1 + Math.floor(Math.random() * 2_147_483_646);
-}
 
 /**
  * Takes the retention drain lease unless a live drain holds it, and returns
  * the generation that now owns it.
  */
-export async function claimRetentionDrain(db: Database) {
-  const generation = newGeneration();
-  const [claimed] = await db
-    .insert(rateLimits)
-    .values({
-      key: RETENTION_DRAIN_LEASE_KEY,
-      count: generation,
-      expiresAt: sql`now() + ${`${LEASE_MINUTES} minutes`}::interval`,
-    })
-    .onConflictDoUpdate({
-      target: rateLimits.key,
-      set: {
-        count: sql`excluded.count`,
-        expiresAt: sql`excluded."expiresAt"`,
-      },
-      setWhere: sql`${rateLimits.expiresAt} <= now()`,
-    })
-    .returning({ generation: rateLimits.count });
-  return claimed?.generation;
+export function claimRetentionDrain(db: Database) {
+  return lease.claim(db);
 }
 
 /** Extends the lease if this generation still owns it, reporting whether. */
-export async function renewRetentionDrain(db: Database, generation: number) {
-  const renewed = await db
-    .update(rateLimits)
-    .set({
-      expiresAt: sql`now() + ${`${LEASE_MINUTES} minutes`}::interval`,
-    })
-    .where(
-      and(
-        eq(rateLimits.key, RETENTION_DRAIN_LEASE_KEY),
-        eq(rateLimits.count, generation),
-      ),
-    )
-    .returning({ key: rateLimits.key });
-  return renewed.length > 0;
+export function renewRetentionDrain(db: Database, generation: number) {
+  return lease.renew(db, generation);
 }
 
 /** Gives the lease up if this generation still owns it. */
-export async function releaseRetentionDrain(db: Database, generation: number) {
-  await db
-    .delete(rateLimits)
-    .where(
-      and(
-        eq(rateLimits.key, RETENTION_DRAIN_LEASE_KEY),
-        eq(rateLimits.count, generation),
-      ),
-    );
+export function releaseRetentionDrain(db: Database, generation: number) {
+  return lease.release(db, generation);
 }
 
 /**

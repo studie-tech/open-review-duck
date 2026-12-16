@@ -38,6 +38,12 @@ import {
   syncRuns,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import {
+  adaptiveBatchSizes,
+  runAdaptiveBatch,
+} from "~/server/db/adaptive-batches";
+
+export { isStatementTimeout } from "~/server/db/adaptive-batches";
 
 type Database = typeof database;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -74,23 +80,14 @@ export class PublicationBusy extends Error {
   snapshotRemoved = false;
 }
 
-/** The bounds of one kind of batch, in rows or ids per statement. */
-interface BatchLimits {
-  start: number;
-  min: number;
-  max: number;
-}
-
 /**
  * How many rows each kind of step handles at once.
  *
  * Every unit, concept and file still fires its foreign keys' referential
  * actions once per row, so what fits in a statement depends on how busy and
- * how large the database is. Each kind starts small, doubles after a run of
- * fast full batches and halves after a statement timeout, down to its
- * minimum.
+ * how large the database is; {@link adaptiveBatchSizes} learns it per kind.
  */
-const BATCH_LIMITS = {
+const batchSizes = adaptiveBatchSizes({
   reviewState: { start: 250, min: 10, max: 1_000 },
   aiJobs: { start: 5, min: 1, max: 25 },
   memberships: { start: 250, min: 10, max: 1_000 },
@@ -100,9 +97,9 @@ const BATCH_LIMITS = {
   concepts: { start: 250, min: 10, max: 1_000 },
   files: { start: 100, min: 10, max: 1_000 },
   unitVersions: { start: 1_000, min: 10, max: 1_000 },
-} satisfies Record<string, BatchLimits>;
+});
 
-type BatchKind = keyof typeof BATCH_LIMITS;
+type BatchKind = keyof typeof batchSizes.limits;
 
 /**
  * How many units, concepts or files a deletion reads at a time. Their
@@ -110,75 +107,14 @@ type BatchKind = keyof typeof BATCH_LIMITS;
  */
 export const SNAPSHOT_DELETION_BATCH_SIZE = 1_000;
 
-/** A step faster than this counts towards growing its batch. */
-const FAST_STEP_MILLISECONDS = 1_000;
-
-/** Fast full batches in a row after which a batch doubles. */
-const FAST_STEPS_TO_GROW = 4;
-
-/**
- * How long a batch size that timed out stays out of reach. Growing back to
- * it at once would cost another timeout every few steps.
- */
-const CEILING_MILLISECONDS = 10 * 60 * 1_000;
-
-/** Batch sizes this process has learned, by kind of step. */
-const learnedSizes = new Map<BatchKind, number>();
-
-/** Fast full batches in a row, by kind of step. */
-const fastStreaks = new Map<BatchKind, number>();
-
-/** The smallest batch that recently timed out, by kind of step. */
-const ceilings = new Map<BatchKind, { size: number; until: number }>();
-
 /** The batch size a kind of step uses next. */
 export function snapshotDeletionBatchSize(kind: BatchKind) {
-  return learnedSizes.get(kind) ?? BATCH_LIMITS[kind].start;
+  return batchSizes.size(kind);
 }
 
 /** Forgets the batch sizes this process learned, as a new process would. */
 export function forgetSnapshotDeletionBatchSizes() {
-  learnedSizes.clear();
-  fastStreaks.clear();
-  ceilings.clear();
-}
-
-/** Records how one step of a kind went and picks the kind's next size. */
-function learn(
-  kind: BatchKind,
-  size: number,
-  outcome: "timedOut" | "fastFull" | "other",
-) {
-  const limits: BatchLimits = BATCH_LIMITS[kind];
-  const now = Date.now();
-  if (outcome === "timedOut") {
-    fastStreaks.set(kind, 0);
-    ceilings.set(kind, { size, until: now + CEILING_MILLISECONDS });
-    learnedSizes.set(kind, Math.max(limits.min, Math.floor(size / 2)));
-    return;
-  }
-  const streak = outcome === "fastFull" ? (fastStreaks.get(kind) ?? 0) + 1 : 0;
-  if (streak < FAST_STEPS_TO_GROW) {
-    fastStreaks.set(kind, streak);
-    return;
-  }
-  fastStreaks.set(kind, 0);
-  const ceiling = ceilings.get(kind);
-  const grown = Math.min(limits.max, size * 2);
-  if (ceiling && ceiling.until > now && grown >= ceiling.size) return;
-  learnedSizes.set(kind, grown);
-}
-
-/** Reports whether PostgreSQL cancelled a statement at its statement timeout. */
-export function isStatementTimeout(cause: unknown) {
-  for (
-    let current: unknown = cause, depth = 0;
-    current && typeof current === "object" && depth < 4;
-    current = (current as { cause?: unknown }).cause, depth++
-  ) {
-    if ((current as { code?: unknown }).code === "57014") return true;
-  }
-  return false;
+  batchSizes.forget();
 }
 
 /**
@@ -188,45 +124,24 @@ export function isStatementTimeout(cause: unknown) {
 export class SnapshotDeletionStalled extends Error {}
 
 /**
- * Runs one batched step at the size learned for its kind.
- *
- * A statement timeout rolls back only that step: the batch halves and the
- * step runs again, until it fits or the batch is at its minimum. Errors other
- * than a statement timeout, including the sweep's own deadline, pass through.
- * `full` tells whether the step had a whole batch to handle, as only those
- * show that a larger batch might fit.
+ * Runs one batched step at the size learned for its kind, in a step of its
+ * own; see {@link runAdaptiveBatch}. A step that times out at its smallest
+ * batch raises {@link SnapshotDeletionStalled}.
  */
-async function adaptiveStep<T>(
+function adaptiveStep<T>(
   step: SnapshotDeletionStep,
   kind: BatchKind,
   work: (tx: Transaction, size: number) => Promise<T>,
   full: (result: T, size: number) => boolean,
   { publication = false }: { publication?: boolean } = {},
 ): Promise<{ result: T; size: number }> {
-  for (;;) {
-    const size = snapshotDeletionBatchSize(kind);
-    const started = performance.now();
-    let result: T;
-    try {
-      result = await step((tx) => work(tx, size), {
-        batched: true,
-        publication,
-      });
-    } catch (cause) {
-      if (!isStatementTimeout(cause)) throw cause;
-      if (size <= BATCH_LIMITS[kind].min) {
-        throw new SnapshotDeletionStalled(
-          `A ${kind} step timed out at ${size} rows`,
-          { cause },
-        );
-      }
-      learn(kind, size, "timedOut");
-      continue;
-    }
-    const fast = performance.now() - started < FAST_STEP_MILLISECONDS;
-    learn(kind, size, fast && full(result, size) ? "fastFull" : "other");
-    return { result, size };
-  }
+  return runAdaptiveBatch(
+    batchSizes,
+    kind,
+    (size) => step((tx) => work(tx, size), { batched: true, publication }),
+    full,
+    (message, cause) => new SnapshotDeletionStalled(message, { cause }),
+  );
 }
 
 /**
