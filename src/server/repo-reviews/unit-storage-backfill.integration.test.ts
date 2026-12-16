@@ -1110,6 +1110,58 @@ describe("unit storage backfill", () => {
     await forgetBackfillState();
   });
 
+  it("gives way to a reviewer's write that holds review state, without counting a stall", async () => {
+    await storeAsRowsOnly();
+    const [newest] = await snapshotsNewestFirst();
+    const newestId = newest?.id ?? "";
+    const signOffIds = (
+      await db
+        .select({ id: signOffs.id })
+        .from(signOffs)
+        .where(inArray(signOffs.unitId, subjectUnits()))
+    ).map(({ id }) => id);
+    expect(signOffIds.length).toBeGreaterThan(0);
+    const released = Promise.withResolvers<void>();
+    const holding = Promise.withResolvers<void>();
+    // The writer locks only sign-off rows, so it holds up nothing but the
+    // backfill's linking.
+    const writer = db.transaction(async (tx) => {
+      await tx
+        .select({ id: signOffs.id })
+        .from(signOffs)
+        .where(inArray(signOffs.id, signOffIds))
+        .for("update");
+      holding.resolve();
+      await released.promise;
+    });
+    try {
+      await holding.promise;
+      const sweep = await backfillUnitStorage(db, Date.now() + 60_000, {
+        ...quick,
+        phases: ["units"],
+      });
+      expect(sweep).toMatchObject({ snapshots: 0, setAside: 0, more: true });
+      expect(new Set((await storageById()).values())).toEqual(new Set([1]));
+      const kept = await db
+        .select({ key: rateLimits.key })
+        .from(rateLimits)
+        .where(
+          inArray(rateLimits.key, [
+            `unit-storage-backfill:units:stalls:${newestId}`,
+            `unit-storage-backfill:units:set-aside:${newestId}`,
+          ]),
+        );
+      expect(kept).toEqual([]);
+    } finally {
+      released.resolve();
+      await writer;
+    }
+    const sweeps = await backfillToTheEnd({ ...quick, phases: ["units"] });
+    expect(sweeps.reduce((sum, sweep) => sum + sweep.setAside, 0)).toBe(0);
+    expect(new Set((await storageById()).values())).toEqual(new Set([2]));
+    await forgetBackfillState();
+  });
+
   it("points review state written during a conversion at its version", async () => {
     await storeAsRowsOnly();
     const [newest, older] = await snapshotsNewestFirst();

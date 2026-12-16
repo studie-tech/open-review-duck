@@ -36,7 +36,6 @@ import {
   adaptiveBatchSizes,
   isStatementTimeout,
   runAdaptiveBatch,
-  type SavedBatchSize,
 } from "~/server/db/adaptive-batches";
 import {
   encodeUnitDependencyGraph,
@@ -50,6 +49,7 @@ import {
 import { drainLease } from "./drain-lease";
 import { digestKey, UNIT_FLAGS } from "./persist-snapshot-analysis";
 import { snapshotPublicationLockKey } from "./publication-lock";
+import { restoreBatchSizes, saveBatchSizes } from "./saved-batch-sizes";
 import { PublicationBusy } from "./snapshot-deletion";
 import { unitVersionDigest, unitVersionPayloadOfRow } from "./unit-version";
 
@@ -227,6 +227,20 @@ class SnapshotUnavailable extends Error {}
  * compares the files already converted with that one too.
  */
 class PredecessorRetired extends Error {}
+
+/**
+ * Raised when review state a conversion links is locked by a reviewer's
+ * write, which the conversion gives way to.
+ */
+class ReviewStateBusy extends Error {}
+
+/**
+ * How long linking review state waits for a row a reviewer's write holds:
+ * below the database's deadlock timeout, so where a reviewer's write and
+ * the backfill wait for each other, the backfill gives way before the
+ * database picks either to abort.
+ */
+const REVIEW_STATE_LOCK_MILLISECONDS = 100;
 
 /** Raised when a step times out even at its smallest batch. */
 class BackfillStalled extends Error {}
@@ -558,7 +572,8 @@ export async function backfillUnitStorage(
     sweep.more = true;
     if (
       cause instanceof PublicationBusy ||
-      cause instanceof PredecessorRetired
+      cause instanceof PredecessorRetired ||
+      cause instanceof ReviewStateBusy
     ) {
       return;
     }
@@ -647,7 +662,10 @@ export async function backfillUnitStorage(
 
   try {
     try {
-      await restoreBatchSizes(bounded);
+      await bounded(
+        (tx) => restoreBatchSizes(tx, batchSizes, BATCH_SIZES_PREFIX),
+        { statementMilliseconds: BACKFILL_STATEMENT_MILLISECONDS },
+      );
     } catch (cause) {
       if (cause instanceof SweepDeadlineReached) throw cause;
       console.warn(
@@ -684,7 +702,7 @@ export async function backfillUnitStorage(
     }
     throw cause;
   } finally {
-    await saveBatchSizes(db);
+    await saveBatchSizes(db, batchSizes, BATCH_SIZES_PREFIX);
   }
   return sweep;
 }
@@ -721,96 +739,8 @@ async function countStall(tx: Transaction, key: string) {
   return row?.count ?? 1;
 }
 
-/** The prefix of the keys under which learned batch sizes are kept. */
-const BATCH_SIZE_KEY = "unit-storage-backfill:batch:";
-
-/** The prefix of the keys under which sizes that timed out are kept. */
-const CEILING_KEY = "unit-storage-backfill:ceiling:";
-
-/** How long a learned batch size is kept for the next process. */
-const BATCH_SIZE_DAYS = 2;
-
-/**
- * Takes over the batch sizes earlier sweeps learned, so a new process does
- * not learn them again by timing out.
- */
-async function restoreBatchSizes(
-  bounded: ReturnType<typeof boundedTransactions>,
-) {
-  const rows = await bounded(
-    (tx) =>
-      tx
-        .select({
-          key: rateLimits.key,
-          count: rateLimits.count,
-          expiresAt: rateLimits.expiresAt,
-        })
-        .from(rateLimits)
-        .where(
-          and(
-            or(
-              like(rateLimits.key, `${BATCH_SIZE_KEY}%`),
-              like(rateLimits.key, `${CEILING_KEY}%`),
-            ),
-            gt(rateLimits.expiresAt, sql`now()`),
-          ),
-        ),
-    { statementMilliseconds: BACKFILL_STATEMENT_MILLISECONDS },
-  );
-  const saved = new Map<string, SavedBatchSize<string>>();
-  for (const { key, count, expiresAt } of rows) {
-    const ceiling = key.startsWith(CEILING_KEY);
-    const kind = key.slice((ceiling ? CEILING_KEY : BATCH_SIZE_KEY).length);
-    const entry = saved.get(kind) ?? { kind, size: count };
-    if (ceiling) {
-      entry.ceiling = { size: count, until: expiresAt.getTime() };
-    } else {
-      entry.size = count;
-    }
-    saved.set(kind, entry);
-  }
-  batchSizes.restore([...saved.values()]);
-}
-
-/** Keeps the batch sizes this process learned for the next one. */
-async function saveBatchSizes(db: Database) {
-  const saved = batchSizes.saved();
-  if (saved.length === 0) return;
-  try {
-    await db
-      .insert(rateLimits)
-      .values(
-        saved.flatMap(({ kind, size, ceiling }) => [
-          {
-            key: `${BATCH_SIZE_KEY}${kind}`,
-            count: size,
-            expiresAt: sql`now() + ${`${BATCH_SIZE_DAYS} days`}::interval`,
-          },
-          ...(ceiling
-            ? [
-                {
-                  key: `${CEILING_KEY}${kind}`,
-                  count: ceiling.size,
-                  expiresAt: new Date(ceiling.until),
-                },
-              ]
-            : []),
-        ]),
-      )
-      .onConflictDoUpdate({
-        target: rateLimits.key,
-        set: {
-          count: sql`excluded.count`,
-          expiresAt: sql`excluded."expiresAt"`,
-        },
-      });
-  } catch (cause) {
-    console.warn(
-      "The unit storage backfill could not keep its batch sizes",
-      cause,
-    );
-  }
-}
+/** What the keys keeping the backfill's learned batch sizes start with. */
+const BATCH_SIZES_PREFIX = "unit-storage-backfill:";
 
 /** The transaction runner one sweep shares among its parts. */
 type Slice = <T>(
@@ -1521,9 +1451,12 @@ async function compareAgain(
  * so the sign-off writers, which hold publication off and read the versions
  * from the files, already name the version of anything they write
  * meanwhile, and no publication lock is needed. Each statement locks the
- * rows it changes in id order before it changes them, so it cannot deadlock
- * with a reviewer's writes, and keeps them only briefly. Rows that already
- * name a version or key keep it. Each statement counts the files it
+ * rows it changes in id order before it changes them and keeps them only
+ * briefly. Reviewers' writes lock their rows in their own order, so the two
+ * can still wait for each other; a statement waits for a locked row only
+ * {@link REVIEW_STATE_LOCK_MILLISECONDS}, so the backfill gives way first
+ * and leaves the snapshot for a later sweep. Rows that already name a
+ * version or key keep it. Each statement counts the files it
  * finished, so linking cut off by a sweep goes on after them.
  */
 async function linkReviewState(
@@ -1565,10 +1498,14 @@ async function linkReviewState(
           where unit."snapshotId" = ${snapshot.id}
             and unit.path = any(${textArray(files.map(({ path }) => path))})
         )`;
-        const linked = await context.slice(
-          "linkReviewState",
-          async (tx) => {
-            const signed = await tx.execute(sql`
+        const linked = await context
+          .slice(
+            "linkReviewState",
+            async (tx) => {
+              await tx.execute(
+                sql`select set_config('lock_timeout', ${`${REVIEW_STATE_LOCK_MILLISECONDS}ms`}, true)`,
+              );
+              const signed = await tx.execute(sql`
               with ${target},
               locked as (
                 select row.id, target."versionId", target."stableKey"
@@ -1585,7 +1522,7 @@ async function linkReviewState(
                 "stableKey" = coalesce(row."stableKey", locked."stableKey")
               from locked
               where row.id = locked.id`);
-            const waited = await tx.execute(sql`
+              const waited = await tx.execute(sql`
               with ${target},
               locked as (
                 select row.id, target."stableKey", target."contentHash"
@@ -1602,11 +1539,20 @@ async function linkReviewState(
                 "contentHash" = coalesce(row."contentHash", locked."contentHash")
               from locked
               where row.id = locked.id`);
-            await saveProgress(tx, key, reached);
-            return (signed.rowCount ?? 0) + (waited.rowCount ?? 0);
-          },
-          { snapshotId: snapshot.id, rows: (rows) => rows },
-        );
+              await saveProgress(tx, key, reached);
+              return (signed.rowCount ?? 0) + (waited.rowCount ?? 0);
+            },
+            { snapshotId: snapshot.id, rows: (rows) => rows },
+          )
+          .catch((cause: unknown) => {
+            if (sqlState(cause) === "55P03") {
+              throw new ReviewStateBusy(
+                `review state of snapshot ${snapshot.id} is being written`,
+                { cause },
+              );
+            }
+            throw cause;
+          });
         context.sweep.reviewKeys += linked;
         finished = reached;
         pending.splice(0, files.length);

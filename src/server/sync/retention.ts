@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   and,
   desc,
@@ -24,10 +25,15 @@ import {
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import {
+  adaptiveBatchSizes,
+  runAdaptiveBatch,
+} from "~/server/db/adaptive-batches";
+import {
   boundedTransactions,
   SweepDeadlineReached,
 } from "./bounded-transactions";
 import { snapshotPublicationLockKey } from "./publication-lock";
+import { restoreBatchSizes, saveBatchSizes } from "./saved-batch-sizes";
 import {
   deleteReviewSnapshot,
   isStatementTimeout,
@@ -668,8 +674,23 @@ export async function pruneExpiredReviewSnapshots(
 /** How old an unlisted unit version must be before the sweep deletes it. */
 const UNLISTED_VERSION_MINIMUM_AGE_MILLISECONDS = 24 * 60 * 60 * 1_000;
 
-/** How many unit versions one sweep statement looks at. */
-const UNLISTED_VERSION_BATCH_SIZE = 1_000;
+/**
+ * How many unit versions one statement of the sweep looks at, learned as
+ * {@link adaptiveBatchSizes} learns it: a statement that times out halves
+ * it, so a page too large for the database shrinks instead of timing out
+ * again in every run.
+ */
+const unlistedVersionBatchSizes = adaptiveBatchSizes({
+  unlistedVersions: { start: 1_000, min: 10, max: 1_000 },
+});
+
+/** What the keys keeping the sweep's learned batch sizes start with. */
+const UNLISTED_VERSION_BATCH_SIZES_PREFIX = "unit-version-sweep-sizes:";
+
+/** Forgets the batch sizes the sweep learned, as a new process would. */
+export function forgetUnlistedVersionBatchSizes() {
+  unlistedVersionBatchSizes.forget();
+}
 
 /** What the keys keeping where a pull request's version sweep stopped start with. */
 const UNLISTED_VERSION_CURSOR_KEY = "unit-version-sweep:";
@@ -723,10 +744,11 @@ async function saveUnlistedVersionCursor(
 /**
  * Looks at up to `limit` of a pull request's unit versions created before
  * `createdBefore`, in digest order after `after` and up to `until`, and
- * deletes those none of its snapshots lists. Returns how many it looked at
- * and deleted, and the digest to continue after.
+ * returns how many it looked at, the digest to continue after, and those
+ * none of its snapshots lists. It takes no lock: a version it finds
+ * unlisted is checked again when it is deleted.
  */
-async function deleteUnlistedUnitVersions(
+async function findUnlistedUnitVersions(
   tx: Transaction,
   pullRequestId: string,
   createdBefore: Date,
@@ -738,8 +760,8 @@ async function deleteUnlistedUnitVersions(
     rows: [result],
   } = await tx.execute<{
     examined: number;
-    deleted: number;
     last: Buffer | null;
+    unlisted: string[];
   }>(sql`
     with candidate as materialized (
       select version.id, version.path, version."payloadDigest"
@@ -750,24 +772,39 @@ async function deleteUnlistedUnitVersions(
         ${until ? sql`and version."payloadDigest" <= ${until}` : sql``}
       order by version."payloadDigest"
       limit ${limit}
-    ),
-    deleted as (
-      delete from ${versionTable} target
-      using candidate
-      where target.id = candidate.id
-        and not ${unitVersionListed(pullRequestId, sql`candidate`)}
-      returning target.id
     )
     select
       (select count(*)::int from candidate) as examined,
-      (select count(*)::int from deleted) as deleted,
       (select "payloadDigest" from candidate
-        order by "payloadDigest" desc limit 1) as last`);
+        order by "payloadDigest" desc limit 1) as last,
+      coalesce((select array_agg(candidate.id::text) from candidate
+        where not ${unitVersionListed(pullRequestId, sql`candidate`)}),
+        '{}'::text[]) as unlisted`);
   return {
     examined: result?.examined ?? 0,
-    deleted: result?.deleted ?? 0,
     last: result?.last ?? undefined,
+    unlisted: result?.unlisted ?? [],
   };
+}
+
+/**
+ * Deletes those of these unit versions that none of the pull request's
+ * snapshots lists, checking every snapshot again. It runs under the
+ * publication lock: publication and the unit storage backfill list versions
+ * under the same lock, so a version listed since it was found is kept.
+ */
+async function deleteUnlistedUnitVersions(
+  tx: Transaction,
+  pullRequestId: string,
+  ids: readonly string[],
+) {
+  const versionTable = sql.identifier(getTableName(reviewUnitVersions));
+  const deleted = await tx.execute(sql`
+    delete from ${versionTable} version
+    where version.id = any(${sql.param([...ids])}::uuid[])
+      and version."pullRequestId" = ${pullRequestId}
+      and not ${unitVersionListed(pullRequestId, sql`version`)}`);
+  return deleted.rowCount ?? 0;
 }
 
 /** What one sweep of unlisted unit versions did. */
@@ -784,10 +821,15 @@ export interface UnitVersionSweepOptions {
   createdBefore?: Date;
   /** Only these pull requests; every one by default. */
   pullRequestIds?: readonly string[];
-  /** How many versions each statement looks at. */
+  /** How many versions each statement looks at; learned by default. */
   batchSize?: number;
   /** The most statements the sweep runs on each pull request. */
   statementsPerPullRequest?: number;
+  /**
+   * How long the sweep idles after each statement, as a multiple of that
+   * statement's own time; 1 by default.
+   */
+  idleRatio?: number;
 }
 
 /**
@@ -796,14 +838,18 @@ export interface UnitVersionSweepOptions {
  *
  * Deleting a snapshot deletes the versions only it listed, so this finds
  * those whose snapshot deletion stopped before it got to them. Each pull
- * request's versions are walked in digest order, a batch per statement under
- * its publication lock, so a version a snapshot is being published with is
- * never taken; one that is publishing is left for a later run. Where the walk
- * stops is kept with the batch, so the next run goes on from there, and a
- * walk that reaches the last digest starts again from the first, up to where
- * it began. Pull requests are visited in random order until the deadline, so
- * a backlog one run cannot finish is covered by later runs; one whose
- * statement times out is left for a later run too.
+ * request's versions are walked in digest order, a batch per statement
+ * without any lock; the versions a batch finds unlisted are then deleted
+ * under the pull request's publication lock, checked again, so a version a
+ * snapshot is being published with is never taken. A pull request that is
+ * publishing is left for a later run. Where the walk stops is kept with the
+ * batch, so the next run goes on from there, and a walk that reaches the
+ * last digest starts again from the first, up to where it began. The batch
+ * size is learned and kept for the next process, and the sweep idles after
+ * each statement for as long as it took. Pull requests are visited in random
+ * order until the deadline, so a backlog one run cannot finish is covered by
+ * later runs; one whose batch times out at its smallest size is left for a
+ * later run too.
  */
 export async function pruneUnlistedUnitVersions(
   db: Database,
@@ -813,14 +859,57 @@ export async function pruneUnlistedUnitVersions(
       Date.now() - UNLISTED_VERSION_MINIMUM_AGE_MILLISECONDS,
     ),
     pullRequestIds,
-    batchSize = UNLISTED_VERSION_BATCH_SIZE,
+    batchSize,
     statementsPerPullRequest = Number.POSITIVE_INFINITY,
+    idleRatio = 1,
   }: UnitVersionSweepOptions = {},
 ): Promise<UnitVersionSweep> {
   const bounded = boundedTransactions(db, deadline);
+  /** Runs one bounded transaction, then idles for as long as it took. */
+  const step: typeof bounded = async (work, options) => {
+    const started = performance.now();
+    try {
+      return await bounded(work, options);
+    } finally {
+      const pause = Math.min(
+        (performance.now() - started) * idleRatio,
+        deadline - Date.now(),
+      );
+      if (pause > 0) await sleep(pause);
+    }
+  };
+  /** Runs one batch at the given size, or at the size learned. */
+  const batched = <T>(
+    attempt: (size: number) => Promise<T>,
+    full: (result: T, size: number) => boolean,
+  ) =>
+    batchSize === undefined
+      ? runAdaptiveBatch(
+          unlistedVersionBatchSizes,
+          "unlistedVersions",
+          attempt,
+          full,
+          (message, cause) => new Error(message, { cause }),
+        ).then(({ result }) => result)
+      : attempt(batchSize);
   let deleted = 0;
   let more = false;
   try {
+    try {
+      await bounded((tx) =>
+        restoreBatchSizes(
+          tx,
+          unlistedVersionBatchSizes,
+          UNLISTED_VERSION_BATCH_SIZES_PREFIX,
+        ),
+      );
+    } catch (cause) {
+      if (cause instanceof SweepDeadlineReached) throw cause;
+      console.warn(
+        "Unit version sweep could not take over its batch sizes",
+        cause,
+      );
+    }
     const subjects = await bounded((tx) =>
       tx
         .select({
@@ -864,29 +953,51 @@ export async function pruneUnlistedUnitVersions(
             break;
           }
           const range = { after, until };
-          const batch = await bounded(
-            async (tx) => {
-              const result = await deleteUnlistedUnitVersions(
-                tx,
-                pullRequestId,
-                createdBefore,
-                batchSize,
-                range,
-              );
-              const finished = result.examined < batchSize;
-              await saveUnlistedVersionCursor(
-                tx,
-                pullRequestId,
-                finished ? undefined : result.last,
-              );
-              return { ...result, finished };
-            },
-            {
-              lockKey: snapshotPublicationLockKey(subject),
-              skipIfLocked: true,
-            },
+          const batch = await batched(
+            (size) =>
+              step(async (tx) => {
+                const found = await findUnlistedUnitVersions(
+                  tx,
+                  pullRequestId,
+                  createdBefore,
+                  size,
+                  range,
+                );
+                const finished = found.examined < size;
+                // A batch with nothing to delete is done here; one with
+                // versions to delete keeps its place with their deletion.
+                if (found.unlisted.length === 0) {
+                  await saveUnlistedVersionCursor(
+                    tx,
+                    pullRequestId,
+                    finished ? undefined : found.last,
+                  );
+                }
+                return { ...found, finished };
+              }),
+            (found, size) => found.examined >= size,
           );
-          deleted += batch.deleted;
+          if (batch.unlisted.length > 0) {
+            deleted += await step(
+              async (tx) => {
+                const removed = await deleteUnlistedUnitVersions(
+                  tx,
+                  pullRequestId,
+                  batch.unlisted,
+                );
+                await saveUnlistedVersionCursor(
+                  tx,
+                  pullRequestId,
+                  batch.finished ? undefined : batch.last,
+                );
+                return removed;
+              },
+              {
+                lockKey: snapshotPublicationLockKey(subject),
+                skipIfLocked: true,
+              },
+            );
+          }
           if (!batch.finished) {
             after = batch.last;
             continue;
@@ -913,6 +1024,12 @@ export async function pruneUnlistedUnitVersions(
   } catch (cause) {
     if (cause instanceof SweepDeadlineReached) return { deleted, more: true };
     throw cause;
+  } finally {
+    await saveBatchSizes(
+      db,
+      unlistedVersionBatchSizes,
+      UNLISTED_VERSION_BATCH_SIZES_PREFIX,
+    );
   }
   return { deleted, more };
 }
