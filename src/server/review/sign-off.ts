@@ -21,6 +21,10 @@ import {
 import type { db as database } from "~/server/db";
 import { providerForConnection } from "~/server/providers/credentials";
 import { providerSyncErrorMessage } from "~/server/sync/error";
+import {
+  type PublishedSubject,
+  snapshotPublicationLockKey,
+} from "~/server/sync/publication-lock";
 import type { SignOffInput, UnreviewInput } from "~/validators/review";
 import { reviewCompletionCounts } from "./completion";
 import {
@@ -44,6 +48,7 @@ import {
   resolveUnitsWithProviderForMember,
   signOffTarget,
   unitsWithStableKeys,
+  unitVersionIdOfUnit,
   waitingUnitIds,
 } from "./snapshot-units";
 import {
@@ -364,6 +369,7 @@ export async function lockConceptLayoutForReviewer(
         changedLineCount: item.changedLineCount,
         fileCount: item.fileCount,
         oversized: item.oversized,
+        memberUnitIds: item.memberUnitIds,
       })),
     )
     .returning({ id: reviewConcepts.id, stableKey: reviewConcepts.stableKey });
@@ -413,29 +419,6 @@ export async function lockConceptLayoutForReviewer(
   }
 }
 
-/** The review subject whose snapshots a publication lock guards. */
-interface PublishedPullRequest {
-  repositoryId: string;
-  number: number;
-  externalId: string;
-}
-
-/**
- * The advisory lock a synchronization holds while it publishes a snapshot:
- * `repository-branch:<monitorId>` for a monitored repository branch, whose
- * review subject carries that as its external id, and
- * `<repositoryId>:<number>` for a pull request.
- */
-function snapshotPublicationLockKey({
-  repositoryId,
-  number,
-  externalId,
-}: PublishedPullRequest) {
-  return externalId.startsWith("repository-branch:")
-    ? externalId
-    : `${repositoryId}:${number}`;
-}
-
 /**
  * Waits for, and then holds off, snapshot publication of these pull requests
  * and monitored branches.
@@ -448,7 +431,7 @@ function snapshotPublicationLockKey({
  */
 export async function holdSnapshotPublication(
   tx: ReviewTransaction,
-  pullRequests: ReadonlyArray<PublishedPullRequest>,
+  pullRequests: ReadonlyArray<PublishedSubject>,
 ) {
   const keys = [
     ...new Set(pullRequests.map(snapshotPublicationLockKey)),
@@ -591,6 +574,7 @@ export async function persistSignOffs(
   interface ResolvedSignOff {
     input: SignOffInput;
     pullRequestId: string;
+    stableKey: string;
     unit: Pick<
       LatestMember,
       "id" | "semanticHash" | "complexity" | "snapshotId"
@@ -607,7 +591,12 @@ export async function persistSignOffs(
       revisionKey(requested.pullRequestId, requested.stableKey),
     );
     const unit = signOffTarget<ResolvedSignOff["unit"]>(requested, latest);
-    resolved.push({ input, pullRequestId: requested.pullRequestId, unit });
+    resolved.push({
+      input,
+      pullRequestId: requested.pullRequestId,
+      stableKey: requested.stableKey,
+      unit,
+    });
   }
   // A reviewer may still sign off a unit of an older snapshot, which
   // retention can retire while the page is open. Such a sign-off would be
@@ -710,10 +699,13 @@ export async function persistSignOffs(
     const written = await tx
       .insert(signOffs)
       .values(
-        pendingInserts.map(({ input, unit }) => ({
+        pendingInserts.map(({ input, pullRequestId, stableKey, unit }) => ({
           unitId: unit.id,
           userId,
           semanticHash: unit.semanticHash,
+          pullRequestId,
+          stableKey,
+          unitVersionId: unitVersionIdOfUnit(unit.id),
           note: input.note,
           durationSeconds: input.durationSeconds,
         })),
@@ -1049,7 +1041,10 @@ export async function beginReviewWaits(
       path: unit.path,
       startLine: unit.startLine,
       endLine: unit.endLine,
+      stableKey: unit.stableKey,
+      contentHash: unit.contentHash,
       snapshotId: unit.snapshotId,
+      pullRequestId: pullRequest.id,
       snapshotHeadSha: snapshot.headSha,
       snapshotBaseSha: snapshot.baseSha,
       pullRequestNumber: pullRequest.number,
@@ -1181,6 +1176,9 @@ export async function beginReviewWaits(
         .values({
           unitId: unit.unitId,
           userId,
+          pullRequestId: unit.pullRequestId,
+          stableKey: unit.stableKey,
+          contentHash: unit.contentHash,
           providerThreadIds: activity.providerThreadIds,
           observedCommentIds: activity.observedCommentIds,
           waitingSince,
@@ -1188,6 +1186,9 @@ export async function beginReviewWaits(
         .onConflictDoUpdate({
           target: [reviewWaits.unitId, reviewWaits.userId],
           set: {
+            pullRequestId: unit.pullRequestId,
+            stableKey: unit.stableKey,
+            contentHash: unit.contentHash,
             providerThreadIds: activity.providerThreadIds,
             observedCommentIds: activity.observedCommentIds,
             waitingSince,

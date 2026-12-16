@@ -15,6 +15,7 @@ import { resolveAiModel } from "~/server/ai/models";
 import { accumulateAiUsage, providerUsage } from "~/server/ai/usage";
 import type { db as database } from "~/server/db";
 import { observeOperation } from "~/server/observability/sentry";
+import { unitVersionIdOfUnit } from "~/server/review/snapshot-units";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
 import {
   type AnchorRange,
@@ -766,6 +767,13 @@ async function persistValidation(
       findings,
       aiReviewFindings.unitId,
       (finding) => finding.unitId,
+    ),
+    unitVersionId: unitVersionIdOfUnit(
+      settledColumn(
+        findings,
+        aiReviewFindings.unitId,
+        (finding) => finding.unitId,
+      ),
     ),
   };
   if (resealed.size > 0) {

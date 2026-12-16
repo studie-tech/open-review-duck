@@ -30,7 +30,10 @@ import {
 } from "~/server/ai/plan";
 import type { db as database } from "~/server/db";
 import { isLocalDeployment } from "~/server/deployment";
-import { loadSnapshotUnits } from "~/server/review/snapshot-units";
+import {
+  loadSnapshotUnits,
+  unitVersionIdOfUnit,
+} from "~/server/review/snapshot-units";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
 import { reviewJobTokenReservation } from "./turn-guards";
 import { nonReducingAiUsage, type TokenUsage } from "./usage";
@@ -416,6 +419,7 @@ export async function createAiJob(
         pullRequestId: input.pullRequestId,
         snapshotId: scope.snapshot.id,
         unitId: input.unitId,
+        unitVersionId: input.unitId ? unitVersionIdOfUnit(input.unitId) : null,
         userId: input.userId,
         kind: input.kind,
         question: input.question,

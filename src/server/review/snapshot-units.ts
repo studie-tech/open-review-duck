@@ -29,6 +29,7 @@ import {
   eq,
   exists,
   getTableColumns,
+  getTableName,
   gte,
   inArray,
   isNull,
@@ -53,6 +54,7 @@ import {
   reviewConceptMembers,
   reviewSnapshots,
   reviewUnits,
+  reviewUnitVersions,
   reviewWaits,
   signOffs,
   snapshotFiles,
@@ -427,6 +429,36 @@ export function pullRequestsOfUnits(
     .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
     .innerJoin(pullRequests, eq(reviewSnapshots.pullRequestId, pullRequests.id))
     .where(inArray(reviewUnits.id, [...unitIds]));
+}
+
+/**
+ * The `review_unit_version` a unit is in its snapshot, as an expression a
+ * statement that writes review state can store beside the unit's id.
+ *
+ * It is the version the unit's snapshot file lists with the unit's stable key
+ * and semantic hash, and null for a unit of a snapshot stored without
+ * versions.
+ */
+export function unitVersionIdOfUnit(unitId: SQLWrapper | string): SQL {
+  const unitTable = sql.identifier(getTableName(reviewUnits));
+  const snapshotTable = sql.identifier(getTableName(reviewSnapshots));
+  const fileTable = sql.identifier(getTableName(snapshotFiles));
+  const versionTable = sql.identifier(getTableName(reviewUnitVersions));
+  const id = typeof unitId === "string" ? sql`${unitId}::uuid` : unitId;
+  return sql`(
+    select version.id
+    from ${unitTable} unit
+    join ${snapshotTable} snapshot on snapshot.id = unit."snapshotId"
+    join ${fileTable} file
+      on file."snapshotId" = unit."snapshotId" and file.path = unit.path
+    join ${versionTable} version
+      on version."pullRequestId" = snapshot."pullRequestId"
+      and version."stableKey" = unit."stableKey"
+      and version."semanticHash" = unit."semanticHash"
+      and version.id = any(file."unitIds")
+    where unit.id = ${id}
+    limit 1
+  )`;
 }
 
 /**
