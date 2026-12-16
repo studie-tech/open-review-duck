@@ -1,4 +1,4 @@
-import { and, asc, type Column, eq, getTableName, sql } from "drizzle-orm";
+import { and, asc, type Column, eq, getTableName, gt, sql } from "drizzle-orm";
 import {
   aiJobs,
   aiReviewFindings,
@@ -203,8 +203,9 @@ export async function verifyUnitStorage(
 ): Promise<UnitStorageVerification> {
   const bounded = boundedTransactions(db, deadline);
   /** Runs one bounded read. */
-  const read = <T>(work: (tx: Transaction) => Promise<T>) =>
+  const read: Read = (work, options) =>
     bounded(work, {
+      ...options,
       statementMilliseconds: VERIFICATION_STATEMENT_MILLISECONDS,
     });
   const report: UnitStorageVerification = {
@@ -321,7 +322,10 @@ function anyOf(
 }
 
 /** Runs one bounded read of a verification. */
-type Read = <T>(work: (tx: Transaction) => Promise<T>) => Promise<T>;
+type Read = <T>(
+  work: (tx: Transaction) => Promise<T>,
+  options?: { repeatableRead?: boolean },
+) => Promise<T>;
 
 /** One file of a snapshot as its arrays record its units. */
 type VerifiedFile = Pick<
@@ -742,7 +746,9 @@ async function verifyUnitState(
 
 /**
  * Verifies that every concept of a snapshot's layouts names its member rows'
- * versions, in member order, in its member array.
+ * versions, in member order, in its member array. Each batch of concepts is
+ * read with its member rows in one transaction, so a layout replaced in the
+ * meantime is compared as one state.
  */
 async function verifyConcepts(
   read: Read,
@@ -750,41 +756,55 @@ async function verifyConcepts(
   expectedByUnit: ReadonlyMap<string, ExpectedLink>,
   mismatch: (kind: UnitStorageMismatchKind, detail: string) => void,
 ) {
-  const concepts = await read((tx) =>
-    tx
-      .select({
-        id: reviewConcepts.id,
-        stableKey: reviewConcepts.stableKey,
-        memberUnitIds: reviewConcepts.memberUnitIds,
-      })
-      .from(reviewConcepts)
-      .innerJoin(
-        reviewConceptLayouts,
-        eq(reviewConceptLayouts.id, reviewConcepts.layoutId),
-      )
-      .where(eq(reviewConceptLayouts.snapshotId, snapshotId)),
-  );
-  for (let offset = 0; offset < concepts.length; offset += CONCEPTS_PER_STEP) {
-    const batch = concepts.slice(offset, offset + CONCEPTS_PER_STEP);
-    const members = await read((tx) =>
-      tx
-        .select({
-          conceptId: reviewConceptMembers.conceptId,
-          unitId: reviewConceptMembers.unitId,
-        })
-        .from(reviewConceptMembers)
-        .where(
-          anyOf(
-            reviewConceptMembers.conceptId,
-            batch.map(({ id }) => id),
-            "uuid",
-          ),
-        )
-        .orderBy(
-          asc(reviewConceptMembers.conceptId),
-          asc(reviewConceptMembers.memberOrder),
-        ),
+  for (let after: string | undefined, more = true; more; ) {
+    const from = after;
+    const { batch, members } = await read(
+      async (tx) => {
+        const batch = await tx
+          .select({
+            id: reviewConcepts.id,
+            stableKey: reviewConcepts.stableKey,
+            memberUnitIds: reviewConcepts.memberUnitIds,
+          })
+          .from(reviewConcepts)
+          .innerJoin(
+            reviewConceptLayouts,
+            eq(reviewConceptLayouts.id, reviewConcepts.layoutId),
+          )
+          .where(
+            and(
+              eq(reviewConceptLayouts.snapshotId, snapshotId),
+              from === undefined ? undefined : gt(reviewConcepts.id, from),
+            ),
+          )
+          .orderBy(asc(reviewConcepts.id))
+          .limit(CONCEPTS_PER_STEP);
+        const members =
+          batch.length === 0
+            ? []
+            : await tx
+                .select({
+                  conceptId: reviewConceptMembers.conceptId,
+                  unitId: reviewConceptMembers.unitId,
+                })
+                .from(reviewConceptMembers)
+                .where(
+                  anyOf(
+                    reviewConceptMembers.conceptId,
+                    batch.map(({ id }) => id),
+                    "uuid",
+                  ),
+                )
+                .orderBy(
+                  asc(reviewConceptMembers.conceptId),
+                  asc(reviewConceptMembers.memberOrder),
+                );
+        return { batch, members };
+      },
+      { repeatableRead: true },
     );
+    more = batch.length === CONCEPTS_PER_STEP;
+    after = batch.at(-1)?.id;
     const expectedOf = new Map<string, (string | undefined)[]>();
     for (const { conceptId, unitId } of members) {
       const list = expectedOf.get(conceptId) ?? [];
