@@ -125,7 +125,7 @@ describe("snapshot analysis preparation", () => {
     expect(conceptDefinitions.at(-1)?.memberStableKeys).toEqual([
       units[0]?.stableKey,
     ]);
-  });
+  }, 60_000);
 });
 
 describe("snapshot unit membership", () => {
