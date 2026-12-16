@@ -13,6 +13,7 @@ vi.mock("workflow", () => ({ sleep: mocks.sleep }));
 vi.mock("workflow/api", () => ({ start: mocks.start }));
 vi.mock("~/server/db", () => ({ db: {} }));
 vi.mock("~/server/sync/unit-storage-backfill", () => ({
+  UNIT_STORAGE_BACKFILL_PHASES: ["concepts", "units", "graphs", "reviewKeys"],
   sweepForUnitStorageBackfill: mocks.sweep,
   backfillUnitStorage: mocks.backfill,
   unitStorageBackfillLease: {
@@ -102,6 +103,9 @@ describe("starting the unit storage backfill", () => {
     await expect(
       backfillUnitStorageAndContinue({} as never, 1),
     ).resolves.toEqual({ ...idle, snapshots: 2, continuing: false });
+    expect(mocks.backfill).toHaveBeenCalledWith({}, 1, {
+      phases: ["concepts", "units", "graphs", "reviewKeys"],
+    });
     expect(mocks.start).not.toHaveBeenCalled();
     expect(mocks.release).toHaveBeenCalledWith({}, 4);
   });
