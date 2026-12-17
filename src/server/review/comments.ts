@@ -9,6 +9,7 @@ import {
   lte,
   notExists,
   or,
+  type SQL,
 } from "drizzle-orm";
 import { reviewComments } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
@@ -87,6 +88,12 @@ export async function findEquivalentUserComment(
   db: Database,
   input: {
     unitId: string;
+    /**
+     * The version of the unit's code, when units are read from versions: a
+     * comment written on the same code from an earlier snapshot's row is the
+     * same comment.
+     */
+    unitVersionId?: SQL;
     userId: string;
     body: string;
     line: number;
@@ -94,7 +101,12 @@ export async function findEquivalentUserComment(
 ) {
   return db.query.reviewComments.findFirst({
     where: and(
-      eq(reviewComments.unitId, input.unitId),
+      input.unitVersionId
+        ? or(
+            eq(reviewComments.unitId, input.unitId),
+            eq(reviewComments.unitVersionId, input.unitVersionId),
+          )
+        : eq(reviewComments.unitId, input.unitId),
       eq(reviewComments.userId, input.userId),
       eq(reviewComments.source, "user"),
       eq(reviewComments.body, input.body),

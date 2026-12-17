@@ -334,7 +334,9 @@ export async function loadVersionedUnits(
         : undefined,
       namedMembers(member, query.ids),
       includedMembers(member, query.include),
-      query.excludeKinds ? kindsExcluded(query.excludeKinds) : undefined,
+      query.excludeKinds?.length
+        ? kindsExcluded(query.excludeKinds)
+        : undefined,
     ),
   );
   const ordered =

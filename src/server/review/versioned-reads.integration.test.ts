@@ -399,11 +399,17 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
     expect(wait.unitId).toBe(keep0.id);
     expect((await unitNamed("keep0")).status).toBe("waiting");
     // The next revision carries the wait as a copy keyed by the same code.
-    await publish("e1", new Map([[3, 2]]));
+    const next = await publish("e1", new Map([[3, 2]]));
     const carried = await unitNamed("keep0");
     expect(carried.status).toBe("waiting");
+    if (versioned) {
+      // Read from versions, the first wait alone keeps the code waiting.
+      const row = await rowNamed(next, "keep0");
+      await db.delete(reviewWaits).where(eq(reviewWaits.unitId, row.id));
+      expect((await unitNamed("keep0")).status).toBe("waiting");
+    }
     const released = await caller().releaseReviewWaits({
-      unitIds: [carried.id],
+      unitIds: [carried.id, carried.id],
     });
     expect(released.authorizedUnitIds).toEqual([carried.id]);
     expect(released.releasedUnitIds).toEqual([carried.id]);
@@ -412,7 +418,11 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
       .select({ id: reviewWaits.id })
       .from(reviewWaits)
       .where(eq(reviewWaits.pullRequestId, fixture.pullRequestId));
-    expect(remaining).toEqual([]);
+    // Read from rows, the earlier revision's wait stays on its own unit.
+    expect(remaining).toHaveLength(versioned ? 0 : 1);
+    await db
+      .delete(reviewWaits)
+      .where(eq(reviewWaits.pullRequestId, fixture.pullRequestId));
     branch.threads = [];
   });
 
@@ -449,5 +459,53 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
       );
     expect(signed).toBeGreaterThan(0);
     expect(active.length).toBeGreaterThanOrEqual(signed);
+  });
+
+  it("takes back a sign-off the code returned to, on a unit and on a file", async () => {
+    const before = await workspaceUnits();
+    const read5 = before.byName.get("read5");
+    const file6 = before.workspace.files.find(
+      ({ path }) => path === "src/m6/module.ts",
+    );
+    if (!read5 || !file6) throw new Error("expected read5 and src/m6");
+    await caller().signOff({ unitId: read5.id, durationSeconds: 1 });
+    await caller().signOffFile({
+      snapshotFileId: file6.id,
+      durationSeconds: 1,
+    });
+    await publish(
+      "f1",
+      new Map([
+        [3, 2],
+        [5, 1],
+        [6, 1],
+      ]),
+    );
+    await publish("g1", new Map([[3, 2]]));
+    const returned = await workspaceUnits();
+    const read5Back = returned.byName.get("read5");
+    const read6Back = returned.byName.get("read6");
+    const file6Back = returned.workspace.files.find(
+      ({ path }) => path === "src/m6/module.ts",
+    );
+    if (!read5Back || !read6Back || !file6Back) {
+      throw new Error("expected read5, read6 and src/m6");
+    }
+    const restored = versioned ? "signed_off" : "changed";
+    expect(read5Back.status).toBe(restored);
+    expect(read6Back.status).toBe(restored);
+
+    const undone = await caller().unreview({ unitId: read5Back.id });
+    expect(undone.unreviewed).toBe(versioned);
+    const undoneFile = await caller().unreviewFile({
+      snapshotFileId: file6Back.id,
+    });
+    expect(undoneFile.unreviewedUnitIds.includes(read6Back.id)).toBe(versioned);
+    const after = await workspaceUnits();
+    expect(after.byName.get("read5")?.status).toBe(
+      versioned ? "pending" : "changed",
+    );
+    // Taking a file back withdraws every revision's sign-off of its units.
+    expect(after.byName.get("read6")?.status).toBe("pending");
   });
 });

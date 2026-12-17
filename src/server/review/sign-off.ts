@@ -37,6 +37,7 @@ import {
   RETIRED_SNAPSHOT_MESSAGE,
 } from "./published-snapshots";
 import {
+  activeSignOffsOnCode,
   activeSignOffsOnUnits,
   activeSignOffsWithUnits,
   conceptMemberUnits,
@@ -52,6 +53,7 @@ import {
   unitVersionsOfUnits,
   waitingUnitIds,
 } from "./snapshot-units";
+import { reviewUnitStorageMode } from "./unit-storage-mode";
 import {
   assignProviderThreadsToUnits,
   providerActivityForUnit,
@@ -976,6 +978,22 @@ async function persistUnreviewRows(
       activeByUnitId.set(signOff.unitId, signOff);
     }
   }
+  // Read from versions, a unit shows as signed off by a sign-off on its code
+  // that an earlier revision's row holds, and taking it back withdraws that.
+  const onCode = new Set<string>();
+  for (const { unitId, signOff } of await activeSignOffsOnCode(
+    tx,
+    userId,
+    requestedUnits.filter(
+      ({ id, semanticHash }) =>
+        activeByUnitId.get(id)?.semanticHash !== semanticHash,
+    ),
+  )) {
+    if (onCode.has(unitId)) continue;
+    onCode.add(unitId);
+    activeByUnitId.set(unitId, signOff);
+  }
+  const byCode = reviewUnitStorageMode() === "versioned";
 
   const writes: PersistedUnreview[] = [];
   for (const input of inputs) {
@@ -1047,6 +1065,16 @@ async function persistUnreviewRows(
               ),
             ),
           ),
+          // Every copy of the review on the same code, wherever written.
+          ...(byCode
+            ? writes.map(({ signOff, unit }) =>
+                and(
+                  eq(signOffs.pullRequestId, unit.pullRequestId),
+                  eq(signOffs.stableKey, unit.stableKey),
+                  eq(signOffs.semanticHash, signOff.semanticHash),
+                ),
+              )
+            : []),
         ),
       ),
     )

@@ -142,6 +142,7 @@ import {
   withdrawSignOffs,
 } from "~/server/review/sign-off";
 import {
+  activeSignOffsOnCode,
   activeSignOffsOnUnits,
   activeSignOffsWithUnits,
   clientUnitIdsOf,
@@ -174,7 +175,10 @@ import {
   readSnapshotDependencyGraph,
   snapshotDependencies,
 } from "~/server/review/unit-dependencies";
-import { readsUnitVersions } from "~/server/review/unit-storage-mode";
+import {
+  readsUnitVersions,
+  reviewUnitStorageMode,
+} from "~/server/review/unit-storage-mode";
 import {
   unitsWithoutSource,
   WORKSPACE_CONCEPT_COLUMNS,
@@ -1765,8 +1769,10 @@ export const reviewRouter = createTRPCRouter({
         { distinct: true, readFrom: "rows" },
       );
       if (accessible.length === 0) throw new TRPCError({ code: "NOT_FOUND" });
-      // A wait carried to a later revision is a copy keyed by the same code,
-      // so releasing one releases every copy of it.
+      // Read from versions, a wait carried to a later revision is a copy keyed
+      // by the same code and shows on it, so releasing one releases every
+      // copy of it.
+      const keyed = reviewUnitStorageMode() === "versioned";
       const released = await ctx.db
         .delete(reviewWaits)
         .where(
@@ -1777,35 +1783,51 @@ export const reviewRouter = createTRPCRouter({
                 reviewWaits.unitId,
                 accessible.map(({ unitId }) => unitId),
               ),
-              ...accessible.map((unit) =>
-                and(
-                  eq(reviewWaits.pullRequestId, unit.pullRequestId),
-                  eq(reviewWaits.stableKey, unit.stableKey),
-                  eq(reviewWaits.contentHash, unit.contentHash),
-                ),
-              ),
+              ...(keyed
+                ? accessible.map((unit) =>
+                    and(
+                      eq(reviewWaits.pullRequestId, unit.pullRequestId),
+                      eq(reviewWaits.stableKey, unit.stableKey),
+                      eq(reviewWaits.contentHash, unit.contentHash),
+                    ),
+                  )
+                : []),
             ),
           ),
         )
-        .returning({ unitId: reviewWaits.unitId });
-      const clientIdOf = new Map(
-        input.unitIds.map((id) => [rowOf.get(id) ?? id, id] as const),
+        .returning({
+          unitId: reviewWaits.unitId,
+          pullRequestId: reviewWaits.pullRequestId,
+          stableKey: reviewWaits.stableKey,
+          contentHash: reviewWaits.contentHash,
+        });
+      const authorized = new Map(accessible.map((unit) => [unit.unitId, unit]));
+      /** The authorized row a requested id names, if any. */
+      const authorizedRow = (id: string) => authorized.get(rowOf.get(id) ?? id);
+      const releasedRows = new Set(
+        accessible
+          .filter((unit) =>
+            released.some(
+              (wait) =>
+                wait.unitId === unit.unitId ||
+                (keyed &&
+                  wait.pullRequestId === unit.pullRequestId &&
+                  wait.stableKey === unit.stableKey &&
+                  wait.contentHash === unit.contentHash),
+            ),
+          )
+          .map(({ unitId }) => unitId),
       );
-      const authorizedRows = new Set(accessible.map(({ unitId }) => unitId));
-      /** Names an authorized row as the request named it. */
-      const requestedId = (rowId: string) => clientIdOf.get(rowId) ?? rowId;
+      const requested = [...new Set(input.unitIds)];
       return {
         // Both, because a request can name a unit whose row another tab or a
         // poll already removed: it is deleted here by nobody, yet the caller
         // still believes it is paused and still has to be told otherwise.
-        authorizedUnitIds: [...authorizedRows].map(requestedId),
-        releasedUnitIds: [
-          ...new Set(
-            released.flatMap(({ unitId }) =>
-              authorizedRows.has(unitId) ? [requestedId(unitId)] : [],
-            ),
-          ),
-        ],
+        authorizedUnitIds: requested.filter((id) => authorizedRow(id)),
+        releasedUnitIds: requested.filter((id) => {
+          const row = authorizedRow(id);
+          return row !== undefined && releasedRows.has(row.unitId);
+        }),
       };
     }),
 
@@ -3739,7 +3761,12 @@ export const reviewRouter = createTRPCRouter({
           tx,
           { snapshotFileId: file.id },
           {
-            columns: { id: true, stableKey: true, complexity: true },
+            columns: {
+              id: true,
+              stableKey: true,
+              semanticHash: true,
+              complexity: true,
+            },
             include: "reviewable",
             order: "none",
             readFrom: "rows",
@@ -3757,6 +3784,32 @@ export const reviewRouter = createTRPCRouter({
           ctx.auth.userId,
           members.map(({ id }) => id),
         );
+        // Read from versions, a member also shows as signed off by a review of
+        // its code that an earlier revision's row holds.
+        const signedRows = new Set(active.map(({ unitId }) => unitId));
+        const complexityOf = new Map(
+          members.map(({ id, complexity }) => [id, complexity]),
+        );
+        for (const { unitId, signOff } of await activeSignOffsOnCode(
+          tx,
+          ctx.auth.userId,
+          members.map((member) => ({
+            ...member,
+            pullRequestId: file.pullRequestId,
+          })),
+        )) {
+          if (signedRows.has(unitId)) continue;
+          signedRows.add(unitId);
+          active.push({
+            id: signOff.id,
+            unitId,
+            signedOffAt: signOff.signedOffAt,
+            durationSeconds: signOff.durationSeconds,
+            complexity: complexityOf.get(unitId) ?? 0,
+            pullRequestId: file.pullRequestId,
+            stableKey: signOff.stableKey ?? "",
+          });
+        }
         if (active.length === 0) {
           return { snapshotFileId: file.id, unreviewedUnitIds: [] };
         }
@@ -3829,11 +3882,8 @@ export const reviewRouter = createTRPCRouter({
         if (!outcome) throw new TRPCError({ code: "NOT_FOUND" });
         if (!outcome.ok) throw signOffFailure(outcome);
         await finalizeSignOffs(tx, ctx.auth.userId, [outcome.write]);
-        const { signOff } = outcome.write;
-        const [unitId = signOff.unitId] = await clientIdsOfRows(tx, [
-          signOff.unitId,
-        ]);
-        return { ...signOff, unitId };
+        // The unit is named as the request named it, row or version.
+        return { ...outcome.write.signOff, unitId: input.unitId };
       }),
     ),
 
