@@ -1189,19 +1189,18 @@ async function persistSignOffRows(
       });
     }
   }
-  // A wait written on a snapshot stored as versions alone names no row, so
-  // neither the caller's check on rows nor a successor row finds it, and a
-  // newer snapshot holding the same code has no row to be a successor. Such
-  // a wait is found by the code it watches.
+  // A newer snapshot stored as versions alone has no row to be a successor,
+  // and a wait on its code names no row or the row of another snapshot, so
+  // neither the caller's check on rows nor a successor finds it. A reviewer
+  // waits on any code at most once, so the wait is found by that code.
   const rowTargets = resolved.filter(({ unit }) => !readsUnitVersions(unit));
   if (rowTargets.length > 0) {
-    const [unplaced] = await tx
+    const [waitOnCode] = await tx
       .select({ id: reviewWaits.id })
       .from(reviewWaits)
       .where(
         and(
           eq(reviewWaits.userId, userId),
-          isNull(reviewWaits.unitId),
           reviewWaitsOnCodes(
             rowTargets.map(({ pullRequestId, stableKey, unit }) => ({
               pullRequestId,
@@ -1212,7 +1211,7 @@ async function persistSignOffRows(
         ),
       )
       .limit(1);
-    if (unplaced) {
+    if (waitOnCode) {
       throw new TRPCError({
         code: "PRECONDITION_FAILED",
         message: LATEST_UNIT_WAITING_MESSAGE,

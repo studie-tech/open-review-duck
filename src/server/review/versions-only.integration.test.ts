@@ -613,27 +613,43 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
   // Read from versions, the older row names the same version as the newest
   // unit, which is signed off as itself.
   it.runIf(mode === "legacy")(
-    "refuses a sign-off on an older row while its code waits on a snapshot without rows",
+    "refuses a sign-off on an older row while its code waits on a newer snapshot",
     async () => {
-      const [oldest] = published;
-      if (!oldest) throw new Error("expected a published snapshot");
+      const [oldest, next] = published;
+      if (!oldest || !next) throw new Error("expected published snapshots");
       await materializeUnitRows([oldest]);
       const keep3 = await unitNamed("keep3");
       threadOn(keep3, "keep3");
       await caller().awaitResponse({ unitId: keep3.id });
       branch.threads = [];
-      const [row] = await db
-        .select({ id: reviewUnits.id })
-        .from(reviewUnits)
-        .where(
-          and(
-            eq(reviewUnits.snapshotId, oldest),
-            eq(reviewUnits.stableKey, keep3.stableKey),
-          ),
-        );
-      if (!row) throw new Error("expected the older snapshot's row");
+      /** The row a snapshot given its rows holds for keep3. */
+      const rowIn = async (snapshotId: string) => {
+        const [row] = await db
+          .select({ id: reviewUnits.id })
+          .from(reviewUnits)
+          .where(
+            and(
+              eq(reviewUnits.snapshotId, snapshotId),
+              eq(reviewUnits.stableKey, keep3.stableKey),
+            ),
+          );
+        if (!row) throw new Error("expected the snapshot's row");
+        return row.id;
+      };
+      const older = await rowIn(oldest);
+      // The wait was written on a snapshot without rows and names none.
       await expect(
-        caller().signOff({ unitId: row.id, durationSeconds: 1 }),
+        caller().signOff({ unitId: older, durationSeconds: 1 }),
+      ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+      // Given rows, the next snapshot holds the wait on its own row.
+      await materializeUnitRows([next]);
+      const [wait] = await db
+        .select({ unitId: reviewWaits.unitId })
+        .from(reviewWaits)
+        .where(eq(reviewWaits.stableKey, keep3.stableKey));
+      expect(wait?.unitId).toBe(await rowIn(next));
+      await expect(
+        caller().signOff({ unitId: older, durationSeconds: 1 }),
       ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
       expect(await activeSignOffsOn(keep3.stableKey)).toHaveLength(0);
       await caller().releaseReviewWaits({ unitIds: [keep3.id] });
