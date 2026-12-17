@@ -17,17 +17,24 @@
 -- waiting meanwhile waits for it.
 --
 -- How: run each step on its own, in order, and read its output before the
--- next. Steps 3 and 4 use CREATE and DROP INDEX CONCURRENTLY, which cannot run
--- inside a transaction block, so run them in a session without one (psql
--- does by default). Every step can be run again. A concurrent build that
+-- next, in a client that stops at the first error, such as
+--
+--   psql "$DATABASE_URL" -v ON_ERROR_STOP=1
+--
+-- so that a check that raises stops the statements after it. Steps 3 and 4
+-- use CREATE and DROP INDEX CONCURRENTLY, which cannot run inside a
+-- transaction block, so run them with autocommit on (psql's default). Every
+-- step can be run again. A concurrent build that
 -- fails leaves an INVALID index, which IF NOT EXISTS would keep: step 4 stops
 -- on one, which is dropped with DROP INDEX CONCURRENTLY before steps 2 to 4
 -- are run again.
 --
 -- Rollback, back to publishing with rows (PUBLISHED_UNIT_STORAGE=2, or the
 -- release before migration 0029):
---   1. If step 4 ran, recreate the indexes it dropped and drop the unique
---      ones, before anything publishes with rows again:
+--   1. If step 3 ran, even in part, drop the unique indexes, including an
+--      invalid one a failed build left, which still refuses duplicates, and
+--      recreate the indexes step 4 drops, before anything publishes with
+--      rows again. Every statement is a no-op when there is nothing to do:
 --        create index concurrently if not exists "sign_off_review_key_idx"
 --          on open_review_duck_sign_off using btree
 --          ("pullRequestId", "userId", "stableKey", "semanticHash")
@@ -37,8 +44,8 @@
 --          ("pullRequestId", "userId", "stableKey", "contentHash");
 --        drop index concurrently if exists "sign_off_review_key_unique_idx";
 --        drop index concurrently if exists "review_wait_review_key_unique_idx";
---   2. Set PUBLISHED_UNIT_STORAGE=2 (or remove it) and redeploy, or deploy
---      the earlier release.
+--   2. Set PUBLISHED_UNIT_STORAGE=2 and redeploy, or deploy the earlier
+--      release.
 --   3. Wait until the step 0 queries, run with the rolled-back deployment's
 --      id, show nothing of the deployment that published versions alone.
 --   4. Run `node scripts/materialize-review-units.mjs --all` twice: the

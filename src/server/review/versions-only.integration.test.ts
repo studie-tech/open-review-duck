@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
   aiJobs,
@@ -518,6 +518,45 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
     } finally {
       branch.duringThreadList = undefined;
       branch.threads = [];
+    }
+    const waits = await db
+      .select()
+      .from(reviewWaits)
+      .where(eq(reviewWaits.pullRequestId, fixture.pullRequestId));
+    expect(waits).toEqual([]);
+  });
+
+  it("refuses a wait when a newer analysis replaces the snapshot at the same head", async () => {
+    const keep1 = await unitNamed("keep1");
+    threadOn(keep1, "keep1");
+    const [current] = await db
+      .select()
+      .from(reviewSnapshots)
+      .where(eq(reviewSnapshots.pullRequestId, fixture.pullRequestId))
+      .orderBy(desc(reviewSnapshots.version))
+      .limit(1);
+    if (!current) throw new Error("expected a published snapshot");
+    const replacementId = randomUUID();
+    branch.duringThreadList = async () => {
+      await db.insert(reviewSnapshots).values({
+        id: replacementId,
+        pullRequestId: fixture.pullRequestId,
+        headSha: current.headSha,
+        baseSha: current.baseSha,
+        version: current.version + 1,
+        unitStorage: 3,
+      });
+    };
+    try {
+      await expect(
+        caller().awaitResponse({ unitId: keep1.id }),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+    } finally {
+      branch.duringThreadList = undefined;
+      branch.threads = [];
+      await db
+        .delete(reviewSnapshots)
+        .where(eq(reviewSnapshots.id, replacementId));
     }
     const waits = await db
       .select()

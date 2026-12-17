@@ -1,7 +1,18 @@
 import "server-only";
 
 import { TRPCError } from "@trpc/server";
-import { and, eq, exists, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import {
+  and,
+  eq,
+  exists,
+  gt,
+  inArray,
+  isNull,
+  lte,
+  notExists,
+  or,
+  sql,
+} from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
   providerConnections,
@@ -14,6 +25,7 @@ import {
   reviewConcepts,
   reviewSessions,
   reviewSnapshots,
+  reviewUnits,
   reviewWaits,
   signOffs,
   snapshotFiles,
@@ -1125,20 +1137,22 @@ async function persistSignOffRows(
   // retention can retire while the page is open. Such a sign-off would be
   // deleted with the snapshot, so the reviewer is asked to refresh instead.
   // Retirement takes the publication lock held above, so this cannot race it.
-  const retiredSnapshotIds = new Set(
+  const snapshotVersions = new Map(
     (
       await tx
-        .select({ id: reviewSnapshots.id })
+        .select({ id: reviewSnapshots.id, version: reviewSnapshots.version })
         .from(reviewSnapshots)
         .where(
-          and(
-            inArray(reviewSnapshots.id, [
-              ...new Set(resolved.map(({ unit }) => unit.snapshotId)),
-            ]),
-            lte(reviewSnapshots.version, 0),
-          ),
+          inArray(reviewSnapshots.id, [
+            ...new Set(resolved.map(({ unit }) => unit.snapshotId)),
+          ]),
         )
-    ).map(({ id }) => id),
+    ).map(({ id, version }) => [id, version]),
+  );
+  const retiredSnapshotIds = new Set(
+    [...snapshotVersions]
+      .filter(([, version]) => version <= 0)
+      .map(([id]) => id),
   );
   if (retiredSnapshotIds.size > 0) {
     for (const { input, unit } of resolved) {
@@ -1247,12 +1261,22 @@ async function persistSignOffRows(
     const key = revisionKey(unitId, signOff.semanticHash);
     if (!activeByRevision.has(key)) activeByRevision.set(key, signOff);
   }
-  await moveSignOffsOntoRows(tx, userId, resolved, activeByRevision);
+  /** The version of the snapshot one resolved entry is written on. */
+  const versionOf = (entry: ResolvedSignOff) =>
+    snapshotVersions.get(entry.unit.snapshotId) ?? 0;
+  await moveSignOffsOntoRows(
+    tx,
+    userId,
+    resolved.map((entry) => ({ ...entry, snapshotVersion: versionOf(entry) })),
+    activeByRevision,
+  );
 
   // One insert per code, credited to the first request that reached it, so a
-  // set naming two revisions of one unit behaves as it did one at a time.
+  // set naming two revisions of one unit behaves as it did one at a time. It
+  // is written on the newest snapshot's row any of them names, which a read
+  // of the current revision's rows finds.
   const claimants = new Map<string, SignOffInput>();
-  const pendingInserts: ResolvedSignOff[] = [];
+  const insertTargets = new Map<string, ResolvedSignOff>();
   for (const entry of resolved) {
     const key = revisionKey(entry.unit.id, entry.unit.semanticHash);
     const code = signedCodeKey({
@@ -1260,10 +1284,14 @@ async function persistSignOffRows(
       stableKey: entry.stableKey,
       semanticHash: entry.unit.semanticHash,
     });
-    if (activeByRevision.has(key) || claimants.has(code)) continue;
-    claimants.set(code, entry.input);
-    pendingInserts.push(entry);
+    if (activeByRevision.has(key)) continue;
+    if (!claimants.has(code)) claimants.set(code, entry.input);
+    const target = insertTargets.get(code);
+    if (!target || versionOf(entry) > versionOf(target)) {
+      insertTargets.set(code, entry);
+    }
   }
+  const pendingInserts = [...insertTargets.values()];
   /** The sign-off one resolved entry's code holds after the insert. */
   const codeOf = (entry: ResolvedSignOff) =>
     signedCodeKey({
@@ -1355,13 +1383,14 @@ async function persistSignOffRows(
 
 /**
  * Moves the reviewer's active sign-off on the code of each of these units
- * onto the unit's `review_unit` row when it sits elsewhere, on another
- * revision's row or on a snapshot without rows, and records it in
- * `activeByRevision`.
+ * onto the unit's `review_unit` row when it sits on an older revision's row
+ * or on no row, and records it in `activeByRevision`.
  *
  * A reviewer holds one active sign-off on any code, so a unit whose code is
  * already signed off is not signed off again; moving the sign-off lets a read
- * of the unit's rows find it. The caller holds the sign-off locks.
+ * of the unit's rows find it. A sign-off on a newer revision's row stays
+ * there, so signing off an older revision never takes it from the rows the
+ * current revision is read from. The caller holds the sign-off locks.
  */
 async function moveSignOffsOntoRows(
   tx: ReviewTransaction,
@@ -1369,6 +1398,8 @@ async function moveSignOffsOntoRows(
   units: ReadonlyArray<{
     pullRequestId: string;
     stableKey: string;
+    /** The version of the snapshot the unit's row belongs to. */
+    snapshotVersion: number;
     unit: { id: string; semanticHash: string };
   }>,
   activeByRevision: Map<string, typeof signOffs.$inferSelect>,
@@ -1395,7 +1426,26 @@ async function moveSignOffsOntoRows(
     });
     if (!elsewhere.has(code)) elsewhere.set(code, signOff);
   }
-  for (const { pullRequestId, stableKey, unit } of unsigned) {
+  const heldRows = [
+    ...new Set(
+      [...elsewhere.values()].flatMap(({ unitId }) => (unitId ? [unitId] : [])),
+    ),
+  ];
+  const heldVersions = new Map(
+    heldRows.length === 0
+      ? []
+      : (
+          await tx
+            .select({ id: reviewUnits.id, version: reviewSnapshots.version })
+            .from(reviewUnits)
+            .innerJoin(
+              reviewSnapshots,
+              eq(reviewSnapshots.id, reviewUnits.snapshotId),
+            )
+            .where(inArray(reviewUnits.id, heldRows))
+        ).map(({ id, version }) => [id, version]),
+  );
+  for (const { pullRequestId, stableKey, snapshotVersion, unit } of unsigned) {
     const key = revisionKey(unit.id, unit.semanticHash);
     const code = signedCodeKey({
       pullRequestId,
@@ -1404,6 +1454,13 @@ async function moveSignOffsOntoRows(
     });
     const signOff = elsewhere.get(code);
     if (!signOff || activeByRevision.has(key)) continue;
+    const heldVersion = signOff.unitId
+      ? heldVersions.get(signOff.unitId)
+      : undefined;
+    if (heldVersion !== undefined && heldVersion > snapshotVersion) {
+      activeByRevision.set(key, signOff);
+      continue;
+    }
     const [moved] = await tx
       .update(signOffs)
       .set({ unitId: unit.id })
@@ -2021,17 +2078,20 @@ async function beginReviewWaitsOnRows(
 }
 
 /**
- * Refuses a wait on a snapshot whose head the pull request moved past while
- * the provider was asked for its conversations, as the check before asking
- * does: the wait would watch code the pull request no longer shows.
- * Publication moves the head under the publication lock the caller holds, so
- * none can follow this check before the wait is written.
+ * Refuses a wait on a snapshot that is no longer the pull request's newest,
+ * or whose head the pull request moved past, while the provider was asked
+ * for its conversations, as the check before asking does: the wait would
+ * watch code the pull request no longer shows. A snapshot can be replaced at
+ * the same head, by a newer analysis. Publication moves the head and adds
+ * snapshots under the publication lock the caller holds, so none can follow
+ * this check before the wait is written.
  */
 async function requireCurrentSnapshots(
   tx: ReviewTransaction,
   snapshotIds: readonly string[],
 ) {
   const unique = [...new Set(snapshotIds)];
+  const newer = alias(reviewSnapshots, "newer_snapshot");
   const current = await tx
     .select({ id: reviewSnapshots.id })
     .from(reviewSnapshots)
@@ -2041,6 +2101,17 @@ async function requireCurrentSnapshots(
         inArray(reviewSnapshots.id, unique),
         eq(reviewSnapshots.headSha, pullRequests.headSha),
         eq(reviewSnapshots.baseSha, pullRequests.baseSha),
+        notExists(
+          tx
+            .select({ id: newer.id })
+            .from(newer)
+            .where(
+              and(
+                eq(newer.pullRequestId, reviewSnapshots.pullRequestId),
+                gt(newer.version, reviewSnapshots.version),
+              ),
+            ),
+        ),
       ),
     );
   if (current.length !== unique.length) {
@@ -2113,6 +2184,8 @@ async function restartReviewWait(
       .returning();
     if (moved) return moved;
   }
+  // A wait written before waits had review keys still sits on its row, and a
+  // reviewer waits on a row once, so that wait starts over with the keys.
   const [wait] = await tx
     .insert(reviewWaits)
     .values({
@@ -2122,6 +2195,15 @@ async function restartReviewWait(
       stableKey: code.stableKey,
       contentHash: code.contentHash,
       ...state,
+    })
+    .onConflictDoUpdate({
+      target: [reviewWaits.unitId, reviewWaits.userId],
+      set: {
+        pullRequestId: code.pullRequestId,
+        stableKey: code.stableKey,
+        contentHash: code.contentHash,
+        ...state,
+      },
     })
     .returning();
   if (!wait) {

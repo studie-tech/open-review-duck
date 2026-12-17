@@ -643,9 +643,11 @@ export function publishedUnitCounts(
  * these: review state is keyed by code, a sign-off by `(pullRequestId,
  * userId, stableKey, semanticHash)` and a wait by `(pullRequestId, userId,
  * stableKey, contentHash)`, so a reviewer's sign-off on unchanged code
- * already names it. A wait ends when the code it watches changes, so the
- * waits on any code of the previous snapshot that this one changed or
- * removed are deleted.
+ * already names it.
+ *
+ * Either way a wait ends when the code it watches changes, so the waits on
+ * any code of the previous snapshot that this one changed or removed are
+ * deleted, and code that returns later is not waited on again.
  */
 export async function persistSnapshotAnalysis(
   tx: Transaction,
@@ -791,16 +793,13 @@ export async function persistSnapshotAnalysis(
       );
   }
 
-  if (insertedByKey) {
-    await carryReviewState(tx, input, insertedByKey);
-  } else {
-    await releaseWaitsOnChangedCode(
-      tx,
-      input.pullRequestId,
-      input.priorByKey,
-      analyzedByKey,
-    );
-  }
+  if (insertedByKey) await carryReviewState(tx, input, insertedByKey);
+  await releaseWaitsOnChangedCode(
+    tx,
+    input.pullRequestId,
+    input.priorByKey,
+    analyzedByKey,
+  );
   return publishedUnitCounts(input.units, input.priorByKey, input.reviewImpact);
 }
 
@@ -1091,8 +1090,8 @@ async function priorReviewWaits(
 /**
  * Deletes the waits on code the previous snapshot held under a stable key
  * whose content the new snapshot changed or no longer holds: a wait ends when
- * the code it watches changes, as it always has, and code that returns later
- * is not waited on again.
+ * the code it watches changes, and code that returns later is not waited on
+ * again.
  */
 async function releaseWaitsOnChangedCode(
   tx: Transaction,

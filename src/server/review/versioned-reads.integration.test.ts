@@ -866,6 +866,36 @@ describe.each(PUBLISHED_UNIT_STORAGES)(
         await caller().signOff({ unitId: pending.id, durationSeconds: 1 });
         expect(await locked()).toEqual({ shown: true, checked: true });
       });
+
+      it.runIf(!versioned)(
+        "keeps a sign-off on the newest row when an older revision of its code is signed off",
+        async () => {
+          const first = await publish("q1", new Map([[11, 5]]));
+          await publish("q2", new Map([[11, 6]]));
+          const latest = await publish("q3", new Map([[11, 5]]));
+          const current = await unitNamed("read11");
+          expect(current.id).toBe((await rowNamed(latest, "read11")).id);
+          await caller().signOff({ unitId: current.id, durationSeconds: 1 });
+          // The newest revision changed since the one before it, so a tab on
+          // the first revision signs off that revision's row, whose code the
+          // newest row's sign-off already covers.
+          const earlier = await rowNamed(first, "read11");
+          await caller().signOff({ unitId: earlier.id, durationSeconds: 1 });
+          expect((await unitNamed("read11")).status).toBe("signed_off");
+          const active = await db
+            .select({ unitId: signOffs.unitId })
+            .from(signOffs)
+            .where(
+              and(
+                eq(signOffs.pullRequestId, fixture.pullRequestId),
+                eq(signOffs.stableKey, earlier.stableKey),
+                eq(signOffs.semanticHash, earlier.semanticHash),
+                isNull(signOffs.invalidatedAt),
+              ),
+            );
+          expect(active).toEqual([{ unitId: current.id }]);
+        },
+      );
     });
   },
 );
