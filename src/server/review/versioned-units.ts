@@ -1,0 +1,1217 @@
+/**
+ * Reads of a snapshot's units from its unit arrays and unit versions.
+ *
+ * A snapshot stored as versions lists its members on its `snapshot_file`
+ * rows: four parallel arrays of version ids, review orders, depths and flags,
+ * in review order within each file. A member's payload is its
+ * `review_unit_version` row, shared by every snapshot of the pull request that
+ * holds the same code, and its id is the version id a client names it by.
+ *
+ * A reviewer's state on a member is keyed by the code, not by a row: a
+ * sign-off by `(pullRequestId, userId, stableKey, semanticHash)` and a wait by
+ * `(pullRequestId, userId, stableKey, contentHash)`. So the state of a whole
+ * snapshot is read from the reviewer's own sign-offs and waits, and never
+ * from one probe per unit.
+ *
+ * `snapshot-units.ts` decides, per snapshot, whether these reads or the row
+ * reads answer; nothing else imports this module.
+ */
+import {
+  type AnyColumn,
+  and,
+  desc,
+  eq,
+  getTableColumns,
+  getTableName,
+  inArray,
+  isNull,
+  type SQL,
+  type SQLWrapper,
+  sql,
+} from "drizzle-orm";
+import {
+  reviewConceptMembers,
+  reviewConcepts,
+  reviewSnapshots,
+  reviewUnits,
+  reviewUnitVersions,
+  reviewWaits,
+  signOffs,
+  snapshotFiles,
+} from "@/drizzle/schema";
+import type { db as database } from "~/server/db";
+import { UNIT_FLAGS } from "~/server/sync/persist-snapshot-analysis";
+
+type Database = typeof database;
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+type Reader = Database | Transaction;
+type SelectReader = Pick<Database, "select">;
+type ExecuteReader = Pick<Reader, "execute">;
+
+type ReviewUnitRow = typeof reviewUnits.$inferSelect;
+type ReviewUnitColumn = keyof ReviewUnitRow;
+type ReviewUnitKind = ReviewUnitRow["kind"];
+
+const unitTable = sql.identifier(getTableName(reviewUnits));
+const snapshotTable = sql.identifier(getTableName(reviewSnapshots));
+const fileTable = sql.identifier(getTableName(snapshotFiles));
+const versionTable = sql.identifier(getTableName(reviewUnitVersions));
+const signOffTable = sql.identifier(getTableName(signOffs));
+const waitTable = sql.identifier(getTableName(reviewWaits));
+const conceptTable = sql.identifier(getTableName(reviewConcepts));
+const conceptMemberTable = sql.identifier(getTableName(reviewConceptMembers));
+
+/** Writes a flag into a statement as a literal, so plans do not depend on it. */
+function flag(bit: number) {
+  return sql.raw(String(bit));
+}
+
+/** A uuid array parameter. */
+function uuidArray(ids: readonly string[]) {
+  return sql`${sql.param([...ids])}::uuid[]`;
+}
+
+/**
+ * Leaves units of these kinds out, spelled as literals so the planner can
+ * match the partial name index, which leaves out the same kinds.
+ */
+function kindsExcluded(kinds: readonly ReviewUnitKind[]) {
+  for (const kind of kinds) {
+    if (!/^[a-z_]+$/.test(kind)) throw new Error(`Unknown unit kind ${kind}`);
+  }
+  return sql`${reviewUnitVersions.kind} not in (${sql.raw(
+    kinds.map((kind) => `'${kind}'`).join(", "),
+  )})`;
+}
+
+// ---------------------------------------------------------------------------
+// Members and their units
+// ---------------------------------------------------------------------------
+
+/** What a snapshot records about each member, as columns of a statement. */
+interface MemberColumns {
+  snapshotFileId: SQLWrapper;
+  snapshotId: SQLWrapper;
+  id: SQLWrapper;
+  reviewOrder: SQLWrapper;
+  depth: SQLWrapper;
+  flags: SQLWrapper;
+}
+
+/**
+ * Lists the members of the matching snapshot files, one row each, as a
+ * subquery. The arrays are unnested side by side, so entry i of each array
+ * describes the same member.
+ */
+function memberRows(db: SelectReader, files: SQL | undefined) {
+  return db
+    .select({
+      snapshotFileId: sql<string>`${snapshotFiles.id}`.as("member_file_id"),
+      snapshotId: sql<string>`${snapshotFiles.snapshotId}`.as(
+        "member_snapshot_id",
+      ),
+      id: sql<string>`unnest(${snapshotFiles.unitIds})`.as("member_id"),
+      reviewOrder: sql<number>`unnest(${snapshotFiles.unitReviewOrders})`.as(
+        "member_review_order",
+      ),
+      depth: sql<number>`unnest(${snapshotFiles.unitDepths})`.as(
+        "member_depth",
+      ),
+      flags: sql<number>`unnest(${snapshotFiles.unitFlags})`.as("member_flags"),
+    })
+    .from(snapshotFiles)
+    .where(files)
+    .as("snapshot_member");
+}
+
+/**
+ * Reads one version's member columns from the file row that lists it, for a
+ * statement that starts from versions rather than from a snapshot's files.
+ */
+function listedMemberColumns(): MemberColumns {
+  const position = sql`array_position(${snapshotFiles.unitIds}, ${reviewUnitVersions.id})`;
+  return {
+    snapshotFileId: snapshotFiles.id,
+    snapshotId: snapshotFiles.snapshotId,
+    id: reviewUnitVersions.id,
+    reviewOrder: sql<number>`${snapshotFiles.unitReviewOrders}[${position}]`,
+    depth: sql<number>`${snapshotFiles.unitDepths}[${position}]`,
+    flags: sql<number>`${snapshotFiles.unitFlags}[${position}]`,
+  };
+}
+
+/** Orders uuids as PostgreSQL does, which for their text is code-unit order. */
+function compareIds(left: string, right: string) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/** Every review-unit column, in table order. */
+const ALL_UNIT_COLUMNS = Object.keys(
+  getTableColumns(reviewUnits),
+) as ReviewUnitColumn[];
+
+/**
+ * Selects review-unit columns from a member and its version: what the
+ * snapshot records about the member from its arrays, the rest from the
+ * version. A unit's `createdAt` is its snapshot's.
+ */
+function unitFields(
+  member: MemberColumns,
+  columns: readonly ReviewUnitColumn[],
+) {
+  const versionColumns = getTableColumns(reviewUnitVersions);
+  const fields: Record<string, SQL | AnyColumn> = {};
+  for (const column of columns) {
+    switch (column) {
+      case "snapshotId":
+      case "snapshotFileId":
+      case "reviewOrder":
+      case "depth":
+        fields[column] = sql`${member[column]}`;
+        break;
+      case "requiresReReview":
+        fields[column] = sql<boolean>`(${member.flags} & ${flag(
+          UNIT_FLAGS.requiresReReview,
+        )}) <> 0`;
+        break;
+      case "createdAt":
+        fields[column] = reviewSnapshots.createdAt;
+        break;
+      case "id":
+        fields[column] = versionColumns.id;
+        break;
+      default:
+        fields[column] = versionColumns[column];
+    }
+  }
+  return fields;
+}
+
+/** Narrows and orders the versioned units of some snapshot files. */
+export interface VersionedUnitQuery {
+  columns?: readonly ReviewUnitColumn[];
+  ids?: readonly string[] | SQLWrapper;
+  paths?: readonly string[];
+  names?: readonly string[];
+  include?: "all" | "reviewable" | "fileContexts";
+  excludeKinds?: readonly ReviewUnitKind[];
+  order?: "review" | "reviewThenId" | "none";
+  limit?: number;
+}
+
+/** Where versioned units are read from. */
+export type VersionedUnitScope =
+  | { snapshotIds: readonly string[] }
+  | { snapshotFileId: string };
+
+/** Keeps the snapshot files of one scope, optionally only some paths. */
+function filesOf(scope: VersionedUnitScope, paths?: readonly string[]) {
+  return and(
+    "snapshotFileId" in scope
+      ? eq(snapshotFiles.id, scope.snapshotFileId)
+      : scope.snapshotIds.length === 1 && scope.snapshotIds[0] !== undefined
+        ? eq(snapshotFiles.snapshotId, scope.snapshotIds[0])
+        : inArray(snapshotFiles.snapshotId, [...scope.snapshotIds]),
+    paths
+      ? paths.length === 1 && paths[0] !== undefined
+        ? eq(snapshotFiles.path, paths[0])
+        : inArray(snapshotFiles.path, [...paths])
+      : undefined,
+  );
+}
+
+/** Keeps members that are, or are not, whole-file contexts. */
+function includedMembers(
+  member: MemberColumns,
+  include: VersionedUnitQuery["include"],
+) {
+  if (include === "reviewable") {
+    return sql`(${member.flags} & ${flag(UNIT_FLAGS.fileContext)}) = 0`;
+  }
+  if (include === "fileContexts") {
+    return sql`(${member.flags} & ${flag(UNIT_FLAGS.fileContext)}) <> 0`;
+  }
+  return undefined;
+}
+
+/** Keeps members with these ids, given as a list or as a subquery. */
+function namedMembers(
+  member: MemberColumns,
+  ids: VersionedUnitQuery["ids"],
+): SQL | undefined {
+  if (ids === undefined) return undefined;
+  if (Array.isArray(ids)) {
+    return sql`${member.id} = any(${uuidArray(ids as readonly string[])})`;
+  }
+  return sql`${member.id} in ${ids as SQLWrapper}`;
+}
+
+/**
+ * Logs members whose version is missing, which publication and version
+ * collection are meant to rule out; the reader carries on without them.
+ */
+function reportMissingVersions(scope: VersionedUnitScope, missing: number) {
+  if (missing === 0) return;
+  console.warn("Snapshot members name unit versions that do not exist", {
+    scope,
+    missing,
+  });
+}
+
+/**
+ * Reads the units of a scope from its unit arrays and versions, shaped like
+ * stored review units, with their version ids as ids.
+ *
+ * A lookup by name in one snapshot starts from the versions, through the
+ * name index, and keeps those the snapshot's file of their path lists; every
+ * other query starts from the snapshot's files.
+ */
+export async function loadVersionedUnits(
+  db: SelectReader,
+  scope: VersionedUnitScope,
+  query: VersionedUnitQuery,
+): Promise<Record<string, unknown>[]> {
+  const requested = query.columns ?? ALL_UNIT_COLUMNS;
+  const order = query.order ?? "review";
+  const [onlySnapshot] = "snapshotIds" in scope ? scope.snapshotIds : [];
+  const byName =
+    query.names !== undefined &&
+    query.paths === undefined &&
+    onlySnapshot !== undefined &&
+    "snapshotIds" in scope &&
+    scope.snapshotIds.length === 1;
+  const members = byName
+    ? undefined
+    : memberRows(db, filesOf(scope, query.paths));
+  const member: MemberColumns = members ?? listedMemberColumns();
+  const fields = unitFields(member, requested);
+  // A whole snapshot's members are sorted here rather than by the statement:
+  // sorting the joined rows costs the database more than the join itself.
+  const sortHere =
+    members !== undefined && order !== "none" && query.limit === undefined;
+  // The columns a caller asked for answer whether a member's version exists
+  // and where it sorts when they can, so rows need no copying afterwards. A
+  // missing version reads a null id, and its member is left out.
+  const hidden: Record<string, SQL> = {};
+  if (!requested.includes("id")) {
+    hidden.id = sql<string | null>`${reviewUnitVersions.id}`;
+  }
+  if (sortHere && !requested.includes("reviewOrder")) {
+    hidden.reviewOrder = sql<number>`${member.reviewOrder}`;
+  }
+  const hiddenKeys = Object.keys(hidden);
+  const select = db.select({ ...fields, ...hidden } as Record<string, SQL>);
+  const joined = members
+    ? select
+        .from(members)
+        .leftJoin(reviewUnitVersions, eq(reviewUnitVersions.id, members.id))
+    : select
+        .from(reviewUnitVersions)
+        .innerJoin(
+          snapshotFiles,
+          and(
+            filesOf(scope),
+            eq(snapshotFiles.path, reviewUnitVersions.path),
+            sql`${reviewUnitVersions.id} = any(${snapshotFiles.unitIds})`,
+          ),
+        );
+  const withSnapshot = requested.includes("createdAt")
+    ? joined.innerJoin(
+        reviewSnapshots,
+        eq(reviewSnapshots.id, sql`${member.snapshotId}`),
+      )
+    : joined;
+  const filtered = withSnapshot.where(
+    and(
+      byName
+        ? eq(
+            reviewUnitVersions.pullRequestId,
+            sql`(select ${reviewSnapshots.pullRequestId} from ${reviewSnapshots} where ${reviewSnapshots.id} = ${onlySnapshot})`,
+          )
+        : undefined,
+      query.names
+        ? inArray(reviewUnitVersions.name, [...query.names])
+        : undefined,
+      namedMembers(member, query.ids),
+      includedMembers(member, query.include),
+      query.excludeKinds ? kindsExcluded(query.excludeKinds) : undefined,
+    ),
+  );
+  const ordered =
+    order === "none" || sortHere
+      ? filtered
+      : filtered.orderBy(
+          sql`${member.reviewOrder}`,
+          ...(order === "reviewThenId" ? [sql`${member.id}`] : []),
+        );
+  const rows = (await (query.limit === undefined
+    ? ordered
+    : ordered.limit(query.limit))) as Array<
+    Record<string, unknown> & { id: string | null; reviewOrder?: number }
+  >;
+  const units = rows.filter(({ id }) => id !== null);
+  reportMissingVersions(scope, rows.length - units.length);
+  if (sortHere) {
+    units.sort(
+      order === "reviewThenId"
+        ? (left, right) =>
+            (left.reviewOrder ?? 0) - (right.reviewOrder ?? 0) ||
+            compareIds(left.id ?? "", right.id ?? "")
+        : (left, right) => (left.reviewOrder ?? 0) - (right.reviewOrder ?? 0),
+    );
+  }
+  if (hiddenKeys.length === 0) return units;
+  return units.map((row) => {
+    const unit: Record<string, unknown> = {};
+    for (const column of requested) unit[column] = row[column];
+    return unit;
+  });
+}
+
+/** What a snapshot records about one member, with the member's stable key. */
+export interface VersionedMember {
+  id: string;
+  stableKey: string;
+  path: string;
+  snapshotFileId: string;
+  reviewOrder: number;
+  depth: number;
+  requiresReReview: boolean;
+  fileContext: boolean;
+}
+
+/** Lists a snapshot's members from its unit arrays and versions. */
+export async function loadVersionedMembers(
+  db: SelectReader,
+  snapshotId: string,
+  options: {
+    paths?: readonly string[];
+    includeFileContexts?: boolean;
+    order?: "review" | "none";
+  },
+): Promise<VersionedMember[]> {
+  const member = memberRows(
+    db,
+    filesOf({ snapshotIds: [snapshotId] }, options.paths),
+  );
+  const filtered = db
+    .select({
+      id: member.id,
+      stableKey: reviewUnitVersions.stableKey,
+      path: reviewUnitVersions.path,
+      snapshotFileId: member.snapshotFileId,
+      reviewOrder: member.reviewOrder,
+      depth: member.depth,
+      flags: member.flags,
+    })
+    .from(member)
+    .innerJoin(reviewUnitVersions, eq(reviewUnitVersions.id, member.id))
+    .where(
+      options.includeFileContexts === false
+        ? includedMembers(member, "reviewable")
+        : undefined,
+    );
+  // Sorted here for the reason loadVersionedUnits sorts a snapshot's units.
+  const rows = await filtered;
+  if (options.order !== "none") {
+    rows.sort((left, right) => left.reviewOrder - right.reviewOrder);
+  }
+  return rows.map(({ flags, ...row }) => ({
+    ...row,
+    requiresReReview: (flags & UNIT_FLAGS.requiresReReview) !== 0,
+    fileContext: (flags & UNIT_FLAGS.fileContext) !== 0,
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// Ids clients name units by
+// ---------------------------------------------------------------------------
+
+/** A unit a client named, as a version of one snapshot. */
+export interface ResolvedVersion {
+  /** The id the client sent. */
+  requestedId: string;
+  versionId: string;
+  /** The newest published snapshot that lists the version. */
+  snapshotId: string;
+}
+
+/**
+ * Resolves ids a client names units by to versions and the newest published
+ * snapshot that lists each, among snapshots stored as versions.
+ *
+ * A version id names itself. An id of a `review_unit` row names the version
+ * its own snapshot lists for the same code; a row of a snapshot stored
+ * without versions names the version its pull request's newest snapshot
+ * lists under the same stable key. An id that resolves to nothing is absent.
+ */
+export async function resolveVersions(
+  db: ExecuteReader,
+  ids: readonly string[],
+): Promise<ResolvedVersion[]> {
+  if (ids.length === 0) return [];
+  const { rows } = await db.execute<{
+    requested_id: string;
+    version_id: string;
+    snapshot_id: string;
+  }>(sql`
+    with requested as (
+      select distinct id from unnest(${uuidArray(ids)}) as requested(id)
+    ),
+    unversioned as (
+      select requested.id
+      from requested
+      where not exists (
+        select 1 from ${versionTable} version where version.id = requested.id
+      )
+    ),
+    named as (
+      select requested.id as requested_id, version.id as version_id,
+        version."pullRequestId", version.path
+      from requested
+      join ${versionTable} version on version.id = requested.id
+      union all
+      select unit.id, version.id, version."pullRequestId", version.path
+      from unversioned
+      join ${unitTable} unit on unit.id = unversioned.id
+      join ${snapshotTable} own
+        on own.id = unit."snapshotId" and own."unitStorage" >= 2
+      join ${fileTable} file
+        on file."snapshotId" = unit."snapshotId" and file.path = unit.path
+      join ${versionTable} version
+        on version."pullRequestId" = own."pullRequestId"
+        and version."stableKey" = unit."stableKey"
+        and version."semanticHash" = unit."semanticHash"
+        and version.id = any(file."unitIds")
+      union all
+      select unit.id, version.id, version."pullRequestId", version.path
+      from unversioned
+      join ${unitTable} unit on unit.id = unversioned.id
+      join ${snapshotTable} own
+        on own.id = unit."snapshotId" and own."unitStorage" < 2
+      cross join lateral (
+        select latest.id
+        from ${snapshotTable} latest
+        where latest."pullRequestId" = own."pullRequestId"
+          and latest.version > 0
+        order by latest.version desc
+        limit 1
+      ) latest
+      join ${versionTable} version
+        on version."pullRequestId" = own."pullRequestId"
+        and version."stableKey" = unit."stableKey"
+      join ${fileTable} file
+        on file."snapshotId" = latest.id
+        and file.path = version.path
+        and version.id = any(file."unitIds")
+    )
+    select distinct on (named.requested_id)
+      named.requested_id, named.version_id, snapshot.id as snapshot_id
+    from named
+    join ${snapshotTable} snapshot
+      on snapshot."pullRequestId" = named."pullRequestId"
+      and snapshot.version > 0
+      and snapshot."unitStorage" >= 2
+    join ${fileTable} file
+      on file."snapshotId" = snapshot.id
+      and file.path = named.path
+      and named.version_id = any(file."unitIds")
+    order by named.requested_id, snapshot.version desc`);
+  return rows.map((row) => ({
+    requestedId: row.requested_id,
+    versionId: row.version_id,
+    snapshotId: row.snapshot_id,
+  }));
+}
+
+/** How one id a client sent reaches a `review_unit` row. */
+export interface WritableUnitCandidates {
+  /** The id names a row itself. */
+  row?: string;
+  /** The id names a version: the row of the newest snapshot that lists it. */
+  version?: string;
+}
+
+/**
+ * Finds, for each id a client names a unit by, the `review_unit` row it is
+ * itself and the row of the newest snapshot that lists it as a version, in one
+ * statement. A retired snapshot answers only when no published one lists the
+ * version, so a write refuses it as it refuses any retired snapshot.
+ */
+export async function writableUnitCandidates(
+  db: ExecuteReader,
+  ids: readonly string[],
+): Promise<Map<string, WritableUnitCandidates>> {
+  const candidates = new Map<string, WritableUnitCandidates>();
+  if (ids.length === 0) return candidates;
+  const { rows } = await db.execute<{
+    requested_id: string;
+    unit_id: string;
+    via: "row" | "version";
+  }>(sql`
+    with requested as (
+      select distinct id from unnest(${uuidArray(ids)}) as requested(id)
+    )
+    select unit.id as requested_id, unit.id as unit_id, 'row' as via
+    from requested
+    join ${unitTable} unit on unit.id = requested.id
+    union all
+    select * from (
+      select distinct on (version.id)
+        version.id as requested_id, unit.id as unit_id, 'version' as via
+      from requested
+      join ${versionTable} version on version.id = requested.id
+      join ${snapshotTable} snapshot
+        on snapshot."pullRequestId" = version."pullRequestId"
+      join ${fileTable} file
+        on file."snapshotId" = snapshot.id
+        and file.path = version.path
+        and version.id = any(file."unitIds")
+      join ${unitTable} unit
+        on unit."snapshotId" = snapshot.id
+        and unit."stableKey" = version."stableKey"
+      order by version.id, (snapshot.version > 0) desc, abs(snapshot.version) desc
+    ) listed`);
+  for (const row of rows) {
+    const entry = candidates.get(row.requested_id) ?? {};
+    entry[row.via] = row.unit_id;
+    candidates.set(row.requested_id, entry);
+  }
+  return candidates;
+}
+
+/**
+ * Maps `review_unit` rows to the versions their snapshots list for them, for
+ * snapshots stored as versions. A row of any other snapshot is absent.
+ */
+export async function versionsOfUnitRows(
+  db: ExecuteReader,
+  unitIds: readonly string[],
+): Promise<Map<string, string>> {
+  if (unitIds.length === 0) return new Map();
+  const { rows } = await db.execute<{ unit_id: string; version_id: string }>(
+    sql`
+    select distinct on (unit.id) unit.id as unit_id, version.id as version_id
+    from ${unitTable} unit
+    join ${snapshotTable} snapshot
+      on snapshot.id = unit."snapshotId" and snapshot."unitStorage" >= 2
+    join ${fileTable} file
+      on file."snapshotId" = unit."snapshotId" and file.path = unit.path
+    join ${versionTable} version
+      on version."pullRequestId" = snapshot."pullRequestId"
+      and version."stableKey" = unit."stableKey"
+      and version."semanticHash" = unit."semanticHash"
+      and version.id = any(file."unitIds")
+    where unit.id = any(${uuidArray([...new Set(unitIds)])})
+    order by unit.id`,
+  );
+  return new Map(rows.map((row) => [row.unit_id, row.version_id]));
+}
+
+/**
+ * The columns of a version as one snapshot holds it, for a statement over a
+ * client-named unit that joins `review_unit_version`, `review_snapshot` and
+ * the `snapshot_file` that lists the version. Typed as review-unit columns,
+ * which share every payload column's type.
+ */
+export function namedVersionColumns(): typeof reviewUnits {
+  const member = listedMemberColumns();
+  return Object.fromEntries(
+    ALL_UNIT_COLUMNS.map((column) => [
+      column,
+      column === "snapshotId"
+        ? reviewSnapshots.id
+        : unitFields(member, [column])[column],
+    ]),
+  ) as unknown as typeof reviewUnits;
+}
+
+/** Keeps the pairs of version and snapshot that named units resolved to. */
+export function resolvedPairs(resolved: readonly ResolvedVersion[]) {
+  return sql`(${reviewUnitVersions.id}, ${reviewSnapshots.id}) in (
+    select * from unnest(
+      ${uuidArray(resolved.map(({ versionId }) => versionId))},
+      ${uuidArray(resolved.map(({ snapshotId }) => snapshotId))}
+    )
+  )`;
+}
+
+// ---------------------------------------------------------------------------
+// Concept membership
+// ---------------------------------------------------------------------------
+
+/**
+ * Lists each concept's member versions in member order.
+ *
+ * A concept stored without its version array is read from its member rows,
+ * each mapped to the version its snapshot lists for the same code.
+ */
+export async function loadVersionedConceptMembers(
+  db: ExecuteReader,
+  conceptIds: readonly string[],
+): Promise<Map<string, string[]>> {
+  const membersByConcept = new Map<string, string[]>();
+  if (conceptIds.length === 0) return membersByConcept;
+  const { rows } = await db.execute<{
+    concept_id: string;
+    member_ids: string[] | null;
+  }>(sql`
+    select concept.id as concept_id, concept."memberUnitIds" as member_ids
+    from ${conceptTable} concept
+    where concept.id = any(${uuidArray(conceptIds)})`);
+  const unlisted: string[] = [];
+  for (const row of rows) {
+    if (row.member_ids) membersByConcept.set(row.concept_id, row.member_ids);
+    else unlisted.push(row.concept_id);
+  }
+  if (unlisted.length > 0) {
+    console.warn("Concepts of a versioned snapshot have no member versions", {
+      concepts: unlisted.length,
+    });
+    const { rows: members } = await db.execute<{
+      concept_id: string;
+      version_id: string;
+    }>(sql`
+      select member."conceptId" as concept_id, version.id as version_id
+      from ${conceptMemberTable} member
+      join ${unitTable} unit on unit.id = member."unitId"
+      join ${snapshotTable} snapshot on snapshot.id = unit."snapshotId"
+      join ${fileTable} file
+        on file."snapshotId" = unit."snapshotId" and file.path = unit.path
+      join ${versionTable} version
+        on version."pullRequestId" = snapshot."pullRequestId"
+        and version."stableKey" = unit."stableKey"
+        and version."semanticHash" = unit."semanticHash"
+        and version.id = any(file."unitIds")
+      where member."conceptId" = any(${uuidArray(unlisted)})
+      order by member."conceptId", member."memberOrder"`);
+    for (const member of members) {
+      const listed = membersByConcept.get(member.concept_id);
+      if (listed) listed.push(member.version_id);
+      else membersByConcept.set(member.concept_id, [member.version_id]);
+    }
+  }
+  return membersByConcept;
+}
+
+/** Selects the member versions of one layout's concepts, as a subquery. */
+export function versionedLayoutMemberIds(layoutId: string) {
+  return sql`(select unnest(${reviewConcepts.memberUnitIds}) from ${reviewConcepts} where ${eq(reviewConcepts.layoutId, layoutId)})`;
+}
+
+// ---------------------------------------------------------------------------
+// Review state
+// ---------------------------------------------------------------------------
+
+/** The snapshot a reviewer's state is read on. */
+export interface VersionedSnapshot {
+  id: string;
+  pullRequestId: string;
+  version: number;
+}
+
+/** The snapshot's own publication time, read where it is compared. */
+function snapshotCreatedAt(snapshotId: string) {
+  return sql`(select ${reviewSnapshots.createdAt} from ${reviewSnapshots} where ${reviewSnapshots.id} = ${snapshotId})`;
+}
+
+/**
+ * Reads, for every version of the pull request the reviewer holds an active
+ * sign-off on, when they first signed it and whether that predates the
+ * snapshot. The reviewer's sign-offs are grouped by the code they name first,
+ * so copies of one review on several snapshots are read once.
+ */
+export function signedVersions(
+  db: SelectReader,
+  userId: string,
+  snapshot: Pick<VersionedSnapshot, "id" | "pullRequestId">,
+  stableKeys?: readonly string[],
+) {
+  const keyed = db
+    .select({
+      stableKey: signOffs.stableKey,
+      semanticHash: signOffs.semanticHash,
+      signedOffAt: sql<Date>`min(${signOffs.signedOffAt})`
+        .mapWith(signOffs.signedOffAt)
+        .as("signed_off_at"),
+      carried:
+        sql<boolean>`bool_or(${signOffs.signedOffAt} < ${snapshotCreatedAt(
+          snapshot.id,
+        )})`.as("carried"),
+    })
+    .from(signOffs)
+    .where(
+      and(
+        eq(signOffs.pullRequestId, snapshot.pullRequestId),
+        eq(signOffs.userId, userId),
+        stableKeys ? inArray(signOffs.stableKey, [...stableKeys]) : undefined,
+        isNull(signOffs.invalidatedAt),
+      ),
+    )
+    .groupBy(signOffs.stableKey, signOffs.semanticHash)
+    .as("signed_key");
+  return db
+    .select({
+      id: reviewUnitVersions.id,
+      signedOffAt: keyed.signedOffAt,
+      carried: keyed.carried,
+    })
+    .from(keyed)
+    .innerJoin(
+      reviewUnitVersions,
+      and(
+        eq(reviewUnitVersions.pullRequestId, snapshot.pullRequestId),
+        eq(reviewUnitVersions.stableKey, sql`${keyed.stableKey}`),
+        eq(reviewUnitVersions.semanticHash, keyed.semanticHash),
+      ),
+    );
+}
+
+/**
+ * Reads, for every version of the pull request the reviewer is waiting on,
+ * when they started waiting, with the conversations the wait watches.
+ */
+export function waitedVersions(
+  db: SelectReader,
+  userId: string,
+  pullRequestId: string,
+  stableKeys?: readonly string[],
+) {
+  return db
+    .select({
+      id: reviewUnitVersions.id,
+      waitingSince: reviewWaits.waitingSince,
+      providerThreadIds: reviewWaits.providerThreadIds,
+      observedCommentIds: reviewWaits.observedCommentIds,
+    })
+    .from(reviewWaits)
+    .innerJoin(
+      reviewUnitVersions,
+      and(
+        eq(reviewUnitVersions.pullRequestId, pullRequestId),
+        eq(reviewUnitVersions.stableKey, sql`${reviewWaits.stableKey}`),
+        eq(reviewUnitVersions.contentHash, sql`${reviewWaits.contentHash}`),
+      ),
+    )
+    .where(
+      and(
+        eq(reviewWaits.pullRequestId, pullRequestId),
+        eq(reviewWaits.userId, userId),
+        stableKeys
+          ? inArray(reviewWaits.stableKey, [...stableKeys])
+          : undefined,
+      ),
+    )
+    .orderBy(desc(reviewWaits.waitingSince));
+}
+
+/**
+ * The exception: an active sign-off of the reviewer on the member's stable
+ * key that names different code, as a condition on a statement that reads
+ * the member's version.
+ */
+function signedDifferently(userId: string, pullRequestId: string) {
+  return sql`exists (
+    select 1 from ${signOffTable} prior
+    where prior."pullRequestId" = ${pullRequestId}
+      and prior."userId" = ${userId}
+      and prior."stableKey" = ${reviewUnitVersions.stableKey}
+      and prior."semanticHash" <> ${reviewUnitVersions.semanticHash}
+      and prior."invalidatedAt" is null
+  )`;
+}
+
+/**
+ * Lists the stable keys of a snapshot's reviewable members that are new in
+ * it, and of those a revision changed after the reviewer signed off different
+ * code under the same stable key. Both are few: most members existed before
+ * and did not change. A first snapshot has nothing earlier, so it lists
+ * neither.
+ */
+export async function newAndChangedMembers(
+  db: ExecuteReader,
+  userId: string,
+  snapshot: VersionedSnapshot,
+) {
+  const added = new Set<string>();
+  const changed = new Set<string>();
+  if (snapshot.version <= 1) return { added, changed };
+  const { rows } = await db.execute<{
+    stable_key: string;
+    added: boolean;
+    changed: boolean;
+  }>(sql`
+    select version."stableKey" as stable_key,
+      (member.flags & ${flag(UNIT_FLAGS.existedBefore)}) = 0 as added,
+      (member.flags & ${flag(UNIT_FLAGS.requiresReReview)}) <> 0 and exists (
+        select 1 from ${signOffTable} prior
+        where prior."pullRequestId" = ${snapshot.pullRequestId}
+          and prior."userId" = ${userId}
+          and prior."stableKey" = version."stableKey"
+          and prior."semanticHash" <> version."semanticHash"
+          and prior."invalidatedAt" is null
+      ) as changed
+    from ${fileTable} file
+    cross join lateral unnest(file."unitIds", file."unitFlags") as member(id, flags)
+    join ${versionTable} version on version.id = member.id
+    where file."snapshotId" = ${snapshot.id}
+      and (member.flags & ${flag(UNIT_FLAGS.fileContext)}) = 0
+      and (member.flags & ${flag(
+        UNIT_FLAGS.existedBefore | UNIT_FLAGS.requiresReReview,
+      )}) <> ${flag(UNIT_FLAGS.existedBefore)}`);
+  for (const row of rows) {
+    if (row.added) added.add(row.stable_key);
+    if (row.changed) changed.add(row.stable_key);
+  }
+  return { added, changed };
+}
+
+/**
+ * Reports whether the reviewer signed off anything in the pull request since
+ * the snapshot was published, which locks its concept grouping for them.
+ */
+export async function signedOffSincePublication(
+  db: SelectReader,
+  userId: string,
+  snapshot: { id: string; pullRequestId: string },
+) {
+  const signed = await db
+    .select({ id: signOffs.id })
+    .from(signOffs)
+    .where(
+      and(
+        eq(signOffs.userId, userId),
+        sql`${signOffs.signedOffAt} >= ${snapshotCreatedAt(snapshot.id)}`,
+        eq(signOffs.pullRequestId, snapshot.pullRequestId),
+        isNull(signOffs.invalidatedAt),
+      ),
+    )
+    .limit(1);
+  return signed.length > 0;
+}
+
+/** Bits of one unit's review-state facts, as the reader index packs them. */
+export interface FactFlagBits {
+  signed: number;
+  signedBeforeSnapshot: number;
+  waiting: number;
+  existedBefore: number;
+  requiresReReview: number;
+  changedSinceSignOff: number;
+}
+
+/**
+ * Lists a snapshot's files with one character of the reviewer's review-state
+ * facts per reviewable member, in review order, in one statement.
+ *
+ * The reviewer's sign-offs and waits are matched to versions once, and the
+ * members are joined to those few versions by hash, so the work grows with
+ * the snapshot's files and the reviewer's own review state rather than with a
+ * probe per unit. Only members a revision changed are asked whether a sign-off
+ * names different code.
+ */
+export async function versionedFileReviewFacts(
+  db: ExecuteReader,
+  userId: string,
+  snapshot: VersionedSnapshot,
+  bits: FactFlagBits,
+  base: number,
+) {
+  const created = snapshotCreatedAt(snapshot.id);
+  const { rows } = await db.execute<{
+    id: string;
+    path: string;
+    previousPath: string | null;
+    changeType: (typeof snapshotFiles.$inferSelect)["changeType"];
+    additions: number;
+    deletions: number;
+    isBinary: boolean;
+    skipReason: string | null;
+    unitFlags: string | null;
+  }>(sql`
+    with signed_key as (
+      select sign_off."stableKey", sign_off."semanticHash",
+        bool_or(sign_off."signedOffAt" < ${created}) as carried
+      from ${signOffTable} sign_off
+      where sign_off."pullRequestId" = ${snapshot.pullRequestId}
+        and sign_off."userId" = ${userId}
+        and sign_off."invalidatedAt" is null
+      group by sign_off."stableKey", sign_off."semanticHash"
+    ),
+    signed as materialized (
+      select version.id, bool_or(signed_key.carried) as carried
+      from signed_key
+      join ${versionTable} version
+        on version."pullRequestId" = ${snapshot.pullRequestId}
+        and version."stableKey" = signed_key."stableKey"
+        and version."semanticHash" = signed_key."semanticHash"
+      group by version.id
+    ),
+    waiting as materialized (
+      select distinct version.id
+      from ${waitTable} wait
+      join ${versionTable} version
+        on version."pullRequestId" = ${snapshot.pullRequestId}
+        and version."stableKey" = wait."stableKey"
+        and version."contentHash" = wait."contentHash"
+      where wait."pullRequestId" = ${snapshot.pullRequestId}
+        and wait."userId" = ${userId}
+    ),
+    member as (
+      select file.path, member.id, member.review_order, member.flags
+      from ${fileTable} file
+      cross join lateral unnest(
+        file."unitIds", file."unitReviewOrders", file."unitFlags"
+      ) as member(id, review_order, flags)
+      where file."snapshotId" = ${snapshot.id}
+        and (member.flags & ${flag(UNIT_FLAGS.fileContext)}) = 0
+    ),
+    fact as (
+      select member.path, member.id, member.review_order,
+        case when signed.id is null then 0
+          else ${flag(bits.signed)}
+            + case when signed.carried then ${flag(bits.signedBeforeSnapshot)} else 0 end
+        end
+        + case when waiting.id is null then 0 else ${flag(bits.waiting)} end
+        + case when (member.flags & ${flag(UNIT_FLAGS.existedBefore)}) <> 0
+            then ${flag(bits.existedBefore)} else 0 end
+        + case when (member.flags & ${flag(UNIT_FLAGS.requiresReReview)}) <> 0
+            then ${flag(bits.requiresReReview)}
+              + case when exists (
+                  select 1
+                  from ${versionTable} version
+                  join ${signOffTable} prior
+                    on prior."pullRequestId" = ${snapshot.pullRequestId}
+                    and prior."userId" = ${userId}
+                    and prior."stableKey" = version."stableKey"
+                    and prior."semanticHash" <> version."semanticHash"
+                    and prior."invalidatedAt" is null
+                  where version.id = member.id
+                ) then ${flag(bits.changedSinceSignOff)} else 0 end
+            else 0 end as bits
+      from member
+      left join signed on signed.id = member.id
+      left join waiting on waiting.id = member.id
+    ),
+    file_fact as (
+      select path,
+        string_agg(chr(${flag(base)} + bits), '' order by review_order, id) as flags
+      from fact
+      group by path
+    )
+    select file.id, file.path, file."previousPath" as "previousPath",
+      file."changeType" as "changeType", file.additions, file.deletions,
+      file."isBinary" as "isBinary", file."skipReason" as "skipReason",
+      file_fact.flags as "unitFlags"
+    from ${fileTable} file
+    left join file_fact on file_fact.path = file.path
+    where file."snapshotId" = ${snapshot.id}`);
+  return rows;
+}
+
+/**
+ * The review-state facts of each member of one file, as columns of a
+ * statement that reads the file's members joined to their versions. Each
+ * answers from the key indexes for the member's own stable key, so a file
+ * costs a few probes per member.
+ */
+function memberFactColumns(
+  userId: string,
+  snapshot: VersionedSnapshot,
+  flags: SQLWrapper,
+) {
+  const created = snapshotCreatedAt(snapshot.id);
+  return {
+    signOffCarried: sql<boolean | null>`(
+      select bool_or(sign_off."signedOffAt" < ${created})
+      from ${signOffTable} sign_off
+      where sign_off."pullRequestId" = ${snapshot.pullRequestId}
+        and sign_off."userId" = ${userId}
+        and sign_off."stableKey" = ${reviewUnitVersions.stableKey}
+        and sign_off."semanticHash" = ${reviewUnitVersions.semanticHash}
+        and sign_off."invalidatedAt" is null
+    )`,
+    waiting: sql<boolean>`exists (
+      select 1 from ${waitTable} wait
+      where wait."pullRequestId" = ${snapshot.pullRequestId}
+        and wait."userId" = ${userId}
+        and wait."stableKey" = ${reviewUnitVersions.stableKey}
+        and wait."contentHash" = ${reviewUnitVersions.contentHash}
+    )`,
+    existedBefore: sql<boolean>`(${flags} & ${flag(UNIT_FLAGS.existedBefore)}) <> 0`,
+    requiresReReview: sql<boolean>`(${flags} & ${flag(UNIT_FLAGS.requiresReReview)}) <> 0`,
+    changedSinceSignOff: sql<boolean>`(${flags} & ${flag(
+      UNIT_FLAGS.requiresReReview,
+    )}) <> 0 and ${signedDifferently(userId, snapshot.pullRequestId)}`,
+  };
+}
+
+/**
+ * Reads the members of one file with their versions' chosen columns and one
+ * reviewer's facts on each, in review order.
+ */
+export async function versionedFileUnitsWithFacts(
+  db: SelectReader,
+  userId: string,
+  snapshot: VersionedSnapshot,
+  path: string,
+  columns: readonly ReviewUnitColumn[],
+) {
+  const member = memberRows(
+    db,
+    filesOf({ snapshotIds: [snapshot.id] }, [path]),
+  );
+  const facts = memberFactColumns(userId, snapshot, member.flags);
+  const joined = db
+    .select({
+      unit: unitFields(member, columns) as Record<string, SQL>,
+      flags: member.flags,
+      ...facts,
+    })
+    .from(member)
+    .innerJoin(reviewUnitVersions, eq(reviewUnitVersions.id, member.id));
+  const rows = await (columns.includes("createdAt")
+    ? joined.innerJoin(
+        reviewSnapshots,
+        eq(reviewSnapshots.id, member.snapshotId),
+      )
+    : joined
+  ).orderBy(member.reviewOrder, member.id);
+  return rows.map((row) => ({
+    unit: row.unit as Record<string, unknown>,
+    fileContext: ((row.flags as number) & UNIT_FLAGS.fileContext) !== 0,
+    facts: {
+      signOffCarried: row.signOffCarried as boolean | null,
+      waiting: row.waiting as boolean,
+      existedBefore: row.existedBefore as boolean,
+      requiresReReview: row.requiresReReview as boolean,
+      changedSinceSignOff: row.changedSinceSignOff as boolean,
+    },
+  }));
+}
+
+/** One snapshot's reviewable members and a reviewer's progress through them. */
+export interface VersionedReviewCounts {
+  snapshotId: string;
+  total: number;
+  signed: number;
+  carried: number;
+  changed: number;
+  reviewableFiles: number;
+}
+
+/**
+ * Counts each snapshot's reviewable members and one reviewer's progress
+ * through them.
+ *
+ * The totals are the counts publication stored on the snapshot, or are
+ * counted from the flags when it stored none. What the reviewer signed is
+ * found from their own sign-offs on the pull request, each matched to the
+ * versions that name its code and kept when the snapshot lists one, so the
+ * work grows with their sign-offs rather than with the snapshot's members.
+ * Snapshots without reviewable members are absent.
+ */
+export async function versionedReviewCounts(
+  db: ExecuteReader,
+  userId: string,
+  snapshotIds: readonly string[],
+): Promise<VersionedReviewCounts[]> {
+  if (snapshotIds.length === 0) return [];
+  const { rows } = await db.execute<{
+    snapshot_id: string;
+    total: number | null;
+    changed: number | null;
+    reviewable_files: number | null;
+    signed: number;
+    carried: number;
+  }>(sql`
+    select snapshot.id as snapshot_id,
+      snapshot."reviewableUnitCount" as total,
+      snapshot."changedUnitCount" as changed,
+      snapshot."reviewableFileCount" as reviewable_files,
+      coalesce(progress.signed, 0)::int as signed,
+      coalesce(progress.carried, 0)::int as carried
+    from ${snapshotTable} snapshot
+    left join lateral (
+      select count(distinct version.id) as signed,
+        count(distinct version.id) filter (where signed_key.carried) as carried
+      from (
+        select sign_off."stableKey", sign_off."semanticHash",
+          bool_or(sign_off."signedOffAt" < snapshot."createdAt") as carried
+        from ${signOffTable} sign_off
+        where sign_off."pullRequestId" = snapshot."pullRequestId"
+          and sign_off."userId" = ${userId}
+          and sign_off."invalidatedAt" is null
+        group by sign_off."stableKey", sign_off."semanticHash"
+      ) signed_key
+      join ${versionTable} version
+        on version."pullRequestId" = snapshot."pullRequestId"
+        and version."stableKey" = signed_key."stableKey"
+        and version."semanticHash" = signed_key."semanticHash"
+        and version.kind <> 'file'
+      join ${fileTable} file
+        on file."snapshotId" = snapshot.id
+        and file.path = version.path
+        and version.id = any(file."unitIds")
+    ) progress on true
+    where snapshot.id = any(${uuidArray(snapshotIds)})`);
+  const uncounted = rows
+    .filter(
+      (row) =>
+        row.total === null ||
+        row.changed === null ||
+        row.reviewable_files === null,
+    )
+    .map((row) => row.snapshot_id);
+  const counted = new Map<
+    string,
+    { total: number; changed: number; reviewableFiles: number }
+  >();
+  if (uncounted.length > 0) {
+    const { rows: totals } = await db.execute<{
+      snapshot_id: string;
+      total: number;
+      changed: number;
+      reviewable_files: number;
+    }>(sql`
+      select file."snapshotId" as snapshot_id,
+        count(*)::int as total,
+        count(*) filter (
+          where (member.flags & ${flag(UNIT_FLAGS.requiresReReview)}) <> 0
+        )::int as changed,
+        count(distinct file.id)::int as reviewable_files
+      from ${fileTable} file
+      cross join lateral unnest(file."unitFlags") as member(flags)
+      where file."snapshotId" = any(${uuidArray(uncounted)})
+        and (member.flags & ${flag(UNIT_FLAGS.fileContext)}) = 0
+      group by file."snapshotId"`);
+    for (const row of totals) {
+      counted.set(row.snapshot_id, {
+        total: row.total,
+        changed: row.changed,
+        reviewableFiles: row.reviewable_files,
+      });
+    }
+  }
+  return rows.flatMap((row) => {
+    const totals =
+      row.total !== null &&
+      row.changed !== null &&
+      row.reviewable_files !== null
+        ? {
+            total: row.total,
+            changed: row.changed,
+            reviewableFiles: row.reviewable_files,
+          }
+        : counted.get(row.snapshot_id);
+    if (!totals || totals.total === 0) return [];
+    return [
+      {
+        snapshotId: row.snapshot_id,
+        ...totals,
+        signed: row.signed,
+        carried: row.carried,
+      },
+    ];
+  });
+}

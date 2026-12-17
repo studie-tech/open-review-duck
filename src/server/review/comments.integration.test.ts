@@ -9,11 +9,13 @@ import {
   reviewComments,
   reviewSnapshots,
   reviewUnits,
+  snapshotFiles,
   users,
   workspaceMembers,
   workspaces,
 } from "@/drizzle/schema";
 import { db } from "~/server/db";
+import { storeUnitsAsVersionsWhenRead } from "~/test/unit-storage";
 import {
   assertCommentIsTheReviewersToChange,
   type CommentLedgerScope,
@@ -72,6 +74,8 @@ function publishedRow(
 ) {
   return {
     unitId: fixture.firstUnitId,
+    pullRequestId: fixture.pullRequestId,
+    path: "src/lib/discountCodes.ts",
     userId,
     source: "user" as const,
     body: "Comment",
@@ -176,13 +180,36 @@ beforeAll(async () => {
       version: 1,
     },
   ]);
+  const snapshotIds = [
+    fixture.firstSnapshotId,
+    fixture.secondSnapshotId,
+    fixture.otherSnapshotId,
+  ];
+  const files = await db
+    .insert(snapshotFiles)
+    .values(
+      snapshotIds.map((snapshotId) => ({
+        snapshotId,
+        path: "src/lib/discountCodes.ts",
+        language: "typescript",
+        changeType: "modified" as const,
+      })),
+    )
+    .returning({ id: snapshotFiles.id, snapshotId: snapshotFiles.snapshotId });
+  const fileOf = new Map(files.map((file) => [file.snapshotId, file.id]));
   await db
     .insert(reviewUnits)
-    .values([
-      unit(fixture.firstUnitId, fixture.firstSnapshotId),
-      unit(fixture.secondUnitId, fixture.secondSnapshotId),
-      unit(fixture.otherUnitId, fixture.otherSnapshotId),
-    ]);
+    .values(
+      [
+        unit(fixture.firstUnitId, fixture.firstSnapshotId),
+        unit(fixture.secondUnitId, fixture.secondSnapshotId),
+        unit(fixture.otherUnitId, fixture.otherSnapshotId),
+      ].map((row) => ({ ...row, snapshotFileId: fileOf.get(row.snapshotId) })),
+    );
+  await storeUnitsAsVersionsWhenRead([
+    fixture.pullRequestId,
+    fixture.otherPullRequestId,
+  ]);
 });
 
 // Every test starts from the same ledger, so none depends on what another

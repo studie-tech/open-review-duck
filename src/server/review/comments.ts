@@ -16,7 +16,7 @@ import type {
   ProviderName,
   ProviderReviewThread,
 } from "~/server/providers/types";
-import { pullRequestUnitIds } from "~/server/review/snapshot-units";
+import { pullRequestComments } from "~/server/review/snapshot-units";
 
 type Database = typeof database;
 
@@ -188,10 +188,7 @@ function replyRows(
     and(
       inArray(reviewComments.providerCommentExternalId, [...commentIds]),
       eq(reviewComments.line, thread.line),
-      inArray(
-        reviewComments.unitId,
-        pullRequestUnitIds(db, scope.pullRequestId, thread.path),
-      ),
+      pullRequestComments(db, scope.pullRequestId, thread.path),
     ),
   );
 }
@@ -212,12 +209,12 @@ export function publishedCommentRows(
 ) {
   const conversationId = publishedCommentId(thread, commentExternalId);
   const reply = and(
-    inArray(reviewComments.unitId, pullRequestUnitIds(db, scope.pullRequestId)),
+    pullRequestComments(db, scope.pullRequestId),
     replyRows(db, scope, thread, [commentExternalId]),
   );
   if (!conversationId) return reply;
   return and(
-    inArray(reviewComments.unitId, pullRequestUnitIds(db, scope.pullRequestId)),
+    pullRequestComments(db, scope.pullRequestId),
     or(
       reply,
       and(
@@ -345,13 +342,5 @@ export async function forgetPublishedComments(
   if (named.length === 0) return;
   await db
     .delete(reviewComments)
-    .where(
-      and(
-        inArray(
-          reviewComments.unitId,
-          pullRequestUnitIds(db, scope.pullRequestId),
-        ),
-        or(...named),
-      ),
-    );
+    .where(and(pullRequestComments(db, scope.pullRequestId), or(...named)));
 }

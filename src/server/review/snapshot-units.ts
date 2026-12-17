@@ -14,9 +14,26 @@
  * SQL but finds the units it writes through this module. Synchronization and
  * retention, which create and delete units, read them directly.
  *
+ * A snapshot is read from one of two stores. Its `review_unit` rows hold
+ * each member with its payload. A snapshot stored as versions also lists its
+ * members in the unit arrays of its `snapshot_file` rows, and each member's
+ * payload is a `review_unit_version` that every snapshot holding the same
+ * code shares (see `versioned-units.ts`). `REVIEW_UNIT_STORAGE` chooses the
+ * store, and a snapshot without versions is read from its rows either way.
+ * Read from versions, a unit's id is its version id, and a reviewer's state
+ * on it is keyed by its stable key and hashes rather than by a row.
+ *
+ * Statements that write review state still name `review_unit` rows. They
+ * translate the ids a client sends with {@link unitRowIdsOf}, read with
+ * `readFrom: "rows"`, and name rows back to the client with
+ * {@link clientUnitIdsOf}.
+ *
  * Contracts every implementation keeps:
- * - A unit id names one unit of one snapshot, and its `snapshotId` is that
- *   snapshot.
+ * - A unit read from rows names one unit of one snapshot, and its
+ *   `snapshotId` is that snapshot. A unit read from versions names the same
+ *   code in every snapshot that holds it, and its `snapshotId` is the
+ *   snapshot it was read from or, for an id a client named, the newest
+ *   published snapshot that holds it.
  * - Within a snapshot a stable key names at most one member.
  * - Members are returned in review order unless a caller asks for no order.
  * - A file context (a unit of kind `file`) is a member, but it is never
@@ -51,8 +68,11 @@ import {
   providerConnections,
   pullRequests,
   repositories,
+  reviewComments,
   reviewConceptMembers,
+  reviewConcepts,
   reviewSnapshots,
+  reviewUnitDependencies,
   reviewUnits,
   reviewUnitVersions,
   reviewWaits,
@@ -67,11 +87,36 @@ import type {
 } from "~/lib/reader-index";
 import type { db as database } from "~/server/db";
 import { publishedSnapshot } from "~/server/review/published-snapshots";
+import {
+  readsUnitVersions,
+  reviewUnitStorageMode,
+} from "~/server/review/unit-storage-mode";
+import {
+  type FactFlagBits,
+  loadVersionedConceptMembers,
+  loadVersionedMembers,
+  loadVersionedUnits,
+  namedVersionColumns,
+  newAndChangedMembers,
+  type ResolvedVersion,
+  resolvedPairs,
+  resolveVersions,
+  signedOffSincePublication,
+  signedVersions,
+  versionedFileReviewFacts,
+  versionedFileUnitsWithFacts,
+  versionedLayoutMemberIds,
+  versionedReviewCounts,
+  versionsOfUnitRows,
+  waitedVersions,
+  writableUnitCandidates,
+} from "~/server/review/versioned-units";
 
 type Database = typeof database;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 type Reader = Database | Transaction;
 type SelectReader = Pick<Database, "select">;
+type ExecuteReader = Pick<Reader, "execute">;
 
 /** One stored review unit, as every snapshot member's columns are shaped. */
 export type ReviewUnitRow = typeof reviewUnits.$inferSelect;
@@ -100,7 +145,7 @@ export type ReviewUnitKind = ReviewUnitRow["kind"];
  * snapshot file, or units a caller already names by id.
  */
 export type SnapshotUnitScope =
-  | { snapshotId: string }
+  | { snapshotId: string; unitStorage?: number }
   | { snapshotIds: readonly string[] }
   | { snapshotFileId: string }
   | { unitIds: readonly string[] };
@@ -131,6 +176,11 @@ export interface SnapshotUnitQuery<
   order?: "review" | "reviewThenId" | "none";
   /** Returns at most this many units. */
   limit?: number;
+  /**
+   * `rows` reads the `review_unit` rows whatever the storage mode, for a
+   * statement that writes review state against them.
+   */
+  readFrom?: "rows";
 }
 
 /** Matches one value, or any of several. */
@@ -185,9 +235,132 @@ function unitQueryFilter(
 export async function loadSnapshotUnits<
   const Columns extends ReviewUnitColumns | undefined = undefined,
 >(
-  db: Pick<Reader, "query">,
+  db: Pick<Reader, "query" | "select" | "execute">,
   scope: SnapshotUnitScope,
   query: SnapshotUnitQuery<Columns> = {},
+): Promise<SelectedReviewUnit<Columns>[]> {
+  if (query.readFrom === "rows" || reviewUnitStorageMode() === "legacy") {
+    return loadUnitRows(db, scope, query);
+  }
+  const columns = query.columns
+    ? (Object.keys(query.columns) as ReviewUnitColumn[])
+    : undefined;
+  if ("unitIds" in scope) {
+    const resolved = await resolveVersions(db, scope.unitIds);
+    const named = new Set(resolved.map(({ requestedId }) => requestedId));
+    const unresolved = scope.unitIds.filter((id) => !named.has(id));
+    const versionsBySnapshot = new Map<string, string[]>();
+    for (const { snapshotId, versionId } of resolved) {
+      const versions = versionsBySnapshot.get(snapshotId);
+      if (versions) versions.push(versionId);
+      else versionsBySnapshot.set(snapshotId, [versionId]);
+    }
+    const parts = await Promise.all([
+      ...[...versionsBySnapshot].map(([snapshotId, versionIds]) =>
+        loadVersionedUnits(
+          db,
+          { snapshotIds: [snapshotId] },
+          { ...query, columns, ids: versionIds },
+        ),
+      ),
+      unresolved.length > 0
+        ? loadUnitRows(db, { unitIds: unresolved }, query)
+        : [],
+    ]);
+    const units = parts.flat();
+    return (
+      query.limit === undefined ? units : units.slice(0, query.limit)
+    ) as SelectedReviewUnit<Columns>[];
+  }
+  const versioned = await versionedSnapshotsOfScope(db, scope);
+  if (versioned === undefined) return loadUnitRows(db, scope, query);
+  const versionedScope =
+    "snapshotFileId" in scope
+      ? { snapshotFileId: scope.snapshotFileId }
+      : { snapshotIds: versioned };
+  const legacySnapshots =
+    "snapshotIds" in scope
+      ? scope.snapshotIds.filter((id) => !versioned.includes(id))
+      : [];
+  if (legacySnapshots.length === 0) {
+    return (await loadVersionedUnits(db, versionedScope, {
+      ...query,
+      columns,
+    })) as SelectedReviewUnit<Columns>[];
+  }
+  const [fromVersions, fromRows] = await Promise.all([
+    loadVersionedUnits(db, versionedScope, { ...query, columns }),
+    loadUnitRows(db, { snapshotIds: legacySnapshots }, query),
+  ]);
+  const units = [...fromVersions, ...fromRows];
+  return (
+    query.limit === undefined ? units : units.slice(0, query.limit)
+  ) as SelectedReviewUnit<Columns>[];
+}
+
+/**
+ * Finds which snapshots of a scope are read from versions: undefined when
+ * none is, so the whole scope is read from rows.
+ */
+async function versionedSnapshotsOfScope(
+  db: SelectReader,
+  scope: Exclude<SnapshotUnitScope, { unitIds: readonly string[] }>,
+): Promise<string[] | undefined> {
+  if ("snapshotId" in scope && scope.unitStorage !== undefined) {
+    return readsUnitVersions({ unitStorage: scope.unitStorage })
+      ? [scope.snapshotId]
+      : undefined;
+  }
+  const rows =
+    "snapshotFileId" in scope
+      ? await db
+          .select({
+            id: reviewSnapshots.id,
+            unitStorage: reviewSnapshots.unitStorage,
+          })
+          .from(snapshotFiles)
+          .innerJoin(
+            reviewSnapshots,
+            eq(reviewSnapshots.id, snapshotFiles.snapshotId),
+          )
+          .where(eq(snapshotFiles.id, scope.snapshotFileId))
+      : await db
+          .select({
+            id: reviewSnapshots.id,
+            unitStorage: reviewSnapshots.unitStorage,
+          })
+          .from(reviewSnapshots)
+          .where(
+            oneOf(
+              reviewSnapshots.id,
+              "snapshotId" in scope ? [scope.snapshotId] : scope.snapshotIds,
+            ),
+          );
+  const versioned = rows.filter(readsUnitVersions).map(({ id }) => id);
+  return versioned.length > 0 ? versioned : undefined;
+}
+
+/** Reports whether one snapshot is read from versions. */
+async function readsVersionsOf(
+  db: SelectReader,
+  snapshot: { id: string; unitStorage?: number },
+) {
+  if (reviewUnitStorageMode() === "legacy") return false;
+  return (
+    (await versionedSnapshotsOfScope(db, {
+      snapshotId: snapshot.id,
+      unitStorage: snapshot.unitStorage,
+    })) !== undefined
+  );
+}
+
+/** Reads the `review_unit` rows of a scope with the chosen columns. */
+async function loadUnitRows<
+  const Columns extends ReviewUnitColumns | undefined = undefined,
+>(
+  db: Pick<Reader, "query">,
+  scope: SnapshotUnitScope,
+  query: SnapshotUnitQuery<Columns>,
 ): Promise<SelectedReviewUnit<Columns>[]> {
   const order = query.order ?? "review";
   const rows = await db.query.reviewUnits.findMany({
@@ -230,8 +403,15 @@ export async function loadSnapshotMembers(
     paths?: readonly string[];
     includeFileContexts?: boolean;
     order?: "review" | "none";
+    readFrom?: "rows";
   } = {},
 ): Promise<SnapshotMember[]> {
+  if (
+    options.readFrom !== "rows" &&
+    (await readsVersionsOf(db, { id: snapshotId }))
+  ) {
+    return loadVersionedMembers(db, snapshotId, options);
+  }
   const filtered = db
     .select({
       id: reviewUnits.id,
@@ -319,6 +499,11 @@ export interface NamedUnitOptions {
   distinct?: boolean;
   /** Returns at most this many rows. */
   limit?: number;
+  /**
+   * `rows` reads the ids as `review_unit` rows whatever the storage mode, for
+   * a statement that writes review state against them.
+   */
+  readFrom?: "rows";
 }
 
 /** Keeps the named units of one reviewer's workspaces. */
@@ -329,6 +514,13 @@ function namedUnitFilter(
 ) {
   return and(
     oneOf(reviewUnits.id, [...new Set(unitIds)]),
+    reviewerScope(userId, options),
+  );
+}
+
+/** Keeps units of one reviewer's workspaces, optionally only current ones. */
+function reviewerScope(userId: string, options: NamedUnitOptions) {
+  return and(
     options.currentRevision
       ? eq(reviewSnapshots.headSha, pullRequests.headSha)
       : undefined,
@@ -348,29 +540,131 @@ function namedUnitFilter(
  * is simply absent.
  */
 export async function resolveUnitsForMember<Selection extends SelectedFields>(
-  db: Pick<Reader, "select" | "selectDistinct">,
+  db: Pick<Reader, "select" | "selectDistinct" | "execute">,
   userId: string,
   unitIds: readonly string[],
   select: (tables: NamedUnitTables) => Selection,
   options: NamedUnitOptions = {},
 ): Promise<NamedUnitRow<Selection>[]> {
-  const fields: SelectedFields = select(NAMED_UNIT_TABLES);
-  const query = (
-    options.distinct ? db.selectDistinct(fields) : db.select(fields)
-  )
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
-    .innerJoin(pullRequests, eq(reviewSnapshots.pullRequestId, pullRequests.id))
-    .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))
-    .innerJoin(
-      workspaceMembers,
-      eq(repositories.workspaceId, workspaceMembers.workspaceId),
-    )
-    .where(namedUnitFilter(userId, unitIds, options));
-  const rows = await (options.limit === undefined
-    ? query
-    : query.limit(options.limit));
-  return rows as unknown as NamedUnitRow<Selection>[];
+  const { versions, rowIds } = await namedUnitSources(db, unitIds, options);
+  const [fromVersions, fromRows] = await Promise.all([
+    versions.length > 0
+      ? withLimit(
+          selectNamed(
+            db,
+            options,
+            select({
+              ...NAMED_UNIT_TABLES,
+              unit: namedVersionColumns(),
+            }),
+          )
+            .from(reviewUnitVersions)
+            .innerJoin(
+              reviewSnapshots,
+              eq(
+                reviewSnapshots.pullRequestId,
+                reviewUnitVersions.pullRequestId,
+              ),
+            )
+            .innerJoin(snapshotFiles, listedIn())
+            .innerJoin(
+              pullRequests,
+              eq(reviewSnapshots.pullRequestId, pullRequests.id),
+            )
+            .innerJoin(
+              repositories,
+              eq(pullRequests.repositoryId, repositories.id),
+            )
+            .innerJoin(
+              workspaceMembers,
+              eq(repositories.workspaceId, workspaceMembers.workspaceId),
+            )
+            .where(
+              and(resolvedPairs(versions), reviewerScope(userId, options)),
+            ),
+          options.limit,
+        )
+      : [],
+    rowIds.length > 0
+      ? withLimit(
+          selectNamed(db, options, select(NAMED_UNIT_TABLES))
+            .from(reviewUnits)
+            .innerJoin(
+              reviewSnapshots,
+              eq(reviewUnits.snapshotId, reviewSnapshots.id),
+            )
+            .innerJoin(
+              pullRequests,
+              eq(reviewSnapshots.pullRequestId, pullRequests.id),
+            )
+            .innerJoin(
+              repositories,
+              eq(pullRequests.repositoryId, repositories.id),
+            )
+            .innerJoin(
+              workspaceMembers,
+              eq(repositories.workspaceId, workspaceMembers.workspaceId),
+            )
+            .where(namedUnitFilter(userId, rowIds, options)),
+          options.limit,
+        )
+      : [],
+  ]);
+  return limited(
+    [...fromVersions, ...fromRows],
+    options.limit,
+  ) as unknown as NamedUnitRow<Selection>[];
+}
+
+/** Starts a selection over named units, distinct when asked to be. */
+function selectNamed(
+  db: Pick<Reader, "select" | "selectDistinct">,
+  options: NamedUnitOptions,
+  fields: SelectedFields,
+) {
+  return options.distinct ? db.selectDistinct(fields) : db.select(fields);
+}
+
+/** Runs a query, with a limit when one is given. */
+function withLimit<
+  Query extends PromiseLike<unknown[]> & {
+    limit(limit: number): PromiseLike<unknown[]>;
+  },
+>(query: Query, limit: number | undefined): PromiseLike<unknown[]> {
+  return limit === undefined ? query : query.limit(limit);
+}
+
+/** Keeps at most `limit` rows, or all of them without a limit. */
+function limited<Row>(rows: Row[], limit: number | undefined) {
+  return limit === undefined ? rows : rows.slice(0, limit);
+}
+
+/** Joins a version to the snapshot file that lists it in a joined snapshot. */
+function listedIn() {
+  return and(
+    eq(snapshotFiles.snapshotId, reviewSnapshots.id),
+    eq(snapshotFiles.path, reviewUnitVersions.path),
+    sql`${reviewUnitVersions.id} = any(${snapshotFiles.unitIds})`,
+  );
+}
+
+/**
+ * Splits the ids a client named into versions, each with the snapshot it is
+ * read from, and `review_unit` rows. Read from rows, or with versioned reads
+ * off, every id is a row.
+ */
+async function namedUnitSources(
+  db: unknown,
+  unitIds: readonly string[],
+  options: NamedUnitOptions,
+): Promise<{ versions: ResolvedVersion[]; rowIds: string[] }> {
+  const ids = [...new Set(unitIds)];
+  if (options.readFrom === "rows" || reviewUnitStorageMode() === "legacy") {
+    return { versions: [], rowIds: ids };
+  }
+  const versions = await resolveVersions(db as ExecuteReader, ids);
+  const named = new Set(versions.map(({ requestedId }) => requestedId));
+  return { versions, rowIds: ids.filter((id) => !named.has(id)) };
 }
 
 /**
@@ -382,32 +676,88 @@ export async function resolveUnitsForMember<Selection extends SelectedFields>(
 export async function resolveUnitsWithProviderForMember<
   Selection extends SelectedFields,
 >(
-  db: Pick<Reader, "select">,
+  db: Pick<Reader, "select" | "execute">,
   userId: string,
   unitIds: readonly string[],
   select: (tables: NamedUnitProviderTables) => Selection,
   options: Omit<NamedUnitOptions, "distinct"> = {},
 ): Promise<NamedUnitProviderRow<Selection>[]> {
-  const fields: SelectedFields = select(NAMED_UNIT_PROVIDER_TABLES);
-  const query = db
-    .select(fields)
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
-    .innerJoin(pullRequests, eq(reviewSnapshots.pullRequestId, pullRequests.id))
-    .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))
-    .leftJoin(
-      providerConnections,
-      eq(repositories.connectionId, providerConnections.id),
-    )
-    .innerJoin(
-      workspaceMembers,
-      eq(repositories.workspaceId, workspaceMembers.workspaceId),
-    )
-    .where(namedUnitFilter(userId, unitIds, options));
-  const rows = await (options.limit === undefined
-    ? query
-    : query.limit(options.limit));
-  return rows as unknown as NamedUnitProviderRow<Selection>[];
+  const { versions, rowIds } = await namedUnitSources(db, unitIds, options);
+  const [fromVersions, fromRows] = await Promise.all([
+    versions.length > 0
+      ? withLimit(
+          db
+            .select(
+              select({
+                ...NAMED_UNIT_PROVIDER_TABLES,
+                unit: namedVersionColumns(),
+              }) as SelectedFields,
+            )
+            .from(reviewUnitVersions)
+            .innerJoin(
+              reviewSnapshots,
+              eq(
+                reviewSnapshots.pullRequestId,
+                reviewUnitVersions.pullRequestId,
+              ),
+            )
+            .innerJoin(snapshotFiles, listedIn())
+            .innerJoin(
+              pullRequests,
+              eq(reviewSnapshots.pullRequestId, pullRequests.id),
+            )
+            .innerJoin(
+              repositories,
+              eq(pullRequests.repositoryId, repositories.id),
+            )
+            .leftJoin(
+              providerConnections,
+              eq(repositories.connectionId, providerConnections.id),
+            )
+            .innerJoin(
+              workspaceMembers,
+              eq(repositories.workspaceId, workspaceMembers.workspaceId),
+            )
+            .where(
+              and(resolvedPairs(versions), reviewerScope(userId, options)),
+            ),
+          options.limit,
+        )
+      : [],
+    rowIds.length > 0
+      ? withLimit(
+          db
+            .select(select(NAMED_UNIT_PROVIDER_TABLES) as SelectedFields)
+            .from(reviewUnits)
+            .innerJoin(
+              reviewSnapshots,
+              eq(reviewUnits.snapshotId, reviewSnapshots.id),
+            )
+            .innerJoin(
+              pullRequests,
+              eq(reviewSnapshots.pullRequestId, pullRequests.id),
+            )
+            .innerJoin(
+              repositories,
+              eq(pullRequests.repositoryId, repositories.id),
+            )
+            .leftJoin(
+              providerConnections,
+              eq(repositories.connectionId, providerConnections.id),
+            )
+            .innerJoin(
+              workspaceMembers,
+              eq(repositories.workspaceId, workspaceMembers.workspaceId),
+            )
+            .where(namedUnitFilter(userId, rowIds, options)),
+          options.limit,
+        )
+      : [],
+  ]);
+  return limited(
+    [...fromVersions, ...fromRows],
+    options.limit,
+  ) as unknown as NamedUnitProviderRow<Selection>[];
 }
 
 /**
@@ -429,6 +779,76 @@ export function pullRequestsOfUnits(
     .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
     .innerJoin(pullRequests, eq(reviewSnapshots.pullRequestId, pullRequests.id))
     .where(inArray(reviewUnits.id, [...unitIds]));
+}
+
+/**
+ * Maps ids a client names units by to the `review_unit` rows a statement
+ * that writes review state names.
+ *
+ * Reading from versions, a version id names the row of the newest snapshot
+ * that lists the version, a published one before a retired one, and a row id
+ * names itself; an id that is both is taken as a version, and one that names
+ * neither is absent. Reading from rows, clients only hold row ids, so every
+ * id names itself and the statement that uses it checks it as before.
+ */
+export async function unitRowIdsOf(
+  db: ExecuteReader,
+  unitIds: readonly string[],
+): Promise<Map<string, string>> {
+  if (reviewUnitStorageMode() === "legacy") {
+    return new Map(unitIds.map((id) => [id, id]));
+  }
+  const candidates = await writableUnitCandidates(db, unitIds);
+  const rows = new Map<string, string>();
+  for (const [id, { row, version }] of candidates) {
+    const chosen = version ?? row;
+    if (chosen) rows.set(id, chosen);
+  }
+  return rows;
+}
+
+/**
+ * Maps `review_unit` rows to the ids clients name them by: the version a
+ * snapshot read from versions lists for the row, and otherwise the row
+ * itself. Every row given is present.
+ */
+export async function clientUnitIdsOf(
+  db: ExecuteReader,
+  rowIds: readonly string[],
+): Promise<Map<string, string>> {
+  const ids = new Map(rowIds.map((id) => [id, id]));
+  if (reviewUnitStorageMode() === "legacy" || rowIds.length === 0) return ids;
+  for (const [rowId, versionId] of await versionsOfUnitRows(db, rowIds)) {
+    ids.set(rowId, versionId);
+  }
+  return ids;
+}
+
+/**
+ * Names the unit a stored record was written on as clients name it: its
+ * version when reads use versions and the record knows it, else its row.
+ */
+export function recordUnitId(record: {
+  unitId: string | null;
+  unitVersionId: string | null;
+}) {
+  return reviewUnitStorageMode() === "versioned"
+    ? (record.unitVersionId ?? record.unitId)
+    : record.unitId;
+}
+
+/**
+ * Matches the AI jobs about one unit a client names. Read from versions, a
+ * job is about every snapshot that holds the code it was asked about, so it
+ * matches by version as well as by row.
+ */
+export function aiJobsAboutUnit(
+  columns: { unitId: AnyColumn; unitVersionId: AnyColumn },
+  unitId: string,
+) {
+  return reviewUnitStorageMode() === "versioned"
+    ? or(eq(columns.unitVersionId, unitId), eq(columns.unitId, unitId))
+    : eq(columns.unitId, unitId);
 }
 
 /**
@@ -712,6 +1132,118 @@ export function pullRequestUnitIds(
 }
 
 /**
+ * Matches the review comments recorded on one pull request, optionally only
+ * those on one file, whichever revision they were written on.
+ *
+ * Read from versions, a comment carries its pull request and path itself;
+ * otherwise it is found through every unit any revision held.
+ */
+export function pullRequestComments(
+  db: SelectReader,
+  pullRequestId: string,
+  path?: string,
+) {
+  if (reviewUnitStorageMode() === "versioned") {
+    return and(
+      eq(reviewComments.pullRequestId, pullRequestId),
+      path === undefined ? undefined : eq(reviewComments.path, path),
+    );
+  }
+  return inArray(
+    reviewComments.unitId,
+    pullRequestUnitIds(db, pullRequestId, path),
+  );
+}
+
+/**
+ * Reads the comments ReviewDuck published on one pull request, with the
+ * file each sits on and the unit it was written on, named as clients name it.
+ */
+export async function publishedPullRequestComments(
+  db: SelectReader,
+  pullRequestId: string,
+) {
+  if (reviewUnitStorageMode() === "versioned") {
+    return db
+      .select({
+        unitId: sql<string>`coalesce(${reviewComments.unitVersionId}, ${reviewComments.unitId})`,
+        userId: reviewComments.userId,
+        line: reviewComments.line,
+        path: sql<string>`coalesce(${reviewComments.path}, ${reviewUnits.path})`,
+        providerExternalId: reviewComments.providerExternalId,
+        providerCommentExternalId: reviewComments.providerCommentExternalId,
+      })
+      .from(reviewComments)
+      .leftJoin(reviewUnits, eq(reviewUnits.id, reviewComments.unitId))
+      .where(
+        and(
+          eq(reviewComments.status, "published"),
+          eq(reviewComments.pullRequestId, pullRequestId),
+        ),
+      );
+  }
+  return db
+    .select({
+      unitId: sql<string>`${reviewComments.unitId}`,
+      userId: reviewComments.userId,
+      line: reviewComments.line,
+      path: reviewUnits.path,
+      providerExternalId: reviewComments.providerExternalId,
+      providerCommentExternalId: reviewComments.providerCommentExternalId,
+    })
+    .from(reviewComments)
+    .innerJoin(reviewUnits, eq(reviewUnits.id, reviewComments.unitId))
+    .where(
+      and(
+        eq(reviewComments.status, "published"),
+        inArray(reviewComments.unitId, pullRequestUnitIds(db, pullRequestId)),
+      ),
+    );
+}
+
+/**
+ * Reads the comments written on one unit a client named, oldest first. A
+ * unit read from versions has every comment written on its code, in any
+ * snapshot that holds it.
+ */
+export function unitComments(
+  db: Pick<Reader, "query">,
+  unit: { id: string; unitStorage: number },
+) {
+  return db.query.reviewComments.findMany({
+    where: readsUnitVersions(unit)
+      ? eq(reviewComments.unitVersionId, unit.id)
+      : eq(reviewComments.unitId, unit.id),
+    orderBy: [reviewComments.createdAt],
+  });
+}
+
+/**
+ * Lists a snapshot's stored per-edge dependencies by the stable keys of the
+ * two units, which name the same members however the snapshot is read.
+ */
+export function unitDependencyKeys(db: SelectReader, snapshotId: string) {
+  const dependencyUnits = alias(reviewUnits, "dependency_unit");
+  return db
+    .select({
+      stableKey: reviewUnits.stableKey,
+      dependencyKey: dependencyUnits.stableKey,
+    })
+    .from(reviewUnitDependencies)
+    .innerJoin(
+      reviewUnits,
+      and(
+        eq(reviewUnits.id, reviewUnitDependencies.unitId),
+        eq(reviewUnits.snapshotId, snapshotId),
+      ),
+    )
+    .innerJoin(
+      dependencyUnits,
+      eq(dependencyUnits.id, reviewUnitDependencies.dependencyId),
+    );
+}
+
+/**
  * Joins the unit a sign-off, wait, comment or dependency names into a
  * caller's statement, optionally only when it belongs to one snapshot. Read
  * the unit's columns through `columns`.
@@ -737,11 +1269,18 @@ export function joinedUnit(
 // Concept membership
 // ---------------------------------------------------------------------------
 
-/** Lists each concept's member unit ids in member order. */
+/**
+ * Lists each concept's member unit ids in member order, as versions when the
+ * concepts' snapshot is read from versions.
+ */
 export async function loadConceptMemberIds(
-  db: SelectReader,
+  db: Pick<Reader, "select" | "execute">,
   conceptIds: readonly string[],
+  snapshot: { unitStorage: number },
 ) {
+  if (readsUnitVersions(snapshot)) {
+    return loadVersionedConceptMembers(db, conceptIds);
+  }
   const membersByConcept = new Map<string, string[]>();
   if (conceptIds.length === 0) return membersByConcept;
   const rows = await db
@@ -758,8 +1297,25 @@ export async function loadConceptMemberIds(
   return membersByConcept;
 }
 
-/** Lists one layout's concepts' member unit ids, each in member order. */
-export async function loadLayoutMemberIds(db: SelectReader, layoutId: string) {
+/**
+ * Lists one layout's concepts' member unit ids, each in member order, as
+ * versions when its snapshot is read from versions.
+ */
+export async function loadLayoutMemberIds(
+  db: Pick<Reader, "select" | "execute">,
+  layoutId: string,
+  snapshot: { unitStorage: number },
+) {
+  if (readsUnitVersions(snapshot)) {
+    const concepts = await db
+      .select({ id: reviewConcepts.id })
+      .from(reviewConcepts)
+      .where(eq(reviewConcepts.layoutId, layoutId));
+    return loadVersionedConceptMembers(
+      db,
+      concepts.map(({ id }) => id),
+    );
+  }
   const memberships = await db
     .select()
     .from(reviewConceptMembers)
@@ -776,8 +1332,16 @@ export async function loadLayoutMemberIds(db: SelectReader, layoutId: string) {
   return membersByConcept;
 }
 
-/** Selects the ids of every unit one layout places in a concept, as a subquery. */
-export function layoutMemberUnitIds(db: SelectReader, layoutId: string) {
+/**
+ * Selects the ids of every unit one layout places in a concept, as a
+ * subquery, as versions when its snapshot is read from versions.
+ */
+export function layoutMemberUnitIds(
+  db: SelectReader,
+  layoutId: string,
+  snapshot: { unitStorage: number },
+): SQLWrapper {
+  if (readsUnitVersions(snapshot)) return versionedLayoutMemberIds(layoutId);
   return db
     .select({ id: reviewConceptMembers.unitId })
     .from(reviewConceptMembers)
@@ -886,14 +1450,33 @@ export async function waitingUnitIds(
   return rows.map(({ unitId }) => unitId);
 }
 
-/** Reads one reviewer's waits on these units. */
-export function reviewerWaitsOnUnits(
+/**
+ * Reads one reviewer's waits on members of one snapshot, each named by the
+ * member's id as the snapshot is read.
+ */
+export async function reviewerWaitsOnMembers(
   db: SelectReader,
   userId: string,
+  snapshot: { id: string; pullRequestId: string; unitStorage: number },
   unitIds: readonly string[],
 ) {
+  if (unitIds.length === 0) return [];
+  if (readsUnitVersions(snapshot)) {
+    const members = new Set(unitIds);
+    const waits = await waitedVersions(db, userId, snapshot.pullRequestId);
+    const seen = new Set<string>();
+    return waits.flatMap(({ id, providerThreadIds, observedCommentIds }) => {
+      if (!members.has(id) || seen.has(id)) return [];
+      seen.add(id);
+      return [{ unitId: id, providerThreadIds, observedCommentIds }];
+    });
+  }
   return db
-    .select()
+    .select({
+      unitId: sql<string>`${reviewWaits.unitId}`,
+      providerThreadIds: reviewWaits.providerThreadIds,
+      observedCommentIds: reviewWaits.observedCommentIds,
+    })
     .from(reviewWaits)
     .where(
       and(
@@ -903,34 +1486,62 @@ export function reviewerWaitsOnUnits(
     );
 }
 
-/** Reads every reviewer's sign-offs and waits on these units, for export. */
+/**
+ * Reads every reviewer's sign-offs, waits and comments on the units of some
+ * pull requests, for export. Read from versions, a record is found by the
+ * pull request it carries as well as by its unit.
+ */
 export async function reviewRecordsOfUnits(
   db: SelectReader,
   unitIds: readonly string[],
+  pullRequestIds: readonly string[],
 ) {
-  if (unitIds.length === 0) return { signOffs: [], waits: [] };
-  const [signOffRecords, waits] = await Promise.all([
+  if (unitIds.length === 0) return { signOffs: [], waits: [], comments: [] };
+  const byPullRequest = reviewUnitStorageMode() === "versioned";
+  /** Matches records on the units, or carrying one of the pull requests. */
+  const recordsOf = (unitId: AnyColumn, pullRequestId: AnyColumn) =>
+    byPullRequest && pullRequestIds.length > 0
+      ? or(
+          inArray(pullRequestId, [...pullRequestIds]),
+          inArray(unitId, [...unitIds]),
+        )
+      : inArray(unitId, [...unitIds]);
+  const [signOffRecords, waits, comments] = await Promise.all([
     db
       .select()
       .from(signOffs)
-      .where(inArray(signOffs.unitId, [...unitIds])),
+      .where(recordsOf(signOffs.unitId, signOffs.pullRequestId)),
     db
       .select()
       .from(reviewWaits)
-      .where(inArray(reviewWaits.unitId, [...unitIds])),
+      .where(recordsOf(reviewWaits.unitId, reviewWaits.pullRequestId)),
+    db
+      .select()
+      .from(reviewComments)
+      .where(recordsOf(reviewComments.unitId, reviewComments.pullRequestId)),
   ]);
-  return { signOffs: signOffRecords, waits };
+  return { signOffs: signOffRecords, waits, comments };
 }
 
 /**
  * Reports whether the reviewer signed off any unit of this snapshot since it
- * was published, which locks the snapshot's concept grouping for them.
+ * was published, which locks the snapshot's concept grouping for them. Read
+ * from versions, any sign-off in the pull request since then counts, since a
+ * sign-off names code rather than one snapshot's unit.
  */
 export async function hasSignOffSinceSnapshot(
   db: SelectReader,
   userId: string,
-  snapshot: { id: string; createdAt: Date },
+  snapshot: {
+    id: string;
+    createdAt: Date;
+    pullRequestId: string;
+    unitStorage: number;
+  },
 ) {
+  if (readsUnitVersions(snapshot)) {
+    return signedOffSincePublication(db, userId, snapshot);
+  }
   const signed = await db
     .select({ id: signOffs.id })
     .from(signOffs)
@@ -1076,6 +1687,12 @@ export interface ReviewerSnapshotState {
   changedSinceSignOffKeys: ReadonlySet<string>;
   /** Stable keys of the previous snapshot's members. */
   previousStableKeys: ReadonlySet<string>;
+  /**
+   * Stable keys of the members new in this snapshot. When given, a member
+   * existed before unless it is one of them, and `previousStableKeys` is not
+   * read.
+   */
+  newStableKeys?: ReadonlySet<string>;
 }
 
 /**
@@ -1091,9 +1708,12 @@ export interface ReviewerSnapshotState {
 export async function loadReviewerSnapshotState(
   db: Database,
   userId: string,
-  snapshot: ReviewedSnapshot,
+  snapshot: ReviewedSnapshot & { unitStorage: number },
   previousSnapshot: { id: string } | undefined,
 ): Promise<ReviewerSnapshotState> {
+  if (readsUnitVersions(snapshot)) {
+    return loadVersionedReviewerState(db, userId, snapshot);
+  }
   const priorSignOff = priorSignOffOfUnit(db, userId, snapshot);
   /** Joins a unit reference to the snapshot's reviewable units. */
   const reviewableUnitOf = (unitId: AnyPgColumn) =>
@@ -1154,6 +1774,39 @@ export async function loadReviewerSnapshotState(
 }
 
 /**
+ * Reads one reviewer's state on a snapshot read from versions.
+ *
+ * Sign-offs and waits are the reviewer's own, matched to the pull request's
+ * versions by key, so a sign-off names every version of the same code and the
+ * work grows with the reviewer's state rather than with the snapshot. What is
+ * new or changed since a sign-off comes from the members' flags.
+ */
+async function loadVersionedReviewerState(
+  db: Database,
+  userId: string,
+  snapshot: ReviewedSnapshot,
+): Promise<ReviewerSnapshotState> {
+  const [signed, waits, members] = await Promise.all([
+    signedVersions(db, userId, snapshot),
+    waitedVersions(db, userId, snapshot.pullRequestId),
+    newAndChangedMembers(db, userId, snapshot),
+  ]);
+  return {
+    signOffs: signed.map(({ id, signedOffAt }) => ({
+      unitId: id,
+      signedOffAt,
+    })),
+    waits: waits.map(({ id, waitingSince }) => ({
+      unitId: id,
+      waitingSince,
+    })),
+    changedSinceSignOffKeys: members.changed,
+    previousStableKeys: new Set(),
+    newStableKeys: members.added,
+  };
+}
+
+/**
  * Reports whether the reviewer signed off any member since the snapshot was
  * published, which locks its concept grouping for them.
  */
@@ -1191,7 +1844,9 @@ export function reviewStateForMembers(
         {
           signOffCarried: signedOffAt ? signedOffAt < snapshot.createdAt : null,
           waiting: Boolean(wait),
-          existedBefore: state.previousStableKeys.has(member.stableKey),
+          existedBefore: state.newStableKeys
+            ? !state.newStableKeys.has(member.stableKey)
+            : state.previousStableKeys.has(member.stableKey),
           requiresReReview: member.requiresReReview,
           changedSinceSignOff:
             member.requiresReReview &&
@@ -1314,11 +1969,24 @@ function factsFromFlags(character: string): MemberReviewFacts {
  * rather than a row per unit.
  */
 export async function loadFileReviewFacts(
-  db: SelectReader,
+  db: Pick<Reader, "select" | "execute">,
   userId: string,
-  snapshot: ReviewedSnapshot,
+  snapshot: ReviewedSnapshot & { unitStorage: number },
   previousSnapshotId: string | null,
 ) {
+  if (readsUnitVersions(snapshot)) {
+    const files = await versionedFileReviewFacts(
+      db,
+      userId,
+      snapshot,
+      FACT_FLAG satisfies FactFlagBits,
+      FACT_FLAG_BASE,
+    );
+    return files.map(({ unitFlags: flags, ...file }) => ({
+      ...file,
+      unitFacts: Array.from(flags ?? "", factsFromFlags),
+    }));
+  }
   const facts = reviewFactColumns(db, userId, snapshot, previousSnapshotId);
   const units = db
     .select({
@@ -1402,11 +2070,25 @@ export async function loadFileUnitsWithReviewFacts<
 >(
   db: SelectReader,
   userId: string,
-  snapshot: ReviewedSnapshot,
+  snapshot: ReviewedSnapshot & { unitStorage: number },
   previousSnapshotId: string | null,
   path: string,
   columns: Columns,
 ) {
+  if (readsUnitVersions(snapshot)) {
+    const rows = await versionedFileUnitsWithFacts(
+      db,
+      userId,
+      snapshot,
+      path,
+      Object.keys(columns) as ReviewUnitColumn[],
+    );
+    return rows.map(({ unit, fileContext, facts }) => ({
+      unit: unit as SelectedReviewUnit<Columns>,
+      fileContext,
+      facts: facts satisfies MemberReviewFacts,
+    }));
+  }
   const tableColumns = getTableColumns(reviewUnits);
   const selected = Object.fromEntries(
     Object.keys(columns).map((key) => [
@@ -1469,7 +2151,26 @@ export interface SnapshotReviewCounts {
  * the partial review_unit_progress_idx, so the wide unit rows are never
  * fetched. Snapshots without reviewable members are absent from the result.
  */
-export function snapshotReviewCounts(
+export async function snapshotReviewCounts(
+  db: Pick<Reader, "select" | "execute">,
+  userId: string,
+  snapshotIds: readonly string[],
+): Promise<SnapshotReviewCounts[]> {
+  if (snapshotIds.length === 0) return [];
+  const versioned =
+    reviewUnitStorageMode() === "versioned"
+      ? ((await versionedSnapshotsOfScope(db, { snapshotIds })) ?? [])
+      : [];
+  const fromRows = snapshotIds.filter((id) => !versioned.includes(id));
+  const [versionCounts, rowCounts] = await Promise.all([
+    versionedReviewCounts(db, userId, versioned),
+    fromRows.length > 0 ? snapshotRowCounts(db, userId, fromRows) : [],
+  ]);
+  return [...versionCounts, ...rowCounts];
+}
+
+/** Counts review progress from the snapshots' `review_unit` rows. */
+function snapshotRowCounts(
   db: SelectReader,
   userId: string,
   snapshotIds: readonly string[],

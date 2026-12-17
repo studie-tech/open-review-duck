@@ -6,6 +6,7 @@ vi.mock("~/env", () => ({
   env: {
     ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef",
     AI_MAX_DURATION_MS: 600_000,
+    REVIEW_UNIT_STORAGE: "legacy",
   },
 }));
 

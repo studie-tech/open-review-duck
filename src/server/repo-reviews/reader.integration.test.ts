@@ -20,6 +20,7 @@ import {
 import { reviewRouter } from "~/server/api/routers/review";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
+import { insertWait } from "~/test/unit-storage";
 
 const branch = vi.hoisted(() => ({
   sha: "",
@@ -162,6 +163,8 @@ beforeAll(async () => {
         unitId: unit.id,
         userId: fixture.userId,
         semanticHash: unit.semanticHash,
+        pullRequestId: fixture.pullRequestId,
+        stableKey: unit.stableKey,
       })),
   );
   await publish("r2", new Map([[1, 1]]));
@@ -298,16 +301,14 @@ describe("repository reader", () => {
     const pending = before.units.filter((unit) => unit.status === "pending");
     const [waited, signed] = pending;
     if (!waited || !signed) throw new Error("expected two pending units");
-    await db
-      .insert(reviewWaits)
-      .values({ unitId: waited.id, userId: fixture.userId });
+    const wait = await insertWait(waited.id, fixture.userId);
     await caller.signOff({ unitId: signed.id, durationSeconds: 1 });
 
     const [index, workspace] = await Promise.all([
       caller.readerIndex({ pullRequestId: fixture.pullRequestId }),
       caller.workspace({ pullRequestId: fixture.pullRequestId }),
     ]);
-    await db.delete(reviewWaits).where(eq(reviewWaits.unitId, waited.id));
+    await db.delete(reviewWaits).where(eq(reviewWaits.id, wait.id));
     await caller.unreview({ unitId: signed.id });
 
     const expected = new Map<string, string>();

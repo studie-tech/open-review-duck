@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import {
   aiJobs,
   providerConnections,
@@ -8,6 +8,7 @@ import {
   repositories,
   reviewSnapshots,
   reviewUnits,
+  snapshotFiles,
   users,
   workspaceMembers,
   workspaces,
@@ -15,6 +16,10 @@ import {
 import { CURRENT_AI_AGENT_VERSION } from "~/server/ai/service";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
+import {
+  describeEachUnitStorageMode,
+  storeUnitsAsVersions,
+} from "~/test/unit-storage";
 import { reviewRouter } from "./review";
 
 const fixture = {
@@ -24,6 +29,7 @@ const fixture = {
   repositoryId: randomUUID(),
   pullRequestId: randomUUID(),
   snapshotId: randomUUID(),
+  snapshotFileId: randomUUID(),
   functionUnitId: randomUUID(),
   fileUnitId: randomUUID(),
   jobId: randomUUID(),
@@ -42,6 +48,7 @@ function unit(
   return {
     id,
     snapshotId: fixture.snapshotId,
+    snapshotFileId: fixture.snapshotFileId,
     stableKey: `unit-${order}`,
     path,
     language: "typescript",
@@ -118,6 +125,13 @@ beforeAll(async () => {
     baseSha: "b".repeat(40),
     version: 1,
   });
+  await db.insert(snapshotFiles).values({
+    id: fixture.snapshotFileId,
+    snapshotId: fixture.snapshotId,
+    path,
+    language: "typescript",
+    changeType: "modified",
+  });
   await db
     .insert(reviewUnits)
     .values([
@@ -159,7 +173,13 @@ afterAll(async () => {
   await db.delete(users).where(eq(users.id, fixture.userId));
 });
 
-describe("unit discussion findings", () => {
+describeEachUnitStorageMode("unit discussion findings", (mode) => {
+  beforeAll(async () => {
+    if (mode === "versioned") {
+      await storeUnitsAsVersions([fixture.pullRequestId]);
+    }
+  });
+
   it("keeps each finding on the tightest unit that contains its line", async () => {
     const caller = createCaller({
       db,

@@ -3,7 +3,7 @@ import { reviewSnapshots, snapshotFiles } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import { snapshotReviewCounts } from "~/server/review/snapshot-units";
 
-type Database = Pick<typeof database, "select">;
+type Database = Pick<typeof database, "select" | "execute">;
 
 /** One snapshot's reviewable units and a reviewer's progress through them. */
 export interface SnapshotReviewProgress {

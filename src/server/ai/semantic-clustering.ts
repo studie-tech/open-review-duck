@@ -105,8 +105,8 @@ export async function proposeSemanticConceptLayout(
     }
     const storedUnits = await loadSnapshotUnits(
       db,
-      { snapshotId: snapshot.id },
-      { ids: layoutMemberUnitIds(db, layout.id) },
+      { snapshotId: snapshot.id, unitStorage: snapshot.unitStorage },
+      { ids: layoutMemberUnitIds(db, layout.id, snapshot) },
     );
     const hydratedUnits = await hydrateReviewUnits(db, storedUnits);
     const dependencies = await loadSnapshotDependencies(db, snapshot.id);
@@ -114,7 +114,7 @@ export async function proposeSemanticConceptLayout(
       where: eq(reviewConcepts.layoutId, layout.id),
       orderBy: [reviewConcepts.reviewOrder],
     });
-    const membersByConcept = await loadLayoutMemberIds(db, layout.id);
+    const membersByConcept = await loadLayoutMemberIds(db, layout.id, snapshot);
     let excerptBudget = 80_000;
     const manifestUnits = hydratedUnits.map((unit) => {
       const excerpt = unit.source.slice(
