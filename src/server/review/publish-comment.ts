@@ -175,7 +175,9 @@ export async function publishReviewComment(
           pullRequestId: scope.pullRequestId,
           path: scope.path,
           unitVersionId:
-            scope.unitVersionId ?? unitVersionIdOfUnit(scope.unitRowId),
+            scope.unitVersionId !== null
+              ? scope.unitVersionId
+              : unitVersionIdOfUnit(scope.unitRowId),
           userId,
           aiJobId: input.aiJobId,
           aiFindingIndex: aiResultIndex,

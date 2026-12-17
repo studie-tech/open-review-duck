@@ -1,8 +1,9 @@
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { reviewSnapshots, reviewUnits, users } from "@/drizzle/schema";
+import { reviewSnapshots, users } from "@/drizzle/schema";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
+import { loadSnapshotUnits } from "~/server/review/snapshot-units";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
 import { createMovedCodeFixture } from "~/test/moved-code-fixture";
 import {
@@ -132,8 +133,8 @@ describeEachUnitStorageMode("review workspace payload", (mode) => {
 
   it("keeps the ranges that locate each unit's private source", async () => {
     const workspace = await readWorkspace();
-    const stored = await db.query.reviewUnits.findMany({
-      where: eq(reviewUnits.snapshotId, fixture.snapshotId),
+    const stored = await loadSnapshotUnits(db, {
+      snapshotId: fixture.snapshotId,
     });
     const expected = new Map(
       (await hydrateReviewUnits(db, stored)).map((unit) => [unit.id, unit]),

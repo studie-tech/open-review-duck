@@ -21,6 +21,7 @@ import {
 } from "@/drizzle/schema";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
+import { signOffKeyOfRow } from "~/test/unit-storage";
 import { repoReviewsRouter } from "./repo-reviews";
 
 const fixture = {
@@ -294,15 +295,17 @@ describe("repoReviews.list", () => {
         requiresReReview: index === 0,
       })),
     );
-    await db.insert(signOffs).values([
-      { unitId: unitIds[0] ?? "", userId: fixture.userId, semanticHash: "d" },
-      {
-        unitId: unitIds[1] ?? "",
-        userId: fixture.otherUserId,
+    await db.insert(signOffs).values(
+      [
+        { unitId: unitIds[0] ?? "", userId: fixture.userId },
+        { unitId: unitIds[1] ?? "", userId: fixture.otherUserId },
+        { unitId: unitIds[2] ?? "", userId: fixture.userId },
+      ].map((signOff) => ({
+        ...signOff,
         semanticHash: "d",
-      },
-      { unitId: unitIds[2] ?? "", userId: fixture.userId, semanticHash: "d" },
-    ]);
+        ...signOffKeyOfRow(signOff.unitId),
+      })),
+    );
     try {
       const [monitor] = await caller(fixture.userId).list();
 

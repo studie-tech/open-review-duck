@@ -1,22 +1,25 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import {
   providerConnections,
   pullRequests,
   repositories,
+  repositoryBranchMonitors,
   reviewConceptLayouts,
   reviewConceptMembers,
   reviewConcepts,
   reviewSnapshots,
   reviewUnits,
+  reviewUnitVersions,
   signOffs,
   snapshotFiles,
   users,
   workspaceMembers,
   workspaces,
 } from "@/drizzle/schema";
+import { REPOSITORY_SYNC_PROGRESS } from "~/lib/repository-sync-progress";
 import { reviewRouter } from "~/server/api/routers/review";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
@@ -39,11 +42,18 @@ import { persistSnapshotDependencyGraph } from "./unit-dependencies";
  *
  * The pull request has two revisions with ten units a file. The second
  * changes one unit in twenty, and the reviewer signed off a third of the
- * first revision's units, whose sign-offs the second revision carries where
- * the code did not change, as publication carries them. The second revision
+ * first revision's units. Each sign-off sits on the newest row with its code,
+ * the second revision's where the code did not change. The second revision
  * groups each file's units into one concept, and in each mode a reviewer who
  * has not signed off yet signs off one concept, which locks the grouping for
  * them, before the workspace is read again.
+ *
+ * It also times the publication of a monitored branch of the same size: a
+ * first revision, and a second that changes one unit in twenty after the
+ * reviewer signed off a third of the first one's units. Publication is the
+ * transaction that writes the analyzed revision, which starts once the sync
+ * reports it is saving; the write-ahead log it writes is what it costs the
+ * database.
  */
 const UNITS = Number(process.env.VERSIONED_READS_BENCH_UNITS ?? 0);
 const RUNS = Number(process.env.VERSIONED_READS_BENCH_RUNS ?? 7);
@@ -69,6 +79,26 @@ function median(values: number[]) {
   const sorted = [...values].sort((left, right) => left - right);
   return sorted[Math.floor(sorted.length / 2)] ?? 0;
 }
+
+const branch = vi.hoisted(() => ({
+  sha: "",
+  files: new Map<string, string>(),
+}));
+
+vi.mock("~/server/providers/credentials", () => ({
+  providerForConnection: async () => ({
+    getBranch: async () => ({
+      sha: branch.sha,
+      webUrl: "https://github.com/bench/monorepo/tree/main",
+    }),
+    listRepositoryFiles: async () => [...branch.files.keys()],
+    getFileContent: async (_repository: string, path: string) =>
+      branch.files.get(path),
+  }),
+}));
+vi.mock("~/server/deployment", () => ({ isLocalDeployment: () => true }));
+
+const { syncRepositoryBranch } = await import("~/server/repo-reviews/sync");
 
 const fixture = {
   ownerId: `versioned-reads-bench-${randomUUID()}`,
@@ -216,25 +246,34 @@ const lockingReviewers = {
   versioned: `${fixture.ownerId}-versioned`,
 };
 
+/** The monitored branch whose publication is timed. */
+const publication = {
+  pullRequestId: randomUUID(),
+  monitorId: randomUUID(),
+};
+
 afterAll(async () => {
   overrideReviewUnitStorageMode();
   if (UNITS === 0) return;
   // One cascade over every row of two revisions outlasts the query timeout,
   // so each snapshot is deleted a step at a time first.
-  const snapshots = await db
-    .select({ id: reviewSnapshots.id })
-    .from(reviewSnapshots)
-    .where(eq(reviewSnapshots.pullRequestId, fixture.pullRequestId));
-  /** Runs each deletion step in its own transaction. */
-  const step: SnapshotDeletionStep = (work) => db.transaction(work);
-  for (const { id } of snapshots) await deleteReviewSnapshot(step, id);
-  await db
-    .delete(pullRequests)
-    .where(eq(pullRequests.id, fixture.pullRequestId));
+  for (const pullRequestId of [
+    fixture.pullRequestId,
+    publication.pullRequestId,
+  ]) {
+    const snapshots = await db
+      .select({ id: reviewSnapshots.id })
+      .from(reviewSnapshots)
+      .where(eq(reviewSnapshots.pullRequestId, pullRequestId));
+    /** Runs each deletion step in its own transaction. */
+    const step: SnapshotDeletionStep = (work) => db.transaction(work);
+    for (const { id } of snapshots) await deleteReviewSnapshot(step, id);
+    await db.delete(pullRequests).where(eq(pullRequests.id, pullRequestId));
+  }
   for (const userId of [fixture.ownerId, ...Object.values(lockingReviewers)]) {
     await db.delete(users).where(eq(users.id, userId));
   }
-});
+}, 600_000);
 
 describe.skipIf(UNITS === 0)("reading a large pull request", () => {
   it("reads the reader index, a file and the workspace from rows and versions", async () => {
@@ -295,21 +334,21 @@ describe.skipIf(UNITS === 0)("reading a large pull request", () => {
     const second = await writeRevision(2, changed);
     /** Tells whether the reviewer signed this unit off. */
     const signed = (unit: number) => unit % 3 === 0;
-    const signOffRows = [
-      ...first.ids.flatMap((unitId, unit) =>
-        signed(unit) ? [{ unitId, semanticHash: "1".repeat(64) }] : [],
-      ),
-      ...second.ids.flatMap((unitId, unit) =>
-        signed(unit) && !changed(unit)
-          ? [{ unitId, semanticHash: "1".repeat(64) }]
-          : [],
-      ),
-    ].map((row) => ({
-      ...row,
-      userId: fixture.ownerId,
-      durationSeconds: 10,
-      signedOffAt: new Date(Date.UTC(2026, 0, 1, 12)),
-    }));
+    const signOffRows = first.ids.flatMap((firstId, unit) =>
+      signed(unit)
+        ? [
+            {
+              unitId: changed(unit) ? firstId : (second.ids[unit] ?? firstId),
+              semanticHash: "1".repeat(64),
+              pullRequestId: fixture.pullRequestId,
+              stableKey: `src/file-${Math.floor(unit / UNITS_PER_FILE)}.ts:function:unit${unit}`,
+              userId: fixture.ownerId,
+              durationSeconds: 10,
+              signedOffAt: new Date(Date.UTC(2026, 0, 1, 12)),
+            },
+          ]
+        : [],
+    );
     for (let offset = 0; offset < signOffRows.length; offset += BATCH) {
       await db
         .insert(signOffs)
@@ -432,5 +471,133 @@ describe.skipIf(UNITS === 0)("reading a large pull request", () => {
     };
     expect(counts("versioned")).toEqual(counts("legacy"));
     report(`workspace states: ${JSON.stringify(counts("versioned"))}`);
+  }, 3_600_000);
+});
+
+/** Writes one file of the monitored branch, with ten functions. */
+function branchModule(file: number, changed: (unit: number) => boolean) {
+  const lines: string[] = [];
+  for (let index = 0; index < UNITS_PER_FILE; index += 1) {
+    const unit = file * UNITS_PER_FILE + index;
+    lines.push(
+      `export function unit${unit}(value: number) {`,
+      `  const scaled = value * ${index + 2};`,
+      `  return scaled + ${changed(unit) ? 2 : 1};`,
+      "}",
+      "",
+    );
+  }
+  return lines.join("\n");
+}
+
+/** Points the provider at one revision of the monitored branch. */
+function writeBranch(revision: number, changed: (unit: number) => boolean) {
+  branch.sha = `b${revision}`.padEnd(40, "0");
+  branch.files = new Map(
+    Array.from({ length: Math.ceil(UNITS / UNITS_PER_FILE) }, (_, file) => [
+      `src/file-${file}.ts`,
+      branchModule(file, changed),
+    ]),
+  );
+}
+
+/** Reads where the write-ahead log is being written. */
+async function walPosition() {
+  const { rows } = await db.execute<{ position: string }>(
+    sql`select pg_current_wal_insert_lsn()::text as position`,
+  );
+  return rows[0]?.position ?? "0/0";
+}
+
+/** Reads how many bytes of write-ahead log were written since a position. */
+async function walSince(position: string) {
+  const { rows } = await db.execute<{ bytes: string }>(
+    sql`select pg_wal_lsn_diff(pg_current_wal_insert_lsn(), ${position}::pg_lsn)::text as bytes`,
+  );
+  return Number(rows[0]?.bytes ?? 0);
+}
+
+/**
+ * Synchronizes the monitored branch and times its publication, from the
+ * moment it reports that it is saving until it returns.
+ */
+async function timedPublication(label: string) {
+  const startedAt = performance.now();
+  let savingAt = startedAt;
+  let walAtSaving = await walPosition();
+  const result = await syncRepositoryBranch(db, publication.monitorId, {
+    onProgress: async (progress) => {
+      if (progress !== REPOSITORY_SYNC_PROGRESS.saving) return;
+      walAtSaving = await walPosition();
+      savingAt = performance.now();
+    },
+  });
+  const endedAt = performance.now();
+  const wal = await walSince(walAtSaving);
+  const [stored] = await db
+    .select({
+      unitStorage: reviewSnapshots.unitStorage,
+      rows: sql<number>`(select count(*)::int from ${reviewUnits} where ${eq(reviewUnits.snapshotId, reviewSnapshots.id)})`,
+      versions: sql<number>`(select coalesce(sum(cardinality(${snapshotFiles.unitIds})), 0)::int from ${snapshotFiles} where ${eq(snapshotFiles.snapshotId, reviewSnapshots.id)})`,
+    })
+    .from(reviewSnapshots)
+    .where(eq(reviewSnapshots.id, result.snapshotId));
+  report(
+    `publish ${label}: ${Math.round(endedAt - savingAt)} ms publication, ${Math.round(endedAt - startedAt)} ms whole sync, ${(wal / 1024 / 1024).toFixed(1)} MB write-ahead log; unitStorage ${stored?.unitStorage}, ${stored?.versions} members, ${stored?.rows} unit rows`,
+  );
+  return result;
+}
+
+describe.skipIf(UNITS === 0)("publishing a large branch", () => {
+  it("times a first revision and one over a reviewer's sign-offs", {
+    timeout: 3_600_000,
+  }, async () => {
+    // The reading suite above creates the workspace and its connection.
+    await db.insert(pullRequests).values({
+      id: publication.pullRequestId,
+      repositoryId: fixture.repositoryId,
+      externalId: `repository-branch:${publication.monitorId}`,
+      number: 0,
+      title: "Bench branch",
+      authorLogin: "bench",
+      sourceBranch: "main",
+      targetBranch: "main",
+      headSha: "0".repeat(40),
+      baseSha: "0".repeat(40),
+      webUrl: "https://github.com/bench/monorepo/tree/main",
+    });
+    await db.insert(repositoryBranchMonitors).values({
+      id: publication.monitorId,
+      workspaceId: fixture.workspaceId,
+      repositoryId: fixture.repositoryId,
+      pullRequestId: publication.pullRequestId,
+      branch: "main",
+      createdBy: fixture.ownerId,
+    });
+
+    writeBranch(1, () => false);
+    const first = await timedPublication("first revision");
+    expect(first.snapshotCreated).toBe(true);
+    // A third of the units are signed off, on the row the snapshot holds
+    // for each when it has rows.
+    await db.execute(sql`
+      insert into ${signOffs} ("unitId", "userId", "semanticHash", "pullRequestId", "stableKey", "unitVersionId", "durationSeconds")
+      select (
+          select unit.id from ${reviewUnits} unit
+          where unit."snapshotId" = file."snapshotId"
+            and unit."stableKey" = version."stableKey"
+        ),
+        ${fixture.ownerId}, version."semanticHash", version."pullRequestId",
+        version."stableKey", version.id, 10
+      from ${snapshotFiles} file
+      cross join lateral unnest(file."unitIds") as listed(id)
+      join ${reviewUnitVersions} version on version.id = listed.id
+      where file."snapshotId" = ${first.snapshotId} and version.kind <> 'file'
+        and abs(hashtext(version."stableKey")) % 3 = 0`);
+    await db.execute(sql.raw("vacuum analyze open_review_duck_sign_off"));
+
+    writeBranch(2, (unit) => unit % 20 === 7);
+    const second = await timedPublication("second revision");
+    expect(second.snapshotCreated).toBe(true);
   });
 });

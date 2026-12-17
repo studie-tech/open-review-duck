@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   providerConnections,
@@ -25,7 +25,10 @@ import {
   reconcileReviewStats,
   reviewExperience,
 } from "~/server/review/experience";
-import { storeUnitsAsVersionsWhenRead } from "~/test/unit-storage";
+import {
+  onRowSignOffs,
+  storeUnitsAsVersionsWhenRead,
+} from "~/test/unit-storage";
 import { reviewRouter } from "./review";
 
 const dayMs = 86_400_000;
@@ -218,31 +221,33 @@ beforeAll(async () => {
     .values(
       Object.values(signedUnits).map((entry, index) => unit(entry, index)),
     );
-  await db.insert(signOffs).values([
-    ...[fixture.ownerId, fixture.memberId].flatMap((userId) =>
-      Object.values(signedUnits).map((entry) => ({
+  await db.insert(signOffs).values(
+    onRowSignOffs([
+      ...[fixture.ownerId, fixture.memberId].flatMap((userId) =>
+        Object.values(signedUnits).map((entry) => ({
+          unitId: entry.id,
+          userId,
+          semanticHash: entry.semanticHash,
+          durationSeconds: entry.durationSeconds,
+          signedOffAt: new Date(today - entry.daysAgo * dayMs),
+        })),
+      ),
+      {
+        unitId: signedUnits.previous.id,
+        userId: fixture.soloId,
+        semanticHash: signedUnits.previous.semanticHash,
+        durationSeconds: signedUnits.previous.durationSeconds,
+        signedOffAt: new Date(today - signedUnits.previous.daysAgo * dayMs),
+      },
+      ...Object.values(signedUnits).map((entry) => ({
         unitId: entry.id,
-        userId,
+        userId: fixture.batchId,
         semanticHash: entry.semanticHash,
         durationSeconds: entry.durationSeconds,
         signedOffAt: new Date(today - entry.daysAgo * dayMs),
       })),
-    ),
-    {
-      unitId: signedUnits.previous.id,
-      userId: fixture.soloId,
-      semanticHash: signedUnits.previous.semanticHash,
-      durationSeconds: signedUnits.previous.durationSeconds,
-      signedOffAt: new Date(today - signedUnits.previous.daysAgo * dayMs),
-    },
-    ...Object.values(signedUnits).map((entry) => ({
-      unitId: entry.id,
-      userId: fixture.batchId,
-      semanticHash: entry.semanticHash,
-      durationSeconds: entry.durationSeconds,
-      signedOffAt: new Date(today - entry.daysAgo * dayMs),
-    })),
-  ]);
+    ]),
+  );
   // The review events those sign-offs recorded, one per distinct review.
   const reviewed = Object.values(signedUnits).filter(
     ({ experience }) => experience > 0,
@@ -615,13 +620,16 @@ describe("review events", () => {
         ),
         snapshotId: successorSnapshotId,
       });
-      // A sync carries the sign-off onto the unchanged successor unit.
-      await db.execute(sql`
-        insert into ${signOffs} ("unitId", "userId", "semanticHash", "durationSeconds", "signedOffAt")
-        select ${successorUnitId}, "userId", "semanticHash", "durationSeconds", "signedOffAt"
-        from ${signOffs}
-        where "userId" = ${userId} and "unitId" = ${first.unitIds[0]}
-      `);
+      // The sign-off sits on the newest row with its code.
+      await db
+        .update(signOffs)
+        .set({ unitId: successorUnitId })
+        .where(
+          and(
+            eq(signOffs.userId, userId),
+            eq(signOffs.unitId, first.unitIds[0] ?? ""),
+          ),
+        );
       await db
         .update(pullRequests)
         .set({ headSha: "c".repeat(40) })
@@ -903,7 +911,7 @@ describe("review events", () => {
     }
   });
 
-  it("takes back a concept's reviews on every snapshot that carries them", async () => {
+  it("takes back a concept's reviews on the newest snapshot that has their code", async () => {
     const { userId, caller } = await reviewer();
     const first = await pullRequestWith([
       { semanticHash: "e".repeat(64), complexity: 2 },
@@ -921,8 +929,8 @@ describe("review events", () => {
         experiencePoints: signed,
       });
 
-      // A sync publishes an unchanged second snapshot and carries both
-      // sign-offs onto it.
+      // A second snapshot holds the same code, and both sign-offs sit on
+      // its rows.
       const successorSnapshotId = randomUUID();
       const successorUnitIds = [randomUUID(), randomUUID()];
       await db.insert(reviewSnapshots).values({
@@ -949,12 +957,15 @@ describe("review events", () => {
         })),
       );
       for (const [index, successorUnitId] of successorUnitIds.entries()) {
-        await db.execute(sql`
-          insert into ${signOffs} ("unitId", "userId", "semanticHash", "durationSeconds", "signedOffAt")
-          select ${successorUnitId}, "userId", "semanticHash", "durationSeconds", "signedOffAt"
-          from ${signOffs}
-          where "userId" = ${userId} and "unitId" = ${first.unitIds[index]}
-        `);
+        await db
+          .update(signOffs)
+          .set({ unitId: successorUnitId })
+          .where(
+            and(
+              eq(signOffs.userId, userId),
+              eq(signOffs.unitId, first.unitIds[index] ?? ""),
+            ),
+          );
       }
       await db
         .update(pullRequests)
@@ -993,7 +1004,7 @@ describe("review events", () => {
         .select({ invalidatedAt: signOffs.invalidatedAt })
         .from(signOffs)
         .where(eq(signOffs.userId, userId));
-      expect(rows).toHaveLength(4);
+      expect(rows).toHaveLength(2);
       expect(rows.every(({ invalidatedAt }) => invalidatedAt !== null)).toBe(
         true,
       );

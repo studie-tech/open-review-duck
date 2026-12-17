@@ -18,7 +18,10 @@ import {
 } from "@/drizzle/schema";
 import { db } from "~/server/db";
 import { retireSnapshot } from "~/server/sync/snapshot-deletion";
-import { describeEachUnitStorageMode } from "~/test/unit-storage";
+import {
+  describeEachUnitStorageMode,
+  materializeUnitRows,
+} from "~/test/unit-storage";
 import { hasSignOffSinceSnapshot } from "./snapshot-units";
 
 const branch = vi.hoisted(() => ({
@@ -88,7 +91,10 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
     });
   const heads = {} as Record<"a" | "b" | "c" | "d", string>;
 
-  /** Points the provider at a new head and publishes it. */
+  /**
+   * Points the provider at a new head, publishes it and gives it its unit
+   * rows, so it is stored both ways and each mode reads its own.
+   */
   async function publish(sha: string, revisions = new Map<number, number>()) {
     branch.sha = sha.padEnd(40, "0");
     branch.files = new Map(
@@ -98,6 +104,7 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
       ]),
     );
     const result = await syncRepositoryBranch(db, fixture.monitorId);
+    await materializeUnitRows([result.snapshotId]);
     return result.snapshotId;
   }
 
@@ -290,40 +297,24 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
   it("brings a sign-off back when the code returns to what was signed", async () => {
     heads.c = await publish("c1");
     const read3 = await unitNamed("read3");
-    // Read from rows, the chain of copies broke at the change, so the earlier
-    // sign-off only marks the returned code as changed since it.
-    expect(stateOf(read3)).toEqual(
-      versioned
-        ? {
-            status: "signed_off",
-            signOffOrigin: "preserved",
-            changedSinceSignOff: false,
-          }
-        : {
-            status: "changed",
-            signOffOrigin: "none",
-            changedSinceSignOff: true,
-          },
-    );
+    // A sign-off names code, and read from rows it sits on the newest row
+    // that holds the code, so the returned code is signed off either way.
+    expect(stateOf(read3)).toEqual({
+      status: "signed_off",
+      signOffOrigin: "preserved",
+      changedSinceSignOff: false,
+    });
   });
 
   it("keeps marking a unit changed since a sign-off on a retired snapshot", async () => {
     heads.d = await publish("d1", new Map([[3, 2]]));
     await db.transaction((tx) => retireSnapshot(tx, heads.a));
     const read3 = await unitNamed("read3");
-    expect(stateOf(read3)).toEqual(
-      versioned
-        ? {
-            status: "changed",
-            signOffOrigin: "none",
-            changedSinceSignOff: true,
-          }
-        : {
-            status: "pending",
-            signOffOrigin: "none",
-            changedSinceSignOff: false,
-          },
-    );
+    expect(stateOf(read3)).toEqual({
+      status: "changed",
+      signOffOrigin: "none",
+      changedSinceSignOff: true,
+    });
   });
 
   it("signs off and takes back units, files and concepts by the ids it reads", async () => {
@@ -414,16 +405,17 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
     const wait = await caller().awaitResponse({ unitId: keep0.id });
     expect(wait.unitId).toBe(keep0.id);
     expect((await unitNamed("keep0")).status).toBe("waiting");
-    // The next revision carries the wait as a copy keyed by the same code.
-    const next = await publish("e1", new Map([[3, 2]]));
+    // The next revision holds the same code, so the one wait on it still
+    // applies; read from rows, it sits on the newest row with the code.
+    await publish("e1", new Map([[3, 2]]));
     const carried = await unitNamed("keep0");
     expect(carried.status).toBe("waiting");
-    if (versioned) {
-      // Read from versions, the first wait alone keeps the code waiting.
-      const row = await rowNamed(next, "keep0");
-      await db.delete(reviewWaits).where(eq(reviewWaits.unitId, row.id));
-      expect((await unitNamed("keep0")).status).toBe("waiting");
-    }
+    expect(
+      await db
+        .select({ id: reviewWaits.id })
+        .from(reviewWaits)
+        .where(eq(reviewWaits.pullRequestId, fixture.pullRequestId)),
+    ).toHaveLength(1);
     const released = await caller().releaseReviewWaits({
       unitIds: [carried.id, carried.id],
     });
@@ -434,8 +426,7 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
       .select({ id: reviewWaits.id })
       .from(reviewWaits)
       .where(eq(reviewWaits.pullRequestId, fixture.pullRequestId));
-    // Read from rows, the earlier revision's wait stays on its own unit.
-    expect(remaining).toHaveLength(versioned ? 0 : 1);
+    expect(remaining).toHaveLength(0);
     await db
       .delete(reviewWaits)
       .where(eq(reviewWaits.pullRequestId, fixture.pullRequestId));
@@ -507,20 +498,17 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
     if (!read5Back || !read6Back || !file6Back) {
       throw new Error("expected read5, read6 and src/m6");
     }
-    const restored = versioned ? "signed_off" : "changed";
-    expect(read5Back.status).toBe(restored);
-    expect(read6Back.status).toBe(restored);
+    expect(read5Back.status).toBe("signed_off");
+    expect(read6Back.status).toBe("signed_off");
 
     const undone = await caller().unreview({ unitId: read5Back.id });
-    expect(undone.unreviewed).toBe(versioned);
+    expect(undone.unreviewed).toBe(true);
     const undoneFile = await caller().unreviewFile({
       snapshotFileId: file6Back.id,
     });
-    expect(undoneFile.unreviewedUnitIds.includes(read6Back.id)).toBe(versioned);
+    expect(undoneFile.unreviewedUnitIds.includes(read6Back.id)).toBe(true);
     const after = await workspaceUnits();
-    expect(after.byName.get("read5")?.status).toBe(
-      versioned ? "pending" : "changed",
-    );
+    expect(after.byName.get("read5")?.status).toBe("pending");
     // Taking a file back withdraws every revision's sign-off of its units.
     expect(after.byName.get("read6")?.status).toBe("pending");
   });
@@ -600,32 +588,27 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
       ]),
     );
     await publish("i1", new Map([[3, 2]]));
-    const restored = versioned ? "signed_off" : "changed";
     const read8 = await unitNamed("read8");
-    expect(read8.status).toBe(restored);
+    expect(read8.status).toBe("signed_off");
 
     // Waiting on a response takes the review back, wherever it was written.
     threadOn(read8, "read8");
     await caller().awaitResponse({ unitId: read8.id });
     expect((await unitNamed("read8")).status).toBe("waiting");
     await caller().releaseReviewWaits({ unitIds: [read8.id] });
-    expect((await unitNamed("read8")).status).toBe(
-      versioned ? "pending" : "changed",
-    );
+    expect((await unitNamed("read8")).status).toBe("pending");
     expect(
       await activeSignOffsOn((await rowNamed(heads.b, "read8")).stableKey),
-    ).toBe(versioned ? 0 : 1);
+    ).toBe(0);
     branch.threads = [];
 
     const { workspace, unit: read7 } = await unitAndFile("read7");
-    expect(read7.status).toBe(restored);
+    expect(read7.status).toBe("signed_off");
     const { memberIds: _members, ...concept } = conceptOf(workspace, read7.id);
     const undone = await caller().unreviewConcept(concept);
-    expect(undone.unitIds.includes(read7.id)).toBe(versioned);
-    if (versioned) expect(undone.unreviewed).toBe(true);
-    expect((await unitNamed("read7")).status).toBe(
-      versioned ? "pending" : "changed",
-    );
+    expect(undone.unitIds.includes(read7.id)).toBe(true);
+    expect(undone.unreviewed).toBe(true);
+    expect((await unitNamed("read7")).status).toBe("pending");
   });
 
   it("adds nothing when signing off code a review already covers", async () => {
@@ -643,15 +626,15 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
     );
     const latest = await publish("k1", new Map([[3, 2]]));
     const { workspace, unit: read9, file } = await unitAndFile("read9");
-    expect(read9.status).toBe(versioned ? "signed_off" : "changed");
+    expect(read9.status).toBe("signed_off");
     const { stableKey } = await rowNamed(latest, "read9");
     const session = await caller().beginSession({
       pullRequestId: fixture.pullRequestId,
     });
     if (!session) throw new Error("expected a review session");
 
-    // Read from versions, the returned code is signed off already, so the
-    // file has nothing outstanding; read from rows it is a change to review.
+    // The returned code is signed off already, so the file has nothing
+    // outstanding.
     const fileSigned = await caller()
       .signOffFile({
         snapshotFileId: file.id,
@@ -665,8 +648,8 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
           return [] as string[];
         },
       );
-    expect(fileSigned.includes(read9.id)).toBe(!versioned);
-    expect(await activeSignOffsOn(stableKey)).toBe(versioned ? 1 : 2);
+    expect(fileSigned.includes(read9.id)).toBe(false);
+    expect(await activeSignOffsOn(stableKey)).toBe(1);
 
     const { memberIds, ...concept } = conceptOf(workspace, read9.id);
     for (const unitId of memberIds.filter((id) => id !== read9.id)) {
@@ -711,32 +694,24 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
     const read10 = await unitNamed("read10");
     threadOn(read10, "read10");
     await caller().awaitResponse({ unitId: read10.id });
-    const next = await publish("l1", new Map([[3, 2]]));
-    // Only the wait written on the earlier revision's row remains.
-    await db
-      .delete(reviewWaits)
-      .where(eq(reviewWaits.unitId, (await rowNamed(next, "read10")).id));
+    // The wait on the earlier revision names code the next one repeats.
+    await publish("l1", new Map([[3, 2]]));
     const { workspace, unit, file } = await unitAndFile("read10");
-    expect(unit.status).toBe(versioned ? "waiting" : "pending");
+    expect(unit.status).toBe("waiting");
 
     const fileSigned = await caller().signOffFile({
       snapshotFileId: file.id,
       durationSeconds: 1,
     });
-    expect(fileSigned.signedUnitIds.includes(unit.id)).toBe(!versioned);
+    expect(fileSigned.signedUnitIds.includes(unit.id)).toBe(false);
     const { memberIds, ...concept } = conceptOf(workspace, unit.id);
-    const conceptSigned = caller().signOffConcept({
-      ...concept,
-      durationSeconds: memberIds.length,
-    });
-    if (versioned) {
-      await expect(conceptSigned).rejects.toThrow(
-        "waiting for a provider response",
-      );
-      expect((await unitNamed("read10")).status).toBe("waiting");
-    } else {
-      await conceptSigned;
-    }
+    await expect(
+      caller().signOffConcept({
+        ...concept,
+        durationSeconds: memberIds.length,
+      }),
+    ).rejects.toThrow("waiting for a provider response");
+    expect((await unitNamed("read10")).status).toBe("waiting");
     await db
       .delete(reviewWaits)
       .where(eq(reviewWaits.pullRequestId, fixture.pullRequestId));
@@ -757,7 +732,7 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
     ).toBe(true);
     expect(exported.comments.map(({ body }) => body)).toContain("Second look");
     for (const comment of exported.comments) {
-      expect(unitIds.has(comment.unitId)).toBe(true);
+      expect(unitIds.has(String(comment.unitId))).toBe(true);
     }
   });
 
@@ -789,36 +764,6 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
     }
   });
 
-  it.runIf(versioned)(
-    "checks the members of a snapshot stored without versions by their rows",
-    async () => {
-      const { workspace } = await workspaceUnits();
-      const snapshot = workspace.snapshot;
-      const file = workspace.files.find(
-        ({ path }) => path === "src/m9/module.ts",
-      );
-      if (!snapshot || !file) throw new Error("expected src/m9/module.ts");
-      await db
-        .update(reviewSnapshots)
-        .set({ unitStorage: 1 })
-        .where(eq(reviewSnapshots.id, snapshot.id));
-      try {
-        // Read from its rows, the code that returned is a change to review
-        // even though a review of it sits on an earlier revision's row.
-        const signed = await caller().signOffFile({
-          snapshotFileId: file.id,
-          durationSeconds: 1,
-        });
-        expect(signed.signedUnitIds).toHaveLength(1);
-      } finally {
-        await db
-          .update(reviewSnapshots)
-          .set({ unitStorage: 2 })
-          .where(eq(reviewSnapshots.id, snapshot.id));
-      }
-    },
-  );
-
   it("locks a revision's grouping only for a sign-off on code it holds", async () => {
     const latest = await publish("m1", new Map([[3, 2]]));
     const snapshot = await db.query.reviewSnapshots.findFirst({
@@ -842,55 +787,4 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
     await caller().signOff({ unitId: pending.id, durationSeconds: 1 });
     expect(await locked()).toEqual({ shown: true, checked: true });
   });
-
-  it.runIf(versioned)(
-    "withdraws reviews by code only for snapshots read from versions",
-    async () => {
-      for (const name of ["read2", "read11"]) {
-        await caller().signOff({
-          unitId: (await unitNamed(name)).id,
-          durationSeconds: 1,
-        });
-      }
-      await publish(
-        "n1",
-        new Map([
-          [2, 1],
-          [3, 2],
-          [11, 1],
-        ]),
-      );
-      const latest = await publish("o1", new Map([[3, 2]]));
-      for (const name of ["read2", "read11"]) {
-        expect((await unitNamed(name)).status).toBe("signed_off");
-      }
-      await db
-        .update(reviewSnapshots)
-        .set({ unitStorage: 1 })
-        .where(eq(reviewSnapshots.id, latest));
-      try {
-        // Read from its rows, the returned code is a change to review, and
-        // taking that review back leaves the earlier review of the code.
-        const read11 = await rowNamed(latest, "read11");
-        await caller().signOff({ unitId: read11.id, durationSeconds: 1 });
-        expect(
-          (await caller().unreview({ unitId: read11.id })).unreviewed,
-        ).toBe(true);
-        const read2 = await rowNamed(latest, "read2");
-        await caller().signOff({ unitId: read2.id, durationSeconds: 1 });
-        threadOn(read2, "read2");
-        await caller().awaitResponse({ unitId: read2.id });
-        await caller().releaseReviewWaits({ unitIds: [read2.id] });
-      } finally {
-        branch.threads = [];
-        await db
-          .update(reviewSnapshots)
-          .set({ unitStorage: 2 })
-          .where(eq(reviewSnapshots.id, latest));
-      }
-      for (const name of ["read2", "read11"]) {
-        expect((await unitNamed(name)).status).toBe("signed_off");
-      }
-    },
-  );
 });

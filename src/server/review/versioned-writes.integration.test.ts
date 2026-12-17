@@ -20,7 +20,10 @@ import {
   workspaces,
 } from "@/drizzle/schema";
 import { db } from "~/server/db";
-import { describeEachUnitStorageMode } from "~/test/unit-storage";
+import {
+  describeEachUnitStorageMode,
+  materializeUnitRows,
+} from "~/test/unit-storage";
 
 const branch = vi.hoisted(() => ({
   sha: "",
@@ -94,7 +97,10 @@ describeEachUnitStorageMode("review state written by its code", (mode) => {
   let first = "";
   let latest = "";
 
-  /** Points the provider at a new head and publishes it. */
+  /**
+   * Points the provider at a new head, publishes it and gives it its unit
+   * rows, so it is stored both ways and each mode reads its own.
+   */
   async function publish(sha: string, revisions = new Map<number, number>()) {
     // Analysis is cached by commit, so these heads are named apart from
     // other suites' heads.
@@ -106,6 +112,7 @@ describeEachUnitStorageMode("review state written by its code", (mode) => {
       ]),
     );
     latest = (await syncRepositoryBranch(db, fixture.monitorId)).snapshotId;
+    await materializeUnitRows([latest]);
     return latest;
   }
 
@@ -349,19 +356,17 @@ describeEachUnitStorageMode("review state written by its code", (mode) => {
 
     await publish("c1");
     const returned = await unitNamed("read4");
-    expect(returned.status).toBe(versioned ? "signed_off" : "changed");
-    if (versioned) {
-      // Taking the returned code's review back leaves the review of the
-      // code in between, which the returned code has changed since.
-      expect(
-        (await caller().unreview({ unitId: returned.id })).unreviewed,
-      ).toBe(true);
-      expect(await activeSignOffsOn(stableKey)).toHaveLength(1);
-      expect(await unitNamed("read4")).toMatchObject({
-        status: "changed",
-        changedSinceSignOff: true,
-      });
-    }
+    expect(returned.status).toBe("signed_off");
+    // Taking the returned code's review back leaves the review of the code
+    // in between, which the returned code has changed since.
+    expect((await caller().unreview({ unitId: returned.id })).unreviewed).toBe(
+      true,
+    );
+    expect(await activeSignOffsOn(stableKey)).toHaveLength(1);
+    expect(await unitNamed("read4")).toMatchObject({
+      status: "changed",
+      changedSinceSignOff: true,
+    });
   });
 
   it("takes back every sign-off of the pull request on a reset", async () => {
@@ -623,6 +628,8 @@ describeEachUnitStorageMode("review state written by its code", (mode) => {
             unitId: row.id,
             userId: fixture.userId,
             semanticHash: row.semanticHash,
+            pullRequestId: fixture.pullRequestId,
+            stableKey: row.stableKey,
           });
           return row;
         };

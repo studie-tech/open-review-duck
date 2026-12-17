@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { db as database } from "~/server/db";
+import { rowStoredSnapshotLookup } from "~/test/row-stored-snapshots";
 
 const mocks = vi.hoisted(() => ({
   hydrate: vi.fn(),
@@ -48,6 +49,7 @@ function fakeDatabase(count: number) {
   const { contexts, files } = snapshotFiles(count);
   const reads = { contexts: 0, files: 0 };
   const db = {
+    select: rowStoredSnapshotLookup(),
     query: {
       reviewUnits: {
         findMany: async () => {

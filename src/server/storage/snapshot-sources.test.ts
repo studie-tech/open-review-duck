@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { rowStoredSnapshotLookup } from "~/test/row-stored-snapshots";
 
 const mocks = vi.hoisted(() => ({
   exists: vi.fn(),
@@ -30,6 +31,7 @@ function batchedDatabase(input: {
     selectDistinctOn: vi.fn(() => ({
       from: () => ({ where: () => ({ orderBy }) }),
     })),
+    select: rowStoredSnapshotLookup(),
     update: () => ({ set: () => ({ where: async () => undefined }) }),
     query: {
       reviewUnits: { findMany: vi.fn(async () => input.units) },
@@ -52,6 +54,7 @@ function batchedDatabase(input: {
 function databaseWithReadyBlobs(count: number) {
   const ids = Array.from({ length: count }, (_, index) => `blob-${index}`);
   return {
+    select: rowStoredSnapshotLookup(),
     update: () => ({ set: () => ({ where: async () => undefined }) }),
     query: {
       reviewUnits: {
@@ -79,6 +82,7 @@ describe("snapshot source availability", () => {
     mocks.exists.mockReset();
     mocks.exists.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
     const database = {
+      select: rowStoredSnapshotLookup(),
       update: () => ({ set: () => ({ where: async () => undefined }) }),
       query: {
         reviewUnits: {
@@ -114,6 +118,7 @@ describe("snapshot source availability", () => {
     mocks.exists.mockReset();
     mocks.exists.mockRejectedValue(new Error("probe failed"));
     const database = {
+      select: rowStoredSnapshotLookup(),
       update: () => ({ set: () => ({ where: async () => undefined }) }),
       query: {
         reviewUnits: {
@@ -143,6 +148,7 @@ describe("snapshot source availability", () => {
     mocks.exists.mockReset();
     mocks.exists.mockResolvedValue(true);
     const database = {
+      select: rowStoredSnapshotLookup(),
       update: () => ({ set: () => ({ where: async () => undefined }) }),
       query: {
         reviewUnits: {

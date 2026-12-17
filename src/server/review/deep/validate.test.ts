@@ -137,7 +137,7 @@ interface EvidenceLink {
 function fakeDatabase(rows: readonly FindingRow[]) {
   const updates: RecordedUpdate[] = [];
   const links: EvidenceLink[] = [];
-  const versionLookups: unknown[] = [];
+  const unitLookups: unknown[] = [];
   /** Records one update statement with the expressions it is given. */
   const update = () => ({
     set: (values: Record<string, unknown>) => ({
@@ -147,10 +147,21 @@ function fakeDatabase(rows: readonly FindingRow[]) {
     }),
   });
   const db = {
-    // Every unit of the fixture is stored as a version of the same name.
+    // Every unit of the fixture is named by its row, and the row's snapshot
+    // lists a version of the same name for it.
     execute: async (query: unknown) => {
-      versionLookups.push(query);
-      const [ids] = boundParams(query) as [string[]];
+      unitLookups.push(query);
+      const { sql: text, params } = dialect.sqlToQuery(query as SQL);
+      const [ids] = params as [string[]];
+      if (text.includes(" as via")) {
+        return {
+          rows: ids.map((id) => ({
+            requested_id: id,
+            unit_id: id,
+            via: "row",
+          })),
+        };
+      }
       return {
         rows: ids.map((id) => ({ unit_id: id, version_id: `version-${id}` })),
       };
@@ -178,7 +189,7 @@ function fakeDatabase(rows: readonly FindingRow[]) {
       throw new Error("validation must never delete a finding");
     },
   };
-  return { db: db as never, updates, links, versionLookups };
+  return { db: db as never, updates, links, unitLookups };
 }
 
 interface StubModelOptions {
@@ -315,7 +326,7 @@ describe("anchoring", () => {
         ].join("\n"),
       }),
     ];
-    const { db, updates, versionLookups } = fakeDatabase(rows);
+    const { db, updates, unitLookups } = fakeDatabase(rows);
     const result = await validateFileFindings(
       db,
       validationInput({
@@ -332,12 +343,13 @@ describe("anchoring", () => {
       "f1",
       "unit-alpha",
     ]);
-    // The units' versions are read once, for every settled unit.
+    // The units are resolved, and their versions read, once for every
+    // settled unit.
     expect(boundParams(updates[0]?.values.unitVersionId)).toEqual([
       "f1",
       "version-unit-alpha",
     ]);
-    expect(versionLookups).toHaveLength(1);
+    expect(unitLookups).toHaveLength(2);
   });
 
   it("keeps a snippet that matches nothing, in the file-level bucket", async () => {

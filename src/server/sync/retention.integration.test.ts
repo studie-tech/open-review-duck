@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   afterAll,
   afterEach,
@@ -362,13 +362,17 @@ async function seedHeavySnapshot(input: {
       where g <> (g * 31 + j * 977) % ${concepts}`);
   }
   await db.execute(sql`
-    insert into open_review_duck_sign_off ("unitId", "userId", "semanticHash")
-    select md5(${snapshotId} || 'unit' || g)::uuid, ${fixture.userId}, md5(g::text)
-    from generate_series(1, ${units - 1}, 7) g`);
+    insert into open_review_duck_sign_off ("unitId", "userId", "semanticHash", "pullRequestId", "stableKey")
+    select unit.id, ${fixture.userId}, md5(${snapshotId} || g), snapshot."pullRequestId", unit."stableKey"
+    from generate_series(1, ${units - 1}, 7) g
+    join open_review_duck_review_unit unit on unit.id = md5(${snapshotId} || 'unit' || g)::uuid
+    join open_review_duck_review_snapshot snapshot on snapshot.id = unit."snapshotId"`);
   await db.execute(sql`
-    insert into open_review_duck_review_wait ("unitId", "userId")
-    select md5(${snapshotId} || 'unit' || g)::uuid, ${fixture.userId}
-    from generate_series(2, ${units - 1}, 50) g`);
+    insert into open_review_duck_review_wait ("unitId", "userId", "pullRequestId", "stableKey", "contentHash")
+    select unit.id, ${fixture.userId}, snapshot."pullRequestId", unit."stableKey", md5(${snapshotId} || g)
+    from generate_series(2, ${units - 1}, 50) g
+    join open_review_duck_review_unit unit on unit.id = md5(${snapshotId} || 'unit' || g)::uuid
+    join open_review_duck_review_snapshot snapshot on snapshot.id = unit."snapshotId"`);
   await db.execute(sql`
     insert into open_review_duck_review_comment ("unitId", "userId", source, body, line)
     select md5(${snapshotId} || 'unit' || g)::uuid, ${fixture.userId}, 'user', 'Comment', 1
@@ -696,12 +700,13 @@ describe("deleteReviewSnapshot", () => {
         .innerJoin(reviewUnits, eq(reviewUnits.id, signOffs.unitId))
         .where(eq(reviewUnits.snapshotId, seeded.currentSnapshotId))
         .limit(1);
-      if (!signed) throw new Error("The fixture sign-off is missing");
+      if (!signed?.unitId) throw new Error("The fixture sign-off is missing");
+      const signedUnitId = signed.unitId;
       // Deleting a signed-off unit directly leaves its sign-off to the
       // cascade, which the trigger reports.
       await expect(
         watched((tx) =>
-          tx.delete(reviewUnits).where(eq(reviewUnits.id, signed.unitId)),
+          tx.delete(reviewUnits).where(eq(reviewUnits.id, signedUnitId)),
         ),
       ).rejects.toThrow();
 
@@ -782,15 +787,32 @@ async function publish(
     .returning({ id: reviewUnits.id, stableKey: reviewUnits.stableKey });
   const idByKey = new Map(rows.map(({ id, stableKey }) => [stableKey, id]));
   const signed = units.filter(({ signedOff }) => signedOff);
-  if (signed.length > 0) {
-    await db.insert(signOffs).values(
-      signed.map((unit) => ({
-        unitId: idByKey.get(unit.key) as string,
-        userId: fixture.userId,
-        semanticHash: unit.semanticHash,
-        signedOffAt: hoursAgo(10 - version),
-      })),
-    );
+  // A reviewer holds one active sign-off on any code, on the newest row
+  // that has it: a sign-off on unchanged code moves onto the new row.
+  for (const unit of signed) {
+    const unitId = idByKey.get(unit.key) as string;
+    const moved = await db
+      .update(signOffs)
+      .set({ unitId })
+      .where(
+        and(
+          eq(signOffs.pullRequestId, pullRequestId),
+          eq(signOffs.userId, fixture.userId),
+          eq(signOffs.stableKey, unit.key),
+          eq(signOffs.semanticHash, unit.semanticHash),
+          isNull(signOffs.invalidatedAt),
+        ),
+      )
+      .returning({ id: signOffs.id });
+    if (moved.length > 0) continue;
+    await db.insert(signOffs).values({
+      unitId,
+      pullRequestId,
+      stableKey: unit.key,
+      userId: fixture.userId,
+      semanticHash: unit.semanticHash,
+      signedOffAt: hoursAgo(10 - version),
+    });
   }
   return { snapshotId: published.id, idByKey };
 }
@@ -865,10 +887,10 @@ describe("history-preserving retention", () => {
       insert into open_review_duck_review_unit (id, "snapshotId", "stableKey", path, language, kind, name, "startLine", "endLine", "contentHash", "semanticHash", "reviewOrder")
       select md5(${pullRequestId} || v || '-' || g)::uuid, md5(${pullRequestId} || v)::uuid, 'key-' || g, 'src/large.ts', 'typescript', 'function', 'unit' || g, 1, 2, md5(g::text), md5(g::text), g
       from generate_series(1, ${revisions}) v cross join generate_series(0, ${units - 1}) g`);
-    // Most units are signed off and carried onto every later revision.
+    // Most units are signed off on every revision, each time on other code.
     await db.execute(sql`
-      insert into open_review_duck_sign_off ("unitId", "userId", "semanticHash")
-      select md5(${pullRequestId} || v || '-' || g)::uuid, ${fixture.userId}, md5(g::text)
+      insert into open_review_duck_sign_off ("unitId", "userId", "semanticHash", "pullRequestId", "stableKey")
+      select md5(${pullRequestId} || v || '-' || g)::uuid, ${fixture.userId}, md5(v || '-' || g), ${pullRequestId}, 'key-' || g
       from generate_series(1, ${revisions}) v cross join generate_series(0, ${units - 1}) g
       where g % 4 <> 0`);
     await db.execute(
@@ -1194,12 +1216,12 @@ describe("concurrent retention", () => {
   });
 
   it("keeps a snapshot when a newer sign-off it depended on is withdrawn meanwhile", async () => {
-    // alpha is signed on v1 and again on v2, and changes on v3, so v2 holds
-    // the sign-off the reader needs and v1 is not needed.
+    // alpha is signed on v1, changes and is signed again on v2, and changes
+    // on v3, so v2 holds the sign-off the reader needs and v1 is not needed.
     const { repositoryId, pullRequestId, snapshots } =
       await seedLockedPullRequest(206, (version) => [
         version <= 2
-          ? { key: "alpha", semanticHash: "a1", signedOff: true }
+          ? { key: "alpha", semanticHash: `a${version}`, signedOff: true }
           : {
               key: "alpha",
               semanticHash: `a${version}`,
@@ -1231,12 +1253,13 @@ describe("concurrent retention", () => {
   });
 
   it("deletes a snapshot that became unnecessary while it deleted another", async () => {
-    // alpha is signed on v1 and v2 and changes on v3, so v2 holds the
-    // sign-off the reader needs and only v1 can go when the sweep plans.
+    // alpha is signed on v1, changes and is signed again on v2, and changes
+    // on v3, so v2 holds the sign-off the reader needs and only v1 can go
+    // when the sweep plans.
     const { repositoryId, pullRequestId, snapshots } =
       await seedLockedPullRequest(209, (version) => [
         version <= 2
-          ? { key: "alpha", semanticHash: "a1", signedOff: true }
+          ? { key: "alpha", semanticHash: `a${version}`, signedOff: true }
           : {
               key: "alpha",
               semanticHash: `a${version}`,

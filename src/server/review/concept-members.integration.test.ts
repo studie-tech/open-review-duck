@@ -17,7 +17,10 @@ import {
   workspaces,
 } from "@/drizzle/schema";
 import { db } from "~/server/db";
-import { describeEachUnitStorageMode } from "~/test/unit-storage";
+import {
+  describeEachUnitStorageMode,
+  materializeUnitRows,
+} from "~/test/unit-storage";
 import { overrideReviewUnitStorageMode } from "./unit-storage-mode";
 
 const branch = vi.hoisted(() => ({
@@ -82,7 +85,8 @@ describeEachUnitStorageMode("concept members", (mode) => {
 
   /**
    * Publishes a new head that changes one module, so each test starts on a
-   * revision whose grouping no sign-off has locked yet.
+   * revision whose grouping no sign-off has locked yet, and gives it its
+   * unit rows, so it is stored both ways and each mode reads its own.
    */
   async function publishRevision() {
     revision += 1;
@@ -95,6 +99,7 @@ describeEachUnitStorageMode("concept members", (mode) => {
     );
     const { snapshotId } = await syncRepositoryBranch(db, fixture.monitorId);
     if (!snapshotId) throw new Error("expected a published snapshot");
+    await materializeUnitRows([snapshotId]);
     return snapshotId;
   }
 

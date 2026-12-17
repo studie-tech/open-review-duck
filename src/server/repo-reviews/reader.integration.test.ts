@@ -1,14 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   providerConnections,
   pullRequests,
   repositories,
   repositoryBranchMonitors,
-  reviewUnits,
   reviewWaits,
-  signOffs,
   users,
   workspaceMembers,
   workspaces,
@@ -20,7 +18,8 @@ import {
 import { reviewRouter } from "~/server/api/routers/review";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
-import { insertWait } from "~/test/unit-storage";
+import { loadSnapshotUnits } from "~/server/review/snapshot-units";
+import { insertSignOffs, insertWait } from "~/test/unit-storage";
 
 const branch = vi.hoisted(() => ({
   sha: "",
@@ -149,23 +148,17 @@ beforeAll(async () => {
 
   const first = await publish("r1");
   // Signs off the first half of the modules before the next revision.
-  const signed = await db.query.reviewUnits.findMany({
-    where: eq(reviewUnits.snapshotId, first.snapshotId),
+  const signed = await loadSnapshotUnits(db, {
+    snapshotId: first.snapshotId,
   });
-  await db.insert(signOffs).values(
+  await insertSignOffs(
     signed
       .filter(
         (unit) =>
           unit.kind !== "file" &&
           Number(unit.path.match(/m(\d+)/)?.[1]) < MODULES / 2,
       )
-      .map((unit) => ({
-        unitId: unit.id,
-        userId: fixture.userId,
-        semanticHash: unit.semanticHash,
-        pullRequestId: fixture.pullRequestId,
-        stableKey: unit.stableKey,
-      })),
+      .map((unit) => ({ unitId: unit.id, userId: fixture.userId })),
   );
   await publish("r2", new Map([[1, 1]]));
 });
@@ -368,15 +361,11 @@ describe("repository reader", () => {
       path: "src/missing.ts",
     });
     expect(details).toEqual({ units: [], context: null });
-    const units = await db
-      .select({ id: reviewUnits.id })
-      .from(reviewUnits)
-      .where(
-        and(
-          eq(reviewUnits.snapshotId, index.snapshot.id),
-          eq(reviewUnits.path, "src/missing.ts"),
-        ),
-      );
+    const units = await loadSnapshotUnits(
+      db,
+      { snapshotId: index.snapshot.id },
+      { paths: ["src/missing.ts"] },
+    );
     expect(units).toEqual([]);
   });
 });

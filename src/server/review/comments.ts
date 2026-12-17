@@ -9,6 +9,7 @@ import {
   lte,
   notExists,
   or,
+  sql,
 } from "drizzle-orm";
 import { reviewComments } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
@@ -91,7 +92,8 @@ export function publishedThreadForComment(
 export async function findEquivalentUserComment(
   db: Database,
   input: {
-    unitId: string;
+    /** The unit's row, which a unit read from rows is matched by. */
+    unitId: string | null;
     /** The pull request and version of a unit read from versions. */
     pullRequestId: string;
     unitVersionId: string | null;
@@ -107,7 +109,9 @@ export async function findEquivalentUserComment(
             eq(reviewComments.unitVersionId, input.unitVersionId),
             eq(reviewComments.pullRequestId, input.pullRequestId),
           )
-        : eq(reviewComments.unitId, input.unitId),
+        : input.unitId === null
+          ? sql`false`
+          : eq(reviewComments.unitId, input.unitId),
       eq(reviewComments.userId, input.userId),
       eq(reviewComments.source, "user"),
       eq(reviewComments.body, input.body),

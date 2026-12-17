@@ -17,6 +17,8 @@ import {
 import { db } from "~/server/db";
 import {
   describeEachUnitStorageMode,
+  onRowSignOffs,
+  onRowWaits,
   storeUnitsAsVersions,
 } from "~/test/unit-storage";
 import {
@@ -204,39 +206,39 @@ beforeAll(async () => {
       { stableKey: "added", path: "src/z.ts" },
     ],
   );
-  await db.insert(signOffs).values([
-    // Reviewed on the first revision and carried onto the second.
-    {
-      unitId: unitId("first", "carried"),
-      userId: fixture.userId,
-      semanticHash: "semantic-carried",
-      signedOffAt: new Date("2026-01-15T00:00:00Z"),
-    },
-    {
-      unitId: unitId("second", "carried"),
-      userId: fixture.userId,
-      semanticHash: "semantic-carried",
-      signedOffAt: new Date("2026-01-15T00:00:00Z"),
-    },
-    // Reviewed on the first revision, then changed by the second.
-    {
-      unitId: unitId("first", "changed"),
-      userId: fixture.userId,
-      semanticHash: "semantic-changed",
-      signedOffAt: new Date("2026-01-10T00:00:00Z"),
-    },
-    // Reviewed on the second revision itself.
-    {
-      unitId: unitId("second", "current"),
-      userId: fixture.userId,
-      semanticHash: "semantic-current",
-      signedOffAt: new Date("2026-02-02T00:00:00Z"),
-    },
-  ]);
-  await db.insert(reviewWaits).values({
-    unitId: unitId("second", "waiting"),
-    userId: fixture.userId,
-  });
+  await db.insert(signOffs).values(
+    onRowSignOffs([
+      // Reviewed on the first revision. A reviewer holds one sign-off on any
+      // code, which sits on the newest row that has it.
+      {
+        unitId: unitId("second", "carried"),
+        userId: fixture.userId,
+        semanticHash: "semantic-carried",
+        signedOffAt: new Date("2026-01-15T00:00:00Z"),
+      },
+      // Reviewed on the first revision, then changed by the second.
+      {
+        unitId: unitId("first", "changed"),
+        userId: fixture.userId,
+        semanticHash: "semantic-changed",
+        signedOffAt: new Date("2026-01-10T00:00:00Z"),
+      },
+      // Reviewed on the second revision itself.
+      {
+        unitId: unitId("second", "current"),
+        userId: fixture.userId,
+        semanticHash: "semantic-current",
+        signedOffAt: new Date("2026-02-02T00:00:00Z"),
+      },
+    ]),
+  );
+  await db
+    .insert(reviewWaits)
+    .values(
+      onRowWaits([
+        { unitId: unitId("second", "waiting"), userId: fixture.userId },
+      ]),
+    );
 });
 
 afterAll(async () => {
@@ -580,9 +582,10 @@ describeEachUnitStorageMode("snapshot units", (mode) => {
         {
           snapshotId: fixture.firstSnapshotId,
           total: 4,
-          // A sign-off names code, so the sign-off on the second revision's
-          // unchanged `current` counts on the first revision too.
-          signed: versioned ? 3 : 2,
+          // A sign-off names code, so the sign-offs on the second revision's
+          // unchanged `carried` and `current` count on the first revision
+          // too. Read from rows, only the sign-off on its own row does.
+          signed: versioned ? 3 : 1,
           carried: 0,
           changed: 0,
           reviewableFiles: 2,

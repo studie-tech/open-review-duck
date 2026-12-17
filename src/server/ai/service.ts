@@ -303,8 +303,8 @@ export async function createAiJob(
     await recoverAbandonedAiJobs(db, { pullRequestId: input.pullRequestId });
   }
   // A job about one unit of the snapshot names its version when the snapshot
-  // is read from versions, and still the `review_unit` row the snapshot holds
-  // for it; a client names the unit as it reads it.
+  // is read from versions, and the `review_unit` row the snapshot holds for
+  // it when it has rows; a client names the unit as it reads it.
   const unit = input.unitId
     ? await snapshotUnitRecord(db, scope.snapshot, input.unitId)
     : undefined;
@@ -313,14 +313,17 @@ export async function createAiJob(
     : (
         await loadSnapshotUnits(
           db,
-          { snapshotId: scope.snapshot.id },
+          {
+            snapshotId: scope.snapshot.id,
+            unitStorage: scope.snapshot.unitStorage,
+          },
           { columns: { id: true }, order: "none", limit: 1 },
         )
       ).length > 0;
   if (!hasContext) throw new Error("No review context found");
   /** Matches the jobs about the same unit, or about none. */
   const sameUnit = unit
-    ? unit.unitVersionId
+    ? unit.unitVersionId !== null
       ? eq(aiJobs.unitVersionId, unit.unitVersionId)
       : eq(aiJobs.unitId, unit.unitId)
     : aiJobsAboutNoUnit(aiJobs);

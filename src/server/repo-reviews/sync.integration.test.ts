@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, isNull } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   providerConnections,
@@ -7,7 +7,6 @@ import {
   repositories,
   repositoryBranchMonitors,
   reviewSnapshots,
-  reviewUnits,
   signOffs,
   users,
   workspaces,
@@ -16,6 +15,11 @@ import { REPOSITORY_SYNC_PROGRESS } from "~/lib/repository-sync-progress";
 import { db } from "~/server/db";
 import { reviewStatsTransaction } from "~/server/review/experience";
 import { withdrawSignOffs } from "~/server/review/sign-off";
+import {
+  loadSnapshotUnits,
+  snapshotReviewCounts,
+} from "~/server/review/snapshot-units";
+import { insertSignOffs, snapshotUnitRowCount } from "~/test/unit-storage";
 
 const branch = vi.hoisted(() => ({
   sha: "",
@@ -196,51 +200,40 @@ describe("repository branch synchronization", () => {
     expect(JSON.stringify(result).length).toBeLessThan(300);
   });
 
-  it("carries sign-offs of unchanged units into the next snapshot", async () => {
+  it("shows sign-offs of unchanged units on the next snapshot without copying them", async () => {
     const published = await publishedHead("a1", 160);
-    const signed = await db.query.reviewUnits.findMany({
-      where: and(
-        eq(reviewUnits.snapshotId, published.id),
-        eq(reviewUnits.kind, "function"),
-      ),
-    });
+    const signed = (
+      await loadSnapshotUnits(db, { snapshotId: published.id })
+    ).filter(({ kind }) => kind === "function");
     expect(signed.length).toBeGreaterThan(100);
-    await db.insert(signOffs).values(
-      signed.map((unit) => ({
-        unitId: unit.id,
-        userId: fixture.userId,
-        semanticHash: unit.semanticHash,
-      })),
+    await insertSignOffs(
+      signed.map((unit) => ({ unitId: unit.id, userId: fixture.userId })),
     );
 
     commit("a2", 160, new Map([[7, 1]]));
     const next = await syncRepositoryBranch(db, fixture.monitorId);
 
     expect(next.snapshotCreated).toBe(true);
-    const carried = await db
-      .select({
-        name: reviewUnits.name,
-        requiresReReview: reviewUnits.requiresReReview,
-      })
-      .from(signOffs)
-      .innerJoin(reviewUnits, eq(reviewUnits.id, signOffs.unitId))
-      .where(
-        and(
-          eq(reviewUnits.snapshotId, next.snapshotId),
-          isNull(signOffs.invalidatedAt),
-        ),
-      );
-    const carriedNames = new Set(carried.map(({ name }) => name));
-    expect(carried).toHaveLength(signed.length - 1);
-    expect(carriedNames.has("read8")).toBe(true);
-    expect(carriedNames.has("read7")).toBe(false);
-    const changed = await db.query.reviewUnits.findFirst({
-      where: and(
-        eq(reviewUnits.snapshotId, next.snapshotId),
-        eq(reviewUnits.name, "read7"),
-      ),
+    const [counts] = await snapshotReviewCounts(db, fixture.userId, [
+      next.snapshotId,
+    ]);
+    expect(counts).toMatchObject({
+      signed: signed.length - 1,
+      carried: signed.length - 1,
+      changed: 1,
     });
+    const reviewer = await db
+      .select({ id: signOffs.id })
+      .from(signOffs)
+      .where(eq(signOffs.userId, fixture.userId));
+    expect(reviewer).toHaveLength(signed.length);
+    const [changed] = await loadSnapshotUnits(
+      db,
+      { snapshotId: next.snapshotId },
+      { names: ["read7"] },
+    );
     expect(changed?.requiresReReview).toBe(true);
+    expect(await snapshotUnitRowCount(next.snapshotId)).toBe(0);
   });
 
   it("resumes from the snapshot an earlier attempt of the same run published", async () => {
@@ -296,22 +289,16 @@ describe("repository branch synchronization", () => {
     expect(await snapshots()).toHaveLength(before.length + 1);
   });
 
-  it("does not carry a sign-off taken back while the next snapshot was analyzed", async () => {
+  it("does not show a sign-off taken back while the next snapshot was analyzed", async () => {
     const published = await publishedHead("b1", 40);
-    const unit = await db.query.reviewUnits.findFirst({
-      where: and(
-        eq(reviewUnits.snapshotId, published.id),
-        eq(reviewUnits.name, "read3"),
-      ),
-    });
+    const [unit] = await loadSnapshotUnits(
+      db,
+      { snapshotId: published.id },
+      { names: ["read3"] },
+    );
     if (!unit) throw new Error("expected the read3 unit");
-    await db.insert(signOffs).values({
-      unitId: unit.id,
-      userId: fixture.userId,
-      semanticHash: unit.semanticHash,
-      pullRequestId: fixture.pullRequestId,
-      stableKey: unit.stableKey,
-    });
+    await db.delete(signOffs).where(eq(signOffs.userId, fixture.userId));
+    await insertSignOffs([{ unitId: unit.id, userId: fixture.userId }]);
 
     commit("b2", 40, new Map([[9, 1]]));
     const next = await syncRepositoryBranch(db, fixture.monitorId, {
@@ -324,17 +311,9 @@ describe("repository branch synchronization", () => {
     });
 
     expect(next.snapshotCreated).toBe(true);
-    const carried = await db
-      .select({ id: signOffs.id })
-      .from(signOffs)
-      .innerJoin(reviewUnits, eq(reviewUnits.id, signOffs.unitId))
-      .where(
-        and(
-          eq(reviewUnits.snapshotId, next.snapshotId),
-          eq(reviewUnits.name, "read3"),
-          isNull(signOffs.invalidatedAt),
-        ),
-      );
-    expect(carried).toEqual([]);
+    const [counts] = await snapshotReviewCounts(db, fixture.userId, [
+      next.snapshotId,
+    ]);
+    expect(counts?.signed).toBe(0);
   });
 });

@@ -166,18 +166,23 @@ export async function providerScopeForUnit(
   );
   // A unit of a repository without a provider has no conversations.
   if (!resolved?.connection) throw new TRPCError({ code: "NOT_FOUND" });
-  // A comment on a unit read from versions is recorded on its version, and
-  // still on the `review_unit` row the snapshot it was resolved in holds for
-  // it; one read from rows on that row alone.
-  const versioned = readsUnitVersions(resolved);
-  const unitRowId = versioned
-    ? await legacyUnitRow(db, resolved)
-    : ((await unitRowIdsOf(db, [resolved.unitId])).get(resolved.unitId) ??
-      resolved.unitId);
+  // A comment on a unit read from versions is recorded on its version, and on
+  // the `review_unit` row the snapshot it was resolved in holds for it, when
+  // that snapshot has rows; one read from rows on that row alone.
+  const record = readsUnitVersions(resolved)
+    ? {
+        unitRowId: await legacyUnitRow(db, resolved),
+        unitVersionId: resolved.unitId,
+      }
+    : {
+        unitRowId:
+          (await unitRowIdsOf(db, [resolved.unitId])).get(resolved.unitId) ??
+          resolved.unitId,
+        unitVersionId: null,
+      };
   const scope = {
     ...resolved,
-    unitRowId,
-    unitVersionId: versioned ? resolved.unitId : null,
+    ...record,
     connection: resolved.connection,
   };
   if (

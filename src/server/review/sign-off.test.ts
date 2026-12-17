@@ -13,8 +13,11 @@ async function signOffFixture(options: {
 }) {
   const queries: Array<{ sql: string; params: unknown[] }> = [];
   const written: unknown[][] = [];
-  const tx = drizzle(async (sql, params) => {
+  const tx = drizzle(async (sql, params, method) => {
     queries.push({ sql, params });
+    // A raw statement answers with the driver's result, whose rows hold the
+    // ids that name a version: none of these units names one.
+    if (method === "execute") return { rows: { rows: [] } as never };
     if (sql.startsWith("select distinct on")) {
       return {
         rows: options.latest
@@ -68,7 +71,8 @@ async function signOffFixture(options: {
     if (sql.includes('insert into "open_review_duck_sign_off"')) {
       // The first parameter lists the units whose versions the insert
       // resolves; the generated insert supplies defaults for id and
-      // signedOffAt.
+      // signedOffAt, and the values start with the unit, the reviewer, the
+      // semantic hash and the review key.
       expect(sql).toMatch(/^with "unit_version" as /);
       const values = params.slice(1);
       written.push(values);
@@ -79,6 +83,9 @@ async function signOffFixture(options: {
             values[0],
             "user",
             values[2],
+            values[3],
+            values[4],
+            null,
             null,
             5,
             "2026-09-14T00:00:00Z",
