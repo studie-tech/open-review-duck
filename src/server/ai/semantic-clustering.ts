@@ -12,6 +12,7 @@ import {
 import { renderAiPromptTemplate } from "~/config/ai-prompt-template";
 import type { db as database } from "~/server/db";
 import {
+  conceptSourceLayoutId,
   hasSignOffSinceSnapshot,
   layoutMemberUnitIds,
   loadLayoutMemberIds,
@@ -103,18 +104,23 @@ export async function proposeSemanticConceptLayout(
     if (await hasSignOffSinceSnapshot(db, input.userId, snapshot)) {
       throw new Error("The review concept layout changed or is locked");
     }
+    const sourceLayoutId = conceptSourceLayoutId(layout);
     const storedUnits = await loadSnapshotUnits(
       db,
       { snapshotId: snapshot.id, unitStorage: snapshot.unitStorage },
-      { ids: layoutMemberUnitIds(db, layout.id, snapshot) },
+      { ids: layoutMemberUnitIds(db, sourceLayoutId, snapshot) },
     );
     const hydratedUnits = await hydrateReviewUnits(db, storedUnits);
     const dependencies = await loadSnapshotDependencies(db, snapshot.id);
     const concepts = await db.query.reviewConcepts.findMany({
-      where: eq(reviewConcepts.layoutId, layout.id),
+      where: eq(reviewConcepts.layoutId, sourceLayoutId),
       orderBy: [reviewConcepts.reviewOrder],
     });
-    const membersByConcept = await loadLayoutMemberIds(db, layout.id, snapshot);
+    const membersByConcept = await loadLayoutMemberIds(
+      db,
+      sourceLayoutId,
+      snapshot,
+    );
     let excerptBudget = 80_000;
     const manifestUnits = hydratedUnits.map((unit) => {
       const excerpt = unit.source.slice(

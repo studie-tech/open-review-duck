@@ -30,6 +30,7 @@ import {
   sql,
 } from "drizzle-orm";
 import {
+  reviewConceptLayouts,
   reviewConceptMembers,
   reviewConcepts,
   reviewSnapshots,
@@ -60,6 +61,7 @@ const signOffTable = sql.identifier(getTableName(signOffs));
 const waitTable = sql.identifier(getTableName(reviewWaits));
 const conceptTable = sql.identifier(getTableName(reviewConcepts));
 const conceptMemberTable = sql.identifier(getTableName(reviewConceptMembers));
+const layoutTable = sql.identifier(getTableName(reviewConceptLayouts));
 
 /** Writes a flag into a statement as a literal, so plans do not depend on it. */
 function flag(bit: number) {
@@ -696,6 +698,97 @@ export async function loadVersionedConceptMembers(
     }
   }
   return membersByConcept;
+}
+
+/** One member of a concept, as the row review state is written on. */
+export interface ConceptMemberRow {
+  /** The `review_unit` row the concept's snapshot holds for the member. */
+  id: string;
+  complexity: number;
+  semanticHash: string;
+  contentHash: string;
+  stableKey: string;
+  unitStorage: number;
+  memberOrder: number;
+}
+
+/**
+ * Reads one concept's members from its version array, in member order, each
+ * as the `review_unit` row its snapshot holds for the version's stable key.
+ *
+ * Returns null for a concept stored without its version array. A listed
+ * version its snapshot holds no row for is left out and reported.
+ */
+export async function loadVersionedConceptMemberRows(
+  db: ExecuteReader,
+  conceptId: string,
+): Promise<ConceptMemberRow[] | null> {
+  const { rows } = await db.execute<{
+    listed: boolean;
+    member_id: string | null;
+    id: string | null;
+    complexity: number | null;
+    semantic_hash: string | null;
+    content_hash: string | null;
+    stable_key: string | null;
+    unit_storage: number;
+    member_order: number | null;
+  }>(sql`
+    select
+      concept."memberUnitIds" is not null as listed,
+      member.id as member_id,
+      unit.id,
+      unit.complexity,
+      unit."semanticHash" as semantic_hash,
+      unit."contentHash" as content_hash,
+      unit."stableKey" as stable_key,
+      snapshot."unitStorage" as unit_storage,
+      (member.ordinality - 1)::int as member_order
+    from ${conceptTable} concept
+    join ${layoutTable} layout on layout.id = concept."layoutId"
+    join ${snapshotTable} snapshot on snapshot.id = layout."snapshotId"
+    left join lateral unnest(concept."memberUnitIds")
+      with ordinality as member(id, ordinality) on true
+    left join ${versionTable} version on version.id = member.id
+    left join ${unitTable} unit
+      on unit."snapshotId" = snapshot.id
+      and unit."stableKey" = version."stableKey"
+    where concept.id = ${conceptId}::uuid
+    order by member.ordinality`);
+  if (rows.length === 0) return [];
+  if (!rows[0]?.listed) return null;
+  const members: ConceptMemberRow[] = [];
+  let missing = 0;
+  for (const row of rows) {
+    if (row.member_id === null) continue;
+    if (
+      row.id === null ||
+      row.complexity === null ||
+      row.semantic_hash === null ||
+      row.content_hash === null ||
+      row.stable_key === null ||
+      row.member_order === null
+    ) {
+      missing += 1;
+      continue;
+    }
+    members.push({
+      id: row.id,
+      complexity: row.complexity,
+      semanticHash: row.semantic_hash,
+      contentHash: row.content_hash,
+      stableKey: row.stable_key,
+      unitStorage: row.unit_storage,
+      memberOrder: row.member_order,
+    });
+  }
+  if (missing > 0) {
+    console.warn("Concept members name units their snapshot does not hold", {
+      conceptId,
+      missing,
+    });
+  }
+  return members;
 }
 
 /** Selects the member versions of one layout's concepts, as a subquery. */

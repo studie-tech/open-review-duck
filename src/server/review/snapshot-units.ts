@@ -92,7 +92,9 @@ import {
   reviewUnitStorageMode,
 } from "~/server/review/unit-storage-mode";
 import {
+  type ConceptMemberRow,
   type FactFlagBits,
+  loadVersionedConceptMemberRows,
   loadVersionedConceptMembers,
   loadVersionedMembers,
   loadVersionedUnits,
@@ -933,6 +935,51 @@ export async function clientUnitIdsOf(
 }
 
 /**
+ * Maps ids a client named units of one pull request by, versions or
+ * `review_unit` rows of any of its snapshots, to their stable keys. The
+ * newest member with that stable key is the unit such an id stands for; an
+ * id that names neither is absent.
+ */
+export async function stableKeysOfNamedUnits(
+  db: Pick<Reader, "select">,
+  pullRequestId: string,
+  unitIds: readonly string[],
+): Promise<Map<string, string>> {
+  const ids = [...new Set(unitIds)];
+  if (ids.length === 0) return new Map();
+  const [versions, rows] = await Promise.all([
+    db
+      .select({
+        id: reviewUnitVersions.id,
+        stableKey: reviewUnitVersions.stableKey,
+      })
+      .from(reviewUnitVersions)
+      .where(
+        and(
+          inArray(reviewUnitVersions.id, ids),
+          eq(reviewUnitVersions.pullRequestId, pullRequestId),
+        ),
+      ),
+    db
+      .select({ id: reviewUnits.id, stableKey: reviewUnits.stableKey })
+      .from(reviewUnits)
+      .innerJoin(
+        reviewSnapshots,
+        eq(reviewUnits.snapshotId, reviewSnapshots.id),
+      )
+      .where(
+        and(
+          inArray(reviewUnits.id, ids),
+          eq(reviewSnapshots.pullRequestId, pullRequestId),
+        ),
+      ),
+  ]);
+  return new Map(
+    [...rows, ...versions].map(({ id, stableKey }) => [id, stableKey]),
+  );
+}
+
+/**
  * Names the unit a stored record was written on as clients name it: its
  * version when reads use versions and the record knows it, else its row.
  */
@@ -1383,6 +1430,17 @@ export function joinedUnit(
 // ---------------------------------------------------------------------------
 
 /**
+ * The layout whose concepts a layout shows: the one it is based on when it
+ * only locks that layout for one reviewer, and otherwise itself.
+ */
+export function conceptSourceLayoutId(layout: {
+  id: string;
+  baseLayoutId: string | null;
+}) {
+  return layout.baseLayoutId ?? layout.id;
+}
+
+/**
  * Lists each concept's member unit ids in member order, as versions when the
  * concepts' snapshot is read from versions.
  */
@@ -1411,8 +1469,9 @@ export async function loadConceptMemberIds(
 }
 
 /**
- * Lists one layout's concepts' member unit ids, each in member order, as
- * versions when its snapshot is read from versions.
+ * Lists the member unit ids of the concepts one layout holds, each in member
+ * order, as versions when its snapshot is read from versions. A layout based
+ * on another holds none of its own; pass {@link conceptSourceLayoutId}.
  */
 export async function loadLayoutMemberIds(
   db: Pick<Reader, "select" | "execute">,
@@ -1446,8 +1505,9 @@ export async function loadLayoutMemberIds(
 }
 
 /**
- * Selects the ids of every unit one layout places in a concept, as a
- * subquery, as versions when its snapshot is read from versions.
+ * Selects the ids of every unit the concepts of one layout hold, as a
+ * subquery, as versions when its snapshot is read from versions. A layout
+ * based on another holds none of its own; pass {@link conceptSourceLayoutId}.
  */
 export function layoutMemberUnitIds(
   db: SelectReader,
@@ -1461,8 +1521,23 @@ export function layoutMemberUnitIds(
     .where(eq(reviewConceptMembers.layoutId, layoutId));
 }
 
-/** Reads one concept's member units in member order. */
-export function conceptMemberUnits(db: SelectReader, conceptId: string) {
+/**
+ * Reads one concept's member units in member order, as the `review_unit`
+ * rows review state is written on.
+ *
+ * Read from versions, membership is the concept's version array, each
+ * version standing for its snapshot's row with the same stable key; a concept
+ * stored without the array, or of a snapshot read from rows, is read from its
+ * member rows.
+ */
+export async function conceptMemberUnits(
+  db: Pick<Reader, "select" | "execute">,
+  conceptId: string,
+): Promise<ConceptMemberRow[]> {
+  if (reviewUnitStorageMode() === "versioned") {
+    const members = await loadVersionedConceptMemberRows(db, conceptId);
+    if (members?.every(readsUnitVersions)) return members;
+  }
   return db
     .select({
       id: reviewUnits.id,

@@ -133,7 +133,7 @@ function revisionKey(owner: string, revision: string) {
 
 /**
  * Serializes every personal-layout writer for one reviewer on one snapshot.
- * Sign-off can clone a shared baseline into a personal layout, so it has to
+ * Sign-off can create a personal layout over a shared baseline, so it has to
  * take the same key that replacePersonalConceptLayout does or the two can race
  * onto the (snapshotId, userId) unique index.
  */
@@ -193,6 +193,17 @@ export async function assertSnapshotIsCurrent(
   }
 }
 
+/**
+ * Joins a layout to the concepts it shows: its own, or those of the layout it
+ * is based on.
+ */
+function showsConcept() {
+  return eq(
+    reviewConcepts.layoutId,
+    sql`coalesce(${reviewConceptLayouts.baseLayoutId}, ${reviewConceptLayouts.id})`,
+  );
+}
+
 /** Resolves one concept only when it belongs to the reviewer's active layout. */
 export async function conceptMembersForMutation(
   tx: ReviewTransaction,
@@ -213,10 +224,7 @@ export async function conceptMembersForMutation(
       pullRequestId: pullRequests.id,
     })
     .from(reviewConcepts)
-    .innerJoin(
-      reviewConceptLayouts,
-      eq(reviewConcepts.layoutId, reviewConceptLayouts.id),
-    )
+    .innerJoin(reviewConceptLayouts, showsConcept())
     .innerJoin(
       reviewSnapshots,
       eq(reviewConceptLayouts.snapshotId, reviewSnapshots.id),
@@ -268,9 +276,10 @@ export async function conceptMembersForMutation(
     activeLayouts.find((layout) => layout.userId === null);
   let resolved = candidate;
   if (active?.id !== candidate.layoutId) {
-    // The first sign-off clones a shared baseline into a personal layout, which
-    // re-mints every concept id. Re-resolve the same concept by stable key so a
-    // sign-off issued before the client refresh lands still succeeds.
+    // The first sign-off gives the reviewer a personal layout. One that copies
+    // the shared baseline names its concepts by new ids, so the same concept
+    // is re-resolved by stable key and a sign-off issued before the client
+    // refresh lands still succeeds.
     const [personal] =
       active && candidate.layoutUserId === null
         ? await tx
@@ -285,10 +294,7 @@ export async function conceptMembersForMutation(
               snapshotId: reviewConceptLayouts.snapshotId,
             })
             .from(reviewConcepts)
-            .innerJoin(
-              reviewConceptLayouts,
-              eq(reviewConcepts.layoutId, reviewConceptLayouts.id),
-            )
+            .innerJoin(reviewConceptLayouts, showsConcept())
             .where(
               and(
                 eq(reviewConceptLayouts.id, active.id),
@@ -317,6 +323,20 @@ export async function conceptMembersForMutation(
   return { ...resolved, members };
 }
 
+/**
+ * Rows one statement copying a layout writes. Copying a branch's baseline
+ * writes tens of thousands of members, and a single statement would pass
+ * PostgreSQL's 65,535 bind parameters.
+ */
+const LAYOUT_COPY_BATCH_SIZE = 1_000;
+
+/** Splits the rows a layout copy writes into statements of bounded size. */
+function* layoutCopyBatches<Row>(rows: readonly Row[]) {
+  for (let offset = 0; offset < rows.length; offset += LAYOUT_COPY_BATCH_SIZE) {
+    yield rows.slice(offset, offset + LAYOUT_COPY_BATCH_SIZE);
+  }
+}
+
 /** Permanently locks a reviewer's active layout at their first new sign-off. */
 export async function lockConceptLayoutForReviewer(
   tx: ReviewTransaction,
@@ -334,8 +354,22 @@ export async function lockConceptLayoutForReviewer(
     return;
   }
 
-  // A shared baseline cannot carry per-reviewer lock state. Clone it once so
-  // undoing a sign-off never makes grouping editable again for this reviewer.
+  // A shared baseline cannot carry per-reviewer lock state, so the reviewer
+  // gets a personal layout that holds it, and undoing a sign-off never makes
+  // grouping editable again for this reviewer. Read from versions, that layout
+  // only locks the baseline and shows its concepts; read from rows, it is a
+  // copy of the baseline.
+  if (reviewUnitStorageMode() === "versioned") {
+    await tx.insert(reviewConceptLayouts).values({
+      snapshotId: concept.snapshotId,
+      userId,
+      source: concept.layoutSource,
+      version: concept.layoutVersion,
+      baseLayoutId: concept.layoutId,
+      lockedAt,
+    });
+    return;
+  }
   const baselineConcepts = await tx.query.reviewConcepts.findMany({
     where: eq(reviewConcepts.layoutId, concept.layoutId),
     orderBy: [reviewConcepts.reviewOrder],
@@ -367,22 +401,30 @@ export async function lockConceptLayoutForReviewer(
     .returning({ id: reviewConceptLayouts.id });
   if (!personal)
     throw new Error("The review concept layout could not be locked");
-  const copiedConcepts = await tx
-    .insert(reviewConcepts)
-    .values(
-      baselineConcepts.map((item) => ({
-        layoutId: personal.id,
-        stableKey: item.stableKey,
-        title: item.title,
-        rationale: item.rationale,
-        reviewOrder: item.reviewOrder,
-        changedLineCount: item.changedLineCount,
-        fileCount: item.fileCount,
-        oversized: item.oversized,
-        memberUnitIds: item.memberUnitIds,
-      })),
-    )
-    .returning({ id: reviewConcepts.id, stableKey: reviewConcepts.stableKey });
+  const copiedConcepts: { id: string; stableKey: string }[] = [];
+  for (const batch of layoutCopyBatches(baselineConcepts)) {
+    copiedConcepts.push(
+      ...(await tx
+        .insert(reviewConcepts)
+        .values(
+          batch.map((item) => ({
+            layoutId: personal.id,
+            stableKey: item.stableKey,
+            title: item.title,
+            rationale: item.rationale,
+            reviewOrder: item.reviewOrder,
+            changedLineCount: item.changedLineCount,
+            fileCount: item.fileCount,
+            oversized: item.oversized,
+            memberUnitIds: item.memberUnitIds,
+          })),
+        )
+        .returning({
+          id: reviewConcepts.id,
+          stableKey: reviewConcepts.stableKey,
+        })),
+    );
+  }
   const copiedIdByStableKey = new Map(
     copiedConcepts.map((item) => [item.stableKey, item.id]),
   );
@@ -393,34 +435,32 @@ export async function lockConceptLayoutForReviewer(
       return copiedId ? [[item.id, copiedId] as const] : [];
     }),
   );
-  if (baselineMembers.length > 0) {
-    await tx.insert(reviewConceptMembers).values(
-      baselineMembers.flatMap((member) => {
-        const conceptId = copiedIdByBaselineId.get(member.conceptId);
-        return conceptId
-          ? [
-              {
-                layoutId: personal.id,
-                conceptId,
-                unitId: member.unitId,
-                snapshotId: concept.snapshotId,
-                memberOrder: member.memberOrder,
-              },
-            ]
-          : [];
-      }),
-    );
+  const copiedMembers = baselineMembers.flatMap((member) => {
+    const conceptId = copiedIdByBaselineId.get(member.conceptId);
+    return conceptId
+      ? [
+          {
+            layoutId: personal.id,
+            conceptId,
+            unitId: member.unitId,
+            snapshotId: concept.snapshotId,
+            memberOrder: member.memberOrder,
+          },
+        ]
+      : [];
+  });
+  for (const batch of layoutCopyBatches(copiedMembers)) {
+    await tx.insert(reviewConceptMembers).values(batch);
   }
-  if (baselineDependencies.length > 0) {
-    await tx.insert(reviewConceptDependencies).values(
-      baselineDependencies.flatMap((dependency) => {
-        const conceptId = copiedIdByBaselineId.get(dependency.conceptId);
-        const dependencyId = copiedIdByBaselineId.get(dependency.dependencyId);
-        return conceptId && dependencyId
-          ? [{ layoutId: personal.id, conceptId, dependencyId }]
-          : [];
-      }),
-    );
+  const copiedDependencies = baselineDependencies.flatMap((dependency) => {
+    const conceptId = copiedIdByBaselineId.get(dependency.conceptId);
+    const dependencyId = copiedIdByBaselineId.get(dependency.dependencyId);
+    return conceptId && dependencyId
+      ? [{ layoutId: personal.id, conceptId, dependencyId }]
+      : [];
+  });
+  for (const batch of layoutCopyBatches(copiedDependencies)) {
+    await tx.insert(reviewConceptDependencies).values(batch);
   }
   // Retain this check as an internal invariant and keep the copied map useful
   // when a malformed baseline is encountered inside the transaction.
