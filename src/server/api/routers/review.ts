@@ -116,7 +116,7 @@ import {
 } from "~/server/review/provider-thread";
 import { publishReviewComment } from "~/server/review/publish-comment";
 import {
-  holdPublishedUnits,
+  holdPublishedSnapshots,
   publishedSnapshot,
 } from "~/server/review/published-snapshots";
 import {
@@ -142,12 +142,12 @@ import {
   withdrawSignOffs,
 } from "~/server/review/sign-off";
 import {
-  activeSignOffsOnCode,
-  activeSignOffsOnUnits,
-  activeSignOffsWithUnits,
+  activeSignOffsOfUnits,
+  aiJobsAboutNoUnit,
   clientUnitIdsOf,
   conceptSourceLayoutId,
   hasSignOffSinceSnapshot,
+  invalidateSignOffsOnStableKeys,
   loadConceptMemberIds,
   loadReviewerSnapshotState,
   loadSnapshotUnits,
@@ -156,6 +156,7 @@ import {
   resolveUnitsForMember,
   reviewerWaitsOnMembers,
   reviewStateForMembers,
+  reviewWaitsOnCodes,
   signedOffSinceSnapshot,
   stableKeysOfNamedUnits,
   unitComments,
@@ -164,6 +165,7 @@ import {
   unitVersionIdOfUnit,
   unitVersionIdsByStableKey,
   waitingUnits,
+  writableVersionsForMember,
 } from "~/server/review/snapshot-units";
 import {
   analyzeFilesForSymbolPeek,
@@ -1436,6 +1438,9 @@ export const reviewRouter = createTRPCRouter({
             sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${input.pullRequestId}:${ctx.auth.userId}`}))`,
           );
           await holdSnapshotPublication(tx, [current]);
+          // Every sign-off names its pull request, so reading review state
+          // from versions takes them back by it; from rows, by the units of
+          // every revision.
           const withdrawn = await tx
             .update(signOffs)
             .set({ invalidatedAt: new Date() })
@@ -1443,10 +1448,12 @@ export const reviewRouter = createTRPCRouter({
               and(
                 eq(signOffs.userId, ctx.auth.userId),
                 isNull(signOffs.invalidatedAt),
-                inArray(
-                  signOffs.unitId,
-                  pullRequestUnitIds(tx, input.pullRequestId),
-                ),
+                reviewUnitStorageMode() === "versioned"
+                  ? eq(signOffs.pullRequestId, input.pullRequestId)
+                  : inArray(
+                      signOffs.unitId,
+                      pullRequestUnitIds(tx, input.pullRequestId),
+                    ),
               ),
             )
             .returning({ id: signOffs.id });
@@ -1760,43 +1767,50 @@ export const reviewRouter = createTRPCRouter({
         40,
         60_000,
       );
-      const rowOf = await unitRowIdsOf(ctx.db, input.unitIds);
-      const accessible = await resolveUnitsForMember(
+      // A unit read from versions waits by its code, so releasing it releases
+      // every wait on that code, wherever it was written; a unit read from
+      // rows releases the wait on its row and, reading from versions, every
+      // copy of it keyed by the same code.
+      const { versions, rest } = await writableVersionsForMember(
         ctx.db,
         ctx.auth.userId,
-        input.unitIds.map((id) => rowOf.get(id) ?? id),
-        ({ unit, pullRequest }) => ({
-          unitId: unit.id,
-          pullRequestId: pullRequest.id,
-          stableKey: unit.stableKey,
-          contentHash: unit.contentHash,
-        }),
-        { distinct: true, readFrom: "rows" },
+        input.unitIds,
       );
-      if (accessible.length === 0) throw new TRPCError({ code: "NOT_FOUND" });
-      // Read from versions, a wait carried to a later revision is a copy keyed
-      // by the same code and shows on it, so releasing one releases every
-      // copy of it.
+      const keyedVersions = versions.filter(({ authorized }) => authorized);
+      const rowOf = await unitRowIdsOf(ctx.db, rest);
+      const accessible =
+        rest.length > 0
+          ? await resolveUnitsForMember(
+              ctx.db,
+              ctx.auth.userId,
+              rest.map((id) => rowOf.get(id) ?? id),
+              ({ unit, pullRequest }) => ({
+                unitId: unit.id,
+                pullRequestId: pullRequest.id,
+                stableKey: unit.stableKey,
+                contentHash: unit.contentHash,
+              }),
+              { distinct: true, readFrom: "rows" },
+            )
+          : [];
+      if (accessible.length === 0 && keyedVersions.length === 0) {
+        throw new TRPCError({ code: "NOT_FOUND" });
+      }
       const keyed = reviewUnitStorageMode() === "versioned";
+      const codes = [...keyedVersions, ...(keyed ? accessible : [])];
       const released = await ctx.db
         .delete(reviewWaits)
         .where(
           and(
             eq(reviewWaits.userId, ctx.auth.userId),
             or(
-              inArray(
-                reviewWaits.unitId,
-                accessible.map(({ unitId }) => unitId),
-              ),
-              ...(keyed
-                ? accessible.map((unit) =>
-                    and(
-                      eq(reviewWaits.pullRequestId, unit.pullRequestId),
-                      eq(reviewWaits.stableKey, unit.stableKey),
-                      eq(reviewWaits.contentHash, unit.contentHash),
-                    ),
+              accessible.length > 0
+                ? inArray(
+                    reviewWaits.unitId,
+                    accessible.map(({ unitId }) => unitId),
                   )
-                : []),
+                : undefined,
+              codes.length > 0 ? reviewWaitsOnCodes(codes) : undefined,
             ),
           ),
         )
@@ -1806,20 +1820,30 @@ export const reviewRouter = createTRPCRouter({
           stableKey: reviewWaits.stableKey,
           contentHash: reviewWaits.contentHash,
         });
+      /** Whether a released wait watches the same code. */
+      const releasesCode = (code: {
+        pullRequestId: string;
+        stableKey: string;
+        contentHash: string;
+      }) =>
+        released.some(
+          (wait) =>
+            wait.pullRequestId === code.pullRequestId &&
+            wait.stableKey === code.stableKey &&
+            wait.contentHash === code.contentHash,
+        );
+      const versionOf = new Map(
+        keyedVersions.map((version) => [version.requestedId, version]),
+      );
       const authorized = new Map(accessible.map((unit) => [unit.unitId, unit]));
       /** The authorized row a requested id names, if any. */
       const authorizedRow = (id: string) => authorized.get(rowOf.get(id) ?? id);
       const releasedRows = new Set(
         accessible
-          .filter((unit) =>
-            released.some(
-              (wait) =>
-                wait.unitId === unit.unitId ||
-                (keyed &&
-                  wait.pullRequestId === unit.pullRequestId &&
-                  wait.stableKey === unit.stableKey &&
-                  wait.contentHash === unit.contentHash),
-            ),
+          .filter(
+            (unit) =>
+              released.some((wait) => wait.unitId === unit.unitId) ||
+              (keyed && releasesCode(unit)),
           )
           .map(({ unitId }) => unitId),
       );
@@ -1828,8 +1852,12 @@ export const reviewRouter = createTRPCRouter({
         // Both, because a request can name a unit whose row another tab or a
         // poll already removed: it is deleted here by nobody, yet the caller
         // still believes it is paused and still has to be told otherwise.
-        authorizedUnitIds: requested.filter((id) => authorizedRow(id)),
+        authorizedUnitIds: requested.filter(
+          (id) => versionOf.has(id) || authorizedRow(id),
+        ),
         releasedUnitIds: requested.filter((id) => {
+          const version = versionOf.get(id);
+          if (version) return releasesCode(version);
           const row = authorizedRow(id);
           return row !== undefined && releasedRows.has(row.unitId);
         }),
@@ -2243,7 +2271,7 @@ export const reviewRouter = createTRPCRouter({
             eq(aiJobs.agentVersion, CURRENT_AI_AGENT_VERSION),
             eq(aiJobs.kind, "review"),
             eq(aiJobs.status, "completed"),
-            isNull(aiJobs.unitId),
+            aiJobsAboutNoUnit(aiJobs),
           ),
           orderBy: [desc(aiJobs.createdAt)],
         }),
@@ -2349,7 +2377,7 @@ export const reviewRouter = createTRPCRouter({
           eq(aiJobs.userId, ctx.auth.userId),
           eq(aiJobs.agentVersion, CURRENT_AI_AGENT_VERSION),
           eq(aiJobs.kind, "review"),
-          isNull(aiJobs.unitId),
+          aiJobsAboutNoUnit(aiJobs),
           isNull(aiJobs.parentJobId),
         ),
         orderBy: [desc(aiJobs.createdAt)],
@@ -2390,7 +2418,7 @@ export const reviewRouter = createTRPCRouter({
       // The reply is recorded after the provider accepts it, so a retired
       // revision is refused before anything is posted.
       await ctx.db.transaction((tx) =>
-        holdPublishedUnits(tx, [scope.unitRowId]),
+        holdPublishedSnapshots(tx, [scope.snapshotId]),
       );
       try {
         const thread = await attachedProviderThread(
@@ -2438,7 +2466,8 @@ export const reviewRouter = createTRPCRouter({
             unitId: scope.unitRowId,
             pullRequestId: scope.pullRequestId,
             path: scope.path,
-            unitVersionId: unitVersionIdOfUnit(scope.unitRowId),
+            unitVersionId:
+              scope.unitVersionId ?? unitVersionIdOfUnit(scope.unitRowId),
             userId: ctx.auth.userId,
             source: "user",
             body: input.body,
@@ -3705,10 +3734,12 @@ export const reviewRouter = createTRPCRouter({
           { allowHistorical: true },
         );
         if (!file) throw new TRPCError({ code: "NOT_FOUND" });
+        // Members as the client names them: versions, signed off and waited
+        // on by their code, when the snapshot is read from versions.
         const members = await loadSnapshotUnits(
           tx,
           { snapshotFileId: file.id },
-          { include: "reviewable", readFrom: "rows" },
+          { include: "reviewable" },
         );
         if (members.length === 0) {
           throw new TRPCError({
@@ -3719,23 +3750,18 @@ export const reviewRouter = createTRPCRouter({
         await tx.execute(
           sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${file.pullRequestId}:${ctx.auth.userId}`}))`,
         );
-        const memberIds = members.map(({ id }) => id);
         const memberCodes = members.map((member) => ({
           ...member,
           pullRequestId: file.pullRequestId,
           unitStorage: file.unitStorage,
         }));
-        // Read from versions, a member is also waiting or signed off by a
-        // wait or review of its code that another revision's row holds.
-        const [waits, active, activeOnCode] = await Promise.all([
+        const [waits, active] = await Promise.all([
           waitingUnits(tx, ctx.auth.userId, memberCodes),
-          activeSignOffsOnUnits(tx, ctx.auth.userId, memberIds),
-          activeSignOffsOnCode(tx, ctx.auth.userId, memberCodes),
+          activeSignOffsOfUnits(tx, ctx.auth.userId, memberCodes),
         ]);
         const skippedIds = new Set([
           ...waits,
           ...active.map(({ unitId }) => unitId),
-          ...activeOnCode.map(({ unitId }) => unitId),
         ]);
         const outstanding = members.filter(
           (member) => !skippedIds.has(member.id),
@@ -3770,7 +3796,6 @@ export const reviewRouter = createTRPCRouter({
           tx,
           ctx.auth.userId,
           memberInputs,
-          { rows: true },
         );
         const writes: PersistedSignOff[] = [];
         for (const { unitId } of memberInputs) {
@@ -3782,10 +3807,9 @@ export const reviewRouter = createTRPCRouter({
         await finalizeSignOffs(tx, ctx.auth.userId, writes);
         return {
           snapshotFileId: file.id,
-          signedUnitIds: await clientIdsOfRows(
-            tx,
-            writes.filter((write) => write.added).map(({ unitId }) => unitId),
-          ),
+          signedUnitIds: writes
+            .filter((write) => write.added)
+            .map(({ input }) => input.unitId),
         };
       }),
     ),
@@ -3812,7 +3836,6 @@ export const reviewRouter = createTRPCRouter({
             },
             include: "reviewable",
             order: "none",
-            readFrom: "rows",
           },
         );
         if (members.length === 0) {
@@ -3822,61 +3845,69 @@ export const reviewRouter = createTRPCRouter({
           sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${file.pullRequestId}:${ctx.auth.userId}`}))`,
         );
         await holdSnapshotPublication(tx, [file]);
-        const active = await activeSignOffsWithUnits(
-          tx,
-          ctx.auth.userId,
-          members.map(({ id }) => id),
-        );
-        // Read from versions, a member also shows as signed off by a review of
-        // its code that an earlier revision's row holds.
-        const signedRows = new Set(active.map(({ unitId }) => unitId));
+        // A member read from versions is signed off by a review of its code,
+        // wherever it was written; one read from rows by a review on its row.
         const complexityOf = new Map(
           members.map(({ id, complexity }) => [id, complexity]),
         );
-        for (const { unitId, signOff } of await activeSignOffsOnCode(
-          tx,
-          ctx.auth.userId,
-          members.map((member) => ({
-            ...member,
-            pullRequestId: file.pullRequestId,
-            unitStorage: file.unitStorage,
-          })),
-        )) {
-          if (signedRows.has(unitId)) continue;
-          signedRows.add(unitId);
-          active.push({
-            id: signOff.id,
-            unitId,
-            signedOffAt: signOff.signedOffAt,
-            durationSeconds: signOff.durationSeconds,
-            complexity: complexityOf.get(unitId) ?? 0,
-            pullRequestId: file.pullRequestId,
-            stableKey: signOff.stableKey ?? "",
-          });
-        }
+        const active = [
+          ...new Map(
+            (
+              await activeSignOffsOfUnits(
+                tx,
+                ctx.auth.userId,
+                members.map((member) => ({
+                  ...member,
+                  pullRequestId: file.pullRequestId,
+                  unitStorage: file.unitStorage,
+                })),
+              )
+            )
+              .toReversed()
+              .map(({ unitId, signOff }) => [
+                unitId,
+                {
+                  unitId,
+                  signedOffAt: signOff.signedOffAt,
+                  durationSeconds: signOff.durationSeconds,
+                  complexity: complexityOf.get(unitId) ?? 0,
+                },
+              ]),
+          ).values(),
+        ];
         if (active.length === 0) {
           return { snapshotFileId: file.id, unreviewedUnitIds: [] };
         }
-        const lineage = await unitsWithStableKeys(tx, [
-          {
-            pullRequestId: file.pullRequestId,
-            stableKeys: members.map(({ stableKey }) => stableKey),
-          },
-        ]);
-        const withdrawn = await tx
-          .update(signOffs)
-          .set({ invalidatedAt: new Date() })
-          .where(
-            and(
-              eq(signOffs.userId, ctx.auth.userId),
-              isNull(signOffs.invalidatedAt),
-              inArray(
-                signOffs.unitId,
-                lineage.map(({ id }) => id),
-              ),
-            ),
-          )
-          .returning({ id: signOffs.id });
+        // Taking a file back withdraws every revision's sign-off of its
+        // units: by their stable keys reading from versions, through every
+        // revision's units with those keys reading from rows.
+        const stableKeys = members.map(({ stableKey }) => stableKey);
+        const withdrawn =
+          reviewUnitStorageMode() === "versioned"
+            ? await invalidateSignOffsOnStableKeys(
+                tx,
+                ctx.auth.userId,
+                file.pullRequestId,
+                stableKeys,
+              )
+            : await tx
+                .update(signOffs)
+                .set({ invalidatedAt: new Date() })
+                .where(
+                  and(
+                    eq(signOffs.userId, ctx.auth.userId),
+                    isNull(signOffs.invalidatedAt),
+                    inArray(
+                      signOffs.unitId,
+                      (
+                        await unitsWithStableKeys(tx, [
+                          { pullRequestId: file.pullRequestId, stableKeys },
+                        ])
+                      ).map(({ id }) => id),
+                    ),
+                  ),
+                )
+                .returning({ id: signOffs.id });
         recordSignOffChanges(tx, { removed: withdrawn.map(({ id }) => id) });
         if (input.sessionId) {
           const session = await tx.query.reviewSessions.findFirst({
@@ -3908,10 +3939,7 @@ export const reviewRouter = createTRPCRouter({
         }
         return {
           snapshotFileId: file.id,
-          unreviewedUnitIds: await clientIdsOfRows(
-            tx,
-            active.map(({ unitId }) => unitId),
-          ),
+          unreviewedUnitIds: active.map(({ unitId }) => unitId),
         };
       }),
     ),

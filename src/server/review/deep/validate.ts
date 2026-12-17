@@ -15,10 +15,7 @@ import { resolveAiModel } from "~/server/ai/models";
 import { accumulateAiUsage, providerUsage } from "~/server/ai/usage";
 import type { db as database } from "~/server/db";
 import { observeOperation } from "~/server/observability/sentry";
-import {
-  unitRowIdsOf,
-  unitVersionsOfUnits,
-} from "~/server/review/snapshot-units";
+import { unitRecordIdsOf } from "~/server/review/snapshot-units";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
 import {
   type AnchorRange,
@@ -726,15 +723,15 @@ async function persistValidation(
   resealed: ReadonlyMap<string, string>,
 ): Promise<void> {
   // A finding is anchored to a unit as the review read it, which may be its
-  // version; the finding row names the `review_unit` row.
-  const rowOf = await unitRowIdsOf(
+  // version; the finding row names that version and still the `review_unit`
+  // row of the same code.
+  const recordOf = await unitRecordIdsOf(
     db,
     findings.flatMap(({ unitId }) => (unitId ? [unitId] : [])),
   );
-  /** The row a finding's unit is stored as, or null without one. */
-  const unitRow = (finding: DeepReviewValidatedFinding) =>
-    finding.unitId ? (rowOf.get(finding.unitId) ?? null) : null;
-  const versions = unitVersionsOfUnits(db, findings.map(unitRow));
+  /** The ids a finding's unit is stored as, if it has one. */
+  const unitRecord = (finding: DeepReviewValidatedFinding) =>
+    finding.unitId ? recordOf.get(finding.unitId) : undefined;
   const values: PgUpdateSetSource<typeof aiReviewFindings> = {
     state: settledColumn(
       findings,
@@ -776,11 +773,15 @@ async function persistValidation(
       aiReviewFindings.anchorAmbiguous,
       (finding) => finding.anchorAmbiguous,
     ),
-    unitId: settledColumn(findings, aiReviewFindings.unitId, unitRow),
+    unitId: settledColumn(
+      findings,
+      aiReviewFindings.unitId,
+      (finding) => unitRecord(finding)?.unitId ?? null,
+    ),
     unitVersionId: settledColumn(
       findings,
       aiReviewFindings.unitVersionId,
-      (finding) => versions.of(unitRow(finding)),
+      (finding) => unitRecord(finding)?.unitVersionId ?? null,
     ),
   };
   if (resealed.size > 0) {
@@ -793,7 +794,6 @@ async function persistValidation(
     )}, ${aiReviewFindings.encryptedContent})`;
   }
   await db
-    .with(versions.cte)
     .update(aiReviewFindings)
     .set(values)
     .where(

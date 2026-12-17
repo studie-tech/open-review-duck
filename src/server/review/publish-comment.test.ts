@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   providerForReviewerWrite: vi.fn(),
-  holdPublishedUnits: vi.fn(),
+  holdPublishedSnapshots: vi.fn(),
   providerScopeForUnit: vi.fn(),
   reviewUnitContainsLine: vi.fn(() => true),
 }));
@@ -12,7 +12,7 @@ vi.mock("~/server/providers/user-credentials", () => ({
 }));
 
 vi.mock("~/server/review/published-snapshots", () => ({
-  holdPublishedUnits: mocks.holdPublishedUnits,
+  holdPublishedSnapshots: mocks.holdPublishedSnapshots,
 }));
 
 vi.mock("~/server/review/provider-thread", () => ({
@@ -38,6 +38,7 @@ const publishedComment = {
 const scope = {
   unitId: "unit-1",
   unitRowId: "unit-1",
+  unitVersionId: null,
   path: "src/example.ts",
   startLine: 1,
   endLine: 40,
@@ -160,6 +161,8 @@ describe("publishReviewComment", () => {
     ).rejects.toThrow(
       "GitHub only accepts comments on changed lines and the 3 lines around them.",
     );
-    expect(mocks.holdPublishedUnits).toHaveBeenCalledWith(db, [scope.unitId]);
+    expect(mocks.holdPublishedSnapshots).toHaveBeenCalledWith(db, [
+      scope.snapshotId,
+    ]);
   });
 });

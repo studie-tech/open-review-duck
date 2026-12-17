@@ -48,7 +48,10 @@ import { mapAiStartError } from "~/server/ai/start-errors";
 import { isLocalDeployment } from "~/server/deployment";
 import { cancelDeepReviewTree } from "~/server/review/deep/cancel";
 import { deepReviewRunPayload } from "~/server/review/deep/payload";
-import { aiJobsAboutUnit } from "~/server/review/snapshot-units";
+import {
+  aiJobsAboutNoUnit,
+  aiJobsAboutUnit,
+} from "~/server/review/snapshot-units";
 import { enforceRateLimit } from "~/server/security/rate-limit";
 import {
   assertSafeRemoteUrl,
@@ -685,7 +688,7 @@ export const aiRouter = createTRPCRouter({
             eq(aiJobs.kind, "review"),
             eq(aiJobs.reviewScope, "pull_request"),
             isNull(aiJobs.parentJobId),
-            isNull(aiJobs.unitId),
+            aiJobsAboutNoUnit(aiJobs),
           ),
         )
         .orderBy(aiJobs.pullRequestId, desc(aiJobs.createdAt), desc(aiJobs.id));
@@ -708,7 +711,7 @@ export const aiRouter = createTRPCRouter({
           eq(aiJobs.userId, ctx.auth.userId),
           eq(aiJobs.kind, "review"),
           eq(aiJobs.reviewScope, "pull_request"),
-          isNull(aiJobs.unitId),
+          aiJobsAboutNoUnit(aiJobs),
           isNull(aiJobs.parentJobId),
         ),
         orderBy: (table, { desc }) => [desc(table.createdAt), desc(table.id)],
@@ -764,7 +767,7 @@ export const aiRouter = createTRPCRouter({
             eq(aiJobs.kind, "review"),
             eq(aiJobs.reviewScope, "pull_request"),
             isNull(aiJobs.parentJobId),
-            isNull(aiJobs.unitId),
+            aiJobsAboutNoUnit(aiJobs),
           ),
           orderBy: (table, { desc }) => [desc(table.createdAt), desc(table.id)],
         })) ?? null

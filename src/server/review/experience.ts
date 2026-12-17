@@ -13,7 +13,7 @@ import {
 } from "drizzle-orm";
 import { reviewEvents, signOffs, users } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
-import { joinedUnit } from "./snapshot-units";
+import { signOffComplexity } from "./snapshot-units";
 
 /** Calculates experience awarded for a completed review unit. */
 export function reviewExperience(complexity: number, durationSeconds: number) {
@@ -154,7 +154,7 @@ async function recordReviews(
   added: readonly string[],
 ) {
   if (added.length === 0) return 0;
-  const signedUnit = joinedUnit(signOffs.unitId);
+  const complexity = signOffComplexity();
   const recorded = await tx
     .insert(reviewEvents)
     .select(
@@ -171,9 +171,9 @@ async function recordReviews(
             semanticHash: signOffs.semanticHash,
             signedOffAt: signOffs.signedOffAt,
             durationSeconds: signOffs.durationSeconds,
-            complexity: signedUnit.columns.complexity,
+            complexity: sql<number>`${complexity}`.as("complexity"),
             experience: experienceSql(
-              sql`${signedUnit.columns.complexity}`,
+              complexity,
               sql`${signOffs.durationSeconds}`,
             ).as("experience"),
             carriedOver: sql`false`.as("carriedOver"),
@@ -181,19 +181,19 @@ async function recordReviews(
           },
         )
         .from(signOffs)
-        .innerJoin(signedUnit.table, signedUnit.on)
         .where(
           and(
             sql`${signOffs.id} = any(${idArray(added)})`,
             eq(signOffs.userId, userId),
             isNull(signOffs.invalidatedAt),
+            sql`${complexity} is not null`,
           ),
         )
         .orderBy(
           signOffs.signedOffAt,
           signOffs.semanticHash,
           signOffs.durationSeconds,
-          sql`${signedUnit.columns.complexity} desc`,
+          sql`${complexity} desc`,
         ),
     )
     .onConflictDoUpdate({

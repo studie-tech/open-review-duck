@@ -203,6 +203,7 @@ function databaseWithAssistanceMode(
   const findMany = vi.fn(async () => [{ id: "unit-1" }]);
   const db = {
     select: () => chain,
+    execute: async () => ({ rows: [] }),
     query: {
       reviewSnapshots: { findFirst: async () => ({ id: "snapshot-1" }) },
       aiPreferences: {

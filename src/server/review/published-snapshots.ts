@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { type AnyColumn, gt } from "drizzle-orm";
+import { type AnyColumn, gt, inArray } from "drizzle-orm";
 import { reviewSnapshots } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import { lockSnapshotsOfUnits } from "./snapshot-units";
@@ -36,7 +36,30 @@ export async function holdPublishedUnits(
   unitIds: readonly string[],
 ) {
   if (unitIds.length === 0) return;
-  const snapshots = await lockSnapshotsOfUnits(tx, unitIds);
+  refuseRetired(await lockSnapshotsOfUnits(tx, unitIds));
+}
+
+/**
+ * Holds these snapshots published until the transaction ends, or refuses the
+ * write with CONFLICT when retention has retired one, as
+ * {@link holdPublishedUnits} does for the snapshots of units.
+ */
+export async function holdPublishedSnapshots(
+  tx: Transaction,
+  snapshotIds: readonly string[],
+) {
+  if (snapshotIds.length === 0) return;
+  refuseRetired(
+    await tx
+      .select({ version: reviewSnapshots.version })
+      .from(reviewSnapshots)
+      .where(inArray(reviewSnapshots.id, [...new Set(snapshotIds)]))
+      .for("share"),
+  );
+}
+
+/** Refuses a write that names a snapshot retention has retired. */
+function refuseRetired(snapshots: ReadonlyArray<{ version: number }>) {
   if (snapshots.some(({ version }) => version <= 0)) {
     throw new TRPCError({
       code: "CONFLICT",

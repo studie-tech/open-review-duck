@@ -24,10 +24,12 @@ import {
 } from "~/server/providers/types";
 import { providerForReviewDecision } from "~/server/providers/user-credentials";
 import {
+  legacyUnitRow,
   type ReviewUnitRow,
   resolveUnitsWithProviderForMember,
   unitRowIdsOf,
 } from "~/server/review/snapshot-units";
+import { readsUnitVersions } from "~/server/review/unit-storage-mode";
 import { enforceRateLimit } from "~/server/security/rate-limit";
 import { providerSyncErrorMessage } from "~/server/sync/error";
 
@@ -148,7 +150,9 @@ export async function providerScopeForUnit(
       endLine: unit.endLine,
       relatedRanges: unit.relatedRanges,
       changeType: unit.changeType,
+      stableKey: unit.stableKey,
       snapshotId: unit.snapshotId,
+      unitStorage: snapshot.unitStorage,
       snapshotHeadSha: snapshot.headSha,
       snapshotBaseSha: snapshot.baseSha,
       pullRequestId: pullRequest.id,
@@ -162,12 +166,20 @@ export async function providerScopeForUnit(
   );
   // A unit of a repository without a provider has no conversations.
   if (!resolved?.connection) throw new TRPCError({ code: "NOT_FOUND" });
-  // A comment is recorded against a `review_unit` row, which a unit read
-  // from versions names through the snapshot it was resolved in.
-  const unitRowId =
-    (await unitRowIdsOf(db, [resolved.unitId])).get(resolved.unitId) ??
-    resolved.unitId;
-  const scope = { ...resolved, unitRowId, connection: resolved.connection };
+  // A comment on a unit read from versions is recorded on its version, and
+  // still on the `review_unit` row the snapshot it was resolved in holds for
+  // it; one read from rows on that row alone.
+  const versioned = readsUnitVersions(resolved);
+  const unitRowId = versioned
+    ? await legacyUnitRow(db, resolved)
+    : ((await unitRowIdsOf(db, [resolved.unitId])).get(resolved.unitId) ??
+      resolved.unitId);
+  const scope = {
+    ...resolved,
+    unitRowId,
+    unitVersionId: versioned ? resolved.unitId : null,
+    connection: resolved.connection,
+  };
   if (
     scope.snapshotHeadSha !== scope.headSha ||
     scope.snapshotBaseSha !== scope.baseSha

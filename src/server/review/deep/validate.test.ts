@@ -1,5 +1,5 @@
-import type { SQL, Subquery } from "drizzle-orm";
-import { PgDialect, QueryBuilder } from "drizzle-orm/pg-core";
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("~/env", () => ({
@@ -118,8 +118,6 @@ async function openFinding(id: string, ciphertext: string) {
 interface RecordedUpdate {
   values: Record<string, unknown>;
   where: unknown;
-  /** The common table expressions the statement was given. */
-  with: unknown[];
 }
 
 const dialect = new PgDialect();
@@ -139,17 +137,24 @@ interface EvidenceLink {
 function fakeDatabase(rows: readonly FindingRow[]) {
   const updates: RecordedUpdate[] = [];
   const links: EvidenceLink[] = [];
+  const versionLookups: unknown[] = [];
   /** Records one update statement with the expressions it is given. */
-  const update = (ctes: unknown[]) => () => ({
+  const update = () => ({
     set: (values: Record<string, unknown>) => ({
       where: async (predicate: unknown) => {
-        updates.push({ values, where: predicate, with: ctes });
+        updates.push({ values, where: predicate });
       },
     }),
   });
   const db = {
-    $with: new QueryBuilder().$with,
-    with: (...ctes: unknown[]) => ({ update: update(ctes) }),
+    // Every unit of the fixture is stored as a version of the same name.
+    execute: async (query: unknown) => {
+      versionLookups.push(query);
+      const [ids] = boundParams(query) as [string[]];
+      return {
+        rows: ids.map((id) => ({ unit_id: id, version_id: `version-${id}` })),
+      };
+    },
     select: () => ({
       from: () => ({
         where: async () =>
@@ -161,7 +166,7 @@ function fakeDatabase(rows: readonly FindingRow[]) {
             })),
       }),
     }),
-    update: update([]),
+    update,
     insert: () => ({
       values: (rowsToInsert: EvidenceLink[]) => ({
         onConflictDoNothing: async () => {
@@ -173,7 +178,7 @@ function fakeDatabase(rows: readonly FindingRow[]) {
       throw new Error("validation must never delete a finding");
     },
   };
-  return { db: db as never, updates, links };
+  return { db: db as never, updates, links, versionLookups };
 }
 
 interface StubModelOptions {
@@ -310,7 +315,7 @@ describe("anchoring", () => {
         ].join("\n"),
       }),
     ];
-    const { db, updates } = fakeDatabase(rows);
+    const { db, updates, versionLookups } = fakeDatabase(rows);
     const result = await validateFileFindings(
       db,
       validationInput({
@@ -327,15 +332,12 @@ describe("anchoring", () => {
       "f1",
       "unit-alpha",
     ]);
-    // The unit's version comes from one expression over every settled unit,
-    // which the statement reads once.
+    // The units' versions are read once, for every settled unit.
     expect(boundParams(updates[0]?.values.unitVersionId)).toEqual([
       "f1",
-      "unit-alpha",
+      "version-unit-alpha",
     ]);
-    expect(updates[0]?.with).toHaveLength(1);
-    const [versions] = (updates[0]?.with ?? []) as Subquery[];
-    expect(boundParams(versions?._.sql)).toEqual([["unit-alpha"]]);
+    expect(versionLookups).toHaveLength(1);
   });
 
   it("keeps a snippet that matches nothing, in the file-level bucket", async () => {
