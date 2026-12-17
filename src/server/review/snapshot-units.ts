@@ -967,9 +967,10 @@ export function aiJobsAboutUnit(
  * It is the version the unit's snapshot file lists with the unit's stable key
  * and semantic hash, and null for a unit of a snapshot stored without
  * versions. A statement that writes many units resolves them together with
- * {@link unitVersionsOfUnits}.
+ * {@link unitVersionsOfUnits}. Given a column, it is the version of the unit
+ * each row of the outer statement names.
  */
-export function unitVersionIdOfUnit(unitId: string): SQL {
+export function unitVersionIdOfUnit(unitId: string | AnyColumn): SQL {
   const unitTable = sql.identifier(getTableName(reviewUnits));
   const snapshotTable = sql.identifier(getTableName(reviewSnapshots));
   const fileTable = sql.identifier(getTableName(snapshotFiles));
@@ -985,7 +986,7 @@ export function unitVersionIdOfUnit(unitId: string): SQL {
       and version."stableKey" = unit."stableKey"
       and version."semanticHash" = unit."semanticHash"
       and version.id = any(file."unitIds")
-    where unit.id = ${unitId}::uuid
+    where unit.id = ${typeof unitId === "string" ? sql`${unitId}::uuid` : unitId}
     limit 1
   )`;
 }
@@ -1105,6 +1106,7 @@ export interface LatestMember {
   id: string;
   stableKey: string;
   semanticHash: string;
+  contentHash: string;
   complexity: number;
   requiresReReview: boolean;
   snapshotId: string;
@@ -1145,6 +1147,7 @@ export async function latestMembersByStableKey(
       id: reviewUnits.id,
       stableKey: reviewUnits.stableKey,
       semanticHash: reviewUnits.semanticHash,
+      contentHash: reviewUnits.contentHash,
       complexity: reviewUnits.complexity,
       requiresReReview: reviewUnits.requiresReReview,
       snapshotId: reviewUnits.snapshotId,
@@ -1463,6 +1466,7 @@ export function conceptMemberUnits(db: SelectReader, conceptId: string) {
       id: reviewUnits.id,
       complexity: reviewUnits.complexity,
       semanticHash: reviewUnits.semanticHash,
+      contentHash: reviewUnits.contentHash,
       stableKey: reviewUnits.stableKey,
       memberOrder: reviewConceptMembers.memberOrder,
     })
@@ -1617,6 +1621,103 @@ export async function waitingUnitIds(
 }
 
 /**
+ * Lists which of these units one reviewer is waiting on, stopping after
+ * `limit` when the caller only asks whether any is.
+ *
+ * Read from versions, a unit is also waiting when a wait on another row names
+ * its code, `(pullRequestId, stableKey, contentHash)`, as the reader shows it.
+ * Read from rows, only a wait on the unit's own row counts.
+ */
+export async function waitingUnits(
+  db: SelectReader,
+  userId: string,
+  units: ReadonlyArray<{
+    id: string;
+    pullRequestId: string;
+    stableKey: string;
+    contentHash: string;
+  }>,
+  options: { limit?: number } = {},
+) {
+  if (units.length === 0) return [];
+  const waiting = new Set(
+    await waitingUnitIds(
+      db,
+      userId,
+      units.map(({ id }) => id),
+      options,
+    ),
+  );
+  if (
+    reviewUnitStorageMode() === "legacy" ||
+    (options.limit !== undefined && waiting.size >= options.limit)
+  ) {
+    return [...waiting];
+  }
+  const unitsOfCode = new Map<string, string[]>();
+  const keysByPullRequest = new Map<string, Set<string>>();
+  for (const unit of units) {
+    const code = `${unit.pullRequestId}\u0000${unit.stableKey}\u0000${unit.contentHash}`;
+    unitsOfCode.set(code, [...(unitsOfCode.get(code) ?? []), unit.id]);
+    const keys = keysByPullRequest.get(unit.pullRequestId) ?? new Set();
+    keys.add(unit.stableKey);
+    keysByPullRequest.set(unit.pullRequestId, keys);
+  }
+  const waits = await db
+    .select({
+      pullRequestId: reviewWaits.pullRequestId,
+      stableKey: reviewWaits.stableKey,
+      contentHash: reviewWaits.contentHash,
+    })
+    .from(reviewWaits)
+    .where(
+      and(
+        eq(reviewWaits.userId, userId),
+        or(
+          ...[...keysByPullRequest].map(([pullRequestId, keys]) =>
+            and(
+              eq(reviewWaits.pullRequestId, pullRequestId),
+              inArray(reviewWaits.stableKey, [...keys]),
+            ),
+          ),
+        ),
+      ),
+    );
+  for (const wait of waits) {
+    for (const id of unitsOfCode.get(
+      `${wait.pullRequestId}\u0000${wait.stableKey}\u0000${wait.contentHash}`,
+    ) ?? []) {
+      waiting.add(id);
+    }
+  }
+  const ids = [...waiting];
+  return options.limit === undefined ? ids : ids.slice(0, options.limit);
+}
+
+/**
+ * Reads the review keys of these `review_unit` rows: the pull request, stable
+ * key and hashes that name their code, with their complexity. Callers have
+ * already authorized the units.
+ */
+export function reviewKeysOfUnits(
+  db: SelectReader,
+  unitIds: readonly string[],
+) {
+  return db
+    .select({
+      id: reviewUnits.id,
+      pullRequestId: reviewSnapshots.pullRequestId,
+      stableKey: reviewUnits.stableKey,
+      semanticHash: reviewUnits.semanticHash,
+      contentHash: reviewUnits.contentHash,
+      complexity: reviewUnits.complexity,
+    })
+    .from(reviewUnits)
+    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
+    .where(inArray(reviewUnits.id, [...new Set(unitIds)]));
+}
+
+/**
  * Reads one reviewer's waits on members of one snapshot, each named by the
  * member's id as the snapshot is read.
  */
@@ -1653,38 +1754,72 @@ export async function reviewerWaitsOnMembers(
 }
 
 /**
- * Reads every reviewer's sign-offs, waits and comments on the units of some
- * pull requests, for export. Read from versions, a record is found by the
- * pull request it carries as well as by its unit.
+ * Reads every reviewer's sign-offs, waits and comments on the published
+ * snapshots of some pull requests, for export, each naming its unit as
+ * {@link loadSnapshotUnits} names it.
+ *
+ * Read from versions, a record is found by the pull request it carries and
+ * names the version its row's snapshot lists for the row, or the row when
+ * that snapshot is stored without versions. Read from rows, it is found and
+ * named by its row. Either way the statement takes the pull requests as one
+ * parameter rather than one per unit.
  */
-export async function reviewRecordsOfUnits(
+export async function reviewRecordsOfPullRequests(
   db: SelectReader,
-  unitIds: readonly string[],
   pullRequestIds: readonly string[],
 ) {
-  if (unitIds.length === 0) return { signOffs: [], waits: [], comments: [] };
-  const byPullRequest = reviewUnitStorageMode() === "versioned";
-  /** Matches records on the units, or carrying one of the pull requests. */
-  const recordsOf = (unitId: AnyColumn, pullRequestId: AnyColumn) =>
-    byPullRequest && pullRequestIds.length > 0
-      ? or(
-          inArray(pullRequestId, [...pullRequestIds]),
-          inArray(unitId, [...unitIds]),
-        )
-      : inArray(unitId, [...unitIds]);
+  if (pullRequestIds.length === 0) {
+    return { signOffs: [], waits: [], comments: [] };
+  }
+  const subjects = sql`${sql.param([...new Set(pullRequestIds)])}::uuid[]`;
+  if (reviewUnitStorageMode() === "versioned") {
+    /** Matches records carrying one of the pull requests. */
+    const onSubjects = (column: AnyColumn) => sql`${column} = any(${subjects})`;
+    const [signOffRecords, waits, comments] = await Promise.all([
+      db
+        .select({
+          ...getTableColumns(signOffs),
+          unitId: sql<string>`coalesce(${signOffs.unitVersionId}, ${unitVersionIdOfUnit(signOffs.unitId)}, ${signOffs.unitId})`,
+        })
+        .from(signOffs)
+        .where(onSubjects(signOffs.pullRequestId)),
+      db
+        .select({
+          ...getTableColumns(reviewWaits),
+          unitId: sql<string>`coalesce(${unitVersionIdOfUnit(reviewWaits.unitId)}, ${reviewWaits.unitId})`,
+        })
+        .from(reviewWaits)
+        .where(onSubjects(reviewWaits.pullRequestId)),
+      db
+        .select({
+          ...getTableColumns(reviewComments),
+          unitId: sql<string>`coalesce(${reviewComments.unitVersionId}, ${unitVersionIdOfUnit(reviewComments.unitId)}, ${reviewComments.unitId})`,
+        })
+        .from(reviewComments)
+        .where(onSubjects(reviewComments.pullRequestId)),
+    ]);
+    return { signOffs: signOffRecords, waits, comments };
+  }
+  const exportedUnits = db
+    .select({ id: reviewUnits.id })
+    .from(reviewUnits)
+    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
+    .where(
+      and(
+        sql`${reviewSnapshots.pullRequestId} = any(${subjects})`,
+        publishedSnapshot(),
+      ),
+    );
   const [signOffRecords, waits, comments] = await Promise.all([
-    db
-      .select()
-      .from(signOffs)
-      .where(recordsOf(signOffs.unitId, signOffs.pullRequestId)),
+    db.select().from(signOffs).where(inArray(signOffs.unitId, exportedUnits)),
     db
       .select()
       .from(reviewWaits)
-      .where(recordsOf(reviewWaits.unitId, reviewWaits.pullRequestId)),
+      .where(inArray(reviewWaits.unitId, exportedUnits)),
     db
       .select()
       .from(reviewComments)
-      .where(recordsOf(reviewComments.unitId, reviewComments.pullRequestId)),
+      .where(inArray(reviewComments.unitId, exportedUnits)),
   ]);
   return { signOffs: signOffRecords, waits, comments };
 }

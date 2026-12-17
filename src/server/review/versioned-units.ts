@@ -718,10 +718,12 @@ function snapshotCreatedAt(snapshotId: string) {
 }
 
 /**
- * Reads, for every version of the pull request the reviewer holds an active
- * sign-off on, when they first signed it and whether that predates the
+ * Reads, for every member of the snapshot the reviewer holds an active
+ * sign-off on, when they first signed its code and whether that predates the
  * snapshot. The reviewer's sign-offs are grouped by the code they name first,
- * so copies of one review on several snapshots are read once.
+ * so copies of one review on several snapshots are read once, and each is
+ * matched only to the versions the snapshot's file at that path lists: a long
+ * pull request has many versions of the same code, with its lines shifted.
  */
 export function signedVersions(
   db: SelectReader,
@@ -765,6 +767,14 @@ export function signedVersions(
         eq(reviewUnitVersions.pullRequestId, snapshot.pullRequestId),
         eq(reviewUnitVersions.stableKey, sql`${keyed.stableKey}`),
         eq(reviewUnitVersions.semanticHash, keyed.semanticHash),
+      ),
+    )
+    .innerJoin(
+      snapshotFiles,
+      and(
+        eq(snapshotFiles.snapshotId, snapshot.id),
+        eq(snapshotFiles.path, reviewUnitVersions.path),
+        sql`${reviewUnitVersions.id} = any(${snapshotFiles.unitIds})`,
       ),
     );
 }
