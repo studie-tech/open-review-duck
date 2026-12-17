@@ -1237,6 +1237,12 @@ export const signOffs = createTable(
     // this index; the review key index below only holds active ones.
     index("sign_off_pull_request_idx").on(t.pullRequestId),
     // A reviewer's active sign-off on a unit is found by the code it names.
+    // While snapshots may still be published with rows, which hold a copy of
+    // each sign-off, the index cannot be unique. A database that publishes
+    // versions alone gets the unique `sign_off_review_key_unique_idx` in its
+    // place from scripts/review-state-unique-indexes.sql, which builds it
+    // concurrently once the copies are resolved; a migration would build it
+    // under a lock that blocks every sign-off.
     index("sign_off_review_key_idx")
       .on(t.pullRequestId, t.userId, t.stableKey, t.semanticHash)
       .where(sql`${t.invalidatedAt} is null`),
@@ -2223,6 +2229,9 @@ export const reviewWaits = createTable(
     index("review_wait_user_date_idx").on(t.userId, t.waitingSince),
     // A reviewer's wait on a unit is found by the code it names, and
     // deleting a pull request finds its waits through the leading column.
+    // scripts/review-state-unique-indexes.sql replaces it with the unique
+    // `review_wait_review_key_unique_idx` once waits have no copies, as it
+    // does the sign-off index.
     index("review_wait_review_key_idx").on(
       t.pullRequestId,
       t.userId,
