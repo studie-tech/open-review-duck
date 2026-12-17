@@ -6,6 +6,7 @@ import {
   pullRequests,
   repositories,
   repositoryBranchMonitors,
+  reviewSessions,
   reviewSnapshots,
   reviewUnits,
   reviewWaits,
@@ -46,9 +47,12 @@ const { syncRepositoryBranch } = await import("~/server/repo-reviews/sync");
 const { createCallerFactory } = await import("~/server/api/trpc");
 const { reviewRouter } = await import("~/server/api/routers/review");
 const { publishReviewComment } = await import("./publish-comment");
+const { exportRepositoryReviewData } = await import(
+  "~/server/providers/export"
+);
 
 const createCaller = createCallerFactory(reviewRouter);
-const MODULES = 8;
+const MODULES = 12;
 
 /** Writes one module whose declarations change with its revision. */
 function moduleSource(index: number, revision = 0) {
@@ -269,6 +273,17 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
     expect(discussion.comments.map(({ body }) => body)).toEqual(
       versioned ? ["Why double?"] : [],
     );
+    const published = await caller().publishComment({
+      unitId: keep6.id,
+      line: keep6.startLine,
+      body: "Second look",
+    });
+    // A comment names its unit as the request did, which is how the client
+    // keys the unit's discussion.
+    expect(published.unitId).toBe(keep6.id);
+    const after = await caller().unitDiscussion({ unitId: keep6.id });
+    expect(after.comments.map(({ body }) => body)).toContain("Second look");
+    for (const comment of after.comments) expect(comment.unitId).toBe(keep6.id);
   });
 
   it("brings a sign-off back when the code returns to what was signed", async () => {
@@ -507,5 +522,241 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
     );
     // Taking a file back withdraws every revision's sign-off of its units.
     expect(after.byName.get("read6")?.status).toBe("pending");
+  });
+
+  /** Opens a provider conversation on one unit's first line. */
+  function threadOn(unit: { path: string; startLine: number }, id: string) {
+    branch.threads = [
+      {
+        externalId: `thread-${id}`,
+        path: unit.path,
+        line: unit.startLine,
+        side: "right",
+        status: "open",
+        comments: [
+          { externalId: `comment-${id}`, body: "Why?", authorLogin: "x" },
+        ],
+      },
+    ];
+  }
+
+  /** Reads the newest workspace's unit and file by name and path. */
+  async function unitAndFile(name: string) {
+    const { workspace, byName } = await workspaceUnits();
+    const unit = byName.get(name);
+    const file = workspace.files.find(({ path }) => path === unit?.path);
+    if (!unit || !file) throw new Error(`expected ${name} and its file`);
+    return { workspace, unit, file };
+  }
+
+  /** Finds the concept of the newest layout that holds one unit. */
+  function conceptOf(
+    workspace: Awaited<ReturnType<typeof workspaceUnits>>["workspace"],
+    unitId: string,
+  ) {
+    const layout = workspace.conceptLayout;
+    const concept = workspace.concepts.find(({ memberIds }) =>
+      memberIds.includes(unitId),
+    );
+    if (!layout || !concept) throw new Error("expected a concept layout");
+    return {
+      layoutId: layout.id,
+      layoutVersion: layout.version,
+      conceptId: concept.id,
+      memberIds: concept.memberIds,
+    };
+  }
+
+  /** Counts the reviewer's active sign-offs on one stable key. */
+  async function activeSignOffsOn(stableKey: string) {
+    const rows = await db
+      .select({ id: signOffs.id })
+      .from(signOffs)
+      .where(
+        and(
+          eq(signOffs.pullRequestId, fixture.pullRequestId),
+          eq(signOffs.userId, fixture.userId),
+          eq(signOffs.stableKey, stableKey),
+          isNull(signOffs.invalidatedAt),
+        ),
+      );
+    return rows.length;
+  }
+
+  it("takes back a sign-off the code returned to, through a wait and a concept", async () => {
+    const before = await workspaceUnits();
+    for (const name of ["read7", "read8"]) {
+      const unit = before.byName.get(name);
+      if (!unit) throw new Error(`expected ${name}`);
+      await caller().signOff({ unitId: unit.id, durationSeconds: 1 });
+    }
+    await publish(
+      "h1",
+      new Map([
+        [3, 2],
+        [7, 1],
+        [8, 1],
+      ]),
+    );
+    await publish("i1", new Map([[3, 2]]));
+    const restored = versioned ? "signed_off" : "changed";
+    const read8 = await unitNamed("read8");
+    expect(read8.status).toBe(restored);
+
+    // Waiting on a response takes the review back, wherever it was written.
+    threadOn(read8, "read8");
+    await caller().awaitResponse({ unitId: read8.id });
+    expect((await unitNamed("read8")).status).toBe("waiting");
+    await caller().releaseReviewWaits({ unitIds: [read8.id] });
+    expect((await unitNamed("read8")).status).toBe(
+      versioned ? "pending" : "changed",
+    );
+    expect(
+      await activeSignOffsOn((await rowNamed(heads.b, "read8")).stableKey),
+    ).toBe(versioned ? 0 : 1);
+    branch.threads = [];
+
+    const { workspace, unit: read7 } = await unitAndFile("read7");
+    expect(read7.status).toBe(restored);
+    const { memberIds: _members, ...concept } = conceptOf(workspace, read7.id);
+    const undone = await caller().unreviewConcept(concept);
+    expect(undone.unitIds.includes(read7.id)).toBe(versioned);
+    if (versioned) expect(undone.unreviewed).toBe(true);
+    expect((await unitNamed("read7")).status).toBe(
+      versioned ? "pending" : "changed",
+    );
+  });
+
+  it("adds nothing when signing off code a review already covers", async () => {
+    const { file: file9 } = await unitAndFile("read9");
+    await caller().signOffFile({
+      snapshotFileId: file9.id,
+      durationSeconds: 2,
+    });
+    await publish(
+      "j1",
+      new Map([
+        [3, 2],
+        [9, 1],
+      ]),
+    );
+    const latest = await publish("k1", new Map([[3, 2]]));
+    const { workspace, unit: read9, file } = await unitAndFile("read9");
+    expect(read9.status).toBe(versioned ? "signed_off" : "changed");
+    const { stableKey } = await rowNamed(latest, "read9");
+    const session = await caller().beginSession({
+      pullRequestId: fixture.pullRequestId,
+    });
+    if (!session) throw new Error("expected a review session");
+
+    // Read from versions, the returned code is signed off already, so the
+    // file has nothing outstanding; read from rows it is a change to review.
+    const fileSigned = await caller()
+      .signOffFile({
+        snapshotFileId: file.id,
+        durationSeconds: 2,
+        sessionId: session.id,
+      })
+      .then(
+        ({ signedUnitIds }) => signedUnitIds,
+        (error: unknown) => {
+          expect(String(error)).toContain("no outstanding review units");
+          return [] as string[];
+        },
+      );
+    expect(fileSigned.includes(read9.id)).toBe(!versioned);
+    expect(await activeSignOffsOn(stableKey)).toBe(versioned ? 1 : 2);
+
+    const { memberIds, ...concept } = conceptOf(workspace, read9.id);
+    for (const unitId of memberIds.filter((id) => id !== read9.id)) {
+      await caller().signOff({ unitId, durationSeconds: 1 });
+    }
+    /** Reads what the reviewer has been credited so far. */
+    const credited = async () => {
+      const [user] = await db
+        .select({ experience: users.experiencePoints })
+        .from(users)
+        .where(eq(users.id, fixture.userId));
+      const [current] = await db
+        .select({
+          reviewedUnits: reviewSessions.reviewedUnits,
+          experienceAwarded: reviewSessions.experienceAwarded,
+        })
+        .from(reviewSessions)
+        .where(eq(reviewSessions.id, session.id));
+      return {
+        experience: user?.experience,
+        session: current,
+        signOffs: await activeSignOffsOn(stableKey),
+      };
+    };
+    const beforeConcept = await credited();
+    const conceptSigned = await caller().signOffConcept({
+      ...concept,
+      durationSeconds: memberIds.length,
+      sessionId: session.id,
+    });
+    expect(conceptSigned.signedUnitIds).toContain(read9.id);
+    await caller().signOff({
+      unitId: read9.id,
+      durationSeconds: 5,
+      sessionId: session.id,
+    });
+    expect(await credited()).toEqual(beforeConcept);
+    expect((await unitNamed("read9")).status).toBe("signed_off");
+  });
+
+  it("leaves a unit waiting on its code out of file and concept sign-offs", async () => {
+    const read10 = await unitNamed("read10");
+    threadOn(read10, "read10");
+    await caller().awaitResponse({ unitId: read10.id });
+    const next = await publish("l1", new Map([[3, 2]]));
+    // Only the wait written on the earlier revision's row remains.
+    await db
+      .delete(reviewWaits)
+      .where(eq(reviewWaits.unitId, (await rowNamed(next, "read10")).id));
+    const { workspace, unit, file } = await unitAndFile("read10");
+    expect(unit.status).toBe(versioned ? "waiting" : "pending");
+
+    const fileSigned = await caller().signOffFile({
+      snapshotFileId: file.id,
+      durationSeconds: 1,
+    });
+    expect(fileSigned.signedUnitIds.includes(unit.id)).toBe(!versioned);
+    const { memberIds, ...concept } = conceptOf(workspace, unit.id);
+    const conceptSigned = caller().signOffConcept({
+      ...concept,
+      durationSeconds: memberIds.length,
+    });
+    if (versioned) {
+      await expect(conceptSigned).rejects.toThrow(
+        "waiting for a provider response",
+      );
+      expect((await unitNamed("read10")).status).toBe("waiting");
+    } else {
+      await conceptSigned;
+    }
+    await db
+      .delete(reviewWaits)
+      .where(eq(reviewWaits.pullRequestId, fixture.pullRequestId));
+    branch.threads = [];
+  });
+
+  it("exports units and the review records on them by the same ids", async () => {
+    const exported = await exportRepositoryReviewData(db, fixture.repositoryId);
+    if (!exported) throw new Error("expected an export");
+    const unitIds = new Set(exported.units.map(({ id }) => id));
+    const keep5 = await unitNamed("keep5");
+    expect(unitIds.has(keep5.id)).toBe(true);
+    expect(
+      exported.signOffs.some(
+        ({ unitId, invalidatedAt }) =>
+          unitId === keep5.id && invalidatedAt === null,
+      ),
+    ).toBe(true);
+    expect(exported.comments.map(({ body }) => body)).toContain("Second look");
+    for (const comment of exported.comments) {
+      expect(unitIds.has(comment.unitId)).toBe(true);
+    }
   });
 });

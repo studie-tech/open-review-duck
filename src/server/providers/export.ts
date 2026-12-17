@@ -11,7 +11,7 @@ import { publishedSnapshot } from "~/server/review/published-snapshots";
 import {
   loadSnapshotUnits,
   type ReviewUnitRow,
-  reviewRecordsOfUnits,
+  reviewRecordsOfPullRequests,
 } from "~/server/review/snapshot-units";
 import { snapshotDependencies } from "~/server/review/unit-dependencies";
 
@@ -47,11 +47,10 @@ export async function exportRepositoryReviewData(
   const units = snapshotIds.length
     ? await loadSnapshotUnits(db, { snapshotIds }, { order: "none" })
     : [];
-  const unitIds = units.map(({ id }) => id);
 
   const [dependencies, reviewRecords, sessions, jobs] = await Promise.all([
     exportedDependencies(db, snapshotIds, units),
-    reviewRecordsOfUnits(db, unitIds, pullRequestIds),
+    reviewRecordsOfPullRequests(db, pullRequestIds),
     pullRequestIds.length
       ? db
           .select()

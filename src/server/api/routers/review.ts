@@ -161,7 +161,7 @@ import {
   unitsWithStableKeys,
   unitVersionIdOfUnit,
   unitVersionIdsByStableKey,
-  waitingUnitIds,
+  waitingUnits,
 } from "~/server/review/snapshot-units";
 import {
   analyzeFilesForSymbolPeek,
@@ -2285,7 +2285,15 @@ export const reviewRouter = createTRPCRouter({
             ? [{ ...finding, index, aiJobId: reviewJob.id }]
             : [];
         }) ?? [];
-      return { comments, findings };
+      return {
+        // Each comment names the unit as the request named it, row or
+        // version, whichever revision's row it was written on.
+        comments: comments.map((comment) => ({
+          ...comment,
+          unitId: input.unitId,
+        })),
+        findings,
+      };
     }),
 
   deepReviewFindings: protectedProcedure
@@ -2359,9 +2367,11 @@ export const reviewRouter = createTRPCRouter({
 
   publishComment: protectedProcedure
     .input(publishReviewCommentSchema)
-    .mutation(({ ctx, input }) =>
-      publishReviewComment(ctx.db, ctx.auth.userId, input),
-    ),
+    .mutation(async ({ ctx, input }) => ({
+      ...(await publishReviewComment(ctx.db, ctx.auth.userId, input)),
+      // The unit is named as the request named it, row or version.
+      unitId: input.unitId,
+    })),
 
   replyToThread: protectedProcedure
     .input(replyToReviewThreadSchema)
@@ -3536,10 +3546,13 @@ export const reviewRouter = createTRPCRouter({
           input,
           { allowHistorical: true },
         );
-        const waiting = await waitingUnitIds(
+        const waiting = await waitingUnits(
           tx,
           ctx.auth.userId,
-          concept.members.map(({ id }) => id),
+          concept.members.map((member) => ({
+            ...member,
+            pullRequestId: concept.pullRequestId,
+          })),
           { limit: 1 },
         );
         if (waiting.length > 0) {
@@ -3589,7 +3602,7 @@ export const reviewRouter = createTRPCRouter({
           conceptId: concept.conceptId,
           signedUnitIds: await clientIdsOfRows(
             tx,
-            writes.map(({ signOff }) => signOff.unitId),
+            writes.map(({ unitId }) => unitId),
           ),
         };
       }),
@@ -3682,15 +3695,21 @@ export const reviewRouter = createTRPCRouter({
           sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${file.pullRequestId}:${ctx.auth.userId}`}))`,
         );
         const memberIds = members.map(({ id }) => id);
-        const waits = await waitingUnitIds(tx, ctx.auth.userId, memberIds);
-        const active = await activeSignOffsOnUnits(
-          tx,
-          ctx.auth.userId,
-          memberIds,
-        );
+        const memberCodes = members.map((member) => ({
+          ...member,
+          pullRequestId: file.pullRequestId,
+        }));
+        // Read from versions, a member is also waiting or signed off by a
+        // wait or review of its code that another revision's row holds.
+        const [waits, active, activeOnCode] = await Promise.all([
+          waitingUnits(tx, ctx.auth.userId, memberCodes),
+          activeSignOffsOnUnits(tx, ctx.auth.userId, memberIds),
+          activeSignOffsOnCode(tx, ctx.auth.userId, memberCodes),
+        ]);
         const skippedIds = new Set([
           ...waits,
           ...active.map(({ unitId }) => unitId),
+          ...activeOnCode.map(({ unitId }) => unitId),
         ]);
         const outstanding = members.filter(
           (member) => !skippedIds.has(member.id),
@@ -3739,9 +3758,7 @@ export const reviewRouter = createTRPCRouter({
           snapshotFileId: file.id,
           signedUnitIds: await clientIdsOfRows(
             tx,
-            writes
-              .filter((write) => write.added)
-              .map(({ signOff }) => signOff.unitId),
+            writes.filter((write) => write.added).map(({ unitId }) => unitId),
           ),
         };
       }),
