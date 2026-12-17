@@ -15,7 +15,7 @@
 --   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/review-state-unique-indexes.sql
 --
 -- Every step can be run again. A concurrent build that fails leaves an
--- INVALID index, which IF NOT EXISTS would keep: step 5 lists any, and one is
+-- INVALID index, which IF NOT EXISTS would keep: step 4 stops on one, which is
 -- dropped with DROP INDEX CONCURRENTLY before steps 2 to 4 are run again.
 
 -- 1. Preview, read-only: what step 2 changes.
@@ -106,6 +106,9 @@ window code as (
   order by snapshot.version desc nulls first, wait."createdAt", wait.id
 );
 
+create index on review_wait_copies (kept);
+analyze review_wait_copies;
+
 update open_review_duck_review_wait wait
 set "waitingSince" = merged."waitingSince",
   "providerThreadIds" = merged."providerThreadIds",
@@ -152,21 +155,31 @@ create unique index concurrently if not exists "review_wait_review_key_unique_id
   on open_review_duck_review_wait using btree
   ("pullRequestId", "userId", "stableKey", "contentHash");
 
--- 4. Drop the indexes the unique ones replace.
+-- 4. Drop the indexes the unique ones replace, once both unique indexes are
+-- valid. A build that failed leaves an invalid index, which this refuses:
+-- drop it with DROP INDEX CONCURRENTLY and run steps 2 and 3 again.
+do $$
+begin
+  if (
+    select count(*)
+    from pg_index
+    join pg_class index on index.oid = pg_index.indexrelid
+    join pg_class tab on tab.oid = pg_index.indrelid
+    where pg_index.indisvalid
+      and (index.relname, tab.relname) in (
+        ('sign_off_review_key_unique_idx', 'open_review_duck_sign_off'),
+        ('review_wait_review_key_unique_idx', 'open_review_duck_review_wait')
+      )
+  ) <> 2 then
+    raise exception 'A unique review-key index is missing or invalid; drop it with DROP INDEX CONCURRENTLY and run steps 2 and 3 again';
+  end if;
+end $$;
+
 drop index concurrently if exists "sign_off_review_key_idx";
 
 drop index concurrently if exists "review_wait_review_key_idx";
 
--- 5. Check that both unique indexes are valid. Each row must say true.
-select index.relname as index, pg_index.indisvalid as valid
-from pg_index
-join pg_class index on index.oid = pg_index.indexrelid
-where index.relname in (
-  'sign_off_review_key_unique_idx',
-  'review_wait_review_key_unique_idx'
-);
-
--- 6. Validate the review-key checks migration 0029 added NOT VALID. This
+-- 5. Validate the review-key checks migration 0029 added NOT VALID. This
 -- scans each table while holding a lock that lets reads and writes go on.
 alter table open_review_duck_sign_off
   validate constraint "sign_off_review_key_check";

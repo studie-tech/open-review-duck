@@ -39,6 +39,8 @@ const branch = vi.hoisted(() => ({
   sha: "",
   files: new Map<string, string>(),
   threads: [] as unknown[],
+  /** Runs while the provider is asked for the pull request's threads. */
+  duringThreadList: undefined as (() => Promise<unknown>) | undefined,
 }));
 
 vi.mock("~/server/providers/credentials", () => ({
@@ -50,7 +52,10 @@ vi.mock("~/server/providers/credentials", () => ({
     listRepositoryFiles: async () => [...branch.files.keys()],
     getFileContent: async (_repository: string, path: string) =>
       branch.files.get(path),
-    listInlineCommentThreads: async () => branch.threads,
+    listInlineCommentThreads: async () => {
+      await branch.duringThreadList?.();
+      return branch.threads;
+    },
     publishInlineComment: async () => ({
       externalId: `thread-${randomUUID()}`,
     }),
@@ -499,6 +504,25 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
     branch.threads = [];
   });
 
+  it("refuses a wait when a publication lands while the provider is asked", async () => {
+    const keep1 = await unitNamed("keep1");
+    threadOn(keep1, "keep1");
+    branch.duringThreadList = () => publish("d2", new Map([[4, 1]]));
+    try {
+      await expect(
+        caller().awaitResponse({ unitId: keep1.id }),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+    } finally {
+      branch.duringThreadList = undefined;
+      branch.threads = [];
+    }
+    const waits = await db
+      .select()
+      .from(reviewWaits)
+      .where(eq(reviewWaits.pullRequestId, fixture.pullRequestId));
+    expect(waits).toEqual([]);
+  });
+
   it("records comments and AI jobs on the unit's version", async () => {
     const keep6 = await unitNamed("keep6");
     const comment = await caller().publishComment({
@@ -544,6 +568,11 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
   it("exports units and the review records on them by the same ids", async () => {
     const keep7 = await unitNamed("keep7");
     await caller().signOff({ unitId: keep7.id, durationSeconds: 1 });
+    await caller().publishComment({
+      unitId: keep7.id,
+      line: keep7.startLine,
+      body: "Exported?",
+    });
     const exported = await exportRepositoryReviewData(db, fixture.repositoryId);
     if (!exported) throw new Error("expected an export");
     const unitIds = new Set(exported.units.map(({ id }) => id));
@@ -557,13 +586,17 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
     for (const signOff of exported.signOffs) {
       expect(unitIds.has(String(signOff.unitId))).toBe(true);
     }
-    expect(exported.comments.map(({ body }) => body)).toContain("Why double?");
+    expect(exported.comments.map(({ body }) => body)).toContain("Exported?");
     for (const comment of exported.comments) {
       expect(unitIds.has(String(comment.unitId))).toBe(true);
     }
   });
 
   it("keeps every review state when an older snapshot is deleted", async () => {
+    await caller().signOff({
+      unitId: (await unitNamed("keep7")).id,
+      durationSeconds: 1,
+    });
     const before = await statesByKey();
     const [oldest] = published;
     if (!oldest) throw new Error("expected a published snapshot");
@@ -577,6 +610,36 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
     ).toBe(1);
   });
 
+  // Read from versions, the older row names the same version as the newest
+  // unit, which is signed off as itself.
+  it.runIf(mode === "legacy")(
+    "refuses a sign-off on an older row while its code waits on a snapshot without rows",
+    async () => {
+      const [oldest] = published;
+      if (!oldest) throw new Error("expected a published snapshot");
+      await materializeUnitRows([oldest]);
+      const keep3 = await unitNamed("keep3");
+      threadOn(keep3, "keep3");
+      await caller().awaitResponse({ unitId: keep3.id });
+      branch.threads = [];
+      const [row] = await db
+        .select({ id: reviewUnits.id })
+        .from(reviewUnits)
+        .where(
+          and(
+            eq(reviewUnits.snapshotId, oldest),
+            eq(reviewUnits.stableKey, keep3.stableKey),
+          ),
+        );
+      if (!row) throw new Error("expected the older snapshot's row");
+      await expect(
+        caller().signOff({ unitId: row.id, durationSeconds: 1 }),
+      ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+      expect(await activeSignOffsOn(keep3.stableKey)).toHaveLength(0);
+      await caller().releaseReviewWaits({ unitIds: [keep3.id] });
+    },
+  );
+
   it.runIf(mode === "versioned")(
     "reads a snapshot given its rows back the same from rows and from versions",
     async () => {
@@ -584,18 +647,23 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
       threadOn(keep2, "keep2");
       await caller().awaitResponse({ unitId: keep2.id });
       branch.threads = [];
-      await caller().signOff({
-        unitId: (await unitNamed("read1")).id,
-        durationSeconds: 1,
-      });
+      for (const name of ["read1", "keep7"]) {
+        await caller().signOff({
+          unitId: (await unitNamed(name)).id,
+          durationSeconds: 1,
+        });
+      }
       const latest = await publish("f1", new Map([[1, 1]]));
       const versioned = await statesByKey();
       expect(Object.values(versioned).map(({ status }) => status)).toEqual(
         expect.arrayContaining(["signed_off", "waiting", "changed"]),
       );
 
-      // Every snapshot gets its rows, as the script's `--all` gives them,
-      // since a read of rows looks at earlier snapshots' rows too.
+      // The newest snapshot gets its rows first, as the script's `--latest`
+      // gives them, and then every other one, as `--all` gives them, since a
+      // read of rows looks at earlier snapshots' rows too. Review state on
+      // the newest snapshot's rows stays there.
+      await materializeUnitRows([latest]);
       await materializePullRequestRows([fixture.pullRequestId]);
       const [snapshot] = await db
         .select({ unitStorage: reviewSnapshots.unitStorage })

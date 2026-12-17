@@ -290,7 +290,8 @@ async function deleteSnapshotReviewState(
 /**
  * Detaches up to `limit` sign-offs that `matches` selects from their
  * `review_unit` rows, deleting those without a review key, and returns how
- * many it handled.
+ * many it handled. Each write repeats `matches`, so a sign-off a concurrent
+ * write moved onto another snapshot's row in the meantime keeps that row.
  */
 async function detachSignOffs(tx: Transaction, matches: SQL, limit: number) {
   const batch = await tx
@@ -304,10 +305,12 @@ async function detachSignOffs(tx: Transaction, matches: SQL, limit: number) {
     await tx
       .update(signOffs)
       .set({ unitId: null })
-      .where(inArray(signOffs.id, keyed));
+      .where(and(inArray(signOffs.id, keyed), matches));
   }
   if (unkeyed.length > 0) {
-    await tx.delete(signOffs).where(inArray(signOffs.id, unkeyed));
+    await tx
+      .delete(signOffs)
+      .where(and(inArray(signOffs.id, unkeyed), matches));
   }
   return batch.length;
 }
@@ -333,10 +336,12 @@ async function detachReviewWaits(tx: Transaction, matches: SQL, limit: number) {
     await tx
       .update(reviewWaits)
       .set({ unitId: null })
-      .where(inArray(reviewWaits.id, keyed));
+      .where(and(inArray(reviewWaits.id, keyed), matches));
   }
   if (unkeyed.length > 0) {
-    await tx.delete(reviewWaits).where(inArray(reviewWaits.id, unkeyed));
+    await tx
+      .delete(reviewWaits)
+      .where(and(inArray(reviewWaits.id, unkeyed), matches));
   }
   return batch.length;
 }
@@ -365,10 +370,12 @@ async function detachReviewComments(
     await tx
       .update(reviewComments)
       .set({ unitId: null })
-      .where(inArray(reviewComments.id, keyed));
+      .where(and(inArray(reviewComments.id, keyed), matches));
   }
   if (unkeyed.length > 0) {
-    await tx.delete(reviewComments).where(inArray(reviewComments.id, unkeyed));
+    await tx
+      .delete(reviewComments)
+      .where(and(inArray(reviewComments.id, unkeyed), matches));
   }
   return batch.length;
 }

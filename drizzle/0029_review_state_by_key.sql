@@ -22,7 +22,7 @@ BEGIN
     CREATE UNIQUE INDEX IF NOT EXISTS "review_wait_review_key_unique_idx" ON "open_review_duck_review_wait" USING btree ("pullRequestId","userId","stableKey","contentHash");
     DROP INDEX IF EXISTS "review_wait_review_key_idx";
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM "open_review_duck_sign_off" WHERE "invalidatedAt" IS NULL LIMIT 1) THEN
+  IF NOT EXISTS (SELECT 1 FROM "open_review_duck_sign_off" LIMIT 1) THEN
     CREATE UNIQUE INDEX IF NOT EXISTS "sign_off_review_key_unique_idx" ON "open_review_duck_sign_off" USING btree ("pullRequestId","userId","stableKey","semanticHash") WHERE "open_review_duck_sign_off"."invalidatedAt" is null;
     DROP INDEX IF EXISTS "sign_off_review_key_idx";
   END IF;

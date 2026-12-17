@@ -182,6 +182,11 @@ export async function syncPullRequest(
           "A newer pull request synchronization completed while metadata was loading; synchronize again",
         );
       }
+      // Counted before the metrics callback, whose work cannot change it.
+      const unitCount = await snapshotReviewableUnitCount(
+        db,
+        preexistingSnapshot.id,
+      );
       await options?.onMetrics?.({
         sourceReused: 0,
         sourceDownloaded: 0,
@@ -192,10 +197,7 @@ export async function syncPullRequest(
       return {
         pullRequest,
         snapshot: preexistingSnapshot,
-        unitCount: await snapshotReviewableUnitCount(
-          db,
-          preexistingSnapshot.id,
-        ),
+        unitCount,
         changedUnitCount: 0,
         snapshotCreated: false,
         unsupportedFiles: [],
