@@ -10,12 +10,44 @@ import {
 import { db } from "~/server/db";
 import { unitRecordIdsOf } from "~/server/review/snapshot-units";
 import {
+  overridePublishedUnitStorage,
   overrideReviewUnitStorageMode,
+  type PublishedUnitStorage,
   type ReviewUnitStorageMode,
   reviewUnitStorageMode,
 } from "~/server/review/unit-storage-mode";
 import { backfillUnitStorage } from "~/server/sync/unit-storage-backfill";
 import { materializeSnapshot } from "../../scripts/materialize-review-units.mjs";
+
+/** Both ways a snapshot is published, with rows first. */
+export const PUBLISHED_UNIT_STORAGES = [
+  2, 3,
+] as const satisfies readonly PublishedUnitStorage[];
+
+/**
+ * Publishes every snapshot of the calling suite with this `unitStorage`,
+ * whatever the configured one is.
+ */
+export function publishingUnitStorage(storage: PublishedUnitStorage) {
+  beforeAll(() => overridePublishedUnitStorage(storage));
+  afterAll(() => overridePublishedUnitStorage());
+}
+
+/**
+ * Runs `work` with every snapshot it publishes stored with this
+ * `unitStorage`.
+ */
+export async function withPublishedUnitStorage<T>(
+  storage: PublishedUnitStorage,
+  work: () => Promise<T>,
+) {
+  overridePublishedUnitStorage(storage);
+  try {
+    return await work();
+  } finally {
+    overridePublishedUnitStorage();
+  }
+}
 
 /** Both places review units are read from, legacy first. */
 export const UNIT_STORAGE_MODES = [

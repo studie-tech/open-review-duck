@@ -1236,9 +1236,8 @@ export const signOffs = createTable(
     // Deleting a pull request removes its sign-offs, active or not, through
     // this index; the review key index below only holds active ones.
     index("sign_off_pull_request_idx").on(t.pullRequestId),
-    // A reviewer's active sign-off on a unit is found by the code it names,
-    // and a reviewer holds at most one active sign-off on any code.
-    uniqueIndex("sign_off_review_key_unique_idx")
+    // A reviewer's active sign-off on a unit is found by the code it names.
+    index("sign_off_review_key_idx")
       .on(t.pullRequestId, t.userId, t.stableKey, t.semanticHash)
       .where(sql`${t.invalidatedAt} is null`),
     foreignKey({
@@ -2196,8 +2195,7 @@ export const reviewWaits = createTable(
      * The review subject the wait belongs to. With `stableKey` and
      * `contentHash` it names the code being waited on in any snapshot of that
      * subject, so the wait ends once that code changes. Every wait has this
-     * review key (`review_wait_review_key_check`), and a reviewer waits on
-     * any code at most once.
+     * review key (`review_wait_review_key_check`).
      */
     pullRequestId: uuid(),
     stableKey: text(),
@@ -2225,7 +2223,7 @@ export const reviewWaits = createTable(
     index("review_wait_user_date_idx").on(t.userId, t.waitingSince),
     // A reviewer's wait on a unit is found by the code it names, and
     // deleting a pull request finds its waits through the leading column.
-    uniqueIndex("review_wait_review_key_unique_idx").on(
+    index("review_wait_review_key_idx").on(
       t.pullRequestId,
       t.userId,
       t.stableKey,

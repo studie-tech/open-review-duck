@@ -28,6 +28,7 @@ import {
   describeEachUnitStorageMode,
   materializePullRequestRows,
   materializeUnitRows,
+  publishingUnitStorage,
   snapshotUnitRowCount,
 } from "~/test/unit-storage";
 import { readerFile, readerIndex } from "./reader";
@@ -120,6 +121,8 @@ beforeAll(async () => {
 afterAll(async () => {
   await db.delete(managedAiModels).where(eq(managedAiModels.modelId, modelId));
 });
+
+publishingUnitStorage(3);
 
 describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
   const fixture = {

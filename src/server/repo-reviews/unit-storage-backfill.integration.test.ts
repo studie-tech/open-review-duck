@@ -41,6 +41,7 @@ import {
   snapshotUnitDependencies,
   snapshotUnitOrder,
 } from "~/server/review/unit-dependency-graph";
+import { publishedUnitStorage } from "~/server/review/unit-storage-mode";
 import { drainLease } from "~/server/sync/drain-lease";
 import { digestKey } from "~/server/sync/persist-snapshot-analysis";
 import {
@@ -119,7 +120,7 @@ function moduleSource(index: number, revision = 0) {
 
 /**
  * Points the provider at a new head and publishes it as the newest snapshot,
- * with the unit rows a snapshot published before versions alone has.
+ * with unit rows even when publication stores versions alone.
  */
 async function publish(sha: string, revisions = new Map<number, number>()) {
   branch.sha = sha.padEnd(40, "0");
@@ -506,8 +507,8 @@ describe("unit storage backfill", () => {
     heads.push(await publish("a1"));
     heads.push(await publish("b1"));
     const [, second] = heads as [string, string];
-    // Review state written on the second snapshot stays on its code, which
-    // later snapshots repeat.
+    // Review state written on the second snapshot covers code later ones
+    // repeat.
     await caller().signOff({
       unitId: (await unitNamed(second, "read5")).id,
       durationSeconds: 1,
@@ -650,8 +651,11 @@ describe("unit storage backfill", () => {
     expect(published.snapshots.map(({ unitStorage }) => unitStorage)).toEqual([
       2, 2, 2, 2,
     ]);
-    expect(published.unitState.signOffs).toHaveLength(1);
-    expect(published.unitState.waits).toHaveLength(1);
+    // Published with rows, each later snapshot holds a copy of the review
+    // state; published as versions alone, the state stays on its code.
+    const copies = publishedUnitStorage() === 2;
+    expect(published.unitState.signOffs.length > 1).toBe(copies);
+    expect(published.unitState.waits.length > 1).toBe(copies);
     expect(published.unitState.comments).toHaveLength(1);
     expect(published.unitState.jobs).toHaveLength(1);
     expect(published.unitState.findings).toHaveLength(1);
