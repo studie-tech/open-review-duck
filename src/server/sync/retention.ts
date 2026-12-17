@@ -243,6 +243,12 @@ function uuidArray(ids: readonly string[]) {
  * comments and newer units through their indexes, so the cost follows one
  * snapshot's units and its sign-offs that the newest does not carry, however
  * many revisions the pull request has.
+ *
+ * Sign-offs and comments are weighed through `review_unit` rows, which only
+ * snapshots published before versions alone have: a reader of rows finds
+ * them there. Deleting a snapshot detaches its review state rather than
+ * deleting it, and a reader of versions finds that state by the code it
+ * names, so a snapshot without rows holds no such history.
  */
 async function snapshotHoldsReviewHistory(
   tx: Transaction,

@@ -1206,9 +1206,12 @@ export const signOffs = createTable(
   "sign_off",
   {
     id: uuid().primaryKey().defaultRandom(),
-    unitId: uuid()
-      .notNull()
-      .references(() => reviewUnits.id, { onDelete: "cascade" }),
+    /**
+     * The `review_unit` row the sign-off was written on, in a snapshot that
+     * has rows. Null for one written on a snapshot published as versions
+     * alone, or detached when retention deleted the row's snapshot.
+     */
+    unitId: uuid().references(() => reviewUnits.id, { onDelete: "cascade" }),
     userId: text()
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
@@ -1216,7 +1219,7 @@ export const signOffs = createTable(
     /**
      * The review subject the sign-off belongs to. With `stableKey` and
      * `semanticHash` it names the reviewed code in any snapshot of that
-     * subject, not just the one `unitId` belongs to.
+     * subject: its review key, which `sign_off_review_key_check` requires.
      */
     pullRequestId: uuid(),
     stableKey: text(),
@@ -1233,8 +1236,9 @@ export const signOffs = createTable(
     // Deleting a pull request removes its sign-offs, active or not, through
     // this index; the review key index below only holds active ones.
     index("sign_off_pull_request_idx").on(t.pullRequestId),
-    // A reviewer's active sign-off on a unit is found by the code it names.
-    index("sign_off_review_key_idx")
+    // A reviewer's active sign-off on a unit is found by the code it names,
+    // and a reviewer holds at most one active sign-off on any code.
+    uniqueIndex("sign_off_review_key_unique_idx")
       .on(t.pullRequestId, t.userId, t.stableKey, t.semanticHash)
       .where(sql`${t.invalidatedAt} is null`),
     foreignKey({
@@ -1242,6 +1246,10 @@ export const signOffs = createTable(
       foreignColumns: [pullRequests.id],
       name: "sign_off_pull_request_fk",
     }).onDelete("cascade"),
+    check(
+      "sign_off_review_key_check",
+      sql`${t.pullRequestId} is not null and ${t.stableKey} is not null`,
+    ),
   ],
 );
 
@@ -2088,9 +2096,12 @@ export const reviewComments = createTable(
   "review_comment",
   {
     id: uuid().primaryKey().defaultRandom(),
-    unitId: uuid()
-      .notNull()
-      .references(() => reviewUnits.id, { onDelete: "cascade" }),
+    /**
+     * The `review_unit` row the comment was written on, in a snapshot that
+     * has rows. Null for one written on a snapshot published as versions
+     * alone, or detached when retention deleted the row's snapshot.
+     */
+    unitId: uuid().references(() => reviewUnits.id, { onDelete: "cascade" }),
     /** The review subject the comment was written on. */
     pullRequestId: uuid(),
     /** The file the comment was written on. */
@@ -2175,13 +2186,18 @@ export const reviewWaits = createTable(
   "review_wait",
   {
     id: uuid().primaryKey().defaultRandom(),
-    unitId: uuid()
-      .notNull()
-      .references(() => reviewUnits.id, { onDelete: "cascade" }),
+    /**
+     * The `review_unit` row the wait was started on, in a snapshot that has
+     * rows. Null for one started on a snapshot published as versions alone,
+     * or detached when retention deleted the row's snapshot.
+     */
+    unitId: uuid().references(() => reviewUnits.id, { onDelete: "cascade" }),
     /**
      * The review subject the wait belongs to. With `stableKey` and
      * `contentHash` it names the code being waited on in any snapshot of that
-     * subject, so the wait ends once that code changes.
+     * subject, so the wait ends once that code changes. Every wait has this
+     * review key (`review_wait_review_key_check`), and a reviewer waits on
+     * any code at most once.
      */
     pullRequestId: uuid(),
     stableKey: text(),
@@ -2209,7 +2225,7 @@ export const reviewWaits = createTable(
     index("review_wait_user_date_idx").on(t.userId, t.waitingSince),
     // A reviewer's wait on a unit is found by the code it names, and
     // deleting a pull request finds its waits through the leading column.
-    index("review_wait_review_key_idx").on(
+    uniqueIndex("review_wait_review_key_unique_idx").on(
       t.pullRequestId,
       t.userId,
       t.stableKey,
@@ -2220,6 +2236,10 @@ export const reviewWaits = createTable(
       foreignColumns: [pullRequests.id],
       name: "review_wait_pull_request_fk",
     }).onDelete("cascade"),
+    check(
+      "review_wait_review_key_check",
+      sql`${t.pullRequestId} is not null and ${t.stableKey} is not null and ${t.contentHash} is not null`,
+    ),
   ],
 );
 

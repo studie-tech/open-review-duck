@@ -141,7 +141,9 @@ function databaseWithActiveReview(status: string) {
   const db = {
     select: () => chain,
     query: {
-      reviewSnapshots: { findFirst: async () => ({ id: "new-snapshot" }) },
+      reviewSnapshots: {
+        findFirst: async () => ({ id: "new-snapshot", unitStorage: 2 }),
+      },
       aiPreferences: { findFirst: async () => undefined },
       reviewUnits: { findMany: async () => [{ id: "unit-1" }] },
       managedAiModels: { findFirst: async () => ({ supportsTools: true }) },
@@ -201,11 +203,21 @@ function databaseWithAssistanceMode(
     ],
   };
   const findMany = vi.fn(async () => [{ id: "unit-1" }]);
+  const unitId = "8c2b6f41-2a55-4f0e-9f7d-1b3c5a6e7d80";
+  // The first statement finds what the requested id names: a unit row.
+  const execute = vi
+    .fn()
+    .mockResolvedValueOnce({
+      rows: [{ requested_id: unitId, unit_id: unitId, via: "row" }],
+    })
+    .mockResolvedValue({ rows: [] });
   const db = {
     select: () => chain,
-    execute: async () => ({ rows: [] }),
+    execute,
     query: {
-      reviewSnapshots: { findFirst: async () => ({ id: "snapshot-1" }) },
+      reviewSnapshots: {
+        findFirst: async () => ({ id: "snapshot-1", unitStorage: 2 }),
+      },
       aiPreferences: {
         findFirst: async () =>
           preferenceMode ? { mode: preferenceMode } : undefined,

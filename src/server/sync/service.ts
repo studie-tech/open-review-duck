@@ -1,12 +1,9 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import {
   providerConnections,
   pullRequests,
   repositories,
   reviewSnapshots,
-  reviewUnits,
-  reviewWaits,
-  signOffs,
   snapshotFiles,
 } from "@/drizzle/schema";
 import { mapWithLimit } from "~/lib/concurrency";
@@ -15,12 +12,9 @@ import { SYNC_PROGRESS } from "~/lib/sync-progress";
 import {
   CURRENT_ANALYSIS_VERSION,
   changedFileLineCounts,
-  reconcileSignOffs,
 } from "~/server/analysis/engine";
 import { applySourceBudget } from "~/server/analysis/source-budget";
-import type { AnalyzedUnit } from "~/server/analysis/types";
 import type { db as database } from "~/server/db";
-import { selectByIdsInChunks } from "~/server/db/select-in-chunks";
 import { observeOperation } from "~/server/observability/sentry";
 import { providerForConnection } from "~/server/providers/credentials";
 import { reviewSnapshotSourcesAvailable } from "~/server/storage/snapshot-sources";
@@ -33,10 +27,14 @@ import { startUnitStorageBackfillQuietly } from "~/server/workflows/unit-storage
 import { createSyncArtifactCache } from "./artifact-cache";
 import { analyzeFilesIncrementally } from "./incremental-analysis";
 import {
+  loadPriorUnits,
+  type PriorUnit,
+  PUBLISHED_UNIT_STORAGE,
   persistSnapshotAnalysis,
   prepareSnapshotAnalysis,
   publishUnitVersions,
   snapshotFileUnitColumns,
+  snapshotReviewableUnitCount,
   snapshotUnitVersionsByDigest,
 } from "./persist-snapshot-analysis";
 import {
@@ -120,7 +118,6 @@ export async function syncPullRequest(
         orderBy: [desc(reviewSnapshots.version)],
       })
     : Promise.resolve(undefined);
-  let preexistingUnits: (typeof reviewUnits.$inferSelect)[] | undefined;
   let preexistingSourcesAvailable: boolean | undefined;
   await options?.onProgress?.(SYNC_PROGRESS.fetching);
   const [preexistingSnapshot, remote] = await Promise.all([
@@ -146,14 +143,11 @@ export async function syncPullRequest(
       retentionCutoff,
     )
   ) {
-    [preexistingUnits, preexistingSourcesAvailable] = await Promise.all([
-      db.query.reviewUnits.findMany({
-        where: eq(reviewUnits.snapshotId, preexistingSnapshot.id),
-      }),
-      reviewSnapshotSourcesAvailable(db, preexistingSnapshot.id, {
-        trustRecentVerification: !options?.verifySources,
-      }),
-    ]);
+    preexistingSourcesAvailable = await reviewSnapshotSourcesAvailable(
+      db,
+      preexistingSnapshot.id,
+      { trustRecentVerification: !options?.verifySources },
+    );
     if (preexistingSourcesAvailable) {
       const [pullRequest] = await db
         .update(pullRequests)
@@ -198,8 +192,10 @@ export async function syncPullRequest(
       return {
         pullRequest,
         snapshot: preexistingSnapshot,
-        unitCount: preexistingUnits.filter(({ kind }) => kind !== "file")
-          .length,
+        unitCount: await snapshotReviewableUnitCount(
+          db,
+          preexistingSnapshot.id,
+        ),
         changedUnitCount: 0,
         snapshotCreated: false,
         unsupportedFiles: [],
@@ -295,15 +291,10 @@ export async function syncPullRequest(
     elapsedMilliseconds: Math.round(performance.now() - startedAt),
   });
   const changedFileCount = Math.max(confirmedRemote.changedFiles, files.length);
-  const [loadedUnits, previousVersions] = await Promise.all([
-    preexistingSnapshot && preexistingUnits === undefined
-      ? db.query.reviewUnits.findMany({
-          where: eq(reviewUnits.snapshotId, preexistingSnapshot.id),
-        })
-      : preexistingUnits,
+  const [previousUnits, previousVersions] = await Promise.all([
+    loadPriorUnits(db, preexistingSnapshot),
     snapshotUnitVersionsByDigest(db, preexistingSnapshot?.id),
   ]);
-  preexistingUnits = loadedUnits ?? [];
   preexistingSourcesAvailable ??= false;
 
   const storedFileByPath = new Map(
@@ -418,61 +409,17 @@ export async function syncPullRequest(
         "A newer synchronization completed while review state was loading",
       );
     }
-    const previousUnits = preexistingUnits;
-    const previousUnitIds = previousUnits.map((unit) => unit.id);
-    // Reconciliation compares semantic hashes alone, so the previous units
-    // are rebuilt without their dependencies.
-    const previousAnalysisUnits = previousUnits.map(
-      (unit): AnalyzedUnit => ({
-        stableKey: unit.stableKey,
-        path: unit.path,
-        language: unit.language as AnalyzedUnit["language"],
-        kind: unit.kind,
-        name: unit.name,
-        signature: unit.signature ?? undefined,
-        startLine: unit.startLine,
-        endLine: unit.endLine,
-        source: "",
-        previousSource: undefined,
-        relatedRanges: unit.relatedRanges ?? undefined,
-        contentHash: unit.contentHash,
-        semanticHash: unit.semanticHash,
-        changeType: unit.changeType,
-        complexity: unit.complexity,
-        changedLineCount: unit.changedLineCount,
-        dependencies: [],
-        depth: unit.depth,
-        reviewOrder: unit.reviewOrder,
-      }),
-    );
-    const reviewImpact = new Map(
-      reconcileSignOffs(previousAnalysisUnits, analysis.units).map(
-        ({ unit, requiresReview }) => [unit.stableKey, requiresReview],
-      ),
-    );
-    const priorByKey = new Map(
+    const priorByKey = new Map<string, PriorUnit>(
       previousUnits.map((unit) => [unit.stableKey, unit]),
     );
-    const priorSignOffs = await selectByIdsInChunks(previousUnitIds, (chunk) =>
-      tx
-        .select()
-        .from(signOffs)
-        .where(
-          and(
-            inArray(signOffs.unitId, chunk),
-            sql`${signOffs.invalidatedAt} is null`,
-          ),
-        ),
+    // A unit needs another review when its semantics changed; see
+    // reconcileSignOffs.
+    const reviewImpact = new Map(
+      analysis.units.map((unit) => [
+        unit.stableKey,
+        priorByKey.get(unit.stableKey)?.semanticHash !== unit.semanticHash,
+      ]),
     );
-    const priorWaits = await selectByIdsInChunks(previousUnitIds, (chunk) =>
-      tx.select().from(reviewWaits).where(inArray(reviewWaits.unitId, chunk)),
-    );
-    const signOffsByUnit = new Map<string, typeof priorSignOffs>();
-    for (const signOff of priorSignOffs) {
-      const collection = signOffsByUnit.get(signOff.unitId) ?? [];
-      collection.push(signOff);
-      signOffsByUnit.set(signOff.unitId, collection);
-    }
 
     const versions = await publishUnitVersions(tx, {
       pullRequestId: pullRequest.id,
@@ -491,57 +438,41 @@ export async function syncPullRequest(
         baseSha: confirmedRemote.baseSha,
         version: (currentSnapshot?.version ?? 0) + 1,
         analysisVersion: CURRENT_ANALYSIS_VERSION,
-        unitStorage: 2,
+        unitStorage: PUBLISHED_UNIT_STORAGE,
         ...versions.counts,
       })
       .returning();
     if (!snapshot) throw new Error("Could not create review snapshot");
 
-    const snapshotFileRows = await tx
-      .insert(snapshotFiles)
-      .values(
-        storedFiles.map(({ file, currentBlob, previousBlob }) => {
-          const representative = analysis.units.find(
-            (unit) => unit.path === file.path,
-          );
-          return {
-            snapshotId: snapshot.id,
-            path: file.path,
-            previousPath: file.previousPath,
-            language: representative?.language ?? "text",
-            changeType: file.changeType ?? "modified",
-            currentBlobId: currentBlob?.id,
-            previousBlobId: previousBlob?.id,
-            ...lineCounts.get(file.path),
-            isBinary: file.isBinary ?? false,
-            skipReason: file.skipReason,
-            ...snapshotFileUnitColumns(versions, file.path),
-          };
-        }),
-      )
-      .returning();
-    const snapshotFileByPath = new Map(
-      snapshotFileRows.map((file) => [file.path, file]),
+    await tx.insert(snapshotFiles).values(
+      storedFiles.map(({ file, currentBlob, previousBlob }) => {
+        const representative = analysis.units.find(
+          (unit) => unit.path === file.path,
+        );
+        return {
+          snapshotId: snapshot.id,
+          path: file.path,
+          previousPath: file.previousPath,
+          language: representative?.language ?? "text",
+          changeType: file.changeType ?? "modified",
+          currentBlobId: currentBlob?.id,
+          previousBlobId: previousBlob?.id,
+          ...lineCounts.get(file.path),
+          isBinary: file.isBinary ?? false,
+          skipReason: file.skipReason,
+          ...snapshotFileUnitColumns(versions, file.path),
+        };
+      }),
     );
-    const waitsByUnit = new Map<string, typeof priorWaits>();
-    for (const wait of priorWaits) {
-      waitsByUnit.set(wait.unitId, [
-        ...(waitsByUnit.get(wait.unitId) ?? []),
-        wait,
-      ]);
-    }
-    const insertedUnits = await persistSnapshotAnalysis(tx, {
+    const counts = await persistSnapshotAnalysis(tx, {
       snapshotId: snapshot.id,
       pullRequestId: pullRequest.id,
       units: analysis.units,
-      snapshotFileByPath,
       storedFileByPath,
       prepared: preparedAnalysis,
       priorByKey,
       reviewImpact,
       versions,
-      signOffsByUnit,
-      waitsByUnit,
       partitionFiles: budgetedFiles,
       missingLayoutError:
         "The deterministic review concept layout was not saved",
@@ -549,17 +480,12 @@ export async function syncPullRequest(
         `Review concept member ${stableKey} was not saved`,
     });
 
-    const reviewableUnits = insertedUnits.filter(({ kind }) => kind !== "file");
-    // Units new or changed in this revision, which is what the caller reports.
-    // The snapshot's own changedUnitCount leaves new units out.
-    const changedUnitCount = reviewableUnits.filter(
-      (unit) => unit.requiresReReview || !priorByKey.has(unit.stableKey),
-    ).length;
     return {
       pullRequest,
       snapshot,
-      unitCount: reviewableUnits.length,
-      changedUnitCount,
+      // Units new or changed in this revision, which is what the caller
+      // reports. The snapshot's own changedUnitCount leaves new units out.
+      ...counts,
       unsupportedFiles: analysis.unsupportedFiles,
       snapshotCreated: true,
     };

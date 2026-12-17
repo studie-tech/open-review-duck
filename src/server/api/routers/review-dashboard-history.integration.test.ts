@@ -15,6 +15,7 @@ import {
 } from "@/drizzle/schema";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
+import { signOffKeyOfRow } from "~/test/unit-storage";
 import { reviewRouter } from "./review";
 
 const userId = `integration-${randomUUID()}`;
@@ -253,6 +254,7 @@ beforeAll(async () => {
     userId,
     semanticHash: "d".repeat(64),
     durationSeconds: 30,
+    ...signOffKeyOfRow(historyUnitId),
   });
 });
 

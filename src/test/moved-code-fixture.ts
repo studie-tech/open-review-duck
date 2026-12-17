@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import {
   providerConnections,
   pullRequests,
@@ -13,7 +14,13 @@ import { analyzeFiles } from "~/server/analysis/engine";
 import type { SourceFile } from "~/server/analysis/types";
 import { db } from "~/server/db";
 import { persistSourceBlob } from "~/server/storage/source-blobs";
-import { persistSnapshotAnalysis } from "~/server/sync/persist-snapshot-analysis";
+import {
+  PUBLISHED_UNIT_STORAGE,
+  persistSnapshotAnalysis,
+  prepareSnapshotAnalysis,
+  publishUnitVersions,
+  snapshotFileUnitColumns,
+} from "~/server/sync/persist-snapshot-analysis";
 
 const shipping =
   "export function shippingCost(subtotal: number) {\n  if (subtotal >= 50) return 0;\n  return 5;\n}";
@@ -119,32 +126,50 @@ export async function createMovedCodeFixture(
             }),
     })),
   );
+  const storedFileByPath = new Map(
+    stored.map((file) => [file.file.path, file]),
+  );
+  const prepared = await prepareSnapshotAnalysis(
+    analyzed.units,
+    files,
+    storedFileByPath,
+  );
   await db.transaction(async (tx) => {
-    const rows = await tx
-      .insert(snapshotFiles)
-      .values(
-        stored.map(({ file, currentBlob, previousBlob }) => ({
-          snapshotId,
-          path: file.path,
-          language: "typescript",
-          changeType: file.changeType ?? "modified",
-          currentBlobId: currentBlob.id,
-          previousBlobId: previousBlob?.id,
-          additions: file.content.split("\n").length,
-          deletions: file.previousContent?.split("\n").length ?? 0,
-        })),
-      )
-      .returning();
+    const versions = await publishUnitVersions(tx, {
+      pullRequestId,
+      units: analyzed.units,
+      prepared,
+      storedFileByPath,
+      priorByKey: new Map(),
+      reviewImpact: new Map(),
+      previousVersions: new Map(),
+    });
+    await tx
+      .update(reviewSnapshots)
+      .set({ unitStorage: PUBLISHED_UNIT_STORAGE, ...versions.counts })
+      .where(eq(reviewSnapshots.id, snapshotId));
+    await tx.insert(snapshotFiles).values(
+      stored.map(({ file, currentBlob, previousBlob }) => ({
+        snapshotId,
+        path: file.path,
+        language: "typescript",
+        changeType: file.changeType ?? "modified",
+        currentBlobId: currentBlob.id,
+        previousBlobId: previousBlob?.id,
+        additions: file.content.split("\n").length,
+        deletions: file.previousContent?.split("\n").length ?? 0,
+        ...snapshotFileUnitColumns(versions, file.path),
+      })),
+    );
     await persistSnapshotAnalysis(tx, {
       snapshotId,
       pullRequestId,
       units: analyzed.units,
-      snapshotFileByPath: new Map(rows.map((file) => [file.path, file])),
-      storedFileByPath: new Map(stored.map((file) => [file.file.path, file])),
+      storedFileByPath,
+      prepared,
+      versions,
       priorByKey: new Map(),
       reviewImpact: new Map(),
-      signOffsByUnit: new Map(),
-      waitsByUnit: new Map(),
       partitionFiles: files,
       missingLayoutError: "Fixture layout missing",
       missingMemberError: (key) => `Fixture member ${key} missing`,

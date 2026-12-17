@@ -23,6 +23,7 @@ import {
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
 import type { ProviderPullRequestLifecycle } from "~/server/providers/types";
+import { signOffKeyOfRow } from "~/test/unit-storage";
 import { reviewRouter } from "./review";
 
 const remote = vi.hoisted(() => ({
@@ -133,6 +134,7 @@ beforeAll(async () => {
     unitId: fixture.unitId,
     userId: fixture.userId,
     semanticHash: "d".repeat(64),
+    ...signOffKeyOfRow(fixture.unitId),
   });
 });
 

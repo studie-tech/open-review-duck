@@ -14,22 +14,29 @@
  * SQL but finds the units it writes through this module. Synchronization and
  * retention, which create and delete units, read them directly.
  *
- * A snapshot is read from one of two stores. Its `review_unit` rows hold
- * each member with its payload. A snapshot stored as versions also lists its
- * members in the unit arrays of its `snapshot_file` rows, and each member's
- * payload is a `review_unit_version` that every snapshot holding the same
- * code shares (see `versioned-units.ts`). `REVIEW_UNIT_STORAGE` chooses the
- * store, and a snapshot without versions is read from its rows either way.
- * Read from versions, a unit's id is its version id, and a reviewer's state
- * on it is keyed by its stable key and hashes rather than by a row.
+ * A snapshot is read from one of two stores. A snapshot stored as versions
+ * lists its members in the unit arrays of its `snapshot_file` rows, and each
+ * member's payload is a `review_unit_version` that every snapshot holding the
+ * same code shares (see `versioned-units.ts`). Snapshots published before
+ * versions existed have `review_unit` rows that hold each member with its
+ * payload, and those published while both were written (`unitStorage = 2`)
+ * have both. A snapshot published as versions alone (`unitStorage = 3`) has
+ * no rows and is always read from versions; for one with both,
+ * `REVIEW_UNIT_STORAGE` chooses the store, and a snapshot without versions is
+ * read from its rows either way. Read from versions, a unit's id is its
+ * version id, and a reviewer's state on it is keyed by its stable key and
+ * hashes rather than by a row.
  *
  * Statements that write review state for a unit read from versions name it
  * by its review key: `(pullRequestId, userId, stableKey, semanticHash)` for a
  * sign-off and `(pullRequestId, userId, stableKey, contentHash)` for a wait,
  * and comments, AI jobs and findings by their version. They resolve the ids a
- * client sends with {@link writableVersionsForMember}, and still fill the
- * `unitId` column of what they write with the `review_unit` row of the same
- * code ({@link legacyUnitRows}). A unit read from rows is written by its row:
+ * client sends with {@link writableVersionsForMember}, and fill the `unitId`
+ * column of what they write with the `review_unit` row of the same code when
+ * the snapshot has one, or leave it null ({@link legacyUnitRows}). Reading
+ * from rows, a client names a unit of a snapshot without rows by its version,
+ * and that id is resolved as a version too. A unit read from rows is written
+ * by its row:
  * such statements translate the ids a client sends with {@link unitRowIdsOf},
  * read with `readFrom: "rows"`, and name rows back to the client with
  * {@link clientUnitIdsOf}.
@@ -56,6 +63,7 @@ import {
   getTableName,
   gte,
   inArray,
+  isNotNull,
   isNull,
   lt,
   notInArray,
@@ -95,6 +103,7 @@ import type {
 import type { db as database } from "~/server/db";
 import { publishedSnapshot } from "~/server/review/published-snapshots";
 import {
+  hasUnitRows,
   readsUnitVersions,
   reviewUnitStorageMode,
 } from "~/server/review/unit-storage-mode";
@@ -114,6 +123,7 @@ import {
   resolveVersions,
   signedOffSincePublication,
   signedVersions,
+  type VersionResolution,
   versionedFileReviewFacts,
   versionedFileUnitsWithFacts,
   versionedLayoutMemberIds,
@@ -254,9 +264,7 @@ export async function loadSnapshotUnits<
   scope: SnapshotUnitScope,
   query: SnapshotUnitQuery<Columns> = {},
 ): Promise<SelectedReviewUnit<Columns>[]> {
-  if (query.readFrom === "rows" || reviewUnitStorageMode() === "legacy") {
-    return loadUnitRows(db, scope, query);
-  }
+  if (query.readFrom === "rows") return loadUnitRows(db, scope, query);
   const requested = query.columns
     ? (Object.keys(query.columns) as ReviewUnitColumn[])
     : undefined;
@@ -282,7 +290,7 @@ export async function loadSnapshotUnits<
     const unitIds = callerIds
       ? scope.unitIds.filter((id) => callerIds.includes(id))
       : scope.unitIds;
-    const resolved = await resolveVersions(db, unitIds);
+    const resolved = await resolveVersions(db, unitIds, versionResolution());
     const named = new Set(resolved.map(({ requestedId }) => requestedId));
     const unresolved = unitIds.filter((id) => !named.has(id));
     const versionsBySnapshot = new Map<string, string[]>();
@@ -429,12 +437,19 @@ async function versionedSnapshotsOfScope(
   return versioned.length > 0 ? versioned : undefined;
 }
 
+/**
+ * How ids a client names units by resolve to versions: reading from rows, a
+ * client names a unit by its row unless its snapshot has none.
+ */
+function versionResolution(): VersionResolution {
+  return reviewUnitStorageMode() === "versioned" ? "rows" : "versionsOnly";
+}
+
 /** Reports whether one snapshot is read from versions. */
 async function readsVersionsOf(
   db: SelectReader,
   snapshot: { id: string; unitStorage?: number },
 ) {
-  if (reviewUnitStorageMode() === "legacy") return false;
   return (
     (await versionedSnapshotsOfScope(db, {
       snapshotId: snapshot.id,
@@ -773,8 +788,8 @@ function listedIn() {
 
 /**
  * Splits the ids a client named into versions, each with the snapshot it is
- * read from, and `review_unit` rows. Read from rows, or with versioned reads
- * off, every id is a row.
+ * read from, and `review_unit` rows. With `readFrom: "rows"` every id is a
+ * row; see {@link versionResolution} otherwise.
  */
 async function namedUnitSources(
   db: unknown,
@@ -782,10 +797,12 @@ async function namedUnitSources(
   options: NamedUnitOptions,
 ): Promise<{ versions: ResolvedVersion[]; rowIds: string[] }> {
   const ids = [...new Set(unitIds)];
-  if (options.readFrom === "rows" || reviewUnitStorageMode() === "legacy") {
-    return { versions: [], rowIds: ids };
-  }
-  const versions = await resolveVersions(db as ExecuteReader, ids);
+  if (options.readFrom === "rows") return { versions: [], rowIds: ids };
+  const versions = await resolveVersions(
+    db as ExecuteReader,
+    ids,
+    versionResolution(),
+  );
   const named = new Set(versions.map(({ requestedId }) => requestedId));
   return { versions, rowIds: ids.filter((id) => !named.has(id)) };
 }
@@ -905,14 +922,45 @@ export function pullRequestsOfUnits(
 }
 
 /**
+ * Reads the review keys of the unit versions among these ids, with their
+ * complexity and the pull request each belongs to; an id that names no
+ * version is absent. Callers have already authorized the units.
+ */
+export function reviewKeysOfVersions(
+  db: Pick<Reader, "select">,
+  unitIds: readonly string[],
+) {
+  if (unitIds.length === 0) return Promise.resolve([]);
+  return db
+    .select({
+      id: reviewUnitVersions.id,
+      pullRequestId: reviewUnitVersions.pullRequestId,
+      stableKey: reviewUnitVersions.stableKey,
+      semanticHash: reviewUnitVersions.semanticHash,
+      contentHash: reviewUnitVersions.contentHash,
+      complexity: reviewUnitVersions.complexity,
+      repositoryId: pullRequests.repositoryId,
+      number: pullRequests.number,
+      externalId: pullRequests.externalId,
+    })
+    .from(reviewUnitVersions)
+    .innerJoin(
+      pullRequests,
+      eq(reviewUnitVersions.pullRequestId, pullRequests.id),
+    )
+    .where(inArray(reviewUnitVersions.id, [...new Set(unitIds)]));
+}
+
+/**
  * Maps ids a client names units by to the `review_unit` rows a statement
  * that writes review state names.
  *
  * Reading from versions, a version id names the row of the newest snapshot
  * that lists the version, a published one before a retired one, and a row id
  * names itself; an id that is both is taken as a version, and one that names
- * neither is absent. Reading from rows, clients only hold row ids, so every
- * id names itself and the statement that uses it checks it as before.
+ * neither, or a version whose newest snapshot has no rows, is absent.
+ * Reading from rows, every id names itself and the statement that uses it
+ * checks it.
  */
 export async function unitRowIdsOf(
   db: ExecuteReader,
@@ -924,7 +972,7 @@ export async function unitRowIdsOf(
   const candidates = await writableUnitCandidates(db, unitIds);
   const rows = new Map<string, string>();
   for (const [id, { row, version }] of candidates) {
-    const chosen = version ?? row;
+    const chosen = version ? version.row : row;
     if (chosen) rows.set(id, chosen);
   }
   return rows;
@@ -994,7 +1042,8 @@ export async function stableKeysOfNamedUnits(
 
 /**
  * Names the unit a stored record was written on as clients name it: its
- * version when reads use versions and the record knows it, else its row.
+ * version when reads use versions and the record knows it, else its row, or
+ * its version when it was written on a snapshot without rows.
  */
 export function recordUnitId(record: {
   unitId: string | null;
@@ -1002,13 +1051,14 @@ export function recordUnitId(record: {
 }) {
   return reviewUnitStorageMode() === "versioned"
     ? (record.unitVersionId ?? record.unitId)
-    : record.unitId;
+    : (record.unitId ?? record.unitVersionId);
 }
 
 /**
  * Matches the AI jobs about one unit a client names. Read from versions, a
  * job is about every snapshot that holds the code it was asked about, so it
- * matches by version as well as by row.
+ * matches by version as well as by row. Read from rows, a job matches by row,
+ * or by version when it ran on a snapshot without rows.
  */
 export function aiJobsAboutUnit(
   columns: { unitId: AnyColumn; unitVersionId: AnyColumn },
@@ -1016,7 +1066,10 @@ export function aiJobsAboutUnit(
 ) {
   return reviewUnitStorageMode() === "versioned"
     ? or(eq(columns.unitVersionId, unitId), eq(columns.unitId, unitId))
-    : eq(columns.unitId, unitId);
+    : or(
+        eq(columns.unitId, unitId),
+        and(isNull(columns.unitId), eq(columns.unitVersionId, unitId)),
+      );
 }
 
 /**
@@ -1323,28 +1376,32 @@ export function pullRequestUnitIds(
  * those on one file, whichever revision they were written on.
  *
  * Read from versions, a comment carries its pull request and path itself;
- * otherwise it is found through every unit any revision held.
+ * otherwise it is found through every unit any revision held, or, written on
+ * a snapshot without rows, by its pull request and path.
  */
 export function pullRequestComments(
   db: SelectReader,
   pullRequestId: string,
   path?: string,
 ) {
-  if (reviewUnitStorageMode() === "versioned") {
-    return and(
-      eq(reviewComments.pullRequestId, pullRequestId),
-      path === undefined ? undefined : eq(reviewComments.path, path),
-    );
-  }
-  return inArray(
-    reviewComments.unitId,
-    pullRequestUnitIds(db, pullRequestId, { path }),
+  const byPullRequest = and(
+    eq(reviewComments.pullRequestId, pullRequestId),
+    path === undefined ? undefined : eq(reviewComments.path, path),
+  );
+  if (reviewUnitStorageMode() === "versioned") return byPullRequest;
+  return or(
+    inArray(
+      reviewComments.unitId,
+      pullRequestUnitIds(db, pullRequestId, { path }),
+    ),
+    and(isNull(reviewComments.unitId), byPullRequest),
   );
 }
 
 /**
  * Reads the comments ReviewDuck published on one pull request, with the
- * file each sits on and the unit it was written on, named as clients name it.
+ * file each sits on and the unit it was written on: its row, or its version
+ * when it was written on a snapshot without rows.
  */
 export async function publishedPullRequestComments(
   db: SelectReader,
@@ -1371,19 +1428,23 @@ export async function publishedPullRequestComments(
   }
   return db
     .select({
-      unitId: sql<string>`${reviewComments.unitId}`,
+      unitId: sql<string>`coalesce(${reviewComments.unitId}, ${reviewComments.unitVersionId})`,
       userId: reviewComments.userId,
       line: reviewComments.line,
-      path: reviewUnits.path,
+      path: sql<string>`coalesce(${reviewUnits.path}, ${reviewComments.path})`,
       providerExternalId: reviewComments.providerExternalId,
       providerCommentExternalId: reviewComments.providerCommentExternalId,
     })
     .from(reviewComments)
-    .innerJoin(reviewUnits, eq(reviewUnits.id, reviewComments.unitId))
+    .leftJoin(reviewUnits, eq(reviewUnits.id, reviewComments.unitId))
     .where(
       and(
         eq(reviewComments.status, "published"),
-        inArray(reviewComments.unitId, pullRequestUnitIds(db, pullRequestId)),
+        pullRequestComments(db, pullRequestId),
+        or(
+          isNotNull(reviewComments.unitId),
+          isNotNull(reviewComments.unitVersionId),
+        ),
       ),
     );
 }
@@ -1545,39 +1606,40 @@ export function layoutMemberUnitIds(
 }
 
 /**
- * Reads one concept's member units in member order, as the `review_unit`
- * rows review state is written on.
+ * Reads one concept's member units in member order, each as the unit review
+ * state is written on: the `review_unit` row of a snapshot that has rows, and
+ * the version of one published as versions alone.
  *
  * Read from versions, membership is the concept's version array, each
- * version standing for its snapshot's row with the same stable key; a concept
- * stored without the array, or of a snapshot read from rows, is read from its
- * member rows. A concept naming a version its snapshot holds no row for is
- * refused rather than read as fewer members, so a write never covers part of
- * a concept.
+ * version standing for its snapshot's row with the same stable key, if the
+ * snapshot has rows; a concept stored without the array, or of a snapshot
+ * read from rows, is read from its member rows. A concept naming a version
+ * that is missing, or that a snapshot with rows holds no row for, is refused
+ * rather than read as fewer members, so a write never covers part of a
+ * concept.
  */
 export async function conceptMemberUnits(
   db: Pick<Reader, "select" | "execute">,
   conceptId: string,
 ): Promise<ConceptMemberRow[]> {
-  if (reviewUnitStorageMode() === "versioned") {
-    const listed = await loadVersionedConceptMemberRows(db, conceptId);
-    if (listed?.members.every(readsUnitVersions)) {
-      if (listed.missing > 0) {
-        console.warn(
-          "Concept members name units their snapshot does not hold",
-          {
-            conceptId,
-            missing: listed.missing,
-          },
-        );
-        throw new TRPCError({
-          code: "CONFLICT",
-          message:
-            "This review concept names code its revision no longer holds. Reload before continuing.",
-        });
-      }
-      return listed.members;
+  const listed = await loadVersionedConceptMemberRows(db, conceptId);
+  if (
+    listed?.unitStorage !== null &&
+    listed?.unitStorage !== undefined &&
+    readsUnitVersions({ unitStorage: listed.unitStorage })
+  ) {
+    if (listed.missing > 0) {
+      console.warn("Concept members name units their snapshot does not hold", {
+        conceptId,
+        missing: listed.missing,
+      });
+      throw new TRPCError({
+        code: "CONFLICT",
+        message:
+          "This review concept names code its revision no longer holds. Reload before continuing.",
+      });
     }
+    return listed.members;
   }
   return db
     .select({
@@ -1604,12 +1666,12 @@ export async function conceptMemberUnits(
  * Reads one reviewer's active sign-offs on these units, optionally newest
  * first.
  */
-export function activeSignOffsOnUnits(
+export async function activeSignOffsOnUnits(
   db: SelectReader,
   userId: string,
   unitIds: readonly string[],
   options: { newestFirst?: boolean } = {},
-) {
+): Promise<Array<typeof signOffs.$inferSelect & { unitId: string }>> {
   const query = db
     .select()
     .from(signOffs)
@@ -1620,9 +1682,12 @@ export function activeSignOffsOnUnits(
         isNull(signOffs.invalidatedAt),
       ),
     );
-  return options.newestFirst
+  const rows = await (options.newestFirst
     ? query.orderBy(desc(signOffs.signedOffAt))
-    : query;
+    : query);
+  return rows.flatMap(({ unitId, ...signOff }) =>
+    unitId === null ? [] : [{ ...signOff, unitId }],
+  );
 }
 
 /**
@@ -1701,7 +1766,8 @@ export function activeSignOffsWithUnits(
   return db
     .select({
       id: signOffs.id,
-      unitId: signOffs.unitId,
+      // The join keeps only sign-offs on one of these rows.
+      unitId: sql<string>`${signOffs.unitId}`,
       signedOffAt: signOffs.signedOffAt,
       durationSeconds: signOffs.durationSeconds,
       complexity: reviewUnits.complexity,
@@ -1731,7 +1797,7 @@ export async function waitingUnitIds(
   options: { limit?: number } = {},
 ) {
   const query = db
-    .select({ unitId: reviewWaits.unitId })
+    .select({ unitId: sql<string>`${reviewWaits.unitId}` })
     .from(reviewWaits)
     .where(
       and(
@@ -1903,8 +1969,9 @@ export function reviewWaitsOnCodes(codes: readonly WaitedCode[]) {
 /**
  * Splits the ids a client sends to write review state into the versions of
  * snapshots read from versions, which the write keys by code, and the rest,
- * which it writes by row. Reading from rows, every id is the rest. The
- * versions are placed as {@link writableVersions} places them.
+ * which it writes by row. Reading from rows, only an id that names a version
+ * and no row is a version (see {@link versionResolution}). The versions are
+ * placed as {@link writableVersions} places them.
  */
 export async function writableVersionsForMember(
   db: ExecuteReader,
@@ -1913,10 +1980,14 @@ export async function writableVersionsForMember(
   requestedIn?: ReadonlyMap<string, string>,
 ): Promise<{ versions: WritableVersion[]; rest: string[] }> {
   const ids = [...new Set(unitIds)];
-  if (reviewUnitStorageMode() === "legacy" || ids.length === 0) {
-    return { versions: [], rest: ids };
-  }
-  const versions = await writableVersions(db, userId, ids, requestedIn);
+  if (ids.length === 0) return { versions: [], rest: ids };
+  const versions = await writableVersions(
+    db,
+    userId,
+    ids,
+    requestedIn,
+    versionResolution(),
+  );
   const named = new Set(versions.map(({ requestedId }) => requestedId));
   return { versions, rest: ids.filter((id) => !named.has(id)) };
 }
@@ -1944,15 +2015,39 @@ export function snapshotKey(snapshotId: string, stableKey: string) {
 
 /**
  * Finds the `review_unit` rows that hold these stable keys in these
- * snapshots, keyed by {@link snapshotKey}. A write of review state keyed by
- * code still fills its `unitId` column with the row of the snapshot it
- * resolved the unit in.
+ * snapshots, keyed by {@link snapshotKey}: the `unitId` a write of review
+ * state keyed by code fills in for the snapshot it resolved the unit in.
+ *
+ * A snapshot published as versions alone holds no rows, and each of its
+ * units maps to null, which the write stores. A unit of any other snapshot
+ * that holds no row for it is absent.
  */
 export async function legacyUnitRows(
   db: SelectReader,
   units: ReadonlyArray<{ snapshotId: string; stableKey: string }>,
-): Promise<Map<string, string>> {
-  if (units.length === 0) return new Map();
+): Promise<Map<string, string | null>> {
+  const found = new Map<string, string | null>();
+  if (units.length === 0) return found;
+  const snapshots = await db
+    .select({
+      id: reviewSnapshots.id,
+      unitStorage: reviewSnapshots.unitStorage,
+    })
+    .from(reviewSnapshots)
+    .where(
+      inArray(reviewSnapshots.id, [
+        ...new Set(units.map(({ snapshotId }) => snapshotId)),
+      ]),
+    );
+  const withRows = new Set(snapshots.filter(hasUnitRows).map(({ id }) => id));
+  const rowUnits: (typeof units)[number][] = [];
+  for (const unit of units) {
+    if (withRows.has(unit.snapshotId)) rowUnits.push(unit);
+    else if (snapshots.some(({ id }) => id === unit.snapshotId)) {
+      found.set(snapshotKey(unit.snapshotId, unit.stableKey), null);
+    }
+  }
+  if (rowUnits.length === 0) return found;
   const rows = await db
     .select({
       id: reviewUnits.id,
@@ -1963,20 +2058,21 @@ export async function legacyUnitRows(
     .where(
       sql`(${reviewUnits.snapshotId}, ${reviewUnits.stableKey}) in (
         select * from unnest(
-          ${uuidParam(units.map(({ snapshotId }) => snapshotId))},
-          ${textParam(units.map(({ stableKey }) => stableKey))}
+          ${uuidParam(rowUnits.map(({ snapshotId }) => snapshotId))},
+          ${textParam(rowUnits.map(({ stableKey }) => stableKey))}
         )
       )`,
     );
-  return new Map(
-    rows.map((row) => [snapshotKey(row.snapshotId, row.stableKey), row.id]),
-  );
+  for (const row of rows) {
+    found.set(snapshotKey(row.snapshotId, row.stableKey), row.id);
+  }
+  return found;
 }
 
 /**
  * Finds the `review_unit` row of one snapshot's unit with a stable key, which
- * a write keyed by code still fills `unitId` with, or fails when the snapshot
- * holds none.
+ * a write keyed by code fills `unitId` with: null in a snapshot published as
+ * versions alone. Fails when any other snapshot holds no row for it.
  */
 export async function legacyUnitRow(
   db: SelectReader,
@@ -1985,8 +2081,25 @@ export async function legacyUnitRow(
   const row = (await legacyUnitRows(db, [unit])).get(
     snapshotKey(unit.snapshotId, unit.stableKey),
   );
-  if (!row) throw new Error("The review unit has no stored row");
+  if (row === undefined) throw new Error("The review unit has no stored row");
   return row;
+}
+
+/**
+ * Finds the `unitId` each unit's review state is written with, as
+ * {@link legacyUnitRows} does, and fails when a snapshot that holds rows has
+ * none for one of them.
+ */
+export async function requireLegacyUnitRows(
+  db: SelectReader,
+  units: ReadonlyArray<{ snapshotId: string; stableKey: string }>,
+) {
+  const rows = await legacyUnitRows(db, units);
+  return (unit: { snapshotId: string; stableKey: string }) => {
+    const row = rows.get(snapshotKey(unit.snapshotId, unit.stableKey));
+    if (row === undefined) throw new Error("The review unit has no stored row");
+    return row;
+  };
 }
 
 /**
@@ -2106,36 +2219,34 @@ export async function activeSignOffsOfUnits(
 
 /**
  * The ids a review record written on a unit a client names stores: the
- * `review_unit` row it still fills `unitId` with, and the version its code
- * is, when its snapshot is stored as versions.
+ * `review_unit` row it fills `unitId` with, null when the snapshot it is
+ * written on has no rows, and the version its code is, when its snapshot is
+ * stored as versions.
  *
- * Reading from versions, a version id names the row of the newest snapshot
- * that lists it, and a row id names itself and the version its snapshot
- * lists for it. Reading from rows, every id is a row. An id that names
- * nothing is absent.
+ * A version id names the row of the newest snapshot that lists it, and a row
+ * id names itself and the version its snapshot lists for it. An id that is
+ * both is taken as a version reading from versions and as a row reading from
+ * rows. An id that names nothing is absent.
  */
 export async function unitRecordIdsOf(
   db: ExecuteReader,
   unitIds: readonly string[],
-): Promise<Map<string, { unitId: string; unitVersionId: string | null }>> {
+): Promise<
+  Map<string, { unitId: string | null; unitVersionId: string | null }>
+> {
   const ids = [...new Set(unitIds)];
   const records = new Map<
     string,
-    { unitId: string; unitVersionId: string | null }
+    { unitId: string | null; unitVersionId: string | null }
   >();
   if (ids.length === 0) return records;
-  if (reviewUnitStorageMode() === "legacy") {
-    const versions = await versionsOfUnitRows(db, ids);
-    for (const id of ids) {
-      records.set(id, { unitId: id, unitVersionId: versions.get(id) ?? null });
-    }
-    return records;
-  }
   const candidates = await writableUnitCandidates(db, ids);
+  const prefersRow = reviewUnitStorageMode() === "legacy";
   const rows: string[] = [];
   for (const [id, { row, version }] of candidates) {
-    if (version) records.set(id, { unitId: version, unitVersionId: id });
-    else if (row) rows.push(row);
+    if (version && !(prefersRow && row)) {
+      records.set(id, { unitId: version.row, unitVersionId: id });
+    } else if (row) rows.push(row);
   }
   const versions = await versionsOfUnitRows(db, rows);
   for (const row of rows) {
@@ -2146,15 +2257,19 @@ export async function unitRecordIdsOf(
 
 /**
  * Finds the unit a client names among one snapshot's members, as a record
- * written about it stores it: the `review_unit` row the snapshot holds for it
- * and, when the snapshot is stored as versions, its version. Absent when the
- * snapshot does not hold the unit.
+ * written about it stores it: the `review_unit` row the snapshot holds for it,
+ * if it has rows, and, when the snapshot is stored as versions, its version.
+ * Absent when the snapshot does not hold the unit.
  */
 export async function snapshotUnitRecord(
   db: Pick<Reader, "query" | "select" | "execute">,
   snapshot: { id: string; unitStorage: number },
   unitId: string,
-): Promise<{ unitId: string; unitVersionId: string | null } | undefined> {
+): Promise<
+  | { unitId: string | null; unitVersionId: string }
+  | { unitId: string; unitVersionId: null }
+  | undefined
+> {
   const record = (await unitRecordIdsOf(db, [unitId])).get(unitId);
   if (!record) return undefined;
   if (readsUnitVersions(snapshot)) {
@@ -2178,6 +2293,7 @@ export async function snapshotUnitRecord(
       unitVersionId: record.unitVersionId,
     };
   }
+  if (!record.unitId) return undefined;
   const [row] = await loadSnapshotUnits(
     db,
     { snapshotId: snapshot.id },
@@ -2231,10 +2347,13 @@ export async function reviewerWaitsOnMembers(
 /**
  * Reads every reviewer's sign-offs, waits and comments on the units of the
  * published snapshots of some pull requests, for export, each naming its unit
- * as {@link loadSnapshotUnits} names it: read from versions, the version its
- * row's snapshot lists for the row, or the row when that snapshot is stored
- * without versions; read from rows, the row. The statement takes the pull
- * requests as one parameter rather than one per unit.
+ * as {@link loadSnapshotUnits} names it: read from versions, the version it
+ * was written on, or the version its row's snapshot lists for the row, or the
+ * row when that snapshot is stored without versions; read from rows, the row,
+ * or the version when it names no row. A record written on a snapshot without
+ * rows, or whose row's snapshot was deleted, is found by its pull request. The
+ * statement takes the pull requests as one parameter rather than one per
+ * unit.
  */
 export async function reviewRecordsOfPullRequests(
   db: SelectReader,
@@ -2243,54 +2362,61 @@ export async function reviewRecordsOfPullRequests(
   if (pullRequestIds.length === 0) {
     return { signOffs: [], waits: [], comments: [] };
   }
+  const subjects = sql`any(${sql.param([...new Set(pullRequestIds)])}::uuid[])`;
   const exportedUnits = db
     .select({ id: reviewUnits.id })
     .from(reviewUnits)
     .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
     .where(
       and(
-        sql`${reviewSnapshots.pullRequestId} = any(${sql.param([
-          ...new Set(pullRequestIds),
-        ])}::uuid[])`,
+        sql`${reviewSnapshots.pullRequestId} = ${subjects}`,
         publishedSnapshot(),
       ),
     );
-  if (reviewUnitStorageMode() === "versioned") {
-    const [signOffRecords, waits, comments] = await Promise.all([
-      db
-        .select({
-          ...getTableColumns(signOffs),
-          unitId: sql<string>`coalesce(${signOffs.unitVersionId}, ${unitVersionIdOfUnit(signOffs.unitId)}, ${signOffs.unitId})`,
-        })
-        .from(signOffs)
-        .where(inArray(signOffs.unitId, exportedUnits)),
-      db
-        .select({
-          ...getTableColumns(reviewWaits),
-          unitId: sql<string>`coalesce(${unitVersionIdOfUnit(reviewWaits.unitId)}, ${reviewWaits.unitId})`,
-        })
-        .from(reviewWaits)
-        .where(inArray(reviewWaits.unitId, exportedUnits)),
-      db
-        .select({
-          ...getTableColumns(reviewComments),
-          unitId: sql<string>`coalesce(${reviewComments.unitVersionId}, ${unitVersionIdOfUnit(reviewComments.unitId)}, ${reviewComments.unitId})`,
-        })
-        .from(reviewComments)
-        .where(inArray(reviewComments.unitId, exportedUnits)),
-    ]);
-    return { signOffs: signOffRecords, waits, comments };
-  }
+  /** Matches the records on an exported unit, or on none, of these pull requests. */
+  const exported = (columns: { unitId: AnyColumn; pullRequestId: AnyColumn }) =>
+    or(
+      inArray(columns.unitId, exportedUnits),
+      and(isNull(columns.unitId), sql`${columns.pullRequestId} = ${subjects}`),
+    );
+  /** The version a wait watches, which it names by code rather than by id. */
+  const waitedVersion = sql`(
+    select ${reviewUnitVersions.id} from ${reviewUnitVersions}
+    where ${reviewUnitVersions.pullRequestId} = ${reviewWaits.pullRequestId}
+      and ${reviewUnitVersions.stableKey} = ${reviewWaits.stableKey}
+      and ${reviewUnitVersions.contentHash} = ${reviewWaits.contentHash}
+    order by ${reviewUnitVersions.createdAt} desc
+    limit 1
+  )`;
+  const versioned = reviewUnitStorageMode() === "versioned";
   const [signOffRecords, waits, comments] = await Promise.all([
-    db.select().from(signOffs).where(inArray(signOffs.unitId, exportedUnits)),
     db
-      .select()
+      .select({
+        ...getTableColumns(signOffs),
+        unitId: versioned
+          ? sql<string>`coalesce(${signOffs.unitVersionId}, ${unitVersionIdOfUnit(signOffs.unitId)}, ${signOffs.unitId})`
+          : sql<string>`coalesce(${signOffs.unitId}, ${signOffs.unitVersionId})`,
+      })
+      .from(signOffs)
+      .where(exported(signOffs)),
+    db
+      .select({
+        ...getTableColumns(reviewWaits),
+        unitId: versioned
+          ? sql<string>`coalesce(${unitVersionIdOfUnit(reviewWaits.unitId)}, ${reviewWaits.unitId}, ${waitedVersion})`
+          : sql<string>`coalesce(${reviewWaits.unitId}, ${waitedVersion})`,
+      })
       .from(reviewWaits)
-      .where(inArray(reviewWaits.unitId, exportedUnits)),
+      .where(exported(reviewWaits)),
     db
-      .select()
+      .select({
+        ...getTableColumns(reviewComments),
+        unitId: versioned
+          ? sql<string>`coalesce(${reviewComments.unitVersionId}, ${unitVersionIdOfUnit(reviewComments.unitId)}, ${reviewComments.unitId})`
+          : sql<string>`coalesce(${reviewComments.unitId}, ${reviewComments.unitVersionId})`,
+      })
       .from(reviewComments)
-      .where(inArray(reviewComments.unitId, exportedUnits)),
+      .where(exported(reviewComments)),
   ]);
   return { signOffs: signOffRecords, waits, comments };
 }
@@ -2517,7 +2643,8 @@ export async function loadReviewerSnapshotState(
         : [],
       db
         .select({
-          unitId: signOffs.unitId,
+          // The join keeps only sign-offs on a row of this snapshot.
+          unitId: sql<string>`${signOffs.unitId}`,
           signedOffAt: signOffs.signedOffAt,
         })
         .from(signOffs)
@@ -2527,7 +2654,7 @@ export async function loadReviewerSnapshotState(
         ),
       db
         .select({
-          unitId: reviewWaits.unitId,
+          unitId: sql<string>`${reviewWaits.unitId}`,
           waitingSince: reviewWaits.waitingSince,
         })
         .from(reviewWaits)
@@ -2936,9 +3063,7 @@ export async function snapshotReviewCounts(
 ): Promise<SnapshotReviewCounts[]> {
   if (snapshotIds.length === 0) return [];
   const versioned =
-    reviewUnitStorageMode() === "versioned"
-      ? ((await versionedSnapshotsOfScope(db, { snapshotIds })) ?? [])
-      : [];
+    (await versionedSnapshotsOfScope(db, { snapshotIds })) ?? [];
   const fromRows = snapshotIds.filter((id) => !versioned.includes(id));
   const [versionCounts, rowCounts] = await Promise.all([
     versionedReviewCounts(db, userId, versioned),

@@ -8,9 +8,9 @@ import {
   repositories,
   repositoryBranchMonitors,
   reviewSnapshots,
-  reviewUnits,
   reviewUnitVersions,
   signOffs,
+  snapshotFiles,
   users,
   workspaces,
 } from "@/drizzle/schema";
@@ -19,7 +19,7 @@ import { db } from "~/server/db";
 /**
  * Measures a whole-branch synchronization at production scale: time, memory
  * and the longest event-loop block of each stage, for a first capture and for
- * two that carry review state forward, and the write-ahead log each one
+ * two that publish over a reviewer's sign-offs, and the write-ahead log each one
  * writes, which is what publication costs the database. It only runs when
  * asked for:
  *
@@ -385,11 +385,16 @@ describe.skipIf(FILES === 0)("large repository synchronization", () => {
     writeTree(1, 0);
     const first = await measuredSync("initial");
     expect(first.snapshotCreated).toBe(true);
-    // Sign off a slice of units so carry-forward has work to do.
+    // Sign off a slice of units, so the next revisions publish over review
+    // state.
     await db.execute(sql`
-      insert into ${signOffs} ("unitId", "userId", "semanticHash")
-      select id, ${fixture.userId}, "semanticHash" from ${reviewUnits}
-      where "snapshotId" = ${first.snapshotId} and kind <> 'file'
+      insert into ${signOffs} ("userId", "semanticHash", "pullRequestId", "stableKey", "unitVersionId")
+      select ${fixture.userId}, version."semanticHash", version."pullRequestId",
+        version."stableKey", version.id
+      from ${snapshotFiles} file
+      cross join lateral unnest(file."unitIds") as listed(id)
+      join ${reviewUnitVersions} version on version.id = listed.id
+      where file."snapshotId" = ${first.snapshotId} and version.kind <> 'file'
       limit 5000`);
     writeTree(2, 20);
     const second = await measuredSync("update");

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { rowStoredSnapshotLookup } from "~/test/row-stored-snapshots";
 
 const mocks = vi.hoisted(() => ({
   payload: vi.fn(),
@@ -121,6 +122,7 @@ describe("autoPublishDeepReviewFindings", () => {
 
   it("does nothing when the workspace asked to validate findings first", async () => {
     const db = {
+      select: rowStoredSnapshotLookup(),
       query: {
         aiJobs: { findFirst: async () => job },
         aiPreferences: {
@@ -151,6 +153,7 @@ describe("autoPublishDeepReviewFindings", () => {
     });
     mocks.publish.mockResolvedValue({ id: "comment-1" });
     const db = {
+      select: rowStoredSnapshotLookup(),
       query: {
         aiJobs: { findFirst: async () => job },
         aiPreferences: {
@@ -193,6 +196,7 @@ describe("autoPublishDeepReviewFindings", () => {
       .mockRejectedValueOnce(new Error("provider refused"))
       .mockResolvedValueOnce({ id: "comment-2" });
     const db = {
+      select: rowStoredSnapshotLookup(),
       query: {
         aiJobs: { findFirst: async () => job },
         aiPreferences: {

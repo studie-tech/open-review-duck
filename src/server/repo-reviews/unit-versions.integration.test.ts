@@ -34,6 +34,7 @@ import {
   type SnapshotDeletionStep,
 } from "~/server/sync/snapshot-deletion";
 import { UNIT_VERSION_PAYLOAD_COLUMNS } from "~/server/sync/unit-version";
+import { materializeUnitRows, snapshotUnitRowCount } from "~/test/unit-storage";
 
 const modelId = `unit-versions-${randomUUID()}`;
 
@@ -115,7 +116,12 @@ function moduleSource(index: number, revision = 0) {
   ].join("\n");
 }
 
-/** Points the provider at a new head and publishes it as the newest snapshot. */
+/**
+ * Points the provider at a new head and publishes it as the newest snapshot,
+ * which is stored as versions alone. A new snapshot is then given its unit
+ * rows, so its versions can be compared with them and review state written
+ * against both.
+ */
 async function publish(sha: string, revisions = new Map<number, number>()) {
   branch.sha = sha.padEnd(40, "0");
   branch.files = new Map(
@@ -125,6 +131,14 @@ async function publish(sha: string, revisions = new Map<number, number>()) {
     ]),
   );
   const result = await syncRepositoryBranch(db, fixture.monitorId);
+  const published = await db.query.reviewSnapshots.findFirst({
+    where: eq(reviewSnapshots.id, result.snapshotId),
+  });
+  if (published?.unitStorage !== 2) {
+    expect(published?.unitStorage).toBe(3);
+    expect(await snapshotUnitRowCount(result.snapshotId)).toBe(0);
+    await materializeUnitRows([result.snapshotId]);
+  }
   const snapshot = await db.query.reviewSnapshots.findFirst({
     where: eq(reviewSnapshots.id, result.snapshotId),
   });
@@ -865,8 +879,9 @@ describe("review unit versions", () => {
     expect(job.unitVersionId).toBe(versions.get(asked.stableKey));
     await db.delete(aiJobs).where(eq(aiJobs.id, job.id));
 
-    // Publication copies the sign-off and the wait onto the next snapshot
-    // with the same columns, naming that snapshot's version.
+    // Giving the next snapshot its rows moves the sign-off and the wait on
+    // its unchanged code onto them, with the same columns, and the next
+    // snapshot lists the same version.
     const next = await publish("f1", changed);
     const nextVersions = await versionIdByKey(next.id);
     const carried = await unitNamed(next.id, "read5");
@@ -928,7 +943,9 @@ describe("review unit versions", () => {
         ),
       );
     expect(
-      written.sort((left, right) => left.unitId.localeCompare(right.unitId)),
+      written.sort((left, right) =>
+        String(left.unitId).localeCompare(String(right.unitId)),
+      ),
     ).toEqual(
       units
         .map((unit) => ({

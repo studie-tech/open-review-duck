@@ -180,8 +180,8 @@ import {
   snapshotDependencies,
 } from "~/server/review/unit-dependencies";
 import {
+  hasUnitRows,
   readsUnitVersions,
-  reviewUnitStorageMode,
 } from "~/server/review/unit-storage-mode";
 import {
   unitsWithoutSource,
@@ -1438,9 +1438,8 @@ export const reviewRouter = createTRPCRouter({
             sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${input.pullRequestId}:${ctx.auth.userId}`}))`,
           );
           await holdSnapshotPublication(tx, [current]);
-          // A sign-off on a unit read from versions names its pull request,
-          // so it is taken back by it; one on a unit read from rows, by the
-          // units of every revision read from rows.
+          // Every sign-off names its pull request; one written before it
+          // did is found through the units of a revision read from rows.
           const withdrawn = await tx
             .update(signOffs)
             .set({ invalidatedAt: new Date() })
@@ -1448,20 +1447,15 @@ export const reviewRouter = createTRPCRouter({
               and(
                 eq(signOffs.userId, ctx.auth.userId),
                 isNull(signOffs.invalidatedAt),
-                reviewUnitStorageMode() === "versioned"
-                  ? or(
-                      eq(signOffs.pullRequestId, input.pullRequestId),
-                      inArray(
-                        signOffs.unitId,
-                        pullRequestUnitIds(tx, input.pullRequestId, {
-                          readFromRows: true,
-                        }),
-                      ),
-                    )
-                  : inArray(
-                      signOffs.unitId,
-                      pullRequestUnitIds(tx, input.pullRequestId),
-                    ),
+                or(
+                  eq(signOffs.pullRequestId, input.pullRequestId),
+                  inArray(
+                    signOffs.unitId,
+                    pullRequestUnitIds(tx, input.pullRequestId, {
+                      readFromRows: true,
+                    }),
+                  ),
+                ),
               ),
             )
             .returning({ id: signOffs.id });
@@ -1775,10 +1769,9 @@ export const reviewRouter = createTRPCRouter({
         40,
         60_000,
       );
-      // A unit read from versions waits by its code, so releasing it releases
-      // every wait on that code, wherever it was written; a unit read from
-      // rows releases the wait on its row and, reading from versions, every
-      // copy of it keyed by the same code.
+      // A reviewer waits on any code once, wherever the wait was written, so
+      // releasing a unit releases the wait on its code, and the wait on its
+      // row when it is read from rows.
       const { versions, rest } = await writableVersionsForMember(
         ctx.db,
         ctx.auth.userId,
@@ -1804,8 +1797,7 @@ export const reviewRouter = createTRPCRouter({
       if (accessible.length === 0 && keyedVersions.length === 0) {
         throw new TRPCError({ code: "NOT_FOUND" });
       }
-      const keyed = reviewUnitStorageMode() === "versioned";
-      const codes = [...keyedVersions, ...(keyed ? accessible : [])];
+      const codes = [...keyedVersions, ...accessible];
       const released = await ctx.db
         .delete(reviewWaits)
         .where(
@@ -1851,7 +1843,7 @@ export const reviewRouter = createTRPCRouter({
           .filter(
             (unit) =>
               released.some((wait) => wait.unitId === unit.unitId) ||
-              (keyed && releasesCode(unit)),
+              releasesCode(unit),
           )
           .map(({ unitId }) => unitId),
       );
@@ -2475,7 +2467,9 @@ export const reviewRouter = createTRPCRouter({
             pullRequestId: scope.pullRequestId,
             path: scope.path,
             unitVersionId:
-              scope.unitVersionId ?? unitVersionIdOfUnit(scope.unitRowId),
+              scope.unitVersionId !== null
+                ? scope.unitVersionId
+                : unitVersionIdOfUnit(scope.unitRowId),
             userId: ctx.auth.userId,
             source: "user",
             body: input.body,
@@ -3286,22 +3280,27 @@ export const reviewRouter = createTRPCRouter({
             order: "none",
           },
         );
-        // Membership rows name `review_unit` rows. Read from versions, the
-        // units are versions, so their rows are found by stable key, and a
-        // row id a client still holds names the same unit.
+        // Membership rows name `review_unit` rows, and a snapshot published
+        // as versions alone has none and records membership in its version
+        // arrays only. Read from versions, the units are versions, so their
+        // rows are found by stable key, and a row id a client still holds
+        // names the same unit.
         const readsVersions = readsUnitVersions(snapshot);
-        const unitRows = readsVersions
-          ? await loadSnapshotUnits(
-              tx,
-              { snapshotId: snapshot.id },
-              {
-                columns: { id: true, stableKey: true },
-                include: "reviewable",
-                order: "none",
-                readFrom: "rows",
-              },
-            )
-          : units;
+        const withRows = hasUnitRows(snapshot);
+        const unitRows = !withRows
+          ? []
+          : readsVersions
+            ? await loadSnapshotUnits(
+                tx,
+                { snapshotId: snapshot.id },
+                {
+                  columns: { id: true, stableKey: true },
+                  include: "reviewable",
+                  order: "none",
+                  readFrom: "rows",
+                },
+              )
+            : units;
         const rowIdByKey = new Map(
           unitRows.map(({ id, stableKey }) => [stableKey, id]),
         );
@@ -3550,25 +3549,30 @@ export const reviewRouter = createTRPCRouter({
         const conceptByKey = new Map(
           createdConcepts.map((concept) => [concept.stableKey, concept]),
         );
-        await tx.insert(reviewConceptMembers).values(
-          ordered.flatMap((definition) => {
-            const concept = conceptByKey.get(definition.stableKey);
-            if (!concept) return [];
-            return definition.memberStableKeys.map((stableKey, memberOrder) => {
-              const unitId = rowIdByKey.get(stableKey);
-              if (!unitId) {
-                throw new Error(`Review unit ${stableKey} has no row`);
-              }
-              return {
-                layoutId,
-                conceptId: concept.id,
-                unitId,
-                snapshotId: snapshot.id,
-                memberOrder,
-              };
-            });
-          }),
-        );
+        const memberRows = withRows
+          ? ordered.flatMap((definition) => {
+              const concept = conceptByKey.get(definition.stableKey);
+              if (!concept) return [];
+              return definition.memberStableKeys.map(
+                (stableKey, memberOrder) => {
+                  const unitId = rowIdByKey.get(stableKey);
+                  if (!unitId) {
+                    throw new Error(`Review unit ${stableKey} has no row`);
+                  }
+                  return {
+                    layoutId,
+                    conceptId: concept.id,
+                    unitId,
+                    snapshotId: snapshot.id,
+                    memberOrder,
+                  };
+                },
+              );
+            })
+          : [];
+        if (memberRows.length > 0) {
+          await tx.insert(reviewConceptMembers).values(memberRows);
+        }
         const collapsedDependencies = [...dependencyKeys].flatMap(
           ([conceptKey, dependsOn]) => {
             const concept = conceptByKey.get(conceptKey);
@@ -3649,7 +3653,7 @@ export const reviewRouter = createTRPCRouter({
           tx,
           ctx.auth.userId,
           memberInputs,
-          { rows: true },
+          { rows: true, snapshotId: concept.snapshotId },
         );
         const writes: PersistedSignOff[] = [];
         for (const { unitId } of memberInputs) {

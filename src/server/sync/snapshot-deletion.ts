@@ -233,10 +233,16 @@ export async function retireSnapshot(tx: Transaction, snapshotId: string) {
 }
 
 /**
- * Removes the review state reviewers keep on a snapshot's units: sign-offs,
- * waits and comments, and the unit anchors of findings filed from other
- * snapshots. It goes first, so the review state of a retired snapshot is
- * gone within a few steps.
+ * Detaches the review state reviewers keep on a snapshot's `review_unit`
+ * rows from them: sign-offs, waits and comments, and the unit anchors of
+ * findings filed from other snapshots. It goes first, so the review state of
+ * a retired snapshot no longer names its rows within a few steps.
+ *
+ * Review state is keyed by the code it names, `(pullRequestId, stableKey,
+ * hash)`, so it outlives the snapshot it was written on: a later snapshot
+ * holding the same code reads it by that key. Only a record without a key,
+ * which nothing could find once its row is gone, is deleted. A snapshot
+ * published as versions alone has no rows and nothing to detach.
  */
 async function deleteSnapshotReviewState(
   step: SnapshotDeletionStep,
@@ -248,42 +254,15 @@ async function deleteSnapshotReviewState(
       .select({ id: reviewUnits.id })
       .from(reviewUnits)
       .where(eq(reviewUnits.snapshotId, snapshotId));
-  await drain(step, "reviewState", async (tx, limit) => {
-    const batch = tx
-      .select({ id: signOffs.id })
-      .from(signOffs)
-      .where(inArray(signOffs.unitId, units(tx)))
-      .limit(limit);
-    const removed = await tx
-      .delete(signOffs)
-      .where(inArray(signOffs.id, batch))
-      .returning({ id: signOffs.id });
-    return removed.length;
-  });
-  await drain(step, "reviewState", async (tx, limit) => {
-    const batch = tx
-      .select({ id: reviewWaits.id })
-      .from(reviewWaits)
-      .where(inArray(reviewWaits.unitId, units(tx)))
-      .limit(limit);
-    const removed = await tx
-      .delete(reviewWaits)
-      .where(inArray(reviewWaits.id, batch))
-      .returning({ id: reviewWaits.id });
-    return removed.length;
-  });
-  await drain(step, "reviewState", async (tx, limit) => {
-    const batch = tx
-      .select({ id: reviewComments.id })
-      .from(reviewComments)
-      .where(inArray(reviewComments.unitId, units(tx)))
-      .limit(limit);
-    const removed = await tx
-      .delete(reviewComments)
-      .where(inArray(reviewComments.id, batch))
-      .returning({ id: reviewComments.id });
-    return removed.length;
-  });
+  await drain(step, "reviewState", (tx, limit) =>
+    detachSignOffs(tx, inArray(signOffs.unitId, units(tx)), limit),
+  );
+  await drain(step, "reviewState", (tx, limit) =>
+    detachReviewWaits(tx, inArray(reviewWaits.unitId, units(tx)), limit),
+  );
+  await drain(step, "reviewState", (tx, limit) =>
+    detachReviewComments(tx, inArray(reviewComments.unitId, units(tx)), limit),
+  );
   await drain(step, "reviewState", async (tx, limit) => {
     const batch = tx
       .select({ id: aiReviewFindings.id })
@@ -306,6 +285,92 @@ async function deleteSnapshotReviewState(
       .set({ resultSnapshotId: null })
       .where(eq(syncRuns.resultSnapshotId, snapshotId));
   });
+}
+
+/**
+ * Detaches up to `limit` sign-offs that `matches` selects from their
+ * `review_unit` rows, deleting those without a review key, and returns how
+ * many it handled.
+ */
+async function detachSignOffs(tx: Transaction, matches: SQL, limit: number) {
+  const batch = await tx
+    .select({ id: signOffs.id, keyed: sql<boolean>`${keyedSignOff()}` })
+    .from(signOffs)
+    .where(matches)
+    .limit(limit);
+  const keyed = batch.filter(({ keyed }) => keyed).map(({ id }) => id);
+  const unkeyed = batch.filter(({ keyed }) => !keyed).map(({ id }) => id);
+  if (keyed.length > 0) {
+    await tx
+      .update(signOffs)
+      .set({ unitId: null })
+      .where(inArray(signOffs.id, keyed));
+  }
+  if (unkeyed.length > 0) {
+    await tx.delete(signOffs).where(inArray(signOffs.id, unkeyed));
+  }
+  return batch.length;
+}
+
+/** Whether a sign-off names the code it reviewed. */
+function keyedSignOff() {
+  return sql`(${signOffs.pullRequestId} is not null and ${signOffs.stableKey} is not null)`;
+}
+
+/** Detaches waits from their rows as {@link detachSignOffs} does sign-offs. */
+async function detachReviewWaits(tx: Transaction, matches: SQL, limit: number) {
+  const batch = await tx
+    .select({
+      id: reviewWaits.id,
+      keyed: sql<boolean>`(${reviewWaits.pullRequestId} is not null and ${reviewWaits.stableKey} is not null and ${reviewWaits.contentHash} is not null)`,
+    })
+    .from(reviewWaits)
+    .where(matches)
+    .limit(limit);
+  const keyed = batch.filter(({ keyed }) => keyed).map(({ id }) => id);
+  const unkeyed = batch.filter(({ keyed }) => !keyed).map(({ id }) => id);
+  if (keyed.length > 0) {
+    await tx
+      .update(reviewWaits)
+      .set({ unitId: null })
+      .where(inArray(reviewWaits.id, keyed));
+  }
+  if (unkeyed.length > 0) {
+    await tx.delete(reviewWaits).where(inArray(reviewWaits.id, unkeyed));
+  }
+  return batch.length;
+}
+
+/**
+ * Detaches comments from their rows as {@link detachSignOffs} does
+ * sign-offs. A comment that names its pull request stays in the ledger of
+ * who published what; one that does not is deleted.
+ */
+async function detachReviewComments(
+  tx: Transaction,
+  matches: SQL,
+  limit: number,
+) {
+  const batch = await tx
+    .select({
+      id: reviewComments.id,
+      keyed: sql<boolean>`(${reviewComments.pullRequestId} is not null)`,
+    })
+    .from(reviewComments)
+    .where(matches)
+    .limit(limit);
+  const keyed = batch.filter(({ keyed }) => keyed).map(({ id }) => id);
+  const unkeyed = batch.filter(({ keyed }) => !keyed).map(({ id }) => id);
+  if (keyed.length > 0) {
+    await tx
+      .update(reviewComments)
+      .set({ unitId: null })
+      .where(inArray(reviewComments.id, keyed));
+  }
+  if (unkeyed.length > 0) {
+    await tx.delete(reviewComments).where(inArray(reviewComments.id, unkeyed));
+  }
+  return batch.length;
 }
 
 /**
@@ -444,14 +509,27 @@ async function deleteSnapshotUnits(
     );
     if (walk.length === 0) return;
     const unitIds = walk.map(({ id }) => id);
-    // Waits and sign-offs went with the review state; deleting any that
-    // remain here keeps them out of the units' referential actions.
+    // Review state was detached first; detaching any written since keeps
+    // it out of the units' referential actions.
     await inBatches(step, "memberships", unitIds, async (tx, batch) => {
       await tx
         .delete(reviewConceptMembers)
         .where(inArray(reviewConceptMembers.unitId, batch));
-      await tx.delete(reviewWaits).where(inArray(reviewWaits.unitId, batch));
-      await tx.delete(signOffs).where(inArray(signOffs.unitId, batch));
+      await detachReviewWaits(
+        tx,
+        inArray(reviewWaits.unitId, batch),
+        Number.MAX_SAFE_INTEGER,
+      );
+      await detachSignOffs(
+        tx,
+        inArray(signOffs.unitId, batch),
+        Number.MAX_SAFE_INTEGER,
+      );
+      await detachReviewComments(
+        tx,
+        inArray(reviewComments.unitId, batch),
+        Number.MAX_SAFE_INTEGER,
+      );
     });
     const walkIds = uuidArray(unitIds);
     await drain(step, "unitEdges", (tx, limit) =>

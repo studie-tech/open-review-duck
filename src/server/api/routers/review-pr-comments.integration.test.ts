@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import {
   afterAll,
   beforeAll,
@@ -9,19 +9,19 @@ import {
   it,
   vi,
 } from "vitest";
-import {
-  reviewSnapshots,
-  reviewUnits,
-  reviewWaits,
-  users,
-} from "@/drizzle/schema";
+import { reviewSnapshots, reviewWaits, users } from "@/drizzle/schema";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
 import type {
   ProviderPullRequestComment,
   ProviderReviewThread,
 } from "~/server/providers/types";
+import {
+  loadSnapshotUnits,
+  type ReviewUnitRow,
+} from "~/server/review/snapshot-units";
 import { createMovedCodeFixture } from "~/test/moved-code-fixture";
+import { insertWait } from "~/test/unit-storage";
 import { reviewRouter } from "./review";
 
 const provider = vi.hoisted(() => ({
@@ -37,7 +37,7 @@ vi.mock("~/server/providers/credentials", async (importOriginal) => ({
 }));
 
 let fixture: Awaited<ReturnType<typeof createMovedCodeFixture>>;
-let unit: typeof reviewUnits.$inferSelect;
+let unit: ReviewUnitRow;
 const createCaller = createCallerFactory(reviewRouter);
 const general: ProviderPullRequestComment = {
   externalId: "issue-comment:42",
@@ -59,12 +59,11 @@ function caller(userId: string | null) {
 
 beforeAll(async () => {
   fixture = await createMovedCodeFixture();
-  const selected = await db.query.reviewUnits.findFirst({
-    where: and(
-      eq(reviewUnits.snapshotId, fixture.snapshotId),
-      ne(reviewUnits.kind, "file"),
-    ),
-  });
+  const [selected] = await loadSnapshotUnits(
+    db,
+    { snapshotId: fixture.snapshotId },
+    { include: "reviewable", limit: 1 },
+  );
   if (!selected) throw new Error("Expected an analyzed code unit");
   unit = selected;
 });
@@ -115,9 +114,7 @@ describe("PR-wide conversation reads", () => {
       ],
     };
     provider.inline.mockResolvedValueOnce([inline]);
-    await db.insert(reviewWaits).values({
-      userId: fixture.ownerId,
-      unitId: unit.id,
+    await insertWait(unit.id, fixture.ownerId, {
       providerThreadIds: [inline.externalId],
       observedCommentIds: ["thread-42:inline-42"],
     });
@@ -134,7 +131,10 @@ describe("PR-wide conversation reads", () => {
     expect(result.answeredUnitIds).toEqual([]);
     expect(
       await db.query.reviewWaits.findFirst({
-        where: eq(reviewWaits.unitId, unit.id),
+        where: and(
+          eq(reviewWaits.pullRequestId, fixture.pullRequestId),
+          eq(reviewWaits.stableKey, unit.stableKey),
+        ),
       }),
     ).toBeDefined();
   });

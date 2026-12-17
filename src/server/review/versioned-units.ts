@@ -44,6 +44,7 @@ import {
   workspaceMembers,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import { VERSIONS_ONLY_UNIT_STORAGE } from "~/server/review/unit-storage-mode";
 import { UNIT_FLAGS } from "~/server/sync/persist-snapshot-analysis";
 
 type Database = typeof database;
@@ -447,6 +448,24 @@ export interface ResolvedVersion {
 }
 
 /**
+ * Which ids a client sent are read as versions: every id that names one, and
+ * every `review_unit` row of the same code (`rows`, reading from versions),
+ * or only ids that name a version and no row (`versionsOnly`, reading from
+ * rows, where a client names a unit of a snapshot that has rows by its row
+ * and a unit of one stored as versions alone by its version).
+ */
+export type VersionResolution = "rows" | "versionsOnly";
+
+/** Keeps the requested ids a {@link VersionResolution} reads as versions. */
+function resolvedRequests(resolution: VersionResolution) {
+  return resolution === "rows"
+    ? sql`true`
+    : sql`not exists (
+        select 1 from ${unitTable} named_row where named_row.id = requested.id
+      )`;
+}
+
+/**
  * Resolves ids a client names units by to versions and the newest published
  * snapshot that lists each, among snapshots stored as versions.
  *
@@ -454,11 +473,13 @@ export interface ResolvedVersion {
  * its own snapshot lists for the same code; a row of a snapshot stored
  * without versions names the version its pull request's newest snapshot
  * lists for the same code, the same stable key and semantic hash. An id that
- * resolves to nothing is absent, and a row is then read as itself.
+ * resolves to nothing is absent, and a row is then read as itself. With
+ * `versionsOnly`, rows are never resolved; see {@link VersionResolution}.
  */
 export async function resolveVersions(
   db: ExecuteReader,
   ids: readonly string[],
+  resolution: VersionResolution = "rows",
 ): Promise<ResolvedVersion[]> {
   if (ids.length === 0) return [];
   const { rows } = await db.execute<{
@@ -481,10 +502,12 @@ export async function resolveVersions(
         version."pullRequestId", version.path
       from requested
       join ${versionTable} version on version.id = requested.id
+      where ${resolvedRequests(resolution)}
       union all
       select unit.id, version.id, version."pullRequestId", version.path
       from unversioned
-      join ${unitTable} unit on unit.id = unversioned.id
+      join ${unitTable} unit
+        on unit.id = unversioned.id and ${sql.raw(resolution === "rows" ? "true" : "false")}
       join ${snapshotTable} own
         on own.id = unit."snapshotId" and own."unitStorage" >= 2
       join ${fileTable} file
@@ -497,7 +520,8 @@ export async function resolveVersions(
       union all
       select unit.id, version.id, version."pullRequestId", version.path
       from unversioned
-      join ${unitTable} unit on unit.id = unversioned.id
+      join ${unitTable} unit
+        on unit.id = unversioned.id and ${sql.raw(resolution === "rows" ? "true" : "false")}
       join ${snapshotTable} own
         on own.id = unit."snapshotId" and own."unitStorage" < 2
       cross join lateral (
@@ -540,8 +564,11 @@ export async function resolveVersions(
 export interface WritableUnitCandidates {
   /** The id names a row itself. */
   row?: string;
-  /** The id names a version: the row of the newest snapshot that lists it. */
-  version?: string;
+  /**
+   * The id names a version: the row the newest snapshot that lists it holds
+   * for its code, null when that snapshot has no rows.
+   */
+  version?: { row: string | null };
 }
 
 /**
@@ -558,7 +585,7 @@ export async function writableUnitCandidates(
   if (ids.length === 0) return candidates;
   const { rows } = await db.execute<{
     requested_id: string;
-    unit_id: string;
+    unit_id: string | null;
     via: "row" | "version";
   }>(sql`
     with requested as (
@@ -579,14 +606,15 @@ export async function writableUnitCandidates(
         on file."snapshotId" = snapshot.id
         and file.path = version.path
         and version.id = any(file."unitIds")
-      join ${unitTable} unit
+      left join ${unitTable} unit
         on unit."snapshotId" = snapshot.id
         and unit."stableKey" = version."stableKey"
       order by version.id, (snapshot.version > 0) desc, abs(snapshot.version) desc
     ) listed`);
   for (const row of rows) {
     const entry = candidates.get(row.requested_id) ?? {};
-    entry[row.via] = row.unit_id;
+    if (row.via === "version") entry.version = { row: row.unit_id };
+    else if (row.unit_id) entry.row = row.unit_id;
     candidates.set(row.requested_id, entry);
   }
   return candidates;
@@ -706,9 +734,12 @@ export async function loadVersionedConceptMembers(
   return membersByConcept;
 }
 
-/** One member of a concept, as the row review state is written on. */
+/** One member of a concept, as the unit review state is written on. */
 export interface ConceptMemberRow {
-  /** The `review_unit` row the concept's snapshot holds for the member. */
+  /**
+   * The `review_unit` row the concept's snapshot holds for the member, or
+   * the member's version when the snapshot has no rows.
+   */
   id: string;
   complexity: number;
   semanticHash: string;
@@ -720,16 +751,22 @@ export interface ConceptMemberRow {
 
 /**
  * Reads one concept's members from its version array, in member order, each
- * as the `review_unit` row its snapshot holds for the version's stable key.
+ * as the `review_unit` row its snapshot holds for the version's stable key,
+ * or as the version itself when the snapshot was published as versions alone
+ * and holds no rows.
  *
  * Returns null for a concept stored without its version array. A listed
- * version its snapshot holds no row for is left out of `members` and
- * counted in `missing`.
+ * version that is missing, or that a snapshot with rows holds no row for, is
+ * left out of `members` and counted in `missing`.
  */
 export async function loadVersionedConceptMemberRows(
   db: ExecuteReader,
   conceptId: string,
-): Promise<{ members: ConceptMemberRow[]; missing: number } | null> {
+): Promise<{
+  members: ConceptMemberRow[];
+  missing: number;
+  unitStorage: number | null;
+} | null> {
   const { rows } = await db.execute<{
     listed: boolean;
     member_id: string | null;
@@ -744,11 +781,12 @@ export async function loadVersionedConceptMemberRows(
     select
       concept."memberUnitIds" is not null as listed,
       member.id as member_id,
-      unit.id,
-      unit.complexity,
-      unit."semanticHash" as semantic_hash,
-      unit."contentHash" as content_hash,
-      unit."stableKey" as stable_key,
+      case when snapshot."unitStorage" >= ${flag(VERSIONS_ONLY_UNIT_STORAGE)}
+        then version.id else unit.id end as id,
+      version.complexity,
+      version."semanticHash" as semantic_hash,
+      version."contentHash" as content_hash,
+      version."stableKey" as stable_key,
       snapshot."unitStorage" as unit_storage,
       (member.ordinality - 1)::int as member_order
     from ${conceptTable} concept
@@ -758,11 +796,12 @@ export async function loadVersionedConceptMemberRows(
       with ordinality as member(id, ordinality) on true
     left join ${versionTable} version on version.id = member.id
     left join ${unitTable} unit
-      on unit."snapshotId" = snapshot.id
+      on snapshot."unitStorage" < ${flag(VERSIONS_ONLY_UNIT_STORAGE)}
+      and unit."snapshotId" = snapshot.id
       and unit."stableKey" = version."stableKey"
     where concept.id = ${conceptId}::uuid
     order by member.ordinality`);
-  if (rows.length === 0) return { members: [], missing: 0 };
+  if (rows.length === 0) return { members: [], missing: 0, unitStorage: null };
   if (!rows[0]?.listed) return null;
   const members: ConceptMemberRow[] = [];
   let missing = 0;
@@ -789,7 +828,7 @@ export async function loadVersionedConceptMemberRows(
       memberOrder: row.member_order,
     });
   }
-  return { members, missing };
+  return { members, missing, unitStorage: rows[0]?.unit_storage ?? null };
 }
 
 /** Selects the member versions of one layout's concepts, as a subquery. */
@@ -1393,6 +1432,7 @@ export async function writableVersions(
   userId: string,
   ids: readonly string[],
   requestedIn: ReadonlyMap<string, string> = new Map(),
+  resolution: VersionResolution = "rows",
 ): Promise<WritableVersion[]> {
   if (ids.length === 0) return [];
   const distinctIds = [...new Set(ids)];
@@ -1425,10 +1465,12 @@ export async function writableVersions(
         requested.snapshot_id as requested_snapshot_id
       from requested
       join ${versionTable} version on version.id = requested.id
+      where ${resolvedRequests(resolution)}
       union all
       select requested.id, version.id, own.id
       from requested
-      join ${unitTable} unit on unit.id = requested.id
+      join ${unitTable} unit
+        on unit.id = requested.id and ${sql.raw(resolution === "rows" ? "true" : "false")}
       join ${snapshotTable} own
         on own.id = unit."snapshotId" and own."unitStorage" >= 2
       join ${fileTable} file

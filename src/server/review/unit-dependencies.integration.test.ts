@@ -18,7 +18,9 @@ import { db } from "~/server/db";
 import { exportRepositoryReviewData } from "~/server/providers/export";
 import type { DeepReviewContext } from "~/server/review/deep/context";
 import { deepReviewSurveyPromptInput } from "~/server/review/deep/survey";
+import { overrideReviewUnitStorageMode } from "~/server/review/unit-storage-mode";
 import { createMovedCodeFixture } from "~/test/moved-code-fixture";
+import { materializeUnitRows } from "~/test/unit-storage";
 import { reviewRouter } from "../api/routers/review";
 import {
   loadSnapshotDependencies,
@@ -39,6 +41,8 @@ let units: (typeof reviewUnits.$inferSelect)[];
 
 beforeAll(async () => {
   fixture = await createMovedCodeFixture();
+  // Per-edge rows name `review_unit` rows, which the snapshot is given.
+  await materializeUnitRows([fixture.snapshotId]);
   units = await db.query.reviewUnits.findMany({
     where: eq(reviewUnits.snapshotId, fixture.snapshotId),
   });
@@ -129,6 +133,10 @@ describe("storing a snapshot's unit dependencies", () => {
 });
 
 describe("reading unit dependencies from either storage", () => {
+  // Per-edge rows name rows, so the snapshot is read from its rows.
+  beforeAll(() => overrideReviewUnitStorageMode("legacy"));
+  afterAll(() => overrideReviewUnitStorageMode());
+
   /**
    * Runs every reader of unit dependencies against the fixture snapshot and
    * returns what each one reports, in the order it reports it.

@@ -16,6 +16,7 @@ import {
 } from "@/drizzle/schema";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
+import { onRowSignOffs } from "~/test/unit-storage";
 import { reviewRouter } from "./review";
 
 const fixture = {
@@ -137,44 +138,46 @@ beforeAll(async () => {
       snapshotId: fixture.supersededSnapshotId,
     },
   ]);
-  await db.insert(signOffs).values([
-    {
-      unitId: fixture.carriedUnitId,
-      userId: fixture.userId,
-      semanticHash: "d".repeat(64),
-      durationSeconds: 45,
-      signedOffAt: new Date("2026-03-01T00:00:00.000Z"),
-    },
-    {
-      unitId: fixture.freshUnitId,
-      userId: fixture.userId,
-      semanticHash: "d".repeat(64),
-      durationSeconds: 30,
-      signedOffAt: new Date("2026-03-03T00:00:00.000Z"),
-    },
-    {
-      unitId: fixture.openUnitId,
-      userId: fixture.userId,
-      semanticHash: "d".repeat(64),
-      durationSeconds: 90,
-      signedOffAt: new Date("2026-03-03T00:00:00.000Z"),
-      invalidatedAt: new Date("2026-03-04T00:00:00.000Z"),
-    },
-    {
-      unitId: fixture.openUnitId,
-      userId: fixture.otherUserId,
-      semanticHash: "d".repeat(64),
-      durationSeconds: 120,
-      signedOffAt: new Date("2026-03-03T00:00:00.000Z"),
-    },
-    {
-      unitId: fixture.fileUnitId,
-      userId: fixture.userId,
-      semanticHash: "d".repeat(64),
-      durationSeconds: 30,
-      signedOffAt: new Date("2026-03-03T00:00:00.000Z"),
-    },
-  ]);
+  await db.insert(signOffs).values(
+    onRowSignOffs([
+      {
+        unitId: fixture.carriedUnitId,
+        userId: fixture.userId,
+        semanticHash: "d".repeat(64),
+        durationSeconds: 45,
+        signedOffAt: new Date("2026-03-01T00:00:00.000Z"),
+      },
+      {
+        unitId: fixture.freshUnitId,
+        userId: fixture.userId,
+        semanticHash: "d".repeat(64),
+        durationSeconds: 30,
+        signedOffAt: new Date("2026-03-03T00:00:00.000Z"),
+      },
+      {
+        unitId: fixture.openUnitId,
+        userId: fixture.userId,
+        semanticHash: "d".repeat(64),
+        durationSeconds: 90,
+        signedOffAt: new Date("2026-03-03T00:00:00.000Z"),
+        invalidatedAt: new Date("2026-03-04T00:00:00.000Z"),
+      },
+      {
+        unitId: fixture.openUnitId,
+        userId: fixture.otherUserId,
+        semanticHash: "d".repeat(64),
+        durationSeconds: 120,
+        signedOffAt: new Date("2026-03-03T00:00:00.000Z"),
+      },
+      {
+        unitId: fixture.fileUnitId,
+        userId: fixture.userId,
+        semanticHash: "d".repeat(64),
+        durationSeconds: 30,
+        signedOffAt: new Date("2026-03-03T00:00:00.000Z"),
+      },
+    ]),
+  );
   await db.insert(reviewEvents).values([
     {
       userId: fixture.userId,

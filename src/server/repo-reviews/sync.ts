@@ -1,15 +1,12 @@
 import "server-only";
 
-import { and, asc, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
+import { desc, eq, inArray } from "drizzle-orm";
 import {
   providerConnections,
   pullRequests,
   repositories,
   repositoryBranchMonitors,
   reviewSnapshots,
-  reviewUnits,
-  reviewWaits,
-  signOffs,
   snapshotFiles,
   sourceBlobs,
 } from "@/drizzle/schema";
@@ -34,10 +31,13 @@ import {
   sourceDigest,
 } from "~/server/storage/source-blobs";
 import {
+  loadPriorUnits,
+  PUBLISHED_UNIT_STORAGE,
   persistSnapshotAnalysis,
   prepareSnapshotAnalysis,
   publishUnitVersions,
   snapshotFileUnitColumns,
+  snapshotReviewableUnitCount,
   snapshotUnitVersionsByDigest,
 } from "~/server/sync/persist-snapshot-analysis";
 import {
@@ -459,17 +459,6 @@ export async function downloadRepositoryFiles(
   return [...current, ...deleted];
 }
 
-/** Counts a snapshot's review units, leaving out whole-file context units. */
-function reviewableUnitCount(db: Database, snapshotId: string) {
-  return db.$count(
-    reviewUnits,
-    and(
-      eq(reviewUnits.snapshotId, snapshotId),
-      sql`${reviewUnits.kind} <> 'file'`,
-    ),
-  );
-}
-
 /**
  * Reports whether a snapshot already reads this head with the current
  * analysis. A snapshot of the same head from an older analysis does not: the
@@ -543,50 +532,6 @@ export function ensureTimeRemaining(
       items,
       deadline - startedAt < needed,
     );
-  }
-}
-
-/** How many of the preceding snapshot's units one query reads. */
-const PREVIOUS_UNIT_PAGE_SIZE = 10_000;
-
-/**
- * Reads the preceding snapshot's unit identities a page at a time.
- *
- * Carrying review state forward compares only identities and hashes, so the
- * units are read without their source facts. A whole snapshot read in one
- * query is held twice while it arrives, once as the driver's rows and once as
- * the mapped result; pages along the snapshot's key index bound that to one
- * page.
- */
-async function previousReviewUnits(db: Database, snapshotId: string) {
-  const units: {
-    id: string;
-    stableKey: string;
-    semanticHash: string;
-    contentHash: string;
-  }[] = [];
-  let after: string | undefined;
-  for (;;) {
-    const page = await db
-      .select({
-        id: reviewUnits.id,
-        stableKey: reviewUnits.stableKey,
-        semanticHash: reviewUnits.semanticHash,
-        contentHash: reviewUnits.contentHash,
-      })
-      .from(reviewUnits)
-      .where(
-        and(
-          eq(reviewUnits.snapshotId, snapshotId),
-          after === undefined ? undefined : gt(reviewUnits.stableKey, after),
-        ),
-      )
-      .orderBy(asc(reviewUnits.stableKey))
-      .limit(PREVIOUS_UNIT_PAGE_SIZE);
-    for (const unit of page) units.push(unit);
-    const last = page.at(-1);
-    if (!last || page.length < PREVIOUS_UNIT_PAGE_SIZE) return units;
-    after = last.stableKey;
   }
 }
 
@@ -706,7 +651,7 @@ export async function syncRepositoryBranch(
       pullRequestId: scope.monitor.pullRequestId,
       snapshotId: previousSnapshot.id,
       snapshotCreated: true,
-      unitCount: await reviewableUnitCount(db, previousSnapshot.id),
+      unitCount: await snapshotReviewableUnitCount(db, previousSnapshot.id),
       headSha: previousSnapshot.headSha,
     };
   }
@@ -719,7 +664,7 @@ export async function syncRepositoryBranch(
       pullRequestId: scope.monitor.pullRequestId,
       snapshotId: previousSnapshot.id,
       snapshotCreated: false,
-      unitCount: await reviewableUnitCount(db, previousSnapshot.id),
+      unitCount: await snapshotReviewableUnitCount(db, previousSnapshot.id),
       headSha: branch.sha,
     };
   }
@@ -759,7 +704,7 @@ export async function syncRepositoryBranch(
     options?.onProgress,
   );
   const [previousUnits, previousVersions] = await Promise.all([
-    previousSnapshot ? previousReviewUnits(db, previousSnapshot.id) : [],
+    loadPriorUnits(db, previousSnapshot),
     snapshotUnitVersionsByDigest(db, previousSnapshot?.id),
   ]);
   const priorByKey = new Map(
@@ -844,36 +789,6 @@ export async function syncRepositoryBranch(
         "A newer repository synchronization completed while review state was loading",
       );
     }
-    // Read the review state under the publication lock that sign-off and undo
-    // paths wait for, so a review taken back during analysis is not copied
-    // onto the new snapshot as active.
-    const previousUnitIds = previousUnits.map((unit) => unit.id);
-    const priorSignOffs = await selectByIdsInChunks(previousUnitIds, (chunk) =>
-      tx
-        .select()
-        .from(signOffs)
-        .where(
-          and(inArray(signOffs.unitId, chunk), isNull(signOffs.invalidatedAt)),
-        ),
-    );
-    const signOffsByUnit = new Map<string, typeof priorSignOffs>();
-    for (const signOff of priorSignOffs) {
-      signOffsByUnit.set(signOff.unitId, [
-        ...(signOffsByUnit.get(signOff.unitId) ?? []),
-        signOff,
-      ]);
-    }
-    const priorWaits = await selectByIdsInChunks(previousUnitIds, (chunk) =>
-      tx.select().from(reviewWaits).where(inArray(reviewWaits.unitId, chunk)),
-    );
-    const waitsByUnit = new Map<string, typeof priorWaits>();
-    for (const wait of priorWaits) {
-      waitsByUnit.set(wait.unitId, [
-        ...(waitsByUnit.get(wait.unitId) ?? []),
-        wait,
-      ]);
-    }
-
     const [pullRequest] = await tx
       .update(pullRequests)
       .set({
@@ -908,7 +823,7 @@ export async function syncRepositoryBranch(
         baseSha: previousSnapshot?.headSha ?? confirmed.sha,
         version: (currentSnapshot?.version ?? 0) + 1,
         analysisVersion: CURRENT_ANALYSIS_VERSION,
-        unitStorage: 2,
+        unitStorage: PUBLISHED_UNIT_STORAGE,
         ...versions.counts,
       })
       .returning();
@@ -919,39 +834,29 @@ export async function syncRepositoryBranch(
       ...facts,
       ...snapshotFileUnitColumns(versions, facts.path),
     }));
-    const snapshotFileRows: (typeof snapshotFiles.$inferSelect)[] = [];
     for (
       let offset = 0;
       offset < snapshotFileValues.length;
       offset += SNAPSHOT_FILE_INSERT_BATCH_SIZE
     ) {
-      snapshotFileRows.push(
-        ...(await tx
-          .insert(snapshotFiles)
-          .values(
-            snapshotFileValues.slice(
-              offset,
-              offset + SNAPSHOT_FILE_INSERT_BATCH_SIZE,
-            ),
-          )
-          .returning()),
-      );
+      await tx
+        .insert(snapshotFiles)
+        .values(
+          snapshotFileValues.slice(
+            offset,
+            offset + SNAPSHOT_FILE_INSERT_BATCH_SIZE,
+          ),
+        );
     }
-    const snapshotFileByPath = new Map(
-      snapshotFileRows.map((file) => [file.path, file]),
-    );
-    const insertedUnits = await persistSnapshotAnalysis(tx, {
+    const { unitCount } = await persistSnapshotAnalysis(tx, {
       snapshotId: snapshot.id,
       pullRequestId: pullRequest.id,
       units: analysis.units,
       prepared: preparedAnalysis,
       versions,
-      snapshotFileByPath,
       storedFileByPath,
       priorByKey,
       reviewImpact,
-      signOffsByUnit,
-      waitsByUnit,
       partitionFiles: files,
       missingLayoutError: "Repository review layout was not saved",
       missingMemberError: (stableKey) =>
@@ -970,7 +875,7 @@ export async function syncRepositoryBranch(
       pullRequestId: pullRequest.id,
       snapshotId: snapshot.id,
       snapshotCreated: true,
-      unitCount: insertedUnits.filter(({ kind }) => kind !== "file").length,
+      unitCount,
       headSha: confirmed.sha,
     };
   });

@@ -55,6 +55,7 @@ import {
   unitVersionDigest,
   unitVersionPayloadOfRow,
 } from "~/server/sync/unit-version";
+import { materializeUnitRows } from "~/test/unit-storage";
 
 const branch = vi.hoisted(() => ({
   sha: "",
@@ -116,7 +117,10 @@ function moduleSource(index: number, revision = 0) {
   ].join("\n");
 }
 
-/** Points the provider at a new head and publishes it as the newest snapshot. */
+/**
+ * Points the provider at a new head and publishes it as the newest snapshot,
+ * with the unit rows a snapshot published before versions alone has.
+ */
 async function publish(sha: string, revisions = new Map<number, number>()) {
   branch.sha = sha.padEnd(40, "0");
   branch.files = new Map(
@@ -126,6 +130,7 @@ async function publish(sha: string, revisions = new Map<number, number>()) {
     ]),
   );
   const result = await syncRepositoryBranch(db, fixture.monitorId);
+  await materializeUnitRows([result.snapshotId]);
   return result.snapshotId;
 }
 
@@ -323,20 +328,17 @@ async function describeSubject() {
 
 /**
  * Takes the fixture's snapshots back to unit rows only: no versions, no unit
- * or member arrays, no counts, and review state without subject keys or
- * versions.
+ * or member arrays, no counts, and review state without versions and
+ * comments without subject keys. Sign-offs and waits keep the keys every one
+ * of them has.
  */
 async function storeAsRowsOnly() {
   const units = subjectUnits();
   const snapshotIds = (await snapshotsNewestFirst()).map(({ id }) => id);
   await db
     .update(signOffs)
-    .set({ unitVersionId: null, pullRequestId: null, stableKey: null })
+    .set({ unitVersionId: null })
     .where(inArray(signOffs.unitId, units));
-  await db
-    .update(reviewWaits)
-    .set({ pullRequestId: null, stableKey: null, contentHash: null })
-    .where(inArray(reviewWaits.unitId, units));
   await db
     .update(reviewComments)
     .set({ unitVersionId: null, pullRequestId: null, path: null })
@@ -504,7 +506,8 @@ describe("unit storage backfill", () => {
     heads.push(await publish("a1"));
     heads.push(await publish("b1"));
     const [, second] = heads as [string, string];
-    // Review state written on the second snapshot is carried onto later ones.
+    // Review state written on the second snapshot stays on its code, which
+    // later snapshots repeat.
     await caller().signOff({
       unitId: (await unitNamed(second, "read5")).id,
       durationSeconds: 1,
@@ -647,8 +650,8 @@ describe("unit storage backfill", () => {
     expect(published.snapshots.map(({ unitStorage }) => unitStorage)).toEqual([
       2, 2, 2, 2,
     ]);
-    expect(published.unitState.signOffs.length).toBeGreaterThan(1);
-    expect(published.unitState.waits.length).toBeGreaterThan(1);
+    expect(published.unitState.signOffs).toHaveLength(1);
+    expect(published.unitState.waits).toHaveLength(1);
     expect(published.unitState.comments).toHaveLength(1);
     expect(published.unitState.jobs).toHaveLength(1);
     expect(published.unitState.findings).toHaveLength(1);
@@ -793,16 +796,8 @@ describe("unit storage backfill", () => {
     expect(Buffer.from(graph?.graph ?? [])).toEqual(rowGraph.graph);
   });
 
-  it("gives review state its subject keys in the separate pass", async () => {
+  it("gives comments their subject keys in the separate pass", async () => {
     const units = subjectUnits();
-    await db
-      .update(signOffs)
-      .set({ pullRequestId: null, stableKey: null })
-      .where(inArray(signOffs.unitId, units));
-    await db
-      .update(reviewWaits)
-      .set({ pullRequestId: null, stableKey: null, contentHash: null })
-      .where(inArray(reviewWaits.unitId, units));
     await db
       .update(reviewComments)
       .set({ pullRequestId: null, path: null })
@@ -811,11 +806,7 @@ describe("unit storage backfill", () => {
       ...quick,
       phases: ["reviewKeys"],
     });
-    expect(sweep?.reviewKeys).toBe(
-      published.unitState.signOffs.length +
-        published.unitState.waits.length +
-        published.unitState.comments.length,
-    );
+    expect(sweep?.reviewKeys).toBe(published.unitState.comments.length);
     expect(await describeUnitState()).toEqual(published.unitState);
   });
 
