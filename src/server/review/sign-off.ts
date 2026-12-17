@@ -374,19 +374,16 @@ export async function lockConceptLayoutForReviewer(
     where: eq(reviewConcepts.layoutId, concept.layoutId),
     orderBy: [reviewConcepts.reviewOrder],
   });
-  const baselineConceptIds = baselineConcepts.map(({ id }) => id);
-  const [baselineMembers, baselineDependencies] = baselineConceptIds.length
+  const [baselineMembers, baselineDependencies] = baselineConcepts.length
     ? await Promise.all([
         tx
           .select()
           .from(reviewConceptMembers)
-          .where(inArray(reviewConceptMembers.conceptId, baselineConceptIds)),
+          .where(eq(reviewConceptMembers.layoutId, concept.layoutId)),
         tx
           .select()
           .from(reviewConceptDependencies)
-          .where(
-            inArray(reviewConceptDependencies.conceptId, baselineConceptIds),
-          ),
+          .where(eq(reviewConceptDependencies.layoutId, concept.layoutId)),
       ])
     : [[], []];
   const [personal] = await tx

@@ -3274,20 +3274,19 @@ export const reviewRouter = createTRPCRouter({
           const unit = unitByKey.get(row.stableKey);
           if (unit && !byId.has(row.id)) byId.set(row.id, unit);
         }
-        // An id of another snapshot's unit, as a stored AI grouping can hold,
-        // names this snapshot's unit with the same stable key.
-        if (readsVersions) {
-          const unnamed = input.concepts
-            .flatMap(({ memberUnitIds }) => memberUnitIds)
-            .filter((id) => !byId.has(id));
-          for (const [id, stableKey] of await stableKeysOfNamedUnits(
-            tx,
-            input.pullRequestId,
-            unnamed,
-          )) {
-            const unit = unitByKey.get(stableKey);
-            if (unit) byId.set(id, unit);
-          }
+        // An id of another snapshot's unit, a row or a version, as a stored
+        // AI grouping can hold, names this snapshot's unit with the same
+        // stable key.
+        const unnamed = input.concepts
+          .flatMap(({ memberUnitIds }) => memberUnitIds)
+          .filter((id) => !byId.has(id));
+        for (const [id, stableKey] of await stableKeysOfNamedUnits(
+          tx,
+          input.pullRequestId,
+          unnamed,
+        )) {
+          const unit = unitByKey.get(stableKey);
+          if (unit) byId.set(id, unit);
         }
         const seen = new Set<string>();
         for (const concept of input.concepts) {

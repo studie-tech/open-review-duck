@@ -717,12 +717,13 @@ export interface ConceptMemberRow {
  * as the `review_unit` row its snapshot holds for the version's stable key.
  *
  * Returns null for a concept stored without its version array. A listed
- * version its snapshot holds no row for is left out and reported.
+ * version its snapshot holds no row for is left out of `members` and
+ * counted in `missing`.
  */
 export async function loadVersionedConceptMemberRows(
   db: ExecuteReader,
   conceptId: string,
-): Promise<ConceptMemberRow[] | null> {
+): Promise<{ members: ConceptMemberRow[]; missing: number } | null> {
   const { rows } = await db.execute<{
     listed: boolean;
     member_id: string | null;
@@ -755,7 +756,7 @@ export async function loadVersionedConceptMemberRows(
       and unit."stableKey" = version."stableKey"
     where concept.id = ${conceptId}::uuid
     order by member.ordinality`);
-  if (rows.length === 0) return [];
+  if (rows.length === 0) return { members: [], missing: 0 };
   if (!rows[0]?.listed) return null;
   const members: ConceptMemberRow[] = [];
   let missing = 0;
@@ -782,13 +783,7 @@ export async function loadVersionedConceptMemberRows(
       memberOrder: row.member_order,
     });
   }
-  if (missing > 0) {
-    console.warn("Concept members name units their snapshot does not hold", {
-      conceptId,
-      missing,
-    });
-  }
-  return members;
+  return { members, missing };
 }
 
 /** Selects the member versions of one layout's concepts, as a subquery. */
