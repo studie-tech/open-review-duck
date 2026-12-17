@@ -1110,6 +1110,7 @@ export interface LatestMember {
   complexity: number;
   requiresReReview: boolean;
   snapshotId: string;
+  unitStorage: number;
   pullRequestId: string;
 }
 
@@ -1151,6 +1152,7 @@ export async function latestMembersByStableKey(
       complexity: reviewUnits.complexity,
       requiresReReview: reviewUnits.requiresReReview,
       snapshotId: reviewUnits.snapshotId,
+      unitStorage: reviewSnapshots.unitStorage,
       pullRequestId: reviewSnapshots.pullRequestId,
     })
     .from(reviewUnits)
@@ -1468,10 +1470,12 @@ export function conceptMemberUnits(db: SelectReader, conceptId: string) {
       semanticHash: reviewUnits.semanticHash,
       contentHash: reviewUnits.contentHash,
       stableKey: reviewUnits.stableKey,
+      unitStorage: reviewSnapshots.unitStorage,
       memberOrder: reviewConceptMembers.memberOrder,
     })
     .from(reviewConceptMembers)
     .innerJoin(reviewUnits, eq(reviewConceptMembers.unitId, reviewUnits.id))
+    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
     .where(eq(reviewConceptMembers.conceptId, conceptId))
     .orderBy(reviewConceptMembers.memberOrder);
 }
@@ -1512,7 +1516,8 @@ export function activeSignOffsOnUnits(
  * Read from versions, such a sign-off shows a unit as signed off even when it
  * sits on an earlier revision's row, as after the code returned to what was
  * signed; taking the review back has to find it there. Read from rows, a
- * unit's sign-offs are only those on its own row, so there are none here.
+ * unit's sign-offs are only those on its own row, so there are none for a
+ * unit of a snapshot read from rows. Every unit with the code is answered.
  */
 export async function activeSignOffsOnCode(
   db: SelectReader,
@@ -1522,17 +1527,20 @@ export async function activeSignOffsOnCode(
     pullRequestId: string;
     stableKey: string;
     semanticHash: string;
+    unitStorage: number;
   }>,
 ) {
-  if (reviewUnitStorageMode() === "legacy" || units.length === 0) return [];
-  const unitOfCode = new Map(
-    units.map((unit) => [
-      `${unit.pullRequestId}\u0000${unit.stableKey}\u0000${unit.semanticHash}`,
-      unit,
-    ]),
-  );
+  const versioned = units.filter(readsUnitVersions);
+  if (versioned.length === 0) return [];
+  const unitsOfCode = new Map<string, string[]>();
+  for (const unit of versioned) {
+    const code = `${unit.pullRequestId}\u0000${unit.stableKey}\u0000${unit.semanticHash}`;
+    const ids = unitsOfCode.get(code) ?? [];
+    if (!ids.includes(unit.id)) ids.push(unit.id);
+    unitsOfCode.set(code, ids);
+  }
   const keysByPullRequest = new Map<string, Set<string>>();
-  for (const unit of units) {
+  for (const unit of versioned) {
     const keys = keysByPullRequest.get(unit.pullRequestId) ?? new Set();
     keys.add(unit.stableKey);
     keysByPullRequest.set(unit.pullRequestId, keys);
@@ -1555,12 +1563,13 @@ export async function activeSignOffsOnCode(
       ),
     )
     .orderBy(desc(signOffs.signedOffAt));
-  return rows.flatMap((signOff) => {
-    const unit = unitOfCode.get(
-      `${signOff.pullRequestId}\u0000${signOff.stableKey}\u0000${signOff.semanticHash}`,
-    );
-    return unit ? [{ unitId: unit.id, signOff }] : [];
-  });
+  return rows.flatMap((signOff) =>
+    (
+      unitsOfCode.get(
+        `${signOff.pullRequestId}\u0000${signOff.stableKey}\u0000${signOff.semanticHash}`,
+      ) ?? []
+    ).map((unitId) => ({ unitId, signOff })),
+  );
 }
 
 /**
@@ -1626,7 +1635,8 @@ export async function waitingUnitIds(
  *
  * Read from versions, a unit is also waiting when a wait on another row names
  * its code, `(pullRequestId, stableKey, contentHash)`, as the reader shows it.
- * Read from rows, only a wait on the unit's own row counts.
+ * Read from rows, which a snapshot stored without versions always is, only a
+ * wait on the unit's own row counts.
  */
 export async function waitingUnits(
   db: SelectReader,
@@ -1636,6 +1646,7 @@ export async function waitingUnits(
     pullRequestId: string;
     stableKey: string;
     contentHash: string;
+    unitStorage: number;
   }>,
   options: { limit?: number } = {},
 ) {
@@ -1648,15 +1659,16 @@ export async function waitingUnits(
       options,
     ),
   );
+  const versioned = units.filter(readsUnitVersions);
   if (
-    reviewUnitStorageMode() === "legacy" ||
+    versioned.length === 0 ||
     (options.limit !== undefined && waiting.size >= options.limit)
   ) {
     return [...waiting];
   }
   const unitsOfCode = new Map<string, string[]>();
   const keysByPullRequest = new Map<string, Set<string>>();
-  for (const unit of units) {
+  for (const unit of versioned) {
     const code = `${unit.pullRequestId}\u0000${unit.stableKey}\u0000${unit.contentHash}`;
     unitsOfCode.set(code, [...(unitsOfCode.get(code) ?? []), unit.id]);
     const keys = keysByPullRequest.get(unit.pullRequestId) ?? new Set();
@@ -1711,6 +1723,7 @@ export function reviewKeysOfUnits(
       semanticHash: reviewUnits.semanticHash,
       contentHash: reviewUnits.contentHash,
       complexity: reviewUnits.complexity,
+      unitStorage: reviewSnapshots.unitStorage,
     })
     .from(reviewUnits)
     .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))

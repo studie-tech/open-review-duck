@@ -445,7 +445,8 @@ export interface ResolvedVersion {
  * A version id names itself. An id of a `review_unit` row names the version
  * its own snapshot lists for the same code; a row of a snapshot stored
  * without versions names the version its pull request's newest snapshot
- * lists under the same stable key. An id that resolves to nothing is absent.
+ * lists for the same code, the same stable key and semantic hash. An id that
+ * resolves to nothing is absent, and a row is then read as itself.
  */
 export async function resolveVersions(
   db: ExecuteReader,
@@ -502,6 +503,7 @@ export async function resolveVersions(
       join ${versionTable} version
         on version."pullRequestId" = own."pullRequestId"
         and version."stableKey" = unit."stableKey"
+        and version."semanticHash" = unit."semanticHash"
       join ${fileTable} file
         on file."snapshotId" = latest.id
         and file.path = version.path

@@ -75,6 +75,7 @@ export async function currentSnapshotFileForMember(
     .select({
       id: snapshotFiles.id,
       snapshotId: snapshotFiles.snapshotId,
+      unitStorage: reviewSnapshots.unitStorage,
       pullRequestId: pullRequests.id,
       repositoryId: pullRequests.repositoryId,
       number: pullRequests.number,
@@ -621,6 +622,8 @@ async function persistSignOffRows(
       pullRequestId: pullRequest.id,
       complexity: unit.complexity,
       snapshotId: unit.snapshotId,
+      // How the snapshot is read, not the row-backed view of it.
+      unitStorage: reviewSnapshots.unitStorage,
       repositoryId: pullRequest.repositoryId,
       number: pullRequest.number,
       externalId: pullRequest.externalId,
@@ -664,7 +667,12 @@ async function persistSignOffRows(
     stableKey: string;
     unit: Pick<
       LatestMember,
-      "id" | "semanticHash" | "contentHash" | "complexity" | "snapshotId"
+      | "id"
+      | "semanticHash"
+      | "contentHash"
+      | "complexity"
+      | "snapshotId"
+      | "unitStorage"
     >;
   }
   const resolved: ResolvedSignOff[] = [];
@@ -742,6 +750,7 @@ async function persistSignOffRows(
       pullRequestId,
       stableKey,
       contentHash: unit.contentHash,
+      unitStorage: unit.unitStorage,
     }));
   if (successors.length > 0) {
     const waiting = await waitingUnits(tx, userId, successors, {
@@ -776,6 +785,7 @@ async function persistSignOffRows(
         pullRequestId,
         stableKey,
         semanticHash: unit.semanticHash,
+        unitStorage: unit.unitStorage,
       })),
   )) {
     const key = revisionKey(unitId, signOff.semanticHash);
@@ -1004,6 +1014,8 @@ async function persistUnreviewRows(
       semanticHash: unit.semanticHash,
       snapshotId: unit.snapshotId,
       stableKey: unit.stableKey,
+      // How the snapshot is read, not the row-backed view of it.
+      unitStorage: reviewSnapshots.unitStorage,
     }),
     { currentRevision: true, readFrom: "rows" },
   );

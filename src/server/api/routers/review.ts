@@ -3698,6 +3698,7 @@ export const reviewRouter = createTRPCRouter({
         const memberCodes = members.map((member) => ({
           ...member,
           pullRequestId: file.pullRequestId,
+          unitStorage: file.unitStorage,
         }));
         // Read from versions, a member is also waiting or signed off by a
         // wait or review of its code that another revision's row holds.
@@ -3813,6 +3814,7 @@ export const reviewRouter = createTRPCRouter({
           members.map((member) => ({
             ...member,
             pullRequestId: file.pullRequestId,
+            unitStorage: file.unitStorage,
           })),
         )) {
           if (signedRows.has(unitId)) continue;
