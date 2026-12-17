@@ -881,8 +881,10 @@ export async function newAndChangedMembers(
 }
 
 /**
- * Reports whether the reviewer signed off anything in the pull request since
- * the snapshot was published, which locks its concept grouping for them.
+ * Reports whether the reviewer signed off code the snapshot holds since it
+ * was published, which locks its concept grouping for them. Only code the
+ * snapshot's files list counts, as {@link signedVersions} reads it, so a
+ * sign-off on an earlier revision's code another tab still shows does not.
  */
 export async function signedOffSincePublication(
   db: SelectReader,
@@ -892,6 +894,22 @@ export async function signedOffSincePublication(
   const signed = await db
     .select({ id: signOffs.id })
     .from(signOffs)
+    .innerJoin(
+      reviewUnitVersions,
+      and(
+        eq(reviewUnitVersions.pullRequestId, snapshot.pullRequestId),
+        eq(reviewUnitVersions.stableKey, sql`${signOffs.stableKey}`),
+        eq(reviewUnitVersions.semanticHash, signOffs.semanticHash),
+      ),
+    )
+    .innerJoin(
+      snapshotFiles,
+      and(
+        eq(snapshotFiles.snapshotId, snapshot.id),
+        eq(snapshotFiles.path, reviewUnitVersions.path),
+        sql`${reviewUnitVersions.id} = any(${snapshotFiles.unitIds})`,
+      ),
+    )
     .where(
       and(
         eq(signOffs.userId, userId),
