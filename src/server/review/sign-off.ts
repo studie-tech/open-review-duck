@@ -78,6 +78,10 @@ type ReviewTransaction = Parameters<
   Parameters<(typeof database)["transaction"]>[0]
 >[0];
 
+/** Refuses a sign-off while the reviewer waits on the code's newest unit. */
+const LATEST_UNIT_WAITING_MESSAGE =
+  "The latest review unit is waiting for a provider response and cannot be signed off yet.";
+
 /** Loads one current-revision snapshot file the caller is allowed to act on. */
 export async function currentSnapshotFileForMember(
   tx: ReviewTransaction,
@@ -1181,8 +1185,37 @@ async function persistSignOffRows(
     if (waiting.length > 0) {
       throw new TRPCError({
         code: "PRECONDITION_FAILED",
-        message:
-          "The latest review unit is waiting for a provider response and cannot be signed off yet.",
+        message: LATEST_UNIT_WAITING_MESSAGE,
+      });
+    }
+  }
+  // A wait written on a snapshot stored as versions alone names no row, so
+  // neither the caller's check on rows nor a successor row finds it, and a
+  // newer snapshot holding the same code has no row to be a successor. Such
+  // a wait is found by the code it watches.
+  const rowTargets = resolved.filter(({ unit }) => !readsUnitVersions(unit));
+  if (rowTargets.length > 0) {
+    const [unplaced] = await tx
+      .select({ id: reviewWaits.id })
+      .from(reviewWaits)
+      .where(
+        and(
+          eq(reviewWaits.userId, userId),
+          isNull(reviewWaits.unitId),
+          reviewWaitsOnCodes(
+            rowTargets.map(({ pullRequestId, stableKey, unit }) => ({
+              pullRequestId,
+              stableKey,
+              contentHash: unit.contentHash,
+            })),
+          ),
+        ),
+      )
+      .limit(1);
+    if (unplaced) {
+      throw new TRPCError({
+        code: "PRECONDITION_FAILED",
+        message: LATEST_UNIT_WAITING_MESSAGE,
       });
     }
   }
@@ -1967,6 +2000,10 @@ async function beginReviewWaitsOnRows(
       tx,
       units.map(({ unitId }) => unitId),
     );
+    await requireCurrentSnapshots(
+      tx,
+      units.map(({ snapshotId }) => snapshotId),
+    );
     const waitingSince = new Date();
     const written: (typeof reviewWaits.$inferSelect & { unitId: string })[] =
       [];
@@ -1980,6 +2017,37 @@ async function beginReviewWaitsOnRows(
     }
     return written;
   });
+}
+
+/**
+ * Refuses a wait on a snapshot whose head the pull request moved past while
+ * the provider was asked for its conversations, as the check before asking
+ * does: the wait would watch code the pull request no longer shows.
+ * Publication moves the head under the publication lock the caller holds, so
+ * none can follow this check before the wait is written.
+ */
+async function requireCurrentSnapshots(
+  tx: ReviewTransaction,
+  snapshotIds: readonly string[],
+) {
+  const unique = [...new Set(snapshotIds)];
+  const current = await tx
+    .select({ id: reviewSnapshots.id })
+    .from(reviewSnapshots)
+    .innerJoin(pullRequests, eq(pullRequests.id, reviewSnapshots.pullRequestId))
+    .where(
+      and(
+        inArray(reviewSnapshots.id, unique),
+        eq(reviewSnapshots.headSha, pullRequests.headSha),
+        eq(reviewSnapshots.baseSha, pullRequests.baseSha),
+      ),
+    );
+  if (current.length !== unique.length) {
+    throw new TRPCError({
+      code: "CONFLICT",
+      message: "Synchronize the pull request before waiting for a response",
+    });
+  }
 }
 
 /**
@@ -2184,6 +2252,7 @@ async function beginReviewWaitsOnVersions(
     // Withdrawing took the publication lock, which retirement needs, so a
     // retired snapshot is refused here instead of gaining a wait.
     await holdPublishedSnapshots(tx, [scope.snapshotId]);
+    await requireCurrentSnapshots(tx, [scope.snapshotId]);
     const rowOf = await requireLegacyUnitRows(tx, versions);
     const waitingSince = new Date();
     const written: (typeof reviewWaits.$inferSelect & { unitId: string })[] =

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   providerConnections,
   pullRequests,
@@ -252,6 +252,47 @@ const publication = {
   monitorId: randomUUID(),
 };
 
+beforeAll(async () => {
+  if (UNITS === 0) return;
+  await db.insert(users).values({ id: fixture.ownerId });
+  await db.insert(workspaces).values({
+    id: fixture.workspaceId,
+    ownerId: fixture.ownerId,
+    name: "Versioned reads bench",
+    slug: `bench-${fixture.workspaceId}`,
+  });
+  await db.insert(workspaceMembers).values({
+    workspaceId: fixture.workspaceId,
+    userId: fixture.ownerId,
+    role: "owner",
+  });
+  for (const userId of Object.values(lockingReviewers)) {
+    await db.insert(users).values({ id: userId });
+    await db.insert(workspaceMembers).values({
+      workspaceId: fixture.workspaceId,
+      userId,
+      role: "member",
+    });
+  }
+  await db.insert(providerConnections).values({
+    id: fixture.connectionId,
+    workspaceId: fixture.workspaceId,
+    provider: "github",
+    externalAccountId: `bench-${fixture.workspaceId}`,
+    displayName: "Bench",
+  });
+  await db.insert(repositories).values({
+    id: fixture.repositoryId,
+    workspaceId: fixture.workspaceId,
+    connectionId: fixture.connectionId,
+    externalId: `bench-${fixture.workspaceId}`,
+    owner: "bench",
+    name: "monorepo",
+    defaultBranch: "main",
+    webUrl: "https://github.com/bench/monorepo",
+  });
+});
+
 afterAll(async () => {
   overrideReviewUnitStorageMode();
   if (UNITS === 0) return;
@@ -277,43 +318,6 @@ afterAll(async () => {
 
 describe.skipIf(UNITS === 0)("reading a large pull request", () => {
   it("reads the reader index, a file and the workspace from rows and versions", async () => {
-    await db.insert(users).values({ id: fixture.ownerId });
-    await db.insert(workspaces).values({
-      id: fixture.workspaceId,
-      ownerId: fixture.ownerId,
-      name: "Versioned reads bench",
-      slug: `bench-${fixture.workspaceId}`,
-    });
-    await db.insert(workspaceMembers).values({
-      workspaceId: fixture.workspaceId,
-      userId: fixture.ownerId,
-      role: "owner",
-    });
-    for (const userId of Object.values(lockingReviewers)) {
-      await db.insert(users).values({ id: userId });
-      await db.insert(workspaceMembers).values({
-        workspaceId: fixture.workspaceId,
-        userId,
-        role: "member",
-      });
-    }
-    await db.insert(providerConnections).values({
-      id: fixture.connectionId,
-      workspaceId: fixture.workspaceId,
-      provider: "github",
-      externalAccountId: `bench-${fixture.workspaceId}`,
-      displayName: "Bench",
-    });
-    await db.insert(repositories).values({
-      id: fixture.repositoryId,
-      workspaceId: fixture.workspaceId,
-      connectionId: fixture.connectionId,
-      externalId: `bench-${fixture.workspaceId}`,
-      owner: "bench",
-      name: "monorepo",
-      defaultBranch: "main",
-      webUrl: "https://github.com/bench/monorepo",
-    });
     await db.insert(pullRequests).values({
       id: fixture.pullRequestId,
       repositoryId: fixture.repositoryId,
@@ -552,7 +556,6 @@ describe.skipIf(UNITS === 0)("publishing a large branch", () => {
   it("times a first revision and one over a reviewer's sign-offs", {
     timeout: 3_600_000,
   }, async () => {
-    // The reading suite above creates the workspace and its connection.
     await db.insert(pullRequests).values({
       id: publication.pullRequestId,
       repositoryId: fixture.repositoryId,

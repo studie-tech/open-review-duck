@@ -105,6 +105,26 @@ export async function materializeSnapshot(client, snapshotId) {
 }
 
 /**
+ * A condition that the `review_unit` row `unitColumn` names belongs to a
+ * snapshot newer than the version `versionParameter` holds. A retired
+ * snapshot's negative version is older than every published one.
+ * @param {string} unitColumn
+ * @param {string} versionParameter
+ */
+function heldByNewerSnapshot(unitColumn, versionParameter) {
+  return `exists (
+    select 1 from ${table("review_unit")} held
+    join ${table("review_snapshot")} held_snapshot
+      on held_snapshot.id = held."snapshotId"
+    where held.id = ${unitColumn}
+      and held_snapshot.version > ${versionParameter}
+  )`;
+}
+
+/** Matches a snapshot id as Postgres prints a uuid. */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
  * Does the work of {@link materializeSnapshot} inside its transaction.
  * @param {Client} client
  * @param {string} snapshotId
@@ -137,6 +157,7 @@ async function materializeInTransaction(client, snapshotId) {
   const snapshot = snapshots[0];
   if (!snapshot) return { snapshotId, skipped: "missing" };
   if (snapshot.unit_storage < 3) return { snapshotId, skipped: "has rows" };
+  if (snapshot.version <= 0) return { snapshotId, skipped: "retired" };
   const pullRequestId = subject.pull_request_id;
 
   const units = await client.query(
@@ -190,7 +211,8 @@ async function materializeInTransaction(client, snapshotId) {
     [snapshotId],
   );
   // A reviewer holds one active sign-off on any code, so it moves onto this
-  // snapshot's row, where a read of the rows finds it.
+  // snapshot's row, where a read of the rows finds it, unless it is on the
+  // row of a newer snapshot already.
   const signOffs = await client.query(
     `update ${table("sign_off")} sign_off set "unitId" = unit.id
      from ${table("review_unit")} unit
@@ -198,12 +220,18 @@ async function materializeInTransaction(client, snapshotId) {
        and sign_off."pullRequestId" = $2
        and sign_off."stableKey" = unit."stableKey"
        and sign_off."semanticHash" = unit."semanticHash"
-       and (sign_off."unitId" is null or sign_off."invalidatedAt" is null)
+       and (
+         sign_off."unitId" is null
+         or (
+           sign_off."invalidatedAt" is null
+           and not ${heldByNewerSnapshot('sign_off."unitId"', "$3")}
+         )
+       )
        and sign_off."unitId" is distinct from unit.id`,
-    [snapshotId, pullRequestId],
+    [snapshotId, pullRequestId, snapshot.version],
   );
   // A row holds one wait a reviewer: the newest on its code, unless the row
-  // already holds one.
+  // already holds one. A wait on the row of a newer snapshot stays there.
   const waits = await client.query(
     `update ${table("review_wait")} wait set "unitId" = chosen.unit_id
      from (
@@ -216,6 +244,7 @@ async function materializeInTransaction(client, snapshotId) {
          and unit."contentHash" = candidate."contentHash"
        where candidate."pullRequestId" = $2
          and candidate."unitId" is distinct from unit.id
+         and not ${heldByNewerSnapshot('candidate."unitId"', "$3")}
          and not exists (
            select 1 from ${table("review_wait")} held
            where held."unitId" = unit.id and held."userId" = candidate."userId"
@@ -223,7 +252,7 @@ async function materializeInTransaction(client, snapshotId) {
        order by unit.id, candidate."userId", candidate."waitingSince" desc
      ) chosen
      where wait.id = chosen.id`,
-    [snapshotId, pullRequestId],
+    [snapshotId, pullRequestId, snapshot.version],
   );
   /**
    * Points the records written on this snapshot's versions at its rows.
@@ -288,7 +317,9 @@ function parseArguments(argv) {
     else if (argument === "--dry-run") dryRun = true;
     else if (argument === "--snapshot") {
       const id = argv[++index];
-      if (!id) throw new Error("--snapshot requires a snapshot id");
+      if (!id || !UUID.test(id)) {
+        throw new Error("--snapshot requires a snapshot id");
+      }
       snapshotIds.push(id);
     } else throw new Error(`Unknown argument ${argument}`);
   }
