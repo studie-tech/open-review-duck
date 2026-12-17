@@ -48,6 +48,7 @@ import { mapAiStartError } from "~/server/ai/start-errors";
 import { isLocalDeployment } from "~/server/deployment";
 import { cancelDeepReviewTree } from "~/server/review/deep/cancel";
 import { deepReviewRunPayload } from "~/server/review/deep/payload";
+import { aiJobsAboutUnit } from "~/server/review/snapshot-units";
 import { enforceRateLimit } from "~/server/security/rate-limit";
 import {
   assertSafeRemoteUrl,
@@ -467,7 +468,7 @@ export const aiRouter = createTRPCRouter({
             eq(table.pullRequestId, input.pullRequestId),
             eq(table.userId, ctx.auth.userId),
             eq(table.agentVersion, CURRENT_AI_AGENT_VERSION),
-            input.unitId ? eq(table.unitId, input.unitId) : undefined,
+            input.unitId ? aiJobsAboutUnit(table, input.unitId) : undefined,
             isNull(table.question),
           ),
         orderBy: (table, { desc }) => [desc(table.createdAt)],
@@ -492,7 +493,7 @@ export const aiRouter = createTRPCRouter({
         where: (table, { and, eq }) =>
           and(
             eq(table.pullRequestId, input.pullRequestId),
-            eq(table.unitId, input.unitId),
+            aiJobsAboutUnit(table, input.unitId),
             eq(table.userId, ctx.auth.userId),
             eq(table.kind, "explain"),
             isNotNull(table.question),
@@ -509,7 +510,7 @@ export const aiRouter = createTRPCRouter({
     .mutation(async ({ ctx, input }) => {
       const scope = and(
         eq(aiJobs.pullRequestId, input.pullRequestId),
-        eq(aiJobs.unitId, input.unitId),
+        aiJobsAboutUnit(aiJobs, input.unitId),
         eq(aiJobs.userId, ctx.auth.userId),
         eq(aiJobs.kind, "explain"),
         inArray(aiJobs.id, input.jobIds),

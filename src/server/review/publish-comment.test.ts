@@ -37,6 +37,7 @@ const publishedComment = {
 
 const scope = {
   unitId: "unit-1",
+  unitRowId: "unit-1",
   path: "src/example.ts",
   startLine: 1,
   endLine: 40,

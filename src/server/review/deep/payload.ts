@@ -10,6 +10,7 @@ import {
   reviewComments,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import { recordUnitId } from "~/server/review/snapshot-units";
 import { openVaultSecret } from "~/server/security/vault";
 import { deepReviewCoverage } from "./finalize";
 import { DEEP_REVIEW_SURVEY_ITEM_PATH } from "./survey";
@@ -229,7 +230,7 @@ export async function deepReviewRunPayload(
         anchorTier: finding.anchorTier,
         anchorSide: finding.anchorSide,
         anchorAmbiguous: finding.anchorAmbiguous,
-        unitId: finding.unitId,
+        unitId: recordUnitId(finding),
         publishable: isDeepReviewFindingPublishable(finding),
         contentAvailable: content !== null,
         title: content?.title ?? "",

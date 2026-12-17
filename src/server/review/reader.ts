@@ -15,6 +15,7 @@ import {
   loadFileUnitsWithReviewFacts,
   memberReviewState,
 } from "~/server/review/snapshot-units";
+import { readsUnitVersions } from "~/server/review/unit-storage-mode";
 import { workspaceFileContext } from "~/server/review/units";
 
 type Database = typeof database;
@@ -104,6 +105,7 @@ export async function readerIndex(
         pullRequestId: reviewSnapshots.pullRequestId,
         version: reviewSnapshots.version,
         headSha: reviewSnapshots.headSha,
+        unitStorage: reviewSnapshots.unitStorage,
       })
       .from(reviewSnapshots)
       .where(
@@ -160,6 +162,7 @@ export async function readerFile(
         pullRequestId: reviewSnapshots.pullRequestId,
         version: reviewSnapshots.version,
         headSha: reviewSnapshots.headSha,
+        unitStorage: reviewSnapshots.unitStorage,
       })
       .from(reviewSnapshots)
       .where(
@@ -171,7 +174,11 @@ export async function readerFile(
       .limit(1),
   ]);
   if (!snapshot) throw new TRPCError({ code: "NOT_FOUND" });
-  const previousSnapshotId = await precedingSnapshotId(db, snapshot);
+  // Units read from versions carry whether they existed before in their
+  // flags, so only a snapshot read from rows looks at the one before it.
+  const previousSnapshotId = readsUnitVersions(snapshot)
+    ? null
+    : await precedingSnapshotId(db, snapshot);
   const rows = await loadFileUnitsWithReviewFacts(
     db,
     userId,

@@ -135,7 +135,7 @@ export async function publishReviewComment(
   let comment =
     source === "user"
       ? await findEquivalentUserComment(db, {
-          unitId: scope.unitId,
+          unitId: scope.unitRowId,
           userId,
           body,
           line: input.line,
@@ -165,14 +165,14 @@ export async function publishReviewComment(
     // The comment is recorded before it is posted, on a snapshot retention
     // cannot retire until the record exists.
     [comment] = await db.transaction(async (tx) => {
-      await holdPublishedUnits(tx, [scope.unitId]);
+      await holdPublishedUnits(tx, [scope.unitRowId]);
       return tx
         .insert(reviewComments)
         .values({
-          unitId: scope.unitId,
+          unitId: scope.unitRowId,
           pullRequestId: scope.pullRequestId,
           path: scope.path,
-          unitVersionId: unitVersionIdOfUnit(scope.unitId),
+          unitVersionId: unitVersionIdOfUnit(scope.unitRowId),
           userId,
           aiJobId: input.aiJobId,
           aiFindingIndex: aiResultIndex,

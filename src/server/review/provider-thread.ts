@@ -26,6 +26,7 @@ import { providerForReviewDecision } from "~/server/providers/user-credentials";
 import {
   type ReviewUnitRow,
   resolveUnitsWithProviderForMember,
+  unitRowIdsOf,
 } from "~/server/review/snapshot-units";
 import { enforceRateLimit } from "~/server/security/rate-limit";
 import { providerSyncErrorMessage } from "~/server/sync/error";
@@ -161,7 +162,12 @@ export async function providerScopeForUnit(
   );
   // A unit of a repository without a provider has no conversations.
   if (!resolved?.connection) throw new TRPCError({ code: "NOT_FOUND" });
-  const scope = { ...resolved, connection: resolved.connection };
+  // A comment is recorded against a `review_unit` row, which a unit read
+  // from versions names through the snapshot it was resolved in.
+  const unitRowId =
+    (await unitRowIdsOf(db, [resolved.unitId])).get(resolved.unitId) ??
+    resolved.unitId;
+  const scope = { ...resolved, unitRowId, connection: resolved.connection };
   if (
     scope.snapshotHeadSha !== scope.headSha ||
     scope.snapshotBaseSha !== scope.baseSha

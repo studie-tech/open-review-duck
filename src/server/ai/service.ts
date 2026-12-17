@@ -32,6 +32,7 @@ import type { db as database } from "~/server/db";
 import { isLocalDeployment } from "~/server/deployment";
 import {
   loadSnapshotUnits,
+  unitRowIdsOf,
   unitVersionIdOfUnit,
 } from "~/server/review/snapshot-units";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
@@ -259,7 +260,7 @@ async function managedReservationPricing(db: Database, modelId: string) {
 /** Creates one deduplicated, quota-reserved AI job without dispatch polling. */
 export async function createAiJob(
   db: Database,
-  input: {
+  requested: {
     pullRequestId: string;
     unitId?: string;
     /**
@@ -282,6 +283,16 @@ export async function createAiJob(
     reviewRules?: NonNullable<typeof aiJobs.$inferInsert.reviewRules>;
   },
 ) {
+  // The job names a `review_unit` row; a client names the unit as it reads
+  // it, which may be its version.
+  const input = requested.unitId
+    ? {
+        ...requested,
+        unitId:
+          (await unitRowIdsOf(db, [requested.unitId])).get(requested.unitId) ??
+          requested.unitId,
+      }
+    : requested;
   // Entitlement is read once, here, and never again: a job that exists is a
   // job that runs, so a subscription lapsing mid-review cannot strand a sealed
   // plan with no reviewer willing to execute it. Refusing before `jobScope`
@@ -305,6 +316,7 @@ export async function createAiJob(
       columns: { id: true },
       ids: input.unitId ? [input.unitId] : undefined,
       order: "none",
+      readFrom: "rows",
     },
   );
   if (storedUnits.length === 0) throw new Error("No review context found");

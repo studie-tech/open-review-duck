@@ -1,0 +1,300 @@
+import { randomUUID } from "node:crypto";
+import { appendFileSync } from "node:fs";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, describe, expect, it } from "vitest";
+import {
+  providerConnections,
+  pullRequests,
+  repositories,
+  reviewSnapshots,
+  reviewUnits,
+  signOffs,
+  snapshotFiles,
+  users,
+  workspaceMembers,
+  workspaces,
+} from "@/drizzle/schema";
+import { reviewRouter } from "~/server/api/routers/review";
+import { createCallerFactory } from "~/server/api/trpc";
+import { db } from "~/server/db";
+import { overrideReviewUnitStorageMode } from "~/server/review/unit-storage-mode";
+import { storeUnitsAsVersions } from "~/test/unit-storage";
+import { persistSnapshotDependencyGraph } from "./unit-dependencies";
+
+/**
+ * Times the reader's index, one file of the reader and the review workspace
+ * on a repository-sized pull request, reading units from their rows and from
+ * versions. It only runs when asked for:
+ *
+ *   VERSIONED_READS_BENCH_UNITS=46239 \
+ *   VERSIONED_READS_BENCH_REPORT=/tmp/versioned-reads.txt \
+ *     pnpm test:integration src/server/review/versioned-reads.bench.integration.test.ts
+ *
+ * The pull request has two revisions with ten units a file. The second
+ * changes one unit in twenty, and the reviewer signed off a third of the
+ * first revision's units, whose sign-offs the second revision carries where
+ * the code did not change, as publication carries them.
+ */
+const UNITS = Number(process.env.VERSIONED_READS_BENCH_UNITS ?? 0);
+const RUNS = Number(process.env.VERSIONED_READS_BENCH_RUNS ?? 7);
+const REPORT = process.env.VERSIONED_READS_BENCH_REPORT;
+const UNITS_PER_FILE = 10;
+const BATCH = 2_000;
+
+/** Prints one measurement, and appends it to the report file when one is named. */
+function report(line: string) {
+  console.log(line);
+  if (REPORT) appendFileSync(REPORT, `${line}\n`);
+}
+
+/** Times an operation in milliseconds. */
+async function timed<T>(operation: () => Promise<T>) {
+  const startedAt = performance.now();
+  const value = await operation();
+  return { value, ms: performance.now() - startedAt };
+}
+
+/** Picks the middle of some measurements. */
+function median(values: number[]) {
+  const sorted = [...values].sort((left, right) => left - right);
+  return sorted[Math.floor(sorted.length / 2)] ?? 0;
+}
+
+const fixture = {
+  ownerId: `versioned-reads-bench-${randomUUID()}`,
+  workspaceId: randomUUID(),
+  connectionId: randomUUID(),
+  repositoryId: randomUUID(),
+  pullRequestId: randomUUID(),
+};
+
+/** Writes one revision of the pull request with its files, units and graph. */
+async function writeRevision(
+  version: number,
+  changed: (unit: number) => boolean,
+) {
+  const snapshotId = randomUUID();
+  await db.insert(reviewSnapshots).values({
+    id: snapshotId,
+    pullRequestId: fixture.pullRequestId,
+    headSha: `${version}`.repeat(40),
+    baseSha: "0".repeat(40),
+    version,
+    createdAt: new Date(Date.UTC(2026, 0, version)),
+  });
+  const fileCount = Math.ceil(UNITS / UNITS_PER_FILE);
+  const fileIds: string[] = [];
+  for (let offset = 0; offset < fileCount; offset += BATCH) {
+    const files = await db
+      .insert(snapshotFiles)
+      .values(
+        Array.from(
+          { length: Math.min(BATCH, fileCount - offset) },
+          (_, index) => ({
+            snapshotId,
+            path: `src/file-${offset + index}.ts`,
+            language: "typescript",
+            changeType: "modified" as const,
+          }),
+        ),
+      )
+      .returning({ id: snapshotFiles.id });
+    fileIds.push(...files.map(({ id }) => id));
+  }
+  const units: { id: string; reviewOrder: number; stableKey: string }[] = [];
+  for (let offset = 0; offset < UNITS; offset += BATCH) {
+    units.push(
+      ...(await db
+        .insert(reviewUnits)
+        .values(
+          Array.from(
+            { length: Math.min(BATCH, UNITS - offset) },
+            (_, index) => {
+              const unit = offset + index;
+              const file = Math.floor(unit / UNITS_PER_FILE);
+              const hash = (changed(unit) ? "2" : "1").repeat(64);
+              const line = (unit % UNITS_PER_FILE) * 10 + 1;
+              return {
+                snapshotId,
+                snapshotFileId: fileIds[file],
+                stableKey: `src/file-${file}.ts:function:unit${unit}`,
+                path: `src/file-${file}.ts`,
+                language: "typescript",
+                kind: "function" as const,
+                name: `unit${unit}`,
+                startLine: line,
+                endLine: line + 8,
+                contentHash: hash,
+                semanticHash: hash,
+                changeType: "modified" as const,
+                changedLineCount: 4,
+                reviewOrder: unit,
+                requiresReReview: version > 1 && changed(unit),
+                createdAt: new Date(Date.UTC(2026, 0, version)),
+              };
+            },
+          ),
+        )
+        .returning({
+          id: reviewUnits.id,
+          reviewOrder: reviewUnits.reviewOrder,
+          stableKey: reviewUnits.stableKey,
+        })),
+    );
+  }
+  units.sort((left, right) => left.reviewOrder - right.reviewOrder);
+  const ids = units.map(({ id }) => id);
+  await db.transaction((tx) =>
+    persistSnapshotDependencyGraph(tx, snapshotId, units, (unit) =>
+      [1, 2, 7].flatMap((step) => {
+        const target = ids[unit.reviewOrder - step];
+        return target ? [target] : [];
+      }),
+    ),
+  );
+  return { snapshotId, ids };
+}
+
+afterAll(async () => {
+  overrideReviewUnitStorageMode();
+  if (UNITS === 0) return;
+  await db
+    .delete(pullRequests)
+    .where(eq(pullRequests.id, fixture.pullRequestId));
+  await db.delete(users).where(eq(users.id, fixture.ownerId));
+});
+
+describe.skipIf(UNITS === 0)("reading a large pull request", () => {
+  it("reads the reader index, a file and the workspace from rows and versions", async () => {
+    await db.insert(users).values({ id: fixture.ownerId });
+    await db.insert(workspaces).values({
+      id: fixture.workspaceId,
+      ownerId: fixture.ownerId,
+      name: "Versioned reads bench",
+      slug: `bench-${fixture.workspaceId}`,
+    });
+    await db.insert(workspaceMembers).values({
+      workspaceId: fixture.workspaceId,
+      userId: fixture.ownerId,
+      role: "owner",
+    });
+    await db.insert(providerConnections).values({
+      id: fixture.connectionId,
+      workspaceId: fixture.workspaceId,
+      provider: "github",
+      externalAccountId: `bench-${fixture.workspaceId}`,
+      displayName: "Bench",
+    });
+    await db.insert(repositories).values({
+      id: fixture.repositoryId,
+      workspaceId: fixture.workspaceId,
+      connectionId: fixture.connectionId,
+      externalId: `bench-${fixture.workspaceId}`,
+      owner: "bench",
+      name: "monorepo",
+      defaultBranch: "main",
+      webUrl: "https://github.com/bench/monorepo",
+    });
+    await db.insert(pullRequests).values({
+      id: fixture.pullRequestId,
+      repositoryId: fixture.repositoryId,
+      externalId: `bench-${fixture.workspaceId}`,
+      number: 1,
+      title: "Bench",
+      authorLogin: "bench",
+      sourceBranch: "feature",
+      targetBranch: "main",
+      headSha: "2".repeat(40),
+      baseSha: "0".repeat(40),
+      webUrl: "https://github.com/bench/monorepo/pull/1",
+    });
+
+    /** Tells whether the second revision changes this unit. */
+    const changed = (unit: number) => unit % 20 === 7;
+    const first = await writeRevision(1, () => false);
+    const second = await writeRevision(2, changed);
+    /** Tells whether the reviewer signed this unit off. */
+    const signed = (unit: number) => unit % 3 === 0;
+    const signOffRows = [
+      ...first.ids.flatMap((unitId, unit) =>
+        signed(unit) ? [{ unitId, semanticHash: "1".repeat(64) }] : [],
+      ),
+      ...second.ids.flatMap((unitId, unit) =>
+        signed(unit) && !changed(unit)
+          ? [{ unitId, semanticHash: "1".repeat(64) }]
+          : [],
+      ),
+    ].map((row) => ({
+      ...row,
+      userId: fixture.ownerId,
+      durationSeconds: 10,
+      signedOffAt: new Date(Date.UTC(2026, 0, 1, 12)),
+    }));
+    for (let offset = 0; offset < signOffRows.length; offset += BATCH) {
+      await db
+        .insert(signOffs)
+        .values(signOffRows.slice(offset, offset + BATCH));
+    }
+    const stored = await timed(() =>
+      storeUnitsAsVersions([fixture.pullRequestId]),
+    );
+    for (const table of [
+      "review_unit",
+      "review_unit_version",
+      "snapshot_file",
+      "sign_off",
+      "review_snapshot",
+    ]) {
+      await db.execute(sql.raw(`vacuum analyze open_review_duck_${table}`));
+    }
+    report(
+      `pull request: ${UNITS} units a revision in ${Math.ceil(UNITS / UNITS_PER_FILE)} files, two revisions, ${signOffRows.length} sign-offs; stored as versions in ${Math.round(stored.ms)} ms`,
+    );
+
+    const caller = createCallerFactory(reviewRouter)({
+      db,
+      auth: { userId: fixture.ownerId, has: () => true },
+      headers: new Headers(),
+    });
+    const input = { pullRequestId: fixture.pullRequestId };
+    const path = `src/file-${Math.floor(UNITS / UNITS_PER_FILE / 2)}.ts`;
+    const operations: Record<string, () => Promise<unknown>> = {
+      readerIndex: () => caller.readerIndex(input),
+      readerFile: () =>
+        caller.readerFile({ ...input, snapshotId: second.snapshotId, path }),
+      workspace: () => caller.workspace(input),
+    };
+    const results = new Map<string, unknown>();
+    for (const mode of ["legacy", "versioned"] as const) {
+      overrideReviewUnitStorageMode(mode);
+      for (const [name, operation] of Object.entries(operations)) {
+        await operation();
+        const times: number[] = [];
+        let value: unknown;
+        for (let run = 0; run < RUNS; run++) {
+          const measured = await timed(operation);
+          times.push(measured.ms);
+          value = measured.value;
+        }
+        results.set(`${mode}:${name}`, value);
+        report(
+          `${mode} ${name}: median ${Math.round(median(times))} ms, fastest ${Math.round(Math.min(...times))} ms over ${RUNS} runs`,
+        );
+      }
+    }
+
+    /** Counts the workspace's units by review state as one mode read them. */
+    const counts = (mode: string) => {
+      const workspace = results.get(`${mode}:workspace`) as Awaited<
+        ReturnType<typeof caller.workspace>
+      >;
+      const tally = new Map<string, number>();
+      for (const { status } of workspace.units) {
+        tally.set(status, (tally.get(status) ?? 0) + 1);
+      }
+      return Object.fromEntries([...tally].sort());
+    };
+    expect(counts("versioned")).toEqual(counts("legacy"));
+    report(`workspace states: ${JSON.stringify(counts("versioned"))}`);
+  });
+});

@@ -56,6 +56,10 @@ jobs:
       - run: pnpm db:migrate
       - run: node scripts/setup-workflow.mjs
       - run: pnpm test:integration:coverage
+      - name: Integration tests reading units from their rows
+        env:
+          REVIEW_UNIT_STORAGE: legacy
+        run: pnpm test:integration
       - run: pnpm db:generate
       - name: Verify committed baseline is current
         run: git diff --exit-code -- drizzle

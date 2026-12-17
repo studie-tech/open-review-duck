@@ -15,7 +15,10 @@ import { resolveAiModel } from "~/server/ai/models";
 import { accumulateAiUsage, providerUsage } from "~/server/ai/usage";
 import type { db as database } from "~/server/db";
 import { observeOperation } from "~/server/observability/sentry";
-import { unitVersionsOfUnits } from "~/server/review/snapshot-units";
+import {
+  unitRowIdsOf,
+  unitVersionsOfUnits,
+} from "~/server/review/snapshot-units";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
 import {
   type AnchorRange,
@@ -722,10 +725,16 @@ async function persistValidation(
   findings: readonly DeepReviewValidatedFinding[],
   resealed: ReadonlyMap<string, string>,
 ): Promise<void> {
-  const versions = unitVersionsOfUnits(
+  // A finding is anchored to a unit as the review read it, which may be its
+  // version; the finding row names the `review_unit` row.
+  const rowOf = await unitRowIdsOf(
     db,
-    findings.map((finding) => finding.unitId),
+    findings.flatMap(({ unitId }) => (unitId ? [unitId] : [])),
   );
+  /** The row a finding's unit is stored as, or null without one. */
+  const unitRow = (finding: DeepReviewValidatedFinding) =>
+    finding.unitId ? (rowOf.get(finding.unitId) ?? null) : null;
+  const versions = unitVersionsOfUnits(db, findings.map(unitRow));
   const values: PgUpdateSetSource<typeof aiReviewFindings> = {
     state: settledColumn(
       findings,
@@ -767,15 +776,11 @@ async function persistValidation(
       aiReviewFindings.anchorAmbiguous,
       (finding) => finding.anchorAmbiguous,
     ),
-    unitId: settledColumn(
-      findings,
-      aiReviewFindings.unitId,
-      (finding) => finding.unitId,
-    ),
+    unitId: settledColumn(findings, aiReviewFindings.unitId, unitRow),
     unitVersionId: settledColumn(
       findings,
       aiReviewFindings.unitVersionId,
-      (finding) => versions.of(finding.unitId),
+      (finding) => versions.of(unitRow(finding)),
     ),
   };
   if (resealed.size > 0) {

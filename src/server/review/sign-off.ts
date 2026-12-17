@@ -47,6 +47,7 @@ import {
   resolveUnitsForMember,
   resolveUnitsWithProviderForMember,
   signOffTarget,
+  unitRowIdsOf,
   unitsWithStableKeys,
   unitVersionsOfUnits,
   waitingUnitIds,
@@ -516,8 +517,44 @@ export async function withdrawSignOffs(
 /**
  * Persists authorized sign-offs in set-at-a-time steps so a batch or concept
  * holds its advisory locks for a fixed number of round trips.
+ *
+ * Inputs name units as clients do, and the outcomes stay keyed by those ids;
+ * `rows` says the inputs already name `review_unit` rows.
  */
 export async function persistSignOffs(
+  tx: ReviewTransaction,
+  userId: string,
+  inputs: SignOffInput[],
+  options: { rows?: boolean } = {},
+): Promise<Map<string, SignOffOutcome>> {
+  if (options.rows) return persistSignOffRows(tx, userId, inputs);
+  const rowOf = await unitRowIdsOf(
+    tx,
+    inputs.map(({ unitId }) => unitId),
+  );
+  const byRow = await persistSignOffRows(
+    tx,
+    userId,
+    inputs.flatMap((input) => {
+      const unitId = rowOf.get(input.unitId);
+      return unitId ? [{ ...input, unitId }] : [];
+    }),
+  );
+  const outcomes = new Map<string, SignOffOutcome>();
+  for (const input of inputs) {
+    const unitId = rowOf.get(input.unitId);
+    const outcome = unitId ? byRow.get(unitId) : undefined;
+    if (!outcome) continue;
+    outcomes.set(
+      input.unitId,
+      outcome.ok ? { ok: true, write: { ...outcome.write, input } } : outcome,
+    );
+  }
+  return outcomes;
+}
+
+/** Persists sign-offs on `review_unit` rows; see {@link persistSignOffs}. */
+async function persistSignOffRows(
   tx: ReviewTransaction,
   userId: string,
   inputs: SignOffInput[],
@@ -539,6 +576,7 @@ export async function persistSignOffs(
       number: pullRequest.number,
       externalId: pullRequest.externalId,
     }),
+    { readFrom: "rows" },
   );
   const requestedById = new Map(requestedUnits.map((unit) => [unit.id, unit]));
 
@@ -837,6 +875,43 @@ export async function persistUnreviews(
   userId: string,
   inputs: UnreviewInput[],
 ): Promise<Map<string, UnreviewOutcome>> {
+  const rowOf = await unitRowIdsOf(
+    tx,
+    inputs.map(({ unitId }) => unitId),
+  );
+  const byRow = await persistUnreviewRows(
+    tx,
+    userId,
+    inputs.flatMap((input) => {
+      const unitId = rowOf.get(input.unitId);
+      return unitId ? [{ ...input, unitId }] : [];
+    }),
+  );
+  const outcomes = new Map<string, UnreviewOutcome>();
+  for (const input of inputs) {
+    const unitId = rowOf.get(input.unitId);
+    const outcome = unitId ? byRow.get(unitId) : undefined;
+    if (!outcome) continue;
+    outcomes.set(
+      input.unitId,
+      outcome.ok && outcome.unreviewed
+        ? {
+            ...outcome,
+            unitId: input.unitId,
+            write: { ...outcome.write, input },
+          }
+        : { ...outcome, unitId: input.unitId },
+    );
+  }
+  return outcomes;
+}
+
+/** Withdraws sign-offs on `review_unit` rows; see {@link persistUnreviews}. */
+async function persistUnreviewRows(
+  tx: ReviewTransaction,
+  userId: string,
+  inputs: UnreviewInput[],
+): Promise<Map<string, UnreviewOutcome>> {
   const outcomes = new Map<string, UnreviewOutcome>();
   if (inputs.length === 0) return outcomes;
   const requestedIds = [...new Set(inputs.map(({ unitId }) => unitId))];
@@ -855,7 +930,7 @@ export async function persistUnreviews(
       snapshotId: unit.snapshotId,
       stableKey: unit.stableKey,
     }),
-    { currentRevision: true },
+    { currentRevision: true, readFrom: "rows" },
   );
   const requestedById = new Map(requestedUnits.map((unit) => [unit.id, unit]));
   for (const input of inputs) {
@@ -1036,7 +1111,24 @@ export async function beginReviewWaits(
   userId: string,
   requested: string[],
 ) {
-  const unitIds = [...new Set(requested)];
+  const rowOf = await unitRowIdsOf(db, requested);
+  const unitIds = [...new Set(requested.map((id) => rowOf.get(id) ?? id))];
+  const clientIdOf = new Map(
+    requested.map((id) => [rowOf.get(id) ?? id, id] as const),
+  );
+  const waits = await beginReviewWaitsOnRows(db, userId, unitIds);
+  return waits.map((wait) => ({
+    ...wait,
+    unitId: clientIdOf.get(wait.unitId) ?? wait.unitId,
+  }));
+}
+
+/** Pauses review of `review_unit` rows; see {@link beginReviewWaits}. */
+async function beginReviewWaitsOnRows(
+  db: typeof database,
+  userId: string,
+  unitIds: string[],
+) {
   const scopes = await resolveUnitsWithProviderForMember(
     db,
     userId,
@@ -1058,6 +1150,7 @@ export async function beginReviewWaits(
       repositoryExternalId: repository.externalId,
       connection,
     }),
+    { readFrom: "rows" },
   );
   const units = [
     ...new Map(scopes.map((scope) => [scope.unitId, scope])).values(),
@@ -1107,6 +1200,7 @@ export async function beginReviewWaits(
         endLine: true,
       },
       order: "none",
+      readFrom: "rows",
     },
   );
   const snapshotUnits = allSnapshotUnits.filter(({ kind }) => kind !== "file");

@@ -13,6 +13,7 @@ import {
   reviewSnapshots,
   reviewUnits,
   signOffs,
+  snapshotFiles,
   users,
   workspaceMembers,
   workspaces,
@@ -24,6 +25,7 @@ import {
   reconcileReviewStats,
   reviewExperience,
 } from "~/server/review/experience";
+import { storeUnitsAsVersionsWhenRead } from "~/test/unit-storage";
 import { reviewRouter } from "./review";
 
 const dayMs = 86_400_000;
@@ -445,6 +447,17 @@ async function pullRequestWith(
     baseSha: "b".repeat(40),
     version: 1,
   });
+  const files = await db
+    .insert(snapshotFiles)
+    .values(
+      entries.map((_entry, index) => ({
+        snapshotId,
+        path: `src/unit-${index}.ts`,
+        language: "typescript",
+        changeType: "modified" as const,
+      })),
+    )
+    .returning({ id: snapshotFiles.id });
   const unitIds = entries.map(() => randomUUID());
   await db.insert(reviewUnits).values(
     entries.map((entry, index) => ({
@@ -453,8 +466,10 @@ async function pullRequestWith(
         index,
       ),
       snapshotId,
+      snapshotFileId: files[index]?.id,
     })),
   );
+  await storeUnitsAsVersionsWhenRead([pullRequestId]);
   return { pullRequestId, snapshotId, unitIds };
 }
 

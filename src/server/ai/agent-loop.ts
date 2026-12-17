@@ -158,7 +158,7 @@ export async function executeAiTurn(
           await loadSnapshotUnits(
             db,
             { snapshotId: job.snapshotId },
-            { ids: [job.unitId], order: "none", limit: 1 },
+            { ids: [job.unitId], order: "none", limit: 1, readFrom: "rows" },
           ),
         )
       ).at(0)

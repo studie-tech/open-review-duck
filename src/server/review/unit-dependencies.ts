@@ -1,10 +1,7 @@
 import { eq } from "drizzle-orm";
-import {
-  reviewSnapshotDependencyGraphs,
-  reviewUnitDependencies,
-} from "@/drizzle/schema";
+import { reviewSnapshotDependencyGraphs } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
-import { joinedUnit, loadSnapshotMembers } from "./snapshot-units";
+import { loadSnapshotMembers, unitDependencyKeys } from "./snapshot-units";
 import {
   buildSnapshotDependencyGraph,
   decodeUnitDependencyGraph,
@@ -76,22 +73,21 @@ export async function snapshotDependencies(
       ? await readSnapshotDependencyGraph(db, snapshotId)
       : graph;
   if (stored) return snapshotUnitDependencies(snapshotUnitOrder(units), stored);
-  const unit = joinedUnit(reviewUnitDependencies.unitId, { snapshotId });
-  const rows = await db
-    .select({
-      unitId: reviewUnitDependencies.unitId,
-      dependencyId: reviewUnitDependencies.dependencyId,
-    })
-    .from(reviewUnitDependencies)
-    .innerJoin(unit.table, unit.on);
-  const dependencyIds = new Map<string, string[]>();
-  for (const { unitId, dependencyId } of rows) {
-    const list = dependencyIds.get(unitId);
-    if (list) list.push(dependencyId);
-    else dependencyIds.set(unitId, [dependencyId]);
+  // Edges kept a row each name `review_unit` rows, so they are matched to
+  // the units by stable key, which names one member however it is read.
+  const rows = await unitDependencyKeys(db, snapshotId);
+  const dependencyKeys = new Map<string, string[]>();
+  for (const { stableKey, dependencyKey } of rows) {
+    const list = dependencyKeys.get(stableKey);
+    if (list) list.push(dependencyKey);
+    else dependencyKeys.set(stableKey, [dependencyKey]);
   }
+  const idOfKey = new Map(units.map(({ id, stableKey }) => [stableKey, id]));
   const built = buildSnapshotDependencyGraph(units, (unit) =>
-    dependencyIds.get(unit.id),
+    dependencyKeys.get(unit.stableKey)?.flatMap((key) => {
+      const id = idOfKey.get(key);
+      return id === undefined ? [] : [id];
+    }),
   );
   return snapshotUnitDependencies(built.order, built.graph);
 }

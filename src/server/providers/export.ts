@@ -3,7 +3,6 @@ import {
   aiJobs,
   pullRequests,
   repositories,
-  reviewComments,
   reviewSessions,
   reviewSnapshots,
 } from "@/drizzle/schema";
@@ -50,29 +49,22 @@ export async function exportRepositoryReviewData(
     : [];
   const unitIds = units.map(({ id }) => id);
 
-  const [dependencies, reviewRecords, comments, sessions, jobs] =
-    await Promise.all([
-      exportedDependencies(db, snapshotIds, units),
-      reviewRecordsOfUnits(db, unitIds),
-      unitIds.length
-        ? db
-            .select()
-            .from(reviewComments)
-            .where(inArray(reviewComments.unitId, unitIds))
-        : [],
-      pullRequestIds.length
-        ? db
-            .select()
-            .from(reviewSessions)
-            .where(inArray(reviewSessions.pullRequestId, pullRequestIds))
-        : [],
-      pullRequestIds.length
-        ? db
-            .select()
-            .from(aiJobs)
-            .where(inArray(aiJobs.pullRequestId, pullRequestIds))
-        : [],
-    ]);
+  const [dependencies, reviewRecords, sessions, jobs] = await Promise.all([
+    exportedDependencies(db, snapshotIds, units),
+    reviewRecordsOfUnits(db, unitIds, pullRequestIds),
+    pullRequestIds.length
+      ? db
+          .select()
+          .from(reviewSessions)
+          .where(inArray(reviewSessions.pullRequestId, pullRequestIds))
+      : [],
+    pullRequestIds.length
+      ? db
+          .select()
+          .from(aiJobs)
+          .where(inArray(aiJobs.pullRequestId, pullRequestIds))
+      : [],
+  ]);
 
   return {
     exportedAt: new Date(),
@@ -82,7 +74,7 @@ export async function exportRepositoryReviewData(
     units,
     dependencies,
     signOffs: reviewRecords.signOffs,
-    comments,
+    comments: reviewRecords.comments,
     waits: reviewRecords.waits,
     sessions,
     aiJobs: jobs,
