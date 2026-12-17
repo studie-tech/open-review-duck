@@ -1767,15 +1767,12 @@ export async function reviewerWaitsOnMembers(
 }
 
 /**
- * Reads every reviewer's sign-offs, waits and comments on the published
- * snapshots of some pull requests, for export, each naming its unit as
- * {@link loadSnapshotUnits} names it.
- *
- * Read from versions, a record is found by the pull request it carries and
- * names the version its row's snapshot lists for the row, or the row when
- * that snapshot is stored without versions. Read from rows, it is found and
- * named by its row. Either way the statement takes the pull requests as one
- * parameter rather than one per unit.
+ * Reads every reviewer's sign-offs, waits and comments on the units of the
+ * published snapshots of some pull requests, for export, each naming its unit
+ * as {@link loadSnapshotUnits} names it: read from versions, the version its
+ * row's snapshot lists for the row, or the row when that snapshot is stored
+ * without versions; read from rows, the row. The statement takes the pull
+ * requests as one parameter rather than one per unit.
  */
 export async function reviewRecordsOfPullRequests(
   db: SelectReader,
@@ -1784,10 +1781,19 @@ export async function reviewRecordsOfPullRequests(
   if (pullRequestIds.length === 0) {
     return { signOffs: [], waits: [], comments: [] };
   }
-  const subjects = sql`${sql.param([...new Set(pullRequestIds)])}::uuid[]`;
+  const exportedUnits = db
+    .select({ id: reviewUnits.id })
+    .from(reviewUnits)
+    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
+    .where(
+      and(
+        sql`${reviewSnapshots.pullRequestId} = any(${sql.param([
+          ...new Set(pullRequestIds),
+        ])}::uuid[])`,
+        publishedSnapshot(),
+      ),
+    );
   if (reviewUnitStorageMode() === "versioned") {
-    /** Matches records carrying one of the pull requests. */
-    const onSubjects = (column: AnyColumn) => sql`${column} = any(${subjects})`;
     const [signOffRecords, waits, comments] = await Promise.all([
       db
         .select({
@@ -1795,34 +1801,24 @@ export async function reviewRecordsOfPullRequests(
           unitId: sql<string>`coalesce(${signOffs.unitVersionId}, ${unitVersionIdOfUnit(signOffs.unitId)}, ${signOffs.unitId})`,
         })
         .from(signOffs)
-        .where(onSubjects(signOffs.pullRequestId)),
+        .where(inArray(signOffs.unitId, exportedUnits)),
       db
         .select({
           ...getTableColumns(reviewWaits),
           unitId: sql<string>`coalesce(${unitVersionIdOfUnit(reviewWaits.unitId)}, ${reviewWaits.unitId})`,
         })
         .from(reviewWaits)
-        .where(onSubjects(reviewWaits.pullRequestId)),
+        .where(inArray(reviewWaits.unitId, exportedUnits)),
       db
         .select({
           ...getTableColumns(reviewComments),
           unitId: sql<string>`coalesce(${reviewComments.unitVersionId}, ${unitVersionIdOfUnit(reviewComments.unitId)}, ${reviewComments.unitId})`,
         })
         .from(reviewComments)
-        .where(onSubjects(reviewComments.pullRequestId)),
+        .where(inArray(reviewComments.unitId, exportedUnits)),
     ]);
     return { signOffs: signOffRecords, waits, comments };
   }
-  const exportedUnits = db
-    .select({ id: reviewUnits.id })
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
-    .where(
-      and(
-        sql`${reviewSnapshots.pullRequestId} = any(${subjects})`,
-        publishedSnapshot(),
-      ),
-    );
   const [signOffRecords, waits, comments] = await Promise.all([
     db.select().from(signOffs).where(inArray(signOffs.unitId, exportedUnits)),
     db
@@ -1840,8 +1836,9 @@ export async function reviewRecordsOfPullRequests(
 /**
  * Reports whether the reviewer signed off any unit of this snapshot since it
  * was published, which locks the snapshot's concept grouping for them. Read
- * from versions, any sign-off in the pull request since then counts, since a
- * sign-off names code rather than one snapshot's unit.
+ * from versions, a sign-off since then on code the snapshot holds counts,
+ * wherever it was written, since a sign-off names code rather than one
+ * snapshot's unit.
  */
 export async function hasSignOffSinceSnapshot(
   db: SelectReader,

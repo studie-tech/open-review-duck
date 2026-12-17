@@ -19,6 +19,7 @@ import {
 import { db } from "~/server/db";
 import { retireSnapshot } from "~/server/sync/snapshot-deletion";
 import { describeEachUnitStorageMode } from "~/test/unit-storage";
+import { hasSignOffSinceSnapshot } from "./snapshot-units";
 
 const branch = vi.hoisted(() => ({
   sha: "",
@@ -814,6 +815,81 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
           .update(reviewSnapshots)
           .set({ unitStorage: 2 })
           .where(eq(reviewSnapshots.id, snapshot.id));
+      }
+    },
+  );
+
+  it("locks a revision's grouping only for a sign-off on code it holds", async () => {
+    const latest = await publish("m1", new Map([[3, 2]]));
+    const snapshot = await db.query.reviewSnapshots.findFirst({
+      where: eq(reviewSnapshots.id, latest),
+    });
+    if (!snapshot) throw new Error("expected the newest snapshot");
+    /** Reads whether the workspace shows the grouping locked, and the check. */
+    const locked = async () => ({
+      shown: (await workspaceUnits()).workspace.conceptLayout?.locked,
+      checked: await hasSignOffSinceSnapshot(db, fixture.userId, snapshot),
+    });
+    // A tab still on an earlier revision signs off code this one no longer
+    // holds.
+    const earlier = await rowNamed(heads.b, "read3");
+    await caller().signOff({ unitId: earlier.id, durationSeconds: 1 });
+    expect(await locked()).toEqual({ shown: false, checked: false });
+    const pending = (await workspaceUnits()).workspace.units.find(
+      ({ status }) => status === "pending",
+    );
+    if (!pending) throw new Error("expected a pending unit");
+    await caller().signOff({ unitId: pending.id, durationSeconds: 1 });
+    expect(await locked()).toEqual({ shown: true, checked: true });
+  });
+
+  it.runIf(versioned)(
+    "withdraws reviews by code only for snapshots read from versions",
+    async () => {
+      for (const name of ["read2", "read11"]) {
+        await caller().signOff({
+          unitId: (await unitNamed(name)).id,
+          durationSeconds: 1,
+        });
+      }
+      await publish(
+        "n1",
+        new Map([
+          [2, 1],
+          [3, 2],
+          [11, 1],
+        ]),
+      );
+      const latest = await publish("o1", new Map([[3, 2]]));
+      for (const name of ["read2", "read11"]) {
+        expect((await unitNamed(name)).status).toBe("signed_off");
+      }
+      await db
+        .update(reviewSnapshots)
+        .set({ unitStorage: 1 })
+        .where(eq(reviewSnapshots.id, latest));
+      try {
+        // Read from its rows, the returned code is a change to review, and
+        // taking that review back leaves the earlier review of the code.
+        const read11 = await rowNamed(latest, "read11");
+        await caller().signOff({ unitId: read11.id, durationSeconds: 1 });
+        expect(
+          (await caller().unreview({ unitId: read11.id })).unreviewed,
+        ).toBe(true);
+        const read2 = await rowNamed(latest, "read2");
+        await caller().signOff({ unitId: read2.id, durationSeconds: 1 });
+        threadOn(read2, "read2");
+        await caller().awaitResponse({ unitId: read2.id });
+        await caller().releaseReviewWaits({ unitIds: [read2.id] });
+      } finally {
+        branch.threads = [];
+        await db
+          .update(reviewSnapshots)
+          .set({ unitStorage: 2 })
+          .where(eq(reviewSnapshots.id, latest));
+      }
+      for (const name of ["read2", "read11"]) {
+        expect((await unitNamed(name)).status).toBe("signed_off");
       }
     },
   );

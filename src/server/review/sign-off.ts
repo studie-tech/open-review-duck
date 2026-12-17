@@ -54,7 +54,7 @@ import {
   unitVersionsOfUnits,
   waitingUnits,
 } from "./snapshot-units";
-import { reviewUnitStorageMode } from "./unit-storage-mode";
+import { readsUnitVersions, reviewUnitStorageMode } from "./unit-storage-mode";
 import {
   assignProviderThreadsToUnits,
   providerActivityForUnit,
@@ -545,9 +545,12 @@ export async function withdrawSignOffs(
               ),
             ),
           ),
-          // Every review of a signed unit's code, wherever written.
+          // Every review of a signed unit's code, wherever written, for a
+          // unit whose snapshot shows review state by code.
           ...codes
-            .filter(({ id }) => signedUnits.has(id))
+            .filter(
+              (unit) => signedUnits.has(unit.id) && readsUnitVersions(unit),
+            )
             .map((unit) =>
               and(
                 eq(signOffs.pullRequestId, unit.pullRequestId),
@@ -939,6 +942,7 @@ export interface PersistedUnreview {
     pullRequestId: string;
     snapshotId: string;
     stableKey: string;
+    unitStorage: number;
   };
 }
 
@@ -1078,7 +1082,6 @@ async function persistUnreviewRows(
     onCode.add(unitId);
     activeByUnitId.set(unitId, signOff);
   }
-  const byCode = reviewUnitStorageMode() === "versioned";
 
   const writes: PersistedUnreview[] = [];
   for (const input of inputs) {
@@ -1150,16 +1153,17 @@ async function persistUnreviewRows(
               ),
             ),
           ),
-          // Every copy of the review on the same code, wherever written.
-          ...(byCode
-            ? writes.map(({ signOff, unit }) =>
-                and(
-                  eq(signOffs.pullRequestId, unit.pullRequestId),
-                  eq(signOffs.stableKey, unit.stableKey),
-                  eq(signOffs.semanticHash, signOff.semanticHash),
-                ),
-              )
-            : []),
+          // Every copy of the review on the same code, wherever written, for
+          // a unit whose snapshot shows review state by code.
+          ...writes
+            .filter(({ unit }) => readsUnitVersions(unit))
+            .map(({ signOff, unit }) =>
+              and(
+                eq(signOffs.pullRequestId, unit.pullRequestId),
+                eq(signOffs.stableKey, unit.stableKey),
+                eq(signOffs.semanticHash, signOff.semanticHash),
+              ),
+            ),
         ),
       ),
     )
