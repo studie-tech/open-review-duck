@@ -77,12 +77,13 @@ export const env = createEnv({
     // unit arrays and unit versions, except for a snapshot whose units are
     // stored as rows only; `legacy` reads the rows of every snapshot.
     REVIEW_UNIT_STORAGE: z.enum(["legacy", "versioned"]).default("versioned"),
-    // The `unitStorage` a published snapshot gets. `2` writes its units as
-    // versions and as `review_unit` rows, and copies review state onto those
-    // rows; `3` writes versions alone and keys review state by code.
+    // The `unitStorage` a published snapshot gets. `3` writes versions alone
+    // and keys review state by code; `2` also writes `review_unit` rows and
+    // copies review state onto them, for a rollback to a release that reads
+    // rows only.
     PUBLISHED_UNIT_STORAGE: z
       .enum(["2", "3"])
-      .default("2")
+      .default("3")
       .transform((value) => (value === "3" ? 3 : 2)),
     MANAGED_AI_DAILY_REQUEST_LIMIT: z.coerce
       .number()
