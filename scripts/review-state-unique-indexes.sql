@@ -24,10 +24,9 @@
 -- so that a check that raises stops the statements after it. Steps 3 and 4
 -- use CREATE and DROP INDEX CONCURRENTLY, which cannot run inside a
 -- transaction block, so run them with autocommit on (psql's default). Every
--- step can be run again. A concurrent build that
--- fails leaves an INVALID index, which IF NOT EXISTS would keep: step 4 stops
--- on one, which is dropped with DROP INDEX CONCURRENTLY before steps 2 to 4
--- are run again.
+-- step can be run again. A concurrent build that fails leaves an INVALID
+-- index, which IF NOT EXISTS would keep: step 4 stops on one, which is
+-- dropped with DROP INDEX CONCURRENTLY before steps 2 to 4 are run again.
 --
 -- Rollback, back to publishing with rows (PUBLISHED_UNIT_STORAGE=2, or the
 -- release before migration 0029):
@@ -143,30 +142,21 @@ with newest as (
         and version."stableKey" = wait."stableKey"
         and version."contentHash" = wait."contentHash"
     )
-), ranked as (
+), active as (
   select sign_off.id, sign_off."userId", sign_off."unitId",
     sign_off."pullRequestId", sign_off."stableKey", sign_off."semanticHash",
     sign_off."signedOffAt", sign_off."durationSeconds",
-    row_number() over (
-      partition by sign_off."pullRequestId", sign_off."userId",
-        sign_off."stableKey", sign_off."semanticHash"
-      order by sign_off."signedOffAt", snapshot.version desc nulls last,
-        sign_off.id
-    ) as rank,
-    first_value(sign_off."unitId") over (
-      partition by sign_off."pullRequestId", sign_off."userId",
-        sign_off."stableKey", sign_off."semanticHash"
-      order by snapshot.version desc nulls last, sign_off.id
-    ) as newest_unit,
-    count(*) over (
-      partition by sign_off."pullRequestId", sign_off."userId",
-        sign_off."stableKey", sign_off."semanticHash"
-    ) as copies,
-    count(*) over (
-      partition by sign_off."pullRequestId", sign_off."userId",
-        sign_off."stableKey", sign_off."semanticHash",
-        sign_off."signedOffAt", sign_off."durationSeconds"
-    ) as same_review
+    date_trunc('milliseconds', sign_off."signedOffAt") as reviewed_at,
+    case when snapshot.version > 0 then snapshot.version end as version,
+    exists (
+      select 1
+      from open_review_duck_review_event event
+      where event."userId" = sign_off."userId"
+        and event."signedOffAt" = sign_off."signedOffAt"
+        and event."semanticHash" = sign_off."semanticHash"
+        and event."durationSeconds" = sign_off."durationSeconds"
+        and event."invalidatedAt" is null
+    ) as recorded
   from open_review_duck_sign_off sign_off
   left join open_review_duck_review_unit unit on unit.id = sign_off."unitId"
   left join open_review_duck_review_snapshot snapshot
@@ -174,6 +164,25 @@ with newest as (
   where sign_off."invalidatedAt" is null
     and sign_off."pullRequestId" is not null
     and sign_off."stableKey" is not null
+), ranked as (
+  select active.*,
+    row_number() over (
+      partition by "pullRequestId", "userId", "stableKey", "semanticHash"
+      order by reviewed_at, recorded desc, "signedOffAt" desc,
+        version desc nulls last, id
+    ) as rank,
+    first_value(case when version is not null then "unitId" end) over (
+      partition by "pullRequestId", "userId", "stableKey", "semanticHash"
+      order by version desc nulls last, id
+    ) as newest_unit,
+    count(*) over (
+      partition by "pullRequestId", "userId", "stableKey", "semanticHash"
+    ) as copies,
+    count(*) over (
+      partition by "pullRequestId", "userId", "stableKey", "semanticHash",
+        reviewed_at, "durationSeconds"
+    ) as same_review
+  from active
 ), invalidated as (
   select * from ranked where rank > 1
 ), withdrawn_events as (
@@ -181,7 +190,7 @@ with newest as (
   from invalidated sign_off
   join open_review_duck_review_event event
     on event."userId" = sign_off."userId"
-    and event."signedOffAt" = sign_off."signedOffAt"
+    and date_trunc('milliseconds', event."signedOffAt") = sign_off.reviewed_at
     and event."semanticHash" = sign_off."semanticHash"
     and event."durationSeconds" = sign_off."durationSeconds"
   where event."invalidatedAt" is null
@@ -190,7 +199,8 @@ with newest as (
       select 1
       from open_review_duck_sign_off carried
       where carried."userId" = event."userId"
-        and carried."signedOffAt" = event."signedOffAt"
+        and date_trunc('milliseconds', carried."signedOffAt")
+          = date_trunc('milliseconds', event."signedOffAt")
         and carried."semanticHash" = event."semanticHash"
         and carried."durationSeconds" = event."durationSeconds"
         and carried."invalidatedAt" is null
@@ -216,7 +226,7 @@ union all
 select 'active sign-offs step 2 invalidates', count(*)
 from invalidated
 union all
-select 'sign-off groups whose copies are distinct reviews', count(*)
+select 'sign-off groups holding distinct reviews', count(*)
 from ranked
 where rank = 1 and same_review < copies
 union all
@@ -277,19 +287,23 @@ where "pullRequestId" is null or "stableKey" is null or "contentHash" is null;
 -- waiting time and every provider thread and observed comment of its copies,
 -- which are then deleted.
 --
--- Of the copies of a sign-off, the earliest signed off is kept, which is the
--- time the review workspace shows, and of copies signed off together the one
--- on the newest snapshot; the others are invalidated, not deleted. The kept
--- sign-off then moves onto the newest snapshot's row of its group, unless
--- the reviewer holds another active sign-off there, so a reader of that
--- snapshot's rows still finds it.
+-- Publication copies a sign-off with its time cut to whole milliseconds,
+-- while the sign-off it copies and its review event keep microseconds, so
+-- sign-off times are compared to the millisecond. Of the copies of a
+-- sign-off, the earliest signed off is kept, which is the time the review
+-- workspace shows; of copies of the same millisecond, the one whose review
+-- event records it exactly, which is the original, then the one on the
+-- newest snapshot. The others are invalidated, not deleted. The kept
+-- sign-off then moves onto the row of its group on the newest snapshot that
+-- is not retired, unless the reviewer holds another active sign-off there,
+-- so a reader of that snapshot's rows still finds it.
 --
--- A copy that records a review of its own, signed off at another time or for
--- another duration, takes that review back as withdrawing it does: its
--- review event is invalidated unless an active sign-off still carries it,
--- the reviewer's experience loses what the event earned, and the reviewer's
--- statistics are marked for the next reconciliation, which rebuilds the
--- streaks and the latest review day.
+-- A copy that records a review of its own, signed off at another millisecond
+-- or for another duration, takes that review back as withdrawing it does:
+-- its review event is invalidated unless an active sign-off of the same
+-- millisecond still carries it, the reviewer's experience loses what the
+-- event earned, and the reviewer's statistics are marked for the next
+-- reconciliation, which rebuilds the streaks and the latest review day.
 begin;
 
 set local lock_timeout = '10s';
@@ -406,29 +420,42 @@ where copies.id = wait.id and copies.rank > 1;
 create temporary table sign_off_copies on commit drop as
 select id, "userId", rank, newest_unit
 from (
-  select sign_off.id, sign_off."userId",
+  select id, "userId",
     row_number() over (
-      partition by sign_off."pullRequestId", sign_off."userId",
-        sign_off."stableKey", sign_off."semanticHash"
-      order by sign_off."signedOffAt", snapshot.version desc nulls last,
-        sign_off.id
+      partition by "pullRequestId", "userId", "stableKey", "semanticHash"
+      order by reviewed_at, recorded desc, "signedOffAt" desc,
+        version desc nulls last, id
     ) as rank,
-    first_value(sign_off."unitId") over (
-      partition by sign_off."pullRequestId", sign_off."userId",
-        sign_off."stableKey", sign_off."semanticHash"
-      order by snapshot.version desc nulls last, sign_off.id
+    first_value(case when version is not null then "unitId" end) over (
+      partition by "pullRequestId", "userId", "stableKey", "semanticHash"
+      order by version desc nulls last, id
     ) as newest_unit,
     count(*) over (
-      partition by sign_off."pullRequestId", sign_off."userId",
-        sign_off."stableKey", sign_off."semanticHash"
+      partition by "pullRequestId", "userId", "stableKey", "semanticHash"
     ) as copies
-  from open_review_duck_sign_off sign_off
-  left join open_review_duck_review_unit unit on unit.id = sign_off."unitId"
-  left join open_review_duck_review_snapshot snapshot
-    on snapshot.id = unit."snapshotId"
-  where sign_off."invalidatedAt" is null
-    and sign_off."pullRequestId" is not null
-    and sign_off."stableKey" is not null
+  from (
+    select sign_off.id, sign_off."userId", sign_off."unitId",
+      sign_off."pullRequestId", sign_off."stableKey", sign_off."semanticHash",
+      sign_off."signedOffAt",
+      date_trunc('milliseconds', sign_off."signedOffAt") as reviewed_at,
+      case when snapshot.version > 0 then snapshot.version end as version,
+      exists (
+        select 1
+        from open_review_duck_review_event event
+        where event."userId" = sign_off."userId"
+          and event."signedOffAt" = sign_off."signedOffAt"
+          and event."semanticHash" = sign_off."semanticHash"
+          and event."durationSeconds" = sign_off."durationSeconds"
+          and event."invalidatedAt" is null
+      ) as recorded
+    from open_review_duck_sign_off sign_off
+    left join open_review_duck_review_unit unit on unit.id = sign_off."unitId"
+    left join open_review_duck_review_snapshot snapshot
+      on snapshot.id = unit."snapshotId"
+    where sign_off."invalidatedAt" is null
+      and sign_off."pullRequestId" is not null
+      and sign_off."stableKey" is not null
+  ) active
 ) ranked
 where copies > 1;
 
@@ -470,7 +497,8 @@ from sign_off_copies copies
 join open_review_duck_sign_off sign_off on sign_off.id = copies.id
 join open_review_duck_review_event event
   on event."userId" = sign_off."userId"
-  and event."signedOffAt" = sign_off."signedOffAt"
+  and date_trunc('milliseconds', event."signedOffAt")
+    = date_trunc('milliseconds', sign_off."signedOffAt")
   and event."semanticHash" = sign_off."semanticHash"
   and event."durationSeconds" = sign_off."durationSeconds"
 where copies.rank > 1
@@ -480,7 +508,8 @@ where copies.rank > 1
     select 1
     from open_review_duck_sign_off carried
     where carried."userId" = event."userId"
-      and carried."signedOffAt" = event."signedOffAt"
+      and date_trunc('milliseconds', carried."signedOffAt")
+        = date_trunc('milliseconds', event."signedOffAt")
       and carried."semanticHash" = event."semanticHash"
       and carried."durationSeconds" = event."durationSeconds"
       and carried."invalidatedAt" is null
