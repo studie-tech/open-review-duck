@@ -39,6 +39,7 @@
  * - A file context (a unit of kind `file`) is a member, but it is never
  *   reviewed; "reviewable" members exclude it.
  */
+import { TRPCError } from "@trpc/server";
 import {
   type AnyColumn,
   and,
@@ -1528,15 +1529,33 @@ export function layoutMemberUnitIds(
  * Read from versions, membership is the concept's version array, each
  * version standing for its snapshot's row with the same stable key; a concept
  * stored without the array, or of a snapshot read from rows, is read from its
- * member rows.
+ * member rows. A concept naming a version its snapshot holds no row for is
+ * refused rather than read as fewer members, so a write never covers part of
+ * a concept.
  */
 export async function conceptMemberUnits(
   db: Pick<Reader, "select" | "execute">,
   conceptId: string,
 ): Promise<ConceptMemberRow[]> {
   if (reviewUnitStorageMode() === "versioned") {
-    const members = await loadVersionedConceptMemberRows(db, conceptId);
-    if (members?.every(readsUnitVersions)) return members;
+    const listed = await loadVersionedConceptMemberRows(db, conceptId);
+    if (listed?.members.every(readsUnitVersions)) {
+      if (listed.missing > 0) {
+        console.warn(
+          "Concept members name units their snapshot does not hold",
+          {
+            conceptId,
+            missing: listed.missing,
+          },
+        );
+        throw new TRPCError({
+          code: "CONFLICT",
+          message:
+            "This review concept names code its revision no longer holds. Reload before continuing.",
+        });
+      }
+      return listed.members;
+    }
   }
   return db
     .select({

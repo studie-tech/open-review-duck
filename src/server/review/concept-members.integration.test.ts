@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
   providerConnections,
@@ -11,6 +11,7 @@ import {
   reviewConcepts,
   reviewUnits,
   reviewUnitVersions,
+  signOffs,
   users,
   workspaceMembers,
   workspaces,
@@ -450,65 +451,48 @@ describeEachUnitStorageMode("concept members", (mode) => {
     expect(baselineAfter.members.length).toBe(baselineBefore.members.length);
   });
 
-  it("regroups by the row ids a stored AI grouping names", async () => {
+  /**
+   * Saves a grouping that merges the first two concepts and names every unit
+   * by `nameOf`, as a stored AI grouping can, and checks the saved grouping.
+   */
+  async function regroupNamingUnitsBy(
+    nameOf: (
+      unit: { id: string; stableKey: string },
+      snapshots: { earlier: string; current: string },
+    ) => Promise<string>,
+  ) {
     const earlier = (await workspace()).snapshot.id;
     const snapshotId = await publishRevision();
     const before = await workspace();
     const keyOf = new Map(
       before.units.map((unit) => [unit.id, unit.stableKey]),
     );
-    const rows = await db
-      .select({
-        id: reviewUnits.id,
-        snapshotId: reviewUnits.snapshotId,
-        stableKey: reviewUnits.stableKey,
-      })
-      .from(reviewUnits)
-      .where(inArray(reviewUnits.snapshotId, [earlier, snapshotId]));
-    /** Finds one snapshot's row of a unit by its stable key. */
-    const rowOf = (snapshot: string, stableKey: string) =>
-      rows.find(
-        (row) => row.snapshotId === snapshot && row.stableKey === stableKey,
+    /** Names one member the way the grouping under test does. */
+    const named = (memberIds: readonly string[]) =>
+      Promise.all(
+        memberIds.map((id) =>
+          nameOf(
+            { id, stableKey: keyOf.get(id) ?? "" },
+            { earlier, current: snapshotId },
+          ),
+        ),
       );
-    /**
-     * Names a unit by a `review_unit` row. Read from versions, a row of an
-     * earlier snapshot names the unit with the same stable key; read from
-     * rows, only this snapshot's rows name its units.
-     */
-    const legacyIdOf = (unitId: string) => {
-      const stableKey = keyOf.get(unitId) ?? "";
-      const row =
-        (versioned ? rowOf(earlier, stableKey) : undefined) ??
-        rowOf(snapshotId, stableKey);
-      if (!row) throw new Error(`expected a row for ${stableKey}`);
-      return row.id;
-    };
     const merged = before.concepts.slice(0, 2);
     const grouping = [
       {
         title: "Merged by the assistant",
         rationale: "Both read and keep values.",
-        memberUnitIds: merged.flatMap(({ memberIds }) =>
-          memberIds.map(legacyIdOf),
+        memberUnitIds: await named(
+          merged.flatMap(({ memberIds }) => memberIds),
         ),
       },
-      ...before.concepts.slice(2).map((concept) => ({
-        title: concept.title,
-        memberUnitIds: concept.memberIds.map(legacyIdOf),
-      })),
+      ...(await Promise.all(
+        before.concepts.slice(2).map(async (concept) => ({
+          title: concept.title,
+          memberUnitIds: await named(concept.memberIds),
+        })),
+      )),
     ];
-    const earlierRows = new Set(
-      rows.filter((row) => row.snapshotId === earlier).map(({ id }) => id),
-    );
-    expect(
-      grouping
-        .flatMap(({ memberUnitIds }) => memberUnitIds)
-        .some((id) => earlierRows.has(id)),
-    ).toBe(versioned);
-    const shownIds = new Set(before.units.map(({ id }) => id));
-    for (const id of grouping.flatMap(({ memberUnitIds }) => memberUnitIds)) {
-      expect(shownIds.has(id)).toBe(!versioned);
-    }
     await caller().replacePersonalConceptLayout({
       pullRequestId: fixture.pullRequestId,
       snapshotId,
@@ -530,17 +514,115 @@ describeEachUnitStorageMode("concept members", (mode) => {
     const personal = await personalOf(snapshotId);
     if (!personal) throw new Error("expected a personal layout");
     const own = await storedConceptsOf(personal.id);
-    const unitIds = new Set(after.units.map(({ id }) => id));
-    for (const concept of own.concepts) {
-      for (const id of concept.memberUnitIds ?? []) {
-        if (versioned) expect(unitIds.has(id)).toBe(true);
+    if (versioned) {
+      const unitIds = new Set(after.units.map(({ id }) => id));
+      for (const id of own.concepts.flatMap(
+        ({ memberUnitIds }) => memberUnitIds ?? [],
+      )) {
+        expect(unitIds.has(id)).toBe(true);
       }
     }
     const currentRows = new Set(
-      rows.filter((row) => row.snapshotId === snapshotId).map(({ id }) => id),
+      (
+        await db
+          .select({ id: reviewUnits.id })
+          .from(reviewUnits)
+          .where(eq(reviewUnits.snapshotId, snapshotId))
+      ).map(({ id }) => id),
     );
     for (const member of own.members) {
       expect(currentRows.has(member.unitId)).toBe(true);
     }
+    return grouping.flatMap(({ memberUnitIds }) => memberUnitIds);
+  }
+
+  /** Finds one snapshot's `review_unit` row with a stable key. */
+  async function rowOf(snapshotId: string, stableKey: string) {
+    const [row] = await db
+      .select({ id: reviewUnits.id })
+      .from(reviewUnits)
+      .where(
+        and(
+          eq(reviewUnits.snapshotId, snapshotId),
+          eq(reviewUnits.stableKey, stableKey),
+        ),
+      );
+    return row?.id;
+  }
+
+  it("regroups by the rows of an earlier snapshot a stored AI grouping names", async () => {
+    const earlierRows: string[] = [];
+    const names = await regroupNamingUnitsBy(
+      async ({ stableKey }, { earlier, current }) => {
+        const earlierRow = await rowOf(earlier, stableKey);
+        if (earlierRow) {
+          earlierRows.push(earlierRow);
+          return earlierRow;
+        }
+        const row = await rowOf(current, stableKey);
+        if (!row) throw new Error(`expected a row for ${stableKey}`);
+        return row;
+      },
+    );
+    expect(earlierRows.length).toBeGreaterThan(0);
+    expect(names).toEqual(expect.arrayContaining(earlierRows));
   });
+
+  it("regroups by the versions a stored AI grouping names", async () => {
+    await regroupNamingUnitsBy(async ({ stableKey }) => {
+      const [version] = await db
+        .select({ id: reviewUnitVersions.id })
+        .from(reviewUnitVersions)
+        .where(
+          and(
+            eq(reviewUnitVersions.pullRequestId, fixture.pullRequestId),
+            eq(reviewUnitVersions.stableKey, stableKey),
+          ),
+        );
+      if (!version) throw new Error(`expected a version of ${stableKey}`);
+      return version.id;
+    });
+  });
+
+  it.runIf(versioned)(
+    "refuses a concept sign-off when a listed member has no row",
+    async () => {
+      const snapshotId = await publishRevision();
+      const before = await workspace();
+      const concept = before.concepts.find(
+        ({ memberIds }) => memberIds.length > 1,
+      );
+      const lost = before.units.find(({ id }) => id === concept?.memberIds[0]);
+      if (!concept || !lost) throw new Error("expected a concept of two");
+      await db
+        .delete(reviewUnits)
+        .where(
+          and(
+            eq(reviewUnits.snapshotId, snapshotId),
+            eq(reviewUnits.stableKey, lost.stableKey),
+          ),
+        );
+      /** Lists the reviewer's sign-offs, active or not. */
+      const signOffIds = async () =>
+        (
+          await db
+            .select({ id: signOffs.id })
+            .from(signOffs)
+            .where(eq(signOffs.userId, fixture.userId))
+        )
+          .map(({ id }) => id)
+          .sort();
+      const signedBefore = await signOffIds();
+      await expect(
+        caller().signOffConcept({
+          layoutId: before.conceptLayout.id,
+          layoutVersion: before.conceptLayout.version,
+          conceptId: concept.id,
+          durationSeconds: concept.memberIds.length,
+        }),
+      ).rejects.toThrow("names code its revision no longer holds");
+      expect(await signOffIds()).toEqual(signedBefore);
+      expect(await personalOf(snapshotId)).toBeUndefined();
+    },
+  );
 });
