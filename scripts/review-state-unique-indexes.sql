@@ -1,110 +1,363 @@
--- Gives a database that already holds review state the unique review-key
--- indexes of migration 0029, and validates its review-key checks.
+-- Resolves the copies of review state that snapshots published with
+-- review_unit rows hold, gives review state its unique review-key indexes and
+-- validates the review-key checks migration 0029 added.
 --
 -- A reviewer holds at most one active sign-off on any code, named by
 -- (pullRequestId, userId, stableKey, semanticHash), and at most one wait,
--- named by (pullRequestId, userId, stableKey, contentHash). Snapshots stored
--- with review_unit rows hold a copy of a review on each snapshot that shares
--- the code, so a table may hold several of each until they are resolved here.
+-- named by (pullRequestId, userId, stableKey, contentHash), once snapshots
+-- are published as versions alone (PUBLISHED_UNIT_STORAGE=3). Every snapshot
+-- published with rows (unitStorage 2 or older) holds a copy of each review it
+-- carried, so the tables hold several of each until step 2 resolves them.
 --
--- Run it after the release with migration 0029 serves every request and no
--- synchronization started by an earlier release is still running, since such
--- a synchronization writes those copies. Run the steps in order, one at a
--- time: CREATE INDEX CONCURRENTLY cannot run inside a transaction block.
+-- When: only after every deployment publishes with PUBLISHED_UNIT_STORAGE=3,
+-- and once step 0 shows that no synchronization or workflow of an earlier
+-- deployment is still running: such a run publishes with rows and writes
+-- copies, which a unique index refuses. Run step 2 at a quiet time: it holds
+-- row locks on every copy it resolves, and a reviewer who signs off or starts
+-- waiting meanwhile waits for it.
 --
---   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/review-state-unique-indexes.sql
+-- How: run each step on its own, in order, and read its output before the
+-- next. Steps 3 and 4 use CREATE and DROP INDEX CONCURRENTLY, which cannot run
+-- inside a transaction block, so run them in a session without one (psql
+-- does by default). Every step can be run again. A concurrent build that
+-- fails leaves an INVALID index, which IF NOT EXISTS would keep: step 4 stops
+-- on one, which is dropped with DROP INDEX CONCURRENTLY before steps 2 to 4
+-- are run again.
 --
--- Every step can be run again. A concurrent build that fails leaves an
--- INVALID index, which IF NOT EXISTS would keep: step 4 stops on one, which is
--- dropped with DROP INDEX CONCURRENTLY before steps 2 to 4 are run again.
+-- Rollback, back to publishing with rows (PUBLISHED_UNIT_STORAGE=2, or the
+-- release before migration 0029):
+--   1. If step 4 ran, recreate the indexes it dropped and drop the unique
+--      ones, before anything publishes with rows again:
+--        create index concurrently if not exists "sign_off_review_key_idx"
+--          on open_review_duck_sign_off using btree
+--          ("pullRequestId", "userId", "stableKey", "semanticHash")
+--          where "invalidatedAt" is null;
+--        create index concurrently if not exists "review_wait_review_key_idx"
+--          on open_review_duck_review_wait using btree
+--          ("pullRequestId", "userId", "stableKey", "contentHash");
+--        drop index concurrently if exists "sign_off_review_key_unique_idx";
+--        drop index concurrently if exists "review_wait_review_key_unique_idx";
+--   2. Set PUBLISHED_UNIT_STORAGE=2 (or remove it) and redeploy, or deploy
+--      the earlier release.
+--   3. Wait until the step 0 queries, run with the rolled-back deployment's
+--      id, show nothing of the deployment that published versions alone.
+--   4. Run `node scripts/materialize-review-units.mjs --all` twice: the
+--      second pass gives rows to snapshots published while the first ran.
+--   5. Count what still names no row (query R below). That is review state
+--      on code only retired or deleted snapshots held, and state retention
+--      detached. A release that reads rows only does not see it: such sign-
+--      offs and waits do not show, and a published comment without a row
+--      loses its author in the comment ledger, so the provider's copy of it
+--      reads as written by someone outside ReviewDuck.
+--
+-- R. Review state that names no review_unit row:
+--   select 'active sign-offs' as subject, count(*) as rows
+--   from open_review_duck_sign_off
+--   where "unitId" is null and "invalidatedAt" is null
+--   union all
+--   select 'waits', count(*)
+--   from open_review_duck_review_wait where "unitId" is null
+--   union all
+--   select 'comments', count(*)
+--   from open_review_duck_review_comment where "unitId" is null;
 
--- 1. Preview, read-only: what step 2 changes.
-select 'active sign-offs' as subject, count(*) as rows
-from open_review_duck_sign_off
-where "invalidatedAt" is null
-union all
-select 'active sign-offs step 2 invalidates', coalesce(sum(copies - 1), 0)
-from (
-  select count(*) as copies
-  from open_review_duck_sign_off
-  where "invalidatedAt" is null
-  group by "pullRequestId", "userId", "stableKey", "semanticHash"
-  having count(*) > 1
-) duplicated
-union all
-select 'waits', count(*)
-from open_review_duck_review_wait
-union all
-select 'waits step 2 deletes', coalesce(sum(copies - 1), 0)
-from (
-  select count(*) as copies
-  from open_review_duck_review_wait
-  group by "pullRequestId", "userId", "stableKey", "contentHash"
-  having count(*) > 1
-) duplicated
-union all
-select 'sign-offs without a review key', count(*)
-from open_review_duck_sign_off
-where "pullRequestId" is null or "stableKey" is null
-union all
-select 'waits without a review key', count(*)
-from open_review_duck_review_wait
-where "pullRequestId" is null or "stableKey" is null or "contentHash" is null;
-
--- 2. Keep one active sign-off and one wait on each code.
+-- 0. Drain check, read-only. Replace <new deployment id> with the id of the
+-- deployment that serves requests now (VERCEL_DEPLOYMENT_ID). Every query
+-- must return no rows before step 2 runs.
 --
--- The sign-off kept is the earliest signed off, which is the time the review
--- workspace shows, and of copies signed off at the same time the one on the
--- newest snapshot, which a snapshot read from its rows finds. The others are
--- invalidated, not deleted, and review events and experience stay as they
--- are: the kept sign-off still carries the review they record.
---
--- The wait kept is the one on the newest snapshot. It takes the earliest
--- waiting time and every provider thread and observed comment of its copies,
--- which are then deleted.
-begin;
+-- Workflow runs an earlier deployment still owns:
+select kind, status, "deploymentId", count(*) as runs,
+  min("createdAt") as oldest
+from open_review_duck_workflow_run
+where status in ('queued', 'running')
+  and "deploymentId" is distinct from '<new deployment id>'
+group by kind, status, "deploymentId";
 
-with ranked as (
-  select sign_off.id,
+-- Synchronizations still open, with the deployment that runs each:
+select 'pull request' as subject, run.status, workflow."deploymentId",
+  count(*) as runs, min(run."createdAt") as oldest
+from open_review_duck_sync_run run
+left join open_review_duck_workflow_run workflow
+  on workflow.id = run."workflowRunId"
+where run.status in ('queued', 'running')
+  and workflow."deploymentId" is distinct from '<new deployment id>'
+group by run.status, workflow."deploymentId"
+union all
+select 'repository branch', run.status, workflow."deploymentId", count(*),
+  min(run."createdAt")
+from open_review_duck_repository_branch_sync_run run
+left join open_review_duck_workflow_run workflow
+  on workflow.id = run."workflowRunId"
+where run.status in ('queued', 'running')
+  and workflow."deploymentId" is distinct from '<new deployment id>'
+group by run.status, workflow."deploymentId";
+
+-- Snapshots published with rows in the last hour; step 2 refuses to run
+-- while there are any:
+select "pullRequestId", version, "unitStorage", "createdAt"
+from open_review_duck_review_snapshot
+where version > 0
+  and "unitStorage" < 3
+  and "createdAt" > now() - interval '1 hour';
+
+-- 1. Preview, read-only: what step 2 changes. Rows without a review key are
+-- left as they are, and step 5 fails while any exist.
+with newest as (
+  select distinct on ("pullRequestId") id, "pullRequestId", "unitStorage"
+  from open_review_duck_review_snapshot
+  where version > 0
+    and "pullRequestId" in (
+      select "pullRequestId" from open_review_duck_review_wait
+    )
+  order by "pullRequestId", version desc
+), stale_waits as (
+  select wait.id
+  from open_review_duck_review_wait wait
+  join newest on newest."pullRequestId" = wait."pullRequestId"
+  where wait."stableKey" is not null
+    and wait."contentHash" is not null
+    and not exists (
+      select 1
+      from open_review_duck_review_unit unit
+      where newest."unitStorage" < 2
+        and unit."snapshotId" = newest.id
+        and unit."stableKey" = wait."stableKey"
+        and unit."contentHash" = wait."contentHash"
+    )
+    and not exists (
+      select 1
+      from open_review_duck_review_unit_version version
+      join open_review_duck_snapshot_file file
+        on file."snapshotId" = newest.id
+        and file.path = version.path
+        and version.id = any(file."unitIds")
+      where newest."unitStorage" >= 2
+        and version."pullRequestId" = wait."pullRequestId"
+        and version."stableKey" = wait."stableKey"
+        and version."contentHash" = wait."contentHash"
+    )
+), ranked as (
+  select sign_off.id, sign_off."userId", sign_off."unitId",
+    sign_off."pullRequestId", sign_off."stableKey", sign_off."semanticHash",
+    sign_off."signedOffAt", sign_off."durationSeconds",
     row_number() over (
       partition by sign_off."pullRequestId", sign_off."userId",
         sign_off."stableKey", sign_off."semanticHash"
-      order by sign_off."signedOffAt", snapshot.version desc nulls first,
+      order by sign_off."signedOffAt", snapshot.version desc nulls last,
         sign_off.id
-    ) as rank
+    ) as rank,
+    first_value(sign_off."unitId") over (
+      partition by sign_off."pullRequestId", sign_off."userId",
+        sign_off."stableKey", sign_off."semanticHash"
+      order by snapshot.version desc nulls last, sign_off.id
+    ) as newest_unit,
+    count(*) over (
+      partition by sign_off."pullRequestId", sign_off."userId",
+        sign_off."stableKey", sign_off."semanticHash"
+    ) as copies,
+    count(*) over (
+      partition by sign_off."pullRequestId", sign_off."userId",
+        sign_off."stableKey", sign_off."semanticHash",
+        sign_off."signedOffAt", sign_off."durationSeconds"
+    ) as same_review
   from open_review_duck_sign_off sign_off
   left join open_review_duck_review_unit unit on unit.id = sign_off."unitId"
   left join open_review_duck_review_snapshot snapshot
     on snapshot.id = unit."snapshotId"
   where sign_off."invalidatedAt" is null
+    and sign_off."pullRequestId" is not null
+    and sign_off."stableKey" is not null
+), invalidated as (
+  select * from ranked where rank > 1
+), withdrawn_events as (
+  select distinct event.id, event."userId", event.experience
+  from invalidated sign_off
+  join open_review_duck_review_event event
+    on event."userId" = sign_off."userId"
+    and event."signedOffAt" = sign_off."signedOffAt"
+    and event."semanticHash" = sign_off."semanticHash"
+    and event."durationSeconds" = sign_off."durationSeconds"
+  where event."invalidatedAt" is null
+    and not event."carriedOver"
+    and not exists (
+      select 1
+      from open_review_duck_sign_off carried
+      where carried."userId" = event."userId"
+        and carried."signedOffAt" = event."signedOffAt"
+        and carried."semanticHash" = event."semanticHash"
+        and carried."durationSeconds" = event."durationSeconds"
+        and carried."invalidatedAt" is null
+        and not exists (
+          select 1 from invalidated where invalidated.id = carried.id
+        )
+    )
+), wait_groups as (
+  select count(*) as copies
+  from open_review_duck_review_wait wait
+  where wait."pullRequestId" is not null
+    and wait."stableKey" is not null
+    and wait."contentHash" is not null
+    and wait.id not in (select id from stale_waits)
+  group by wait."pullRequestId", wait."userId", wait."stableKey",
+    wait."contentHash"
+  having count(*) > 1
 )
-update open_review_duck_sign_off sign_off
-set "invalidatedAt" = now()
+select 'active sign-offs' as subject, count(*) as rows
+from open_review_duck_sign_off
+where "invalidatedAt" is null
+union all
+select 'active sign-offs step 2 invalidates', count(*)
+from invalidated
+union all
+select 'sign-off groups whose copies are distinct reviews', count(*)
 from ranked
-where ranked.id = sign_off.id and ranked.rank > 1;
+where rank = 1 and same_review < copies
+union all
+select 'review events step 2 invalidates', count(*)
+from withdrawn_events
+union all
+select 'experience those review events carried', coalesce(sum(experience), 0)
+from withdrawn_events
+union all
+select 'reviewers whose statistics step 2 marks for recomputing',
+  count(distinct "userId")
+from withdrawn_events
+union all
+select 'sign-offs step 2 moves onto their newest row', count(*)
+from ranked kept
+where kept.rank = 1
+  and kept.copies > 1
+  and kept.newest_unit is not null
+  and kept."unitId" is distinct from kept.newest_unit
+  and not exists (
+    select 1
+    from open_review_duck_sign_off other
+    where other."unitId" = kept.newest_unit
+      and other."userId" = kept."userId"
+      and other."invalidatedAt" is null
+      and (other."pullRequestId", other."stableKey", other."semanticHash")
+        is distinct from (kept."pullRequestId", kept."stableKey",
+          kept."semanticHash")
+  )
+union all
+select 'waits', count(*)
+from open_review_duck_review_wait
+union all
+select 'waits step 2 deletes: code the newest snapshot no longer holds',
+  count(*)
+from stale_waits
+union all
+select 'waits step 2 deletes: copies', coalesce(sum(copies - 1), 0)
+from wait_groups
+union all
+select 'waits step 2 merges copies into', count(*)
+from wait_groups
+union all
+select 'sign-offs without a review key (step 2 skips them)', count(*)
+from open_review_duck_sign_off
+where "pullRequestId" is null or "stableKey" is null
+union all
+select 'waits without a review key (step 2 skips them)', count(*)
+from open_review_duck_review_wait
+where "pullRequestId" is null or "stableKey" is null or "contentHash" is null;
+
+-- 2. Keep one active sign-off and one wait on each code.
+--
+-- Waits first: a wait ends when the code it watches changes, so a wait on
+-- code the pull request's newest published snapshot no longer holds is
+-- deleted, and code that returns later is not waited on again. Of the copies
+-- of a wait, the one on the newest snapshot's row is kept, with the earliest
+-- waiting time and every provider thread and observed comment of its copies,
+-- which are then deleted.
+--
+-- Of the copies of a sign-off, the earliest signed off is kept, which is the
+-- time the review workspace shows, and of copies signed off together the one
+-- on the newest snapshot; the others are invalidated, not deleted. The kept
+-- sign-off then moves onto the newest snapshot's row of its group, unless
+-- the reviewer holds another active sign-off there, so a reader of that
+-- snapshot's rows still finds it.
+--
+-- A copy that records a review of its own, signed off at another time or for
+-- another duration, takes that review back as withdrawing it does: its
+-- review event is invalidated unless an active sign-off still carries it,
+-- the reviewer's experience loses what the event earned, and the reviewer's
+-- statistics are marked for the next reconciliation, which rebuilds the
+-- streaks and the latest review day.
+begin;
+
+set local lock_timeout = '10s';
+
+do $$
+begin
+  if exists (
+    select 1
+    from open_review_duck_review_snapshot
+    where version > 0
+      and "unitStorage" < 3
+      and "createdAt" > now() - interval '1 hour'
+  ) then
+    raise exception 'A snapshot with unit rows was published within the hour; publish with PUBLISHED_UNIT_STORAGE=3 and wait for step 0 to show nothing';
+  end if;
+end $$;
+
+delete from open_review_duck_review_wait wait
+using (
+  select distinct on ("pullRequestId") id, "pullRequestId", "unitStorage"
+  from open_review_duck_review_snapshot
+  where version > 0
+    and "pullRequestId" in (
+      select "pullRequestId" from open_review_duck_review_wait
+    )
+  order by "pullRequestId", version desc
+) newest
+where newest."pullRequestId" = wait."pullRequestId"
+  and wait."stableKey" is not null
+  and wait."contentHash" is not null
+  and not exists (
+    select 1
+    from open_review_duck_review_unit unit
+    where newest."unitStorage" < 2
+      and unit."snapshotId" = newest.id
+      and unit."stableKey" = wait."stableKey"
+      and unit."contentHash" = wait."contentHash"
+  )
+  and not exists (
+    select 1
+    from open_review_duck_review_unit_version version
+    join open_review_duck_snapshot_file file
+      on file."snapshotId" = newest.id
+      and file.path = version.path
+      and version.id = any(file."unitIds")
+    where newest."unitStorage" >= 2
+      and version."pullRequestId" = wait."pullRequestId"
+      and version."stableKey" = wait."stableKey"
+      and version."contentHash" = wait."contentHash"
+  );
 
 create temporary table review_wait_copies on commit drop as
-select wait.id,
-  first_value(wait.id) over code as kept,
-  row_number() over code as rank
-from open_review_duck_review_wait wait
-left join open_review_duck_review_unit unit on unit.id = wait."unitId"
-left join open_review_duck_review_snapshot snapshot
-  on snapshot.id = unit."snapshotId"
-where exists (
-  select 1
-  from open_review_duck_review_wait other
-  where other.id <> wait.id
-    and other."pullRequestId" = wait."pullRequestId"
-    and other."userId" = wait."userId"
-    and other."stableKey" = wait."stableKey"
-    and other."contentHash" = wait."contentHash"
-)
-window code as (
-  partition by wait."pullRequestId", wait."userId", wait."stableKey",
-    wait."contentHash"
-  order by snapshot.version desc nulls first, wait."createdAt", wait.id
-);
+select id, kept, rank
+from (
+  select wait.id,
+    first_value(wait.id) over code as kept,
+    row_number() over code as rank,
+    count(*) over (
+      partition by wait."pullRequestId", wait."userId", wait."stableKey",
+        wait."contentHash"
+    ) as copies
+  from open_review_duck_review_wait wait
+  left join open_review_duck_review_unit unit on unit.id = wait."unitId"
+  left join open_review_duck_review_snapshot snapshot
+    on snapshot.id = unit."snapshotId"
+  where wait."pullRequestId" is not null
+    and wait."stableKey" is not null
+    and wait."contentHash" is not null
+  window code as (
+    partition by wait."pullRequestId", wait."userId", wait."stableKey",
+      wait."contentHash"
+    order by snapshot.version desc nulls last, wait."createdAt", wait.id
+  )
+) ranked
+where copies > 1;
 
 create index on review_wait_copies (kept);
 analyze review_wait_copies;
@@ -143,9 +396,120 @@ delete from open_review_duck_review_wait wait
 using review_wait_copies copies
 where copies.id = wait.id and copies.rank > 1;
 
+create temporary table sign_off_copies on commit drop as
+select id, "userId", rank, newest_unit
+from (
+  select sign_off.id, sign_off."userId",
+    row_number() over (
+      partition by sign_off."pullRequestId", sign_off."userId",
+        sign_off."stableKey", sign_off."semanticHash"
+      order by sign_off."signedOffAt", snapshot.version desc nulls last,
+        sign_off.id
+    ) as rank,
+    first_value(sign_off."unitId") over (
+      partition by sign_off."pullRequestId", sign_off."userId",
+        sign_off."stableKey", sign_off."semanticHash"
+      order by snapshot.version desc nulls last, sign_off.id
+    ) as newest_unit,
+    count(*) over (
+      partition by sign_off."pullRequestId", sign_off."userId",
+        sign_off."stableKey", sign_off."semanticHash"
+    ) as copies
+  from open_review_duck_sign_off sign_off
+  left join open_review_duck_review_unit unit on unit.id = sign_off."unitId"
+  left join open_review_duck_review_snapshot snapshot
+    on snapshot.id = unit."snapshotId"
+  where sign_off."invalidatedAt" is null
+    and sign_off."pullRequestId" is not null
+    and sign_off."stableKey" is not null
+) ranked
+where copies > 1;
+
+analyze sign_off_copies;
+
+update open_review_duck_sign_off sign_off
+set "invalidatedAt" = now()
+from sign_off_copies copies
+where copies.id = sign_off.id and copies.rank > 1;
+
+update open_review_duck_sign_off kept
+set "unitId" = copies.newest_unit
+from sign_off_copies copies
+where copies.id = kept.id
+  and copies.rank = 1
+  and copies.newest_unit is not null
+  and kept."unitId" is distinct from copies.newest_unit
+  and not exists (
+    select 1
+    from open_review_duck_sign_off other
+    where other."unitId" = copies.newest_unit
+      and other."userId" = kept."userId"
+      and other."invalidatedAt" is null
+      and other.id <> kept.id
+  );
+
+-- Each reviewer's statistics lock, sorted, as a sign-off takes it last.
+select count(pg_advisory_xact_lock(hashtext('review-stats:' || "userId")))
+from (
+  select distinct "userId"
+  from sign_off_copies
+  where rank > 1
+  order by "userId"
+) reviewers;
+
+create temporary table withdrawn_review_events on commit drop as
+select distinct event.id, event."userId", event.experience
+from sign_off_copies copies
+join open_review_duck_sign_off sign_off on sign_off.id = copies.id
+join open_review_duck_review_event event
+  on event."userId" = sign_off."userId"
+  and event."signedOffAt" = sign_off."signedOffAt"
+  and event."semanticHash" = sign_off."semanticHash"
+  and event."durationSeconds" = sign_off."durationSeconds"
+where copies.rank > 1
+  and event."invalidatedAt" is null
+  and not event."carriedOver"
+  and not exists (
+    select 1
+    from open_review_duck_sign_off carried
+    where carried."userId" = event."userId"
+      and carried."signedOffAt" = event."signedOffAt"
+      and carried."semanticHash" = event."semanticHash"
+      and carried."durationSeconds" = event."durationSeconds"
+      and carried."invalidatedAt" is null
+  );
+
+update open_review_duck_review_event event
+set "invalidatedAt" = now()
+from withdrawn_review_events withdrawn
+where withdrawn.id = event.id;
+
+update open_review_duck_user reviewer
+set "experiencePoints" = greatest(reviewer."experiencePoints" - lost.experience, 0),
+  "reviewStatsComputedAt" = null
+from (
+  select "userId", sum(experience) as experience
+  from withdrawn_review_events
+  group by "userId"
+) lost
+where reviewer.id = lost."userId";
+
 commit;
 
 -- 3. Build the unique indexes without blocking writers.
+do $$
+begin
+  if exists (
+    select 1
+    from open_review_duck_review_snapshot
+    where version > 0
+      and "unitStorage" < 3
+      and "createdAt" > now() - interval '1 hour'
+  ) then
+    raise exception 'A snapshot with unit rows was published within the hour; publish with PUBLISHED_UNIT_STORAGE=3 and run step 2 again';
+  end if;
+end $$;
+
 create unique index concurrently if not exists "sign_off_review_key_unique_idx"
   on open_review_duck_sign_off using btree
   ("pullRequestId", "userId", "stableKey", "semanticHash")
@@ -180,7 +544,8 @@ drop index concurrently if exists "sign_off_review_key_idx";
 drop index concurrently if exists "review_wait_review_key_idx";
 
 -- 5. Validate the review-key checks migration 0029 added NOT VALID. This
--- scans each table while holding a lock that lets reads and writes go on.
+-- scans each table while holding a lock that lets reads and writes go on. It
+-- fails while step 1 counts rows without a review key.
 alter table open_review_duck_sign_off
   validate constraint "sign_off_review_key_check";
 
