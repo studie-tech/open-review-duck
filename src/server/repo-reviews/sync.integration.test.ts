@@ -309,6 +309,8 @@ describe("repository branch synchronization", () => {
       unitId: unit.id,
       userId: fixture.userId,
       semanticHash: unit.semanticHash,
+      pullRequestId: fixture.pullRequestId,
+      stableKey: unit.stableKey,
     });
 
     commit("b2", 40, new Map([[9, 1]]));

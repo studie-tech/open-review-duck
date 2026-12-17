@@ -9,7 +9,6 @@ import {
   lte,
   notExists,
   or,
-  type SQL,
 } from "drizzle-orm";
 import { reviewComments } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
@@ -83,17 +82,19 @@ export function publishedThreadForComment(
   );
 }
 
-/** Finds the latest equivalent user comment so retries reuse one publication record. */
+/**
+ * Finds the latest equivalent user comment so retries reuse one publication
+ * record: on the same code of the same pull request when the unit is read
+ * from versions, so a comment written on an earlier snapshot holding that
+ * code is the same comment, and otherwise on the same `review_unit` row.
+ */
 export async function findEquivalentUserComment(
   db: Database,
   input: {
     unitId: string;
-    /**
-     * The version of the unit's code, when units are read from versions: a
-     * comment written on the same code from an earlier snapshot's row is the
-     * same comment.
-     */
-    unitVersionId?: SQL;
+    /** The pull request and version of a unit read from versions. */
+    pullRequestId: string;
+    unitVersionId: string | null;
     userId: string;
     body: string;
     line: number;
@@ -102,9 +103,9 @@ export async function findEquivalentUserComment(
   return db.query.reviewComments.findFirst({
     where: and(
       input.unitVersionId
-        ? or(
-            eq(reviewComments.unitId, input.unitId),
+        ? and(
             eq(reviewComments.unitVersionId, input.unitVersionId),
+            eq(reviewComments.pullRequestId, input.pullRequestId),
           )
         : eq(reviewComments.unitId, input.unitId),
       eq(reviewComments.userId, input.userId),

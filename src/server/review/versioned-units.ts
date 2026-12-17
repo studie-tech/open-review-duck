@@ -30,6 +30,8 @@ import {
   sql,
 } from "drizzle-orm";
 import {
+  pullRequests,
+  repositories,
   reviewConceptLayouts,
   reviewConceptMembers,
   reviewConcepts,
@@ -39,6 +41,7 @@ import {
   reviewWaits,
   signOffs,
   snapshotFiles,
+  workspaceMembers,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import { UNIT_FLAGS } from "~/server/sync/persist-snapshot-analysis";
@@ -62,6 +65,9 @@ const waitTable = sql.identifier(getTableName(reviewWaits));
 const conceptTable = sql.identifier(getTableName(reviewConcepts));
 const conceptMemberTable = sql.identifier(getTableName(reviewConceptMembers));
 const layoutTable = sql.identifier(getTableName(reviewConceptLayouts));
+const pullRequestTable = sql.identifier(getTableName(pullRequests));
+const repositoryTable = sql.identifier(getTableName(repositories));
+const memberTable = sql.identifier(getTableName(workspaceMembers));
 
 /** Writes a flag into a statement as a literal, so plans do not depend on it. */
 function flag(bit: number) {
@@ -1334,4 +1340,234 @@ export async function versionedReviewCounts(
       },
     ];
   });
+}
+
+// ---------------------------------------------------------------------------
+// Units a write of review state names
+// ---------------------------------------------------------------------------
+
+/** A unit a client named, as the version a write of review state keys. */
+export interface WritableVersion {
+  /** The id the client sent. */
+  requestedId: string;
+  /** The version id. */
+  id: string;
+  /**
+   * The newest snapshot that lists the version: a published one when any
+   * does, else the retired one a write then refuses.
+   */
+  snapshotId: string;
+  /** How that snapshot stores its units. */
+  unitStorage: number;
+  /** Whether that snapshot is the revision the pull request is at. */
+  current: boolean;
+  /** Whether the reviewer's workspaces reach the pull request. */
+  authorized: boolean;
+  pullRequestId: string;
+  repositoryId: string;
+  number: number;
+  externalId: string;
+  path: string;
+  stableKey: string;
+  semanticHash: string;
+  contentHash: string;
+  complexity: number;
+}
+
+/**
+ * Resolves ids a client sends to write review state to versions of snapshots
+ * stored as versions, in one statement.
+ *
+ * A version id names itself, and the id of a `review_unit` row of such a
+ * snapshot names the version that snapshot lists for it. A row of a snapshot
+ * stored without versions, or an id that names nothing, is absent: a write
+ * keeps reading it as a row, as reads of that snapshot do.
+ */
+export async function writableVersions(
+  db: ExecuteReader,
+  userId: string,
+  ids: readonly string[],
+): Promise<WritableVersion[]> {
+  if (ids.length === 0) return [];
+  const { rows } = await db.execute<{
+    requested_id: string;
+    id: string;
+    snapshot_id: string;
+    unit_storage: number;
+    current: boolean;
+    authorized: boolean;
+    pull_request_id: string;
+    repository_id: string;
+    number: number;
+    external_id: string;
+    path: string;
+    stable_key: string;
+    semantic_hash: string;
+    content_hash: string;
+    complexity: number;
+  }>(sql`
+    with requested as (
+      select distinct id from unnest(${uuidArray(ids)}) as requested(id)
+    ),
+    named as (
+      select requested.id as requested_id, version.id as version_id
+      from requested
+      join ${versionTable} version on version.id = requested.id
+      union all
+      select requested.id, version.id
+      from requested
+      join ${unitTable} unit on unit.id = requested.id
+      join ${snapshotTable} own
+        on own.id = unit."snapshotId" and own."unitStorage" >= 2
+      join ${fileTable} file
+        on file."snapshotId" = unit."snapshotId" and file.path = unit.path
+      join ${versionTable} version
+        on version."pullRequestId" = own."pullRequestId"
+        and version."stableKey" = unit."stableKey"
+        and version."semanticHash" = unit."semanticHash"
+        and version.id = any(file."unitIds")
+      where not exists (
+        select 1 from ${versionTable} named_version
+        where named_version.id = requested.id
+      )
+    )
+    select distinct on (named.requested_id)
+      named.requested_id,
+      version.id,
+      snapshot.id as snapshot_id,
+      snapshot."unitStorage" as unit_storage,
+      snapshot."headSha" = pull_request."headSha"
+        and snapshot."baseSha" = pull_request."baseSha" as current,
+      exists (
+        select 1 from ${memberTable} member
+        where member."workspaceId" = repository."workspaceId"
+          and member."userId" = ${userId}
+      ) as authorized,
+      pull_request.id as pull_request_id,
+      pull_request."repositoryId" as repository_id,
+      pull_request.number,
+      pull_request."externalId" as external_id,
+      version.path,
+      version."stableKey" as stable_key,
+      version."semanticHash" as semantic_hash,
+      version."contentHash" as content_hash,
+      version.complexity
+    from named
+    join ${versionTable} version on version.id = named.version_id
+    join ${snapshotTable} snapshot
+      on snapshot."pullRequestId" = version."pullRequestId"
+      and snapshot."unitStorage" >= 2
+    join ${fileTable} file
+      on file."snapshotId" = snapshot.id
+      and file.path = version.path
+      and version.id = any(file."unitIds")
+    join ${pullRequestTable} pull_request
+      on pull_request.id = version."pullRequestId"
+    join ${repositoryTable} repository
+      on repository.id = pull_request."repositoryId"
+    order by named.requested_id,
+      (snapshot.version > 0) desc,
+      abs(snapshot.version) desc`);
+  return rows.map((row) => ({
+    requestedId: row.requested_id,
+    id: row.id,
+    snapshotId: row.snapshot_id,
+    unitStorage: row.unit_storage,
+    current: row.current,
+    authorized: row.authorized,
+    pullRequestId: row.pull_request_id,
+    repositoryId: row.repository_id,
+    number: row.number,
+    externalId: row.external_id,
+    path: row.path,
+    stableKey: row.stable_key,
+    semanticHash: row.semantic_hash,
+    contentHash: row.content_hash,
+    complexity: row.complexity,
+  }));
+}
+
+/** The member with one stable key in its pull request's newest snapshot. */
+export interface LatestVersion {
+  id: string;
+  pullRequestId: string;
+  stableKey: string;
+  semanticHash: string;
+  contentHash: string;
+  complexity: number;
+  requiresReReview: boolean;
+  snapshotId: string;
+}
+
+/**
+ * Finds, per pull request, the members of its newest snapshot with the given
+ * stable keys, reading only the files those keys belong to.
+ *
+ * The newest snapshot is chosen before keys are matched, so a key it no
+ * longer has finds nothing. A newest snapshot stored without versions has no
+ * members here.
+ */
+export async function latestVersionsByStableKey(
+  db: ExecuteReader,
+  keys: ReadonlyArray<{
+    pullRequestId: string;
+    stableKey: string;
+    path: string;
+  }>,
+): Promise<LatestVersion[]> {
+  if (keys.length === 0) return [];
+  const { rows } = await db.execute<{
+    id: string;
+    pull_request_id: string;
+    stable_key: string;
+    semantic_hash: string;
+    content_hash: string;
+    complexity: number;
+    requires_re_review: boolean;
+    snapshot_id: string;
+  }>(sql`
+    with requested as (
+      select distinct * from unnest(
+        ${uuidArray(keys.map(({ pullRequestId }) => pullRequestId))},
+        ${sql.param(keys.map(({ stableKey }) => stableKey))}::text[],
+        ${sql.param(keys.map(({ path }) => path))}::text[]
+      ) as requested(pull_request_id, stable_key, path)
+    ),
+    latest as (
+      select distinct on (snapshot."pullRequestId")
+        snapshot.id, snapshot."pullRequestId", snapshot."unitStorage"
+      from ${snapshotTable} snapshot
+      where snapshot."pullRequestId" in (
+        select pull_request_id from requested
+      )
+      order by snapshot."pullRequestId", snapshot.version desc
+    )
+    select version.id,
+      version."pullRequestId" as pull_request_id,
+      version."stableKey" as stable_key,
+      version."semanticHash" as semantic_hash,
+      version."contentHash" as content_hash,
+      version.complexity,
+      (file."unitFlags"[array_position(file."unitIds", version.id)]
+        & ${flag(UNIT_FLAGS.requiresReReview)}) <> 0 as requires_re_review,
+      latest.id as snapshot_id
+    from requested
+    join latest
+      on latest."pullRequestId" = requested.pull_request_id
+      and latest."unitStorage" >= 2
+    join ${fileTable} file
+      on file."snapshotId" = latest.id and file.path = requested.path
+    join ${versionTable} version
+      on version.id = any(file."unitIds")
+      and version."stableKey" = requested.stable_key`);
+  return rows.map((row) => ({
+    id: row.id,
+    pullRequestId: row.pull_request_id,
+    stableKey: row.stable_key,
+    semanticHash: row.semantic_hash,
+    contentHash: row.content_hash,
+    complexity: row.complexity,
+    requiresReReview: row.requires_re_review,
+    snapshotId: row.snapshot_id,
+  }));
 }

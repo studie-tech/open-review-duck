@@ -4,6 +4,7 @@ import { TRPCError } from "@trpc/server";
 import { and, eq, exists, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
+  providerConnections,
   pullRequests,
   repositories,
   reviewComments,
@@ -33,26 +34,39 @@ import {
   reviewStatsTransaction,
 } from "./experience";
 import {
+  holdPublishedSnapshots,
   holdPublishedUnits,
   RETIRED_SNAPSHOT_MESSAGE,
 } from "./published-snapshots";
 import {
+  activeSignOffsByCode,
   activeSignOffsOnCode,
   activeSignOffsOnUnits,
   activeSignOffsWithUnits,
+  clientUnitIdsOf,
   conceptMemberUnits,
+  invalidateSignOffsByCode,
   type LatestMember,
   latestMembersByStableKey,
+  latestVersionsOf,
+  legacyUnitRows,
   loadSnapshotUnits,
+  publishedPullRequestComments,
   pullRequestsOfUnits,
   resolveUnitsForMember,
   resolveUnitsWithProviderForMember,
   reviewKeysOfUnits,
+  reviewWaitsOnCodes,
+  type SignedCode,
+  signedCodeKey,
   signOffTarget,
+  snapshotKey,
   unitRowIdsOf,
   unitsWithStableKeys,
   unitVersionsOfUnits,
+  type WritableVersion,
   waitingUnits,
+  writableVersionsForMember,
 } from "./snapshot-units";
 import { readsUnitVersions, reviewUnitStorageMode } from "./unit-storage-mode";
 import {
@@ -111,8 +125,9 @@ export async function currentSnapshotFileForMember(
 export interface PersistedSignOff {
   added: boolean;
   /**
-   * The `review_unit` row the sign-off counts for. Read from versions, the
-   * sign-off can sit on another revision's row that holds the same code.
+   * The unit the sign-off counts for: its version when the unit is read from
+   * versions, otherwise its `review_unit` row, which read from versions can
+   * be another revision's row that holds the same code.
    */
   unitId: string;
   experience: number;
@@ -491,57 +506,147 @@ export async function holdSnapshotPublication(
 }
 
 /**
+ * Takes the per-reviewer sign-off lock of each pull request, in one order for
+ * every caller so two writes that overlap on two pull requests cannot
+ * deadlock, and then holds snapshot publication of them off.
+ *
+ * Taking a lock this transaction already holds again is harmless, so a write
+ * that keys some units by code and some by row takes them all here first.
+ */
+async function lockReviewerSignOffs(
+  tx: ReviewTransaction,
+  userId: string,
+  subjects: ReadonlyArray<PublishedSubject & { pullRequestId: string }>,
+) {
+  for (const pullRequestId of [
+    ...new Set(subjects.map(({ pullRequestId }) => pullRequestId)),
+  ].sort()) {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${pullRequestId}:${userId}`}))`,
+    );
+  }
+  await holdSnapshotPublication(tx, subjects);
+}
+
+/** A sign-off taken back, named by the unit it was active on. */
+export interface WithdrawnSignOff {
+  id: string;
+  unitId: string;
+  signedOffAt: Date;
+  durationSeconds: number;
+  complexity: number;
+  pullRequestId: string;
+  stableKey: string;
+}
+
+/**
  * Withdraws the reviewer's active sign-offs on these units together with the
  * copies of the same reviews on the pull request's other snapshots.
  *
- * A copy is a sign-off on a unit with the same stable key in the same pull
- * request, with the same semantic hash and sign-off time; synchronization
- * makes one for every review it carries onto a new snapshot. Leaving a copy
- * active would keep the review counted after it was taken back. Read from
- * versions, a unit also shows as signed off by a review of its code that
- * another revision's row holds, as after the code returned to what was
- * signed, so that review and every copy of it on the same code are withdrawn
- * too. Returns the sign-offs that were active on the named units, each named
- * by the unit it was active on.
+ * A unit read from versions is signed off by a review of its code, its
+ * `(pullRequestId, stableKey, semanticHash)`, wherever that review was
+ * written, so every active sign-off with that key is withdrawn. A unit read
+ * from rows is signed off by a sign-off on its row, and a copy is a sign-off
+ * on a unit with the same stable key in the same pull request, with the same
+ * semantic hash and sign-off time; synchronization makes one for every review
+ * it carries onto a new snapshot. Leaving a copy active would keep the review
+ * counted after it was taken back. Returns the sign-offs that were active on
+ * the named units, each named by the unit it was active on.
  */
 export async function withdrawSignOffs(
   tx: ReviewTransaction,
   userId: string,
   unitIds: readonly string[],
-) {
+): Promise<WithdrawnSignOff[]> {
   if (unitIds.length === 0) return [];
-  const scopes = await pullRequestsOfUnits(tx, unitIds);
-  for (const pullRequestId of scopes
-    .map(({ pullRequestId }) => pullRequestId)
-    .sort()) {
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${pullRequestId}:${userId}`}))`,
-    );
-  }
-  await holdSnapshotPublication(tx, scopes);
-  const active = await activeSignOffsWithUnits(tx, userId, unitIds);
-  const byCode = reviewUnitStorageMode() === "versioned";
-  const codes = byCode ? await reviewKeysOfUnits(tx, unitIds) : [];
-  const signedUnits = new Set(active.map(({ unitId }) => unitId));
-  const codeOf = new Map(codes.map((unit) => [unit.id, unit]));
-  for (const { unitId, signOff } of await activeSignOffsOnCode(
+  await lockReviewerSignOffs(
     tx,
     userId,
-    codes.filter(({ id }) => !signedUnits.has(id)),
-  )) {
-    const unit = codeOf.get(unitId);
-    if (!unit || signedUnits.has(unitId)) continue;
-    signedUnits.add(unitId);
-    active.push({
-      id: signOff.id,
-      unitId,
-      signedOffAt: signOff.signedOffAt,
-      durationSeconds: signOff.durationSeconds,
-      complexity: unit.complexity,
-      pullRequestId: unit.pullRequestId,
-      stableKey: unit.stableKey,
+    await pullRequestsOfUnits(tx, unitIds),
+  );
+  const versioned =
+    reviewUnitStorageMode() === "versioned"
+      ? (await reviewKeysOfUnits(tx, unitIds)).filter(readsUnitVersions)
+      : [];
+  const byCode = new Set(versioned.map(({ id }) => id));
+  const rowIds = unitIds.filter((id) => !byCode.has(id));
+  return [
+    ...(await withdrawSignOffsByCode(tx, userId, versioned)),
+    ...(rowIds.length > 0
+      ? await withdrawSignOffsOnRows(tx, userId, rowIds)
+      : []),
+  ];
+}
+
+/**
+ * Withdraws the reviewer's active sign-offs on the code of these versions,
+ * as {@link withdrawSignOffs} does for units read from versions.
+ */
+export async function withdrawSignOffsOfVersions(
+  tx: ReviewTransaction,
+  userId: string,
+  versions: readonly WritableVersion[],
+): Promise<WithdrawnSignOff[]> {
+  if (versions.length === 0) return [];
+  await lockReviewerSignOffs(tx, userId, versions);
+  return withdrawSignOffsByCode(tx, userId, versions);
+}
+
+/**
+ * Withdraws every active sign-off on the code of these units and returns the
+ * newest one of each unit. The caller holds the sign-off locks.
+ */
+async function withdrawSignOffsByCode(
+  tx: ReviewTransaction,
+  userId: string,
+  units: ReadonlyArray<SignedCode & { id: string; complexity: number }>,
+): Promise<WithdrawnSignOff[]> {
+  if (units.length === 0) return [];
+  const newest = new Map<string, typeof signOffs.$inferSelect>();
+  for (const signOff of await activeSignOffsByCode(tx, userId, units)) {
+    const key = signedCodeKey({
+      pullRequestId: signOff.pullRequestId ?? "",
+      stableKey: signOff.stableKey ?? "",
+      semanticHash: signOff.semanticHash,
     });
+    if (!newest.has(key)) newest.set(key, signOff);
   }
+  const active = units.flatMap((unit) => {
+    const signOff = newest.get(signedCodeKey(unit));
+    return signOff
+      ? [
+          {
+            id: signOff.id,
+            unitId: unit.id,
+            signedOffAt: signOff.signedOffAt,
+            durationSeconds: signOff.durationSeconds,
+            complexity: unit.complexity,
+            pullRequestId: unit.pullRequestId,
+            stableKey: unit.stableKey,
+          },
+        ]
+      : [];
+  });
+  if (active.length === 0) return [];
+  const withdrawn = await invalidateSignOffsByCode(
+    tx,
+    userId,
+    units.filter((unit) => newest.has(signedCodeKey(unit))),
+  );
+  recordSignOffChanges(tx, { removed: withdrawn.map(({ id }) => id) });
+  return active;
+}
+
+/**
+ * Withdraws the active sign-offs on these `review_unit` rows and their
+ * copies. The caller holds the sign-off locks.
+ */
+async function withdrawSignOffsOnRows(
+  tx: ReviewTransaction,
+  userId: string,
+  unitIds: readonly string[],
+): Promise<WithdrawnSignOff[]> {
+  const active = await activeSignOffsWithUnits(tx, userId, unitIds);
   if (active.length === 0) return [];
   const lineage = await unitsWithStableKeys(
     tx,
@@ -559,42 +664,25 @@ export async function withdrawSignOffs(
       and(
         eq(signOffs.userId, userId),
         isNull(signOffs.invalidatedAt),
+        inArray(signOffs.unitId, [
+          ...new Set([...unitIds, ...lineage.map(({ id }) => id)]),
+        ]),
         or(
-          and(
-            inArray(signOffs.unitId, [
-              ...new Set([...unitIds, ...lineage.map(({ id }) => id)]),
-            ]),
-            or(
-              inArray(signOffs.id, activeIds),
-              // Compare the timestamps inside PostgreSQL: reading one through
-              // a JavaScript Date discards its microsecond precision.
-              exists(
-                tx
-                  .select({ id: original.id })
-                  .from(original)
-                  .where(
-                    and(
-                      inArray(original.id, activeIds),
-                      eq(original.semanticHash, signOffs.semanticHash),
-                      eq(original.signedOffAt, signOffs.signedOffAt),
-                    ),
-                  ),
+          inArray(signOffs.id, activeIds),
+          // Compare the timestamps inside PostgreSQL: reading one through a
+          // JavaScript Date discards its microsecond precision.
+          exists(
+            tx
+              .select({ id: original.id })
+              .from(original)
+              .where(
+                and(
+                  inArray(original.id, activeIds),
+                  eq(original.semanticHash, signOffs.semanticHash),
+                  eq(original.signedOffAt, signOffs.signedOffAt),
+                ),
               ),
-            ),
           ),
-          // Every review of a signed unit's code, wherever written, for a
-          // unit whose snapshot shows review state by code.
-          ...codes
-            .filter(
-              (unit) => signedUnits.has(unit.id) && readsUnitVersions(unit),
-            )
-            .map((unit) =>
-              and(
-                eq(signOffs.pullRequestId, unit.pullRequestId),
-                eq(signOffs.stableKey, unit.stableKey),
-                eq(signOffs.semanticHash, unit.semanticHash),
-              ),
-            ),
         ),
       ),
     )
@@ -608,7 +696,9 @@ export async function withdrawSignOffs(
  * holds its advisory locks for a fixed number of round trips.
  *
  * Inputs name units as clients do, and the outcomes stay keyed by those ids;
- * `rows` says the inputs already name `review_unit` rows.
+ * `rows` says the inputs name `review_unit` rows instead. A unit read from
+ * versions is signed off by its code (see {@link persistSignOffsOnVersions});
+ * any other unit by its row.
  */
 export async function persistSignOffs(
   tx: ReviewTransaction,
@@ -616,21 +706,61 @@ export async function persistSignOffs(
   inputs: SignOffInput[],
   options: { rows?: boolean } = {},
 ): Promise<Map<string, SignOffOutcome>> {
-  if (options.rows) return persistSignOffRows(tx, userId, inputs);
-  const rowOf = await unitRowIdsOf(
-    tx,
-    inputs.map(({ unitId }) => unitId),
-  );
-  const byRow = await persistSignOffRows(
+  const outcomes = new Map<string, SignOffOutcome>();
+  if (inputs.length === 0) return outcomes;
+  const clientIdOf = options.rows
+    ? await clientUnitIdsOf(
+        tx,
+        inputs.map(({ unitId }) => unitId),
+      )
+    : undefined;
+  /** The id a client names an input's unit by. */
+  const named = (input: SignOffInput) =>
+    clientIdOf?.get(input.unitId) ?? input.unitId;
+  const { versions, rest } = await writableVersionsForMember(
     tx,
     userId,
-    inputs.flatMap((input) => {
-      const unitId = rowOf.get(input.unitId);
-      return unitId ? [{ ...input, unitId }] : [];
-    }),
+    inputs.map(named),
   );
-  const outcomes = new Map<string, SignOffOutcome>();
+  const versionOf = new Map(
+    versions.map((version) => [version.requestedId, version]),
+  );
+  const rowOf = options.rows
+    ? new Map(inputs.map(({ unitId }) => [unitId, unitId]))
+    : await unitRowIdsOf(tx, rest);
+  const onVersions: Array<{ input: SignOffInput; target: WritableVersion }> =
+    [];
+  const onRows: SignOffInput[] = [];
   for (const input of inputs) {
+    const target = versionOf.get(named(input));
+    if (target) {
+      onVersions.push({ input, target });
+      continue;
+    }
+    const unitId = rowOf.get(input.unitId);
+    if (unitId) onRows.push({ ...input, unitId });
+  }
+  if (onVersions.length > 0 && onRows.length > 0) {
+    await lockReviewerSignOffs(tx, userId, [
+      ...onVersions
+        .filter(({ target }) => target.authorized)
+        .map(({ target }) => target),
+      ...(await pullRequestsOfUnits(
+        tx,
+        onRows.map(({ unitId }) => unitId),
+      )),
+    ]);
+  }
+  for (const [unitId, outcome] of await persistSignOffsOnVersions(
+    tx,
+    userId,
+    onVersions,
+  )) {
+    outcomes.set(unitId, outcome);
+  }
+  const byRow = await persistSignOffRows(tx, userId, onRows);
+  for (const input of inputs) {
+    if (versionOf.has(named(input))) continue;
     const unitId = rowOf.get(input.unitId);
     const outcome = unitId ? byRow.get(unitId) : undefined;
     if (!outcome) continue;
@@ -638,6 +768,222 @@ export async function persistSignOffs(
       input.unitId,
       outcome.ok ? { ok: true, write: { ...outcome.write, input } } : outcome,
     );
+  }
+  return outcomes;
+}
+
+/**
+ * Persists sign-offs on units read from versions, keyed by the code each
+ * names: `(pullRequestId, userId, stableKey, semanticHash)`.
+ *
+ * A code the reviewer already holds an active sign-off on, wherever it was
+ * written, adds nothing. Otherwise one sign-off is written per code, on the
+ * newest member with the unit's stable key when that member is an unchanged
+ * successor (see {@link signOffTarget}), else on the version the reviewer
+ * named. It still fills `unitId` with the `review_unit` row that holds the
+ * version in the snapshot it is written on. Outcomes are keyed by the ids the
+ * inputs name.
+ */
+async function persistSignOffsOnVersions(
+  tx: ReviewTransaction,
+  userId: string,
+  entries: ReadonlyArray<{ input: SignOffInput; target: WritableVersion }>,
+): Promise<Map<string, SignOffOutcome>> {
+  const outcomes = new Map<string, SignOffOutcome>();
+  for (const { input, target } of entries) {
+    if (!target.authorized) {
+      outcomes.set(input.unitId, { code: "NOT_FOUND", ok: false });
+    }
+  }
+  const authorized = entries.filter(({ target }) => target.authorized);
+  if (authorized.length === 0) return outcomes;
+  await lockReviewerSignOffs(
+    tx,
+    userId,
+    authorized.map(({ target }) => target),
+  );
+
+  // Resolve against the latest published snapshot, even while a newer head
+  // is preparing.
+  const latestByStableKey = new Map(
+    (
+      await latestVersionsOf(
+        tx,
+        authorized.map(({ target }) => target),
+      )
+    ).map((unit) => [revisionKey(unit.pullRequestId, unit.stableKey), unit]),
+  );
+  const resolved = authorized.map(({ input, target }) => ({
+    input,
+    target,
+    unit: signOffTarget(
+      {
+        id: target.id,
+        semanticHash: target.semanticHash,
+        contentHash: target.contentHash,
+        complexity: target.complexity,
+        snapshotId: target.snapshotId,
+      },
+      latestByStableKey.get(
+        revisionKey(target.pullRequestId, target.stableKey),
+      ),
+    ),
+  }));
+
+  // A version only retired snapshots still list would be signed off on a
+  // revision retention is deleting, so the reviewer is asked to refresh.
+  // Retirement takes the publication lock held above, so this cannot race it.
+  const retiredSnapshotIds = new Set(
+    (
+      await tx
+        .select({ id: reviewSnapshots.id })
+        .from(reviewSnapshots)
+        .where(
+          and(
+            inArray(reviewSnapshots.id, [
+              ...new Set(resolved.map(({ unit }) => unit.snapshotId)),
+            ]),
+            lte(reviewSnapshots.version, 0),
+          ),
+        )
+    ).map(({ id }) => id),
+  );
+  const live = resolved.filter(({ input, unit }) => {
+    if (!retiredSnapshotIds.has(unit.snapshotId)) return true;
+    outcomes.set(input.unitId, {
+      code: "CONFLICT",
+      message: RETIRED_SNAPSHOT_MESSAGE,
+      ok: false,
+    });
+    return false;
+  });
+  if (live.length === 0) return outcomes;
+
+  // Historical callers checked waits on the code they displayed. Revalidate a
+  // successor's code under the same locks before signing it off.
+  const successors = live.filter(({ target, unit }) => target.id !== unit.id);
+  if (
+    successors.length > 0 &&
+    (
+      await waitingUnits(
+        tx,
+        userId,
+        successors.map(({ target, unit }) => ({
+          id: unit.id,
+          pullRequestId: target.pullRequestId,
+          stableKey: target.stableKey,
+          contentHash: unit.contentHash,
+          unitStorage: target.unitStorage,
+        })),
+        { limit: 1 },
+      )
+    ).length > 0
+  ) {
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message:
+        "The latest review unit is waiting for a provider response and cannot be signed off yet.",
+    });
+  }
+
+  /** The code one resolved sign-off names. */
+  const codeOf = ({ target, unit }: (typeof live)[number]) => ({
+    pullRequestId: target.pullRequestId,
+    stableKey: target.stableKey,
+    semanticHash: unit.semanticHash,
+  });
+  const activeByCode = new Map<string, typeof signOffs.$inferSelect>();
+  for (const signOff of await activeSignOffsByCode(
+    tx,
+    userId,
+    live.map(codeOf),
+  )) {
+    const key = signedCodeKey({
+      pullRequestId: signOff.pullRequestId ?? "",
+      stableKey: signOff.stableKey ?? "",
+      semanticHash: signOff.semanticHash,
+    });
+    if (!activeByCode.has(key)) activeByCode.set(key, signOff);
+  }
+
+  // One insert per code, credited to the first request that reached it, so a
+  // set naming two revisions of one unit behaves as it did one at a time.
+  const claimants = new Map<string, SignOffInput>();
+  const pendingInserts: typeof live = [];
+  for (const entry of live) {
+    const key = signedCodeKey(codeOf(entry));
+    if (activeByCode.has(key) || claimants.has(key)) continue;
+    claimants.set(key, entry.input);
+    pendingInserts.push(entry);
+  }
+  const insertedByCode = new Map<string, typeof signOffs.$inferSelect>();
+  if (pendingInserts.length > 0) {
+    const rows = await legacyUnitRows(
+      tx,
+      pendingInserts.map(({ target, unit }) => ({
+        snapshotId: unit.snapshotId,
+        stableKey: target.stableKey,
+      })),
+    );
+    const written = await tx
+      .insert(signOffs)
+      .values(
+        pendingInserts.map(({ input, target, unit }) => {
+          const unitId = rows.get(
+            snapshotKey(unit.snapshotId, target.stableKey),
+          );
+          if (!unitId) throw new Error("The review unit has no stored row");
+          return {
+            unitId,
+            userId,
+            semanticHash: unit.semanticHash,
+            pullRequestId: target.pullRequestId,
+            stableKey: target.stableKey,
+            unitVersionId: unit.id,
+            note: input.note,
+            durationSeconds: input.durationSeconds,
+          };
+        }),
+      )
+      .returning();
+    for (const signOff of written) {
+      insertedByCode.set(
+        signedCodeKey({
+          pullRequestId: signOff.pullRequestId ?? "",
+          stableKey: signOff.stableKey ?? "",
+          semanticHash: signOff.semanticHash,
+        }),
+        signOff,
+      );
+    }
+    recordSignOffChanges(tx, { added: written.map(({ id }) => id) });
+  }
+
+  for (const entry of live) {
+    const key = signedCodeKey(codeOf(entry));
+    const existing = activeByCode.get(key);
+    const signOff = existing ?? insertedByCode.get(key);
+    if (!signOff) {
+      throw new TRPCError({
+        code: "INTERNAL_SERVER_ERROR",
+        message: "The sign-off could not be saved",
+      });
+    }
+    outcomes.set(entry.input.unitId, {
+      ok: true,
+      write: {
+        added: !existing && claimants.get(key) === entry.input,
+        unitId: entry.unit.id,
+        experience: reviewExperience(
+          entry.unit.complexity,
+          entry.input.durationSeconds,
+        ),
+        input: entry.input,
+        pullRequestId: entry.target.pullRequestId,
+        signOff,
+        snapshotId: entry.unit.snapshotId,
+      },
+    });
   }
   return outcomes;
 }
@@ -1001,20 +1347,50 @@ export async function persistUnreviews(
   userId: string,
   inputs: UnreviewInput[],
 ): Promise<Map<string, UnreviewOutcome>> {
-  const rowOf = await unitRowIdsOf(
-    tx,
-    inputs.map(({ unitId }) => unitId),
-  );
-  const byRow = await persistUnreviewRows(
+  const outcomes = new Map<string, UnreviewOutcome>();
+  if (inputs.length === 0) return outcomes;
+  const { versions, rest } = await writableVersionsForMember(
     tx,
     userId,
-    inputs.flatMap((input) => {
-      const unitId = rowOf.get(input.unitId);
-      return unitId ? [{ ...input, unitId }] : [];
-    }),
+    inputs.map(({ unitId }) => unitId),
   );
-  const outcomes = new Map<string, UnreviewOutcome>();
+  const versionOf = new Map(
+    versions.map((version) => [version.requestedId, version]),
+  );
+  const rowOf = await unitRowIdsOf(tx, rest);
+  const onVersions: Array<{ input: UnreviewInput; target: WritableVersion }> =
+    [];
+  const onRows: UnreviewInput[] = [];
   for (const input of inputs) {
+    const target = versionOf.get(input.unitId);
+    if (target) {
+      onVersions.push({ input, target });
+      continue;
+    }
+    const unitId = rowOf.get(input.unitId);
+    if (unitId) onRows.push({ ...input, unitId });
+  }
+  if (onVersions.length > 0 && onRows.length > 0) {
+    await lockReviewerSignOffs(tx, userId, [
+      ...onVersions
+        .filter(({ target }) => target.authorized && target.current)
+        .map(({ target }) => target),
+      ...(await pullRequestsOfUnits(
+        tx,
+        onRows.map(({ unitId }) => unitId),
+      )),
+    ]);
+  }
+  for (const [unitId, outcome] of await persistUnreviewsOnVersions(
+    tx,
+    userId,
+    onVersions,
+  )) {
+    outcomes.set(unitId, outcome);
+  }
+  const byRow = await persistUnreviewRows(tx, userId, onRows);
+  for (const input of inputs) {
+    if (versionOf.has(input.unitId)) continue;
     const unitId = rowOf.get(input.unitId);
     const outcome = unitId ? byRow.get(unitId) : undefined;
     if (!outcome) continue;
@@ -1029,6 +1405,86 @@ export async function persistUnreviews(
         : { ...outcome, unitId: input.unitId },
     );
   }
+  return outcomes;
+}
+
+/**
+ * Takes back sign-offs on units read from versions by the code each names,
+ * `(pullRequestId, userId, stableKey, semanticHash)`: every active sign-off
+ * on that code, wherever it was written, is withdrawn. Only a unit of the
+ * revision the pull request is at can be taken back.
+ */
+async function persistUnreviewsOnVersions(
+  tx: ReviewTransaction,
+  userId: string,
+  entries: ReadonlyArray<{ input: UnreviewInput; target: WritableVersion }>,
+): Promise<Map<string, UnreviewOutcome>> {
+  const outcomes = new Map<string, UnreviewOutcome>();
+  const live = entries.filter(({ input, target }) => {
+    if (target.authorized && target.current) return true;
+    outcomes.set(input.unitId, {
+      code: "NOT_FOUND",
+      message: "The review unit could not be returned",
+      ok: false,
+      unitId: input.unitId,
+    });
+    return false;
+  });
+  if (live.length === 0) return outcomes;
+  await lockReviewerSignOffs(
+    tx,
+    userId,
+    live.map(({ target }) => target),
+  );
+  const newest = new Map<string, typeof signOffs.$inferSelect>();
+  for (const signOff of await activeSignOffsByCode(
+    tx,
+    userId,
+    live.map(({ target }) => target),
+  )) {
+    const key = signedCodeKey({
+      pullRequestId: signOff.pullRequestId ?? "",
+      stableKey: signOff.stableKey ?? "",
+      semanticHash: signOff.semanticHash,
+    });
+    if (!newest.has(key)) newest.set(key, signOff);
+  }
+  const withdrawnCodes: WritableVersion[] = [];
+  for (const { input, target } of live) {
+    const signOff = newest.get(signedCodeKey(target));
+    if (!signOff) {
+      outcomes.set(input.unitId, {
+        ok: true,
+        unreviewed: false,
+        unitId: input.unitId,
+      });
+      continue;
+    }
+    withdrawnCodes.push(target);
+    outcomes.set(input.unitId, {
+      ok: true,
+      unreviewed: true,
+      unitId: input.unitId,
+      write: {
+        input,
+        signOff,
+        unit: {
+          complexity: target.complexity,
+          id: target.id,
+          pullRequestId: target.pullRequestId,
+          snapshotId: target.snapshotId,
+          stableKey: target.stableKey,
+          unitStorage: target.unitStorage,
+        },
+      },
+    });
+  }
+  const invalidated = await invalidateSignOffsByCode(
+    tx,
+    userId,
+    withdrawnCodes,
+  );
+  recordSignOffChanges(tx, { removed: invalidated.map(({ id }) => id) });
   return outcomes;
 }
 
@@ -1073,14 +1529,7 @@ async function persistUnreviewRows(
   }
   if (requestedUnits.length === 0) return outcomes;
 
-  for (const pullRequestId of [
-    ...new Set(requestedUnits.map(({ pullRequestId }) => pullRequestId)),
-  ].sort()) {
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${pullRequestId}:${userId}`}))`,
-    );
-  }
-  await holdSnapshotPublication(tx, requestedUnits);
+  await lockReviewerSignOffs(tx, userId, requestedUnits);
   const lockKeys = requestedUnits
     .map(({ id }) => `${id}:${userId}`)
     .sort()
@@ -1103,21 +1552,6 @@ async function persistUnreviewRows(
     if (!activeByUnitId.has(signOff.unitId)) {
       activeByUnitId.set(signOff.unitId, signOff);
     }
-  }
-  // Read from versions, a unit shows as signed off by a sign-off on its code
-  // that an earlier revision's row holds, and taking it back withdraws that.
-  const onCode = new Set<string>();
-  for (const { unitId, signOff } of await activeSignOffsOnCode(
-    tx,
-    userId,
-    requestedUnits.filter(
-      ({ id, semanticHash }) =>
-        activeByUnitId.get(id)?.semanticHash !== semanticHash,
-    ),
-  )) {
-    if (onCode.has(unitId)) continue;
-    onCode.add(unitId);
-    activeByUnitId.set(unitId, signOff);
   }
 
   const writes: PersistedUnreview[] = [];
@@ -1190,17 +1624,6 @@ async function persistUnreviewRows(
               ),
             ),
           ),
-          // Every copy of the review on the same code, wherever written, for
-          // a unit whose snapshot shows review state by code.
-          ...writes
-            .filter(({ unit }) => readsUnitVersions(unit))
-            .map(({ signOff, unit }) =>
-              and(
-                eq(signOffs.pullRequestId, unit.pullRequestId),
-                eq(signOffs.stableKey, unit.stableKey),
-                eq(signOffs.semanticHash, signOff.semanticHash),
-              ),
-            ),
         ),
       ),
     )
@@ -1265,6 +1688,14 @@ export async function beginReviewWaits(
   userId: string,
   requested: string[],
 ) {
+  const { versions, rest } = await writableVersionsForMember(
+    db,
+    userId,
+    requested,
+  );
+  if (versions.length > 0 && rest.length === 0) {
+    return beginReviewWaitsOnVersions(db, userId, versions);
+  }
   const rowOf = await unitRowIdsOf(db, requested);
   const unitIds = [...new Set(requested.map((id) => rowOf.get(id) ?? id))];
   const clientIdOf = new Map(
@@ -1455,6 +1886,195 @@ async function beginReviewWaitsOnRows(
         });
       }
       written.push(wait);
+    }
+    return written;
+  });
+}
+
+/**
+ * Pauses review of units read from versions; see {@link beginReviewWaits}.
+ *
+ * A wait is keyed by the code it watches, `(pullRequestId, userId,
+ * stableKey, contentHash)`: every wait on that code, wherever it was
+ * written, starts over with the conversations found now, and the snapshot's
+ * own `review_unit` row gains one when it has none, so publication still
+ * carries it onto the next revision.
+ */
+async function beginReviewWaitsOnVersions(
+  db: typeof database,
+  userId: string,
+  versions: readonly WritableVersion[],
+) {
+  const [scope] = versions;
+  if (!scope || versions.some(({ authorized }) => !authorized)) {
+    throw new TRPCError({ code: "NOT_FOUND" });
+  }
+  if (
+    versions.some(
+      ({ current, snapshotId }) => !current || snapshotId !== scope.snapshotId,
+    )
+  ) {
+    throw new TRPCError({
+      code: "CONFLICT",
+      message: "Synchronize the pull request before waiting for a response",
+    });
+  }
+  const [subject] = await db
+    .select({
+      pullRequestNumber: pullRequests.number,
+      repositoryExternalId: repositories.externalId,
+      connection: providerConnections,
+    })
+    .from(pullRequests)
+    .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))
+    .leftJoin(
+      providerConnections,
+      eq(repositories.connectionId, providerConnections.id),
+    )
+    .where(eq(pullRequests.id, scope.pullRequestId))
+    .limit(1);
+  if (!subject) throw new TRPCError({ code: "NOT_FOUND" });
+  const connection = subject.connection;
+  if (!connection) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Local comments do not have provider response threads",
+    });
+  }
+  const provider = await providerForConnection(db, connection);
+  let threads: Awaited<ReturnType<typeof provider.listInlineCommentThreads>>;
+  try {
+    threads = await provider.listInlineCommentThreads(
+      subject.repositoryExternalId,
+      subject.pullRequestNumber,
+    );
+  } catch (cause) {
+    throw new TRPCError({
+      code: "BAD_GATEWAY",
+      message: providerSyncErrorMessage(connection.provider, cause),
+      cause,
+    });
+  }
+  const [allSnapshotUnits, ledger] = await Promise.all([
+    loadSnapshotUnits(
+      db,
+      { snapshotId: scope.snapshotId, unitStorage: scope.unitStorage },
+      {
+        columns: {
+          id: true,
+          path: true,
+          kind: true,
+          startLine: true,
+          endLine: true,
+        },
+        order: "none",
+      },
+    ),
+    publishedPullRequestComments(db, scope.pullRequestId),
+  ]);
+  const snapshotUnits = allSnapshotUnits.filter(({ kind }) => kind !== "file");
+  const unitById = new Map(snapshotUnits.map((unit) => [unit.id, unit]));
+  const explicitlyAssignedUnitByThreadId = new Map(
+    ledger.flatMap((comment) =>
+      comment.providerExternalId && unitById.has(comment.unitId)
+        ? [[comment.providerExternalId, comment.unitId] as const]
+        : [],
+    ),
+  );
+  const assignedThreads = assignProviderThreadsToUnits(
+    threads,
+    snapshotUnits,
+    explicitlyAssignedUnitByThreadId,
+  );
+  const waited = versions.map((version) => {
+    const unit = unitById.get(version.id);
+    if (!unit) throw new TRPCError({ code: "NOT_FOUND" });
+    return {
+      version,
+      activity: providerActivityForUnit(
+        assignedThreads.filter((thread) => thread.unitId === version.id),
+        unit,
+      ),
+    };
+  });
+  if (waited.every(({ activity }) => activity.providerThreadIds.length === 0)) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message:
+        "This unit needs a live provider conversation before it can await a response",
+    });
+  }
+
+  return reviewStatsTransaction(db, userId, async (tx) => {
+    // Sorted, because two reviewers pausing overlapping sets would otherwise
+    // take the same per-code locks in opposite orders and deadlock.
+    for (const key of [
+      ...new Set(
+        versions.map(
+          ({ pullRequestId, stableKey, contentHash }) =>
+            `review-wait:${pullRequestId}:${stableKey}:${contentHash}:${userId}`,
+        ),
+      ),
+    ].sort()) {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${key}))`);
+    }
+    // Waiting on a response takes the review of the code back, wherever it
+    // was written.
+    await withdrawSignOffsOfVersions(tx, userId, versions);
+    // Withdrawing took the publication lock, which retirement needs, so a
+    // retired snapshot is refused here instead of gaining a wait.
+    await holdPublishedSnapshots(tx, [scope.snapshotId]);
+    const rows = await legacyUnitRows(tx, versions);
+    const waitingSince = new Date();
+    const written: (typeof reviewWaits.$inferSelect)[] = [];
+    for (const { version, activity } of waited) {
+      const unitId = rows.get(
+        snapshotKey(version.snapshotId, version.stableKey),
+      );
+      if (!unitId) throw new Error("The review unit has no stored row");
+      const state = {
+        providerThreadIds: activity.providerThreadIds,
+        observedCommentIds: activity.observedCommentIds,
+        waitingSince,
+      };
+      const restarted = await tx
+        .update(reviewWaits)
+        .set(state)
+        .where(
+          and(eq(reviewWaits.userId, userId), reviewWaitsOnCodes([version])),
+        )
+        .returning();
+      const wait =
+        restarted.find((candidate) => candidate.unitId === unitId) ??
+        (
+          await tx
+            .insert(reviewWaits)
+            .values({
+              unitId,
+              userId,
+              pullRequestId: version.pullRequestId,
+              stableKey: version.stableKey,
+              contentHash: version.contentHash,
+              ...state,
+            })
+            .onConflictDoUpdate({
+              target: [reviewWaits.unitId, reviewWaits.userId],
+              set: {
+                pullRequestId: version.pullRequestId,
+                stableKey: version.stableKey,
+                contentHash: version.contentHash,
+                ...state,
+              },
+            })
+            .returning()
+        )[0];
+      if (!wait) {
+        throw new TRPCError({
+          code: "INTERNAL_SERVER_ERROR",
+          message: "The waiting state could not be saved",
+        });
+      }
+      written.push({ ...wait, unitId: version.requestedId });
     }
     return written;
   });

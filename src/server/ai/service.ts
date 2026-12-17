@@ -31,10 +31,13 @@ import {
 import type { db as database } from "~/server/db";
 import { isLocalDeployment } from "~/server/deployment";
 import {
+  aiJobsAboutNoUnit,
   loadSnapshotUnits,
-  unitRowIdsOf,
+  recordUnitId,
+  snapshotUnitRecord,
   unitVersionIdOfUnit,
 } from "~/server/review/snapshot-units";
+import { reviewUnitStorageMode } from "~/server/review/unit-storage-mode";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
 import { snapshotPublicationLockKey } from "~/server/sync/publication-lock";
 import { reviewJobTokenReservation } from "./turn-guards";
@@ -283,16 +286,7 @@ export async function createAiJob(
     reviewRules?: NonNullable<typeof aiJobs.$inferInsert.reviewRules>;
   },
 ) {
-  // The job names a `review_unit` row; a client names the unit as it reads
-  // it, which may be its version.
-  const input = requested.unitId
-    ? {
-        ...requested,
-        unitId:
-          (await unitRowIdsOf(db, [requested.unitId])).get(requested.unitId) ??
-          requested.unitId,
-      }
-    : requested;
+  const input = requested;
   // Entitlement is read once, here, and never again: a job that exists is a
   // job that runs, so a subscription lapsing mid-review cannot strand a sealed
   // plan with no reviewer willing to execute it. Refusing before `jobScope`
@@ -309,17 +303,28 @@ export async function createAiJob(
     );
     await recoverAbandonedAiJobs(db, { pullRequestId: input.pullRequestId });
   }
-  const storedUnits = await loadSnapshotUnits(
-    db,
-    { snapshotId: scope.snapshot.id },
-    {
-      columns: { id: true },
-      ids: input.unitId ? [input.unitId] : undefined,
-      order: "none",
-      readFrom: "rows",
-    },
-  );
-  if (storedUnits.length === 0) throw new Error("No review context found");
+  // A job about one unit of the snapshot names its version when the snapshot
+  // is read from versions, and still the `review_unit` row the snapshot holds
+  // for it; a client names the unit as it reads it.
+  const unit = input.unitId
+    ? await snapshotUnitRecord(db, scope.snapshot, input.unitId)
+    : undefined;
+  const hasContext = input.unitId
+    ? unit !== undefined
+    : (
+        await loadSnapshotUnits(
+          db,
+          { snapshotId: scope.snapshot.id },
+          { columns: { id: true }, order: "none", limit: 1 },
+        )
+      ).length > 0;
+  if (!hasContext) throw new Error("No review context found");
+  /** Matches the jobs about the same unit, or about none. */
+  const sameUnit = unit
+    ? unit.unitVersionId && reviewUnitStorageMode() === "versioned"
+      ? eq(aiJobs.unitVersionId, unit.unitVersionId)
+      : eq(aiJobs.unitId, unit.unitId)
+    : aiJobsAboutNoUnit(aiJobs);
   if (scope.useManagedQuota) {
     await managedReservationPricing(db, scope.model);
   }
@@ -350,7 +355,7 @@ export async function createAiJob(
           eq(aiJobs.kind, "review"),
           eq(aiJobs.reviewScope, "pull_request"),
           isNull(aiJobs.parentJobId),
-          isNull(aiJobs.unitId),
+          aiJobsAboutNoUnit(aiJobs),
           inArray(aiJobs.status, [
             "queued",
             "running",
@@ -375,7 +380,11 @@ export async function createAiJob(
       if (existing) {
         const sameRequest =
           existing.pullRequestId === input.pullRequestId &&
-          existing.unitId === (input.unitId ?? null) &&
+          (unit
+            ? unit.unitVersionId && reviewUnitStorageMode() === "versioned"
+              ? existing.unitVersionId === unit.unitVersionId
+              : existing.unitId === unit.unitId
+            : existing.unitId === null && existing.unitVersionId === null) &&
           existing.kind === input.kind &&
           existing.question === (input.question ?? null) &&
           existing.focusLine === (input.focusLine ?? null) &&
@@ -392,7 +401,7 @@ export async function createAiJob(
       // answer. Anything else keys on the unit it reads.
       const reviewScope = input.reviewScope ?? "pull_request";
       const reviewPurpose = input.reviewPurpose ?? "code";
-      const dedupeKey = `${scope.snapshot.id}:${input.userId}:${input.kind}:automatic:${input.layoutKey ?? input.unitId ?? "pull-request"}:${reviewScope}:${reviewPurpose}:${input.ruleConfigDigest ?? "default-rules"}`;
+      const dedupeKey = `${scope.snapshot.id}:${input.userId}:${input.kind}:automatic:${input.layoutKey ?? unit?.unitVersionId ?? unit?.unitId ?? "pull-request"}:${reviewScope}:${reviewPurpose}:${input.ruleConfigDigest ?? "default-rules"}`;
       await tx.execute(
         sql`select pg_advisory_xact_lock(hashtext(${dedupeKey}))`,
       );
@@ -409,9 +418,7 @@ export async function createAiJob(
             : input.kind === "review"
               ? undefined
               : isNull(aiJobs.ruleConfigDigest),
-          input.unitId
-            ? eq(aiJobs.unitId, input.unitId)
-            : isNull(aiJobs.unitId),
+          sameUnit,
           isNull(aiJobs.question),
           input.layoutKey
             ? eq(aiJobs.layoutKey, input.layoutKey)
@@ -447,8 +454,12 @@ export async function createAiJob(
         workspaceId: scope.workspaceId,
         pullRequestId: input.pullRequestId,
         snapshotId: scope.snapshot.id,
-        unitId: input.unitId,
-        unitVersionId: input.unitId ? unitVersionIdOfUnit(input.unitId) : null,
+        unitId: unit?.unitId ?? null,
+        // A snapshot the backfill completes meanwhile lists the row's version
+        // by now: the publication lock above holds its completion off.
+        unitVersionId: unit
+          ? (unit.unitVersionId ?? unitVersionIdOfUnit(unit.unitId))
+          : null,
         userId: input.userId,
         kind: input.kind,
         question: input.question,
@@ -559,16 +570,17 @@ export async function acceptAiJobResult(
     | "cost_limit" = "answered",
 ) {
   const job = await db.query.aiJobs.findFirst({
-    columns: { kind: true, unitId: true },
+    columns: { kind: true, unitId: true, unitVersionId: true },
     where: eq(aiJobs.id, jobId),
   });
+  const jobUnitId = job ? recordUnitId(job) : null;
   let scopedResult = result;
-  if (job?.kind === "explain" && job.unitId) {
+  if (job?.kind === "explain" && jobUnitId) {
     const [unit] = await hydrateReviewUnits(
       db,
       await loadSnapshotUnits(
         db,
-        { unitIds: [job.unitId] },
+        { unitIds: [jobUnitId] },
         { order: "none", limit: 1 },
       ),
     );

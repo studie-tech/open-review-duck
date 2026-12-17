@@ -23,6 +23,7 @@ import {
 import type { db as database } from "~/server/db";
 import { observeOperation } from "~/server/observability/sentry";
 import { loadSnapshotUnits } from "~/server/review/snapshot-units";
+import { reviewUnitStorageMode } from "~/server/review/unit-storage-mode";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
 import { aiResultSchema } from "~/validators/ai";
@@ -151,14 +152,22 @@ export async function executeAiTurn(
       { limit: 5_000 },
     ),
   );
-  const storedSelectedUnit = job.unitId
+  // The unit a job is about is its version when units are read from
+  // versions, and otherwise its row.
+  const selectedUnitIds =
+    job.unitVersionId && reviewUnitStorageMode() === "versioned"
+      ? { ids: [job.unitVersionId] }
+      : job.unitId
+        ? { ids: [job.unitId], readFrom: "rows" as const }
+        : undefined;
+  const storedSelectedUnit = selectedUnitIds
     ? (
         await hydrateReviewUnits(
           db,
           await loadSnapshotUnits(
             db,
             { snapshotId: job.snapshotId },
-            { ids: [job.unitId], order: "none", limit: 1, readFrom: "rows" },
+            { ...selectedUnitIds, order: "none", limit: 1 },
           ),
         )
       ).at(0)

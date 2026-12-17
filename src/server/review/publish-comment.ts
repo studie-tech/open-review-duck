@@ -23,9 +23,8 @@ import {
   providerScopeForUnit,
   reviewUnitContainsLine,
 } from "~/server/review/provider-thread";
-import { holdPublishedUnits } from "~/server/review/published-snapshots";
+import { holdPublishedSnapshots } from "~/server/review/published-snapshots";
 import { unitVersionIdOfUnit } from "~/server/review/snapshot-units";
-import { reviewUnitStorageMode } from "~/server/review/unit-storage-mode";
 import { providerSyncErrorMessage } from "~/server/sync/error";
 import type { publishReviewCommentSchema } from "~/validators/review";
 
@@ -137,10 +136,8 @@ export async function publishReviewComment(
     source === "user"
       ? await findEquivalentUserComment(db, {
           unitId: scope.unitRowId,
-          unitVersionId:
-            reviewUnitStorageMode() === "versioned"
-              ? unitVersionIdOfUnit(scope.unitRowId)
-              : undefined,
+          pullRequestId: scope.pullRequestId,
+          unitVersionId: scope.unitVersionId,
           userId,
           body,
           line: input.line,
@@ -170,14 +167,15 @@ export async function publishReviewComment(
     // The comment is recorded before it is posted, on a snapshot retention
     // cannot retire until the record exists.
     [comment] = await db.transaction(async (tx) => {
-      await holdPublishedUnits(tx, [scope.unitRowId]);
+      await holdPublishedSnapshots(tx, [scope.snapshotId]);
       return tx
         .insert(reviewComments)
         .values({
           unitId: scope.unitRowId,
           pullRequestId: scope.pullRequestId,
           path: scope.path,
-          unitVersionId: unitVersionIdOfUnit(scope.unitRowId),
+          unitVersionId:
+            scope.unitVersionId ?? unitVersionIdOfUnit(scope.unitRowId),
           userId,
           aiJobId: input.aiJobId,
           aiFindingIndex: aiResultIndex,

@@ -23,9 +23,15 @@
  * Read from versions, a unit's id is its version id, and a reviewer's state
  * on it is keyed by its stable key and hashes rather than by a row.
  *
- * Statements that write review state still name `review_unit` rows. They
- * translate the ids a client sends with {@link unitRowIdsOf}, read with
- * `readFrom: "rows"`, and name rows back to the client with
+ * Statements that write review state for a unit read from versions name it
+ * by its review key: `(pullRequestId, userId, stableKey, semanticHash)` for a
+ * sign-off and `(pullRequestId, userId, stableKey, contentHash)` for a wait,
+ * and comments, AI jobs and findings by their version. They resolve the ids a
+ * client sends with {@link writableVersionsForMember}, and still fill the
+ * `unitId` column of what they write with the `review_unit` row of the same
+ * code ({@link legacyUnitRows}). A unit read from rows is written by its row:
+ * such statements translate the ids a client sends with {@link unitRowIdsOf},
+ * read with `readFrom: "rows"`, and name rows back to the client with
  * {@link clientUnitIdsOf}.
  *
  * Contracts every implementation keeps:
@@ -95,6 +101,8 @@ import {
 import {
   type ConceptMemberRow,
   type FactFlagBits,
+  type LatestVersion,
+  latestVersionsByStableKey,
   loadVersionedConceptMemberRows,
   loadVersionedConceptMembers,
   loadVersionedMembers,
@@ -111,9 +119,13 @@ import {
   versionedLayoutMemberIds,
   versionedReviewCounts,
   versionsOfUnitRows,
+  type WritableVersion,
   waitedVersions,
   writableUnitCandidates,
+  writableVersions,
 } from "~/server/review/versioned-units";
+
+export type { LatestVersion, WritableVersion };
 
 type Database = typeof database;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -1008,6 +1020,17 @@ export function aiJobsAboutUnit(
 }
 
 /**
+ * Matches AI jobs about no one unit, such as a pull request's review: a job
+ * about a unit names its row, its version or both.
+ */
+export function aiJobsAboutNoUnit(columns: {
+  unitId: AnyColumn;
+  unitVersionId: AnyColumn;
+}) {
+  return and(isNull(columns.unitId), isNull(columns.unitVersionId));
+}
+
+/**
  * The `review_unit_version` a unit is in its snapshot, as an expression a
  * statement that writes review state for one unit can store beside the unit's
  * id.
@@ -1405,25 +1428,21 @@ export function unitDependencyKeys(db: SelectReader, snapshotId: string) {
 }
 
 /**
- * Joins the unit a sign-off, wait, comment or dependency names into a
- * caller's statement, optionally only when it belongs to one snapshot. Read
- * the unit's columns through `columns`.
+ * The complexity of the unit a sign-off was saved on, as an expression over
+ * the `sign_off` row of the outer statement: its version's, when it names
+ * one, and otherwise its `review_unit` row's. Null when it names neither.
  */
-export function joinedUnit(
-  unitId: AnyPgColumn,
-  options: { snapshotId?: string } = {},
-) {
-  return {
-    table: reviewUnits,
-    on:
-      options.snapshotId === undefined
-        ? eq(reviewUnits.id, unitId)
-        : and(
-            eq(reviewUnits.id, unitId),
-            eq(reviewUnits.snapshotId, options.snapshotId),
-          ),
-    columns: reviewUnits,
-  } as const;
+export function signOffComplexity(): SQL<number | null> {
+  return sql<number | null>`coalesce(
+    (
+      select ${reviewUnitVersions.complexity} from ${reviewUnitVersions}
+      where ${reviewUnitVersions.id} = ${signOffs.unitVersionId}
+    ),
+    (
+      select ${reviewUnits.complexity} from ${reviewUnits}
+      where ${reviewUnits.id} = ${signOffs.unitId}
+    )
+  )`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1727,10 +1746,10 @@ export async function waitingUnitIds(
  * Lists which of these units one reviewer is waiting on, stopping after
  * `limit` when the caller only asks whether any is.
  *
- * Read from versions, a unit is also waiting when a wait on another row names
- * its code, `(pullRequestId, stableKey, contentHash)`, as the reader shows it.
- * Read from rows, which a snapshot stored without versions always is, only a
- * wait on the unit's own row counts.
+ * Read from versions, a unit is waiting when a wait names its code,
+ * `(pullRequestId, stableKey, contentHash)`, wherever it was written, as the
+ * reader shows it. Read from rows, which a snapshot stored without versions
+ * always is, only a wait on the unit's own row counts.
  */
 export async function waitingUnits(
   db: SelectReader,
@@ -1745,13 +1764,16 @@ export async function waitingUnits(
   options: { limit?: number } = {},
 ) {
   if (units.length === 0) return [];
+  const rowUnits = units.filter((unit) => !readsUnitVersions(unit));
   const waiting = new Set(
-    await waitingUnitIds(
-      db,
-      userId,
-      units.map(({ id }) => id),
-      options,
-    ),
+    rowUnits.length > 0
+      ? await waitingUnitIds(
+          db,
+          userId,
+          rowUnits.map(({ id }) => id),
+          options,
+        )
+      : [],
   );
   const versioned = units.filter(readsUnitVersions);
   if (
@@ -1822,6 +1844,347 @@ export function reviewKeysOfUnits(
     .from(reviewUnits)
     .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
     .where(inArray(reviewUnits.id, [...new Set(unitIds)]));
+}
+
+/** A uuid array parameter. */
+function uuidParam(ids: readonly string[]) {
+  return sql`${sql.param([...ids])}::uuid[]`;
+}
+
+/** A text array parameter. */
+function textParam(values: readonly string[]) {
+  return sql`${sql.param([...values])}::text[]`;
+}
+
+/** The code a sign-off names: its pull request, stable key and semantics. */
+export interface SignedCode {
+  pullRequestId: string;
+  stableKey: string;
+  semanticHash: string;
+}
+
+/** Names one signed code as a map key. */
+export function signedCodeKey(code: SignedCode) {
+  return `${code.pullRequestId}\u0000${code.stableKey}\u0000${code.semanticHash}`;
+}
+
+/** Matches the sign-offs that name one of these codes. */
+function signOffsOnCodes(codes: readonly SignedCode[]) {
+  return sql`(${signOffs.pullRequestId}, ${signOffs.stableKey}, ${signOffs.semanticHash}) in (
+    select * from unnest(
+      ${uuidParam(codes.map(({ pullRequestId }) => pullRequestId))},
+      ${textParam(codes.map(({ stableKey }) => stableKey))},
+      ${textParam(codes.map(({ semanticHash }) => semanticHash))}
+    )
+  )`;
+}
+
+/** The code a wait watches: its pull request, stable key and content. */
+export interface WaitedCode {
+  pullRequestId: string;
+  stableKey: string;
+  contentHash: string;
+}
+
+/** Matches the waits that watch one of these codes. */
+export function reviewWaitsOnCodes(codes: readonly WaitedCode[]) {
+  return sql`(${reviewWaits.pullRequestId}, ${reviewWaits.stableKey}, ${reviewWaits.contentHash}) in (
+    select * from unnest(
+      ${uuidParam(codes.map(({ pullRequestId }) => pullRequestId))},
+      ${textParam(codes.map(({ stableKey }) => stableKey))},
+      ${textParam(codes.map(({ contentHash }) => contentHash))}
+    )
+  )`;
+}
+
+/**
+ * Splits the ids a client sends to write review state into the versions of
+ * snapshots read from versions, which the write keys by code, and the rest,
+ * which it writes by row as before. Reading from rows, every id is the rest.
+ */
+export async function writableVersionsForMember(
+  db: ExecuteReader,
+  userId: string,
+  unitIds: readonly string[],
+): Promise<{ versions: WritableVersion[]; rest: string[] }> {
+  const ids = [...new Set(unitIds)];
+  if (reviewUnitStorageMode() === "legacy" || ids.length === 0) {
+    return { versions: [], rest: ids };
+  }
+  const versions = await writableVersions(db, userId, ids);
+  const named = new Set(versions.map(({ requestedId }) => requestedId));
+  return { versions, rest: ids.filter((id) => !named.has(id)) };
+}
+
+/**
+ * Finds the members with these stable keys in their pull request's newest
+ * snapshot, when it is read from versions. A sign-off saved on an unchanged
+ * successor is recorded on it.
+ */
+export function latestVersionsOf(
+  db: ExecuteReader,
+  keys: ReadonlyArray<{
+    pullRequestId: string;
+    stableKey: string;
+    path: string;
+  }>,
+) {
+  return latestVersionsByStableKey(db, keys);
+}
+
+/** Names a snapshot's unit with one stable key as a map key. */
+export function snapshotKey(snapshotId: string, stableKey: string) {
+  return `${snapshotId}\u0000${stableKey}`;
+}
+
+/**
+ * Finds the `review_unit` rows that hold these stable keys in these
+ * snapshots, keyed by {@link snapshotKey}. A write of review state keyed by
+ * code still fills its `unitId` column with the row of the snapshot it
+ * resolved the unit in.
+ */
+export async function legacyUnitRows(
+  db: SelectReader,
+  units: ReadonlyArray<{ snapshotId: string; stableKey: string }>,
+): Promise<Map<string, string>> {
+  if (units.length === 0) return new Map();
+  const rows = await db
+    .select({
+      id: reviewUnits.id,
+      snapshotId: reviewUnits.snapshotId,
+      stableKey: reviewUnits.stableKey,
+    })
+    .from(reviewUnits)
+    .where(
+      sql`(${reviewUnits.snapshotId}, ${reviewUnits.stableKey}) in (
+        select * from unnest(
+          ${uuidParam(units.map(({ snapshotId }) => snapshotId))},
+          ${textParam(units.map(({ stableKey }) => stableKey))}
+        )
+      )`,
+    );
+  return new Map(
+    rows.map((row) => [snapshotKey(row.snapshotId, row.stableKey), row.id]),
+  );
+}
+
+/**
+ * Finds the `review_unit` row of one snapshot's unit with a stable key, which
+ * a write keyed by code still fills `unitId` with, or fails when the snapshot
+ * holds none.
+ */
+export async function legacyUnitRow(
+  db: SelectReader,
+  unit: { snapshotId: string; stableKey: string },
+) {
+  const row = (await legacyUnitRows(db, [unit])).get(
+    snapshotKey(unit.snapshotId, unit.stableKey),
+  );
+  if (!row) throw new Error("The review unit has no stored row");
+  return row;
+}
+
+/**
+ * Reads one reviewer's active sign-offs on these codes, wherever they were
+ * written, newest first.
+ */
+export function activeSignOffsByCode(
+  db: SelectReader,
+  userId: string,
+  codes: readonly SignedCode[],
+) {
+  if (codes.length === 0) return Promise.resolve([]);
+  return db
+    .select()
+    .from(signOffs)
+    .where(
+      and(
+        eq(signOffs.userId, userId),
+        isNull(signOffs.invalidatedAt),
+        signOffsOnCodes(codes),
+      ),
+    )
+    .orderBy(desc(signOffs.signedOffAt));
+}
+
+/**
+ * Invalidates one reviewer's active sign-offs on these codes, every copy of
+ * each review wherever it was written, and returns their ids.
+ */
+export function invalidateSignOffsByCode(
+  tx: Pick<Transaction, "update">,
+  userId: string,
+  codes: readonly SignedCode[],
+) {
+  if (codes.length === 0) return Promise.resolve([]);
+  return tx
+    .update(signOffs)
+    .set({ invalidatedAt: new Date() })
+    .where(
+      and(
+        eq(signOffs.userId, userId),
+        isNull(signOffs.invalidatedAt),
+        signOffsOnCodes(codes),
+      ),
+    )
+    .returning({ id: signOffs.id });
+}
+
+/**
+ * Invalidates one reviewer's active sign-offs on any code of these stable
+ * keys of one pull request, every revision's, and returns their ids.
+ */
+export function invalidateSignOffsOnStableKeys(
+  tx: Pick<Transaction, "update">,
+  userId: string,
+  pullRequestId: string,
+  stableKeys: readonly string[],
+) {
+  if (stableKeys.length === 0) return Promise.resolve([]);
+  return tx
+    .update(signOffs)
+    .set({ invalidatedAt: new Date() })
+    .where(
+      and(
+        eq(signOffs.pullRequestId, pullRequestId),
+        eq(signOffs.userId, userId),
+        sql`${signOffs.stableKey} = any(${textParam([...new Set(stableKeys)])})`,
+        isNull(signOffs.invalidatedAt),
+      ),
+    )
+    .returning({ id: signOffs.id });
+}
+
+/**
+ * Reads one reviewer's active sign-offs on these units, newest first, each
+ * with the unit it counts for: by code for a unit read from versions, by row
+ * otherwise.
+ */
+export async function activeSignOffsOfUnits(
+  db: SelectReader,
+  userId: string,
+  units: ReadonlyArray<SignedCode & { id: string; unitStorage: number }>,
+) {
+  const versioned = units.filter(readsUnitVersions);
+  const rowUnits = units.filter((unit) => !readsUnitVersions(unit));
+  const [byCode, byRow] = await Promise.all([
+    activeSignOffsByCode(db, userId, versioned),
+    rowUnits.length > 0
+      ? activeSignOffsOnUnits(
+          db,
+          userId,
+          rowUnits.map(({ id }) => id),
+          { newestFirst: true },
+        )
+      : [],
+  ]);
+  const unitsOfCode = new Map<string, string[]>();
+  for (const unit of versioned) {
+    const key = signedCodeKey(unit);
+    unitsOfCode.set(key, [...(unitsOfCode.get(key) ?? []), unit.id]);
+  }
+  return [
+    ...byCode.flatMap((signOff) =>
+      (
+        unitsOfCode.get(
+          signedCodeKey({
+            pullRequestId: signOff.pullRequestId ?? "",
+            stableKey: signOff.stableKey ?? "",
+            semanticHash: signOff.semanticHash,
+          }),
+        ) ?? []
+      ).map((unitId) => ({ unitId, signOff })),
+    ),
+    ...byRow.map((signOff) => ({ unitId: signOff.unitId, signOff })),
+  ];
+}
+
+/**
+ * The ids a review record written on a unit a client names stores: the
+ * `review_unit` row it still fills `unitId` with, and the version its code
+ * is, when its snapshot is stored as versions.
+ *
+ * Reading from versions, a version id names the row of the newest snapshot
+ * that lists it, and a row id names itself and the version its snapshot
+ * lists for it. Reading from rows, every id is a row. An id that names
+ * nothing is absent.
+ */
+export async function unitRecordIdsOf(
+  db: ExecuteReader,
+  unitIds: readonly string[],
+): Promise<Map<string, { unitId: string; unitVersionId: string | null }>> {
+  const ids = [...new Set(unitIds)];
+  const records = new Map<
+    string,
+    { unitId: string; unitVersionId: string | null }
+  >();
+  if (ids.length === 0) return records;
+  if (reviewUnitStorageMode() === "legacy") {
+    const versions = await versionsOfUnitRows(db, ids);
+    for (const id of ids) {
+      records.set(id, { unitId: id, unitVersionId: versions.get(id) ?? null });
+    }
+    return records;
+  }
+  const candidates = await writableUnitCandidates(db, ids);
+  const rows: string[] = [];
+  for (const [id, { row, version }] of candidates) {
+    if (version) records.set(id, { unitId: version, unitVersionId: id });
+    else if (row) rows.push(row);
+  }
+  const versions = await versionsOfUnitRows(db, rows);
+  for (const row of rows) {
+    records.set(row, { unitId: row, unitVersionId: versions.get(row) ?? null });
+  }
+  return records;
+}
+
+/**
+ * Finds the unit a client names among one snapshot's members, as a record
+ * written about it stores it: the `review_unit` row the snapshot holds for it
+ * and, when the snapshot is stored as versions, its version. Absent when the
+ * snapshot does not hold the unit.
+ */
+export async function snapshotUnitRecord(
+  db: Pick<Reader, "query" | "select" | "execute">,
+  snapshot: { id: string; unitStorage: number },
+  unitId: string,
+): Promise<{ unitId: string; unitVersionId: string | null } | undefined> {
+  const record = (await unitRecordIdsOf(db, [unitId])).get(unitId);
+  if (!record) return undefined;
+  if (readsUnitVersions(snapshot)) {
+    if (!record.unitVersionId) return undefined;
+    const [member] = await loadSnapshotUnits(
+      db,
+      { snapshotId: snapshot.id, unitStorage: snapshot.unitStorage },
+      {
+        columns: { stableKey: true },
+        ids: [record.unitVersionId],
+        order: "none",
+        limit: 1,
+      },
+    );
+    if (!member) return undefined;
+    return {
+      unitId: await legacyUnitRow(db, {
+        snapshotId: snapshot.id,
+        stableKey: member.stableKey,
+      }),
+      unitVersionId: record.unitVersionId,
+    };
+  }
+  const [row] = await loadSnapshotUnits(
+    db,
+    { snapshotId: snapshot.id },
+    {
+      columns: { id: true },
+      ids: [record.unitId],
+      order: "none",
+      limit: 1,
+      readFrom: "rows",
+    },
+  );
+  return row ? record : undefined;
 }
 
 /**
