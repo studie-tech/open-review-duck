@@ -1006,6 +1006,43 @@ describe("history-preserving retention", () => {
     ).toMatchObject({ status: "changed", changedSinceSignOff: true });
   });
 
+  it("keeps no snapshot for its sign-offs once the newest has no rows", async () => {
+    const pullRequestId = randomUUID();
+    await db
+      .insert(pullRequests)
+      .values(pullRequest(pullRequestId, 260, fixture.historyRepositoryId));
+    // alpha: signed on v1 and changed on v2, so v1 holds the only sign-off
+    //        a reader of the newest snapshot's rows can find.
+    await publish(pullRequestId, 1, [
+      { key: "alpha", semanticHash: "a1", signedOff: true },
+    ]);
+    await publish(pullRequestId, 2, [
+      { key: "alpha", semanticHash: "a2", requiresReReview: true },
+    ]);
+    await publish(pullRequestId, 3, [{ key: "alpha", semanticHash: "a2" }]);
+    await prunedCount(db, fixture.historyRepositoryId);
+    expect(await survivingVersions(pullRequestId)).toEqual([1, 2, 3]);
+
+    // A newest snapshot stored as versions alone is read by code in every
+    // mode, which finds the sign-off once retention detaches it.
+    await db
+      .insert(reviewSnapshots)
+      .values({ ...snapshot(pullRequestId, 4, hoursAgo(6)), unitStorage: 3 });
+    await prunedCount(db, fixture.historyRepositoryId);
+    expect(await survivingVersions(pullRequestId)).toEqual([3, 4]);
+    expect(
+      await db
+        .select({ unitId: signOffs.unitId })
+        .from(signOffs)
+        .where(
+          and(
+            eq(signOffs.pullRequestId, pullRequestId),
+            isNull(signOffs.invalidatedAt),
+          ),
+        ),
+    ).toEqual([{ unitId: null }]);
+  });
+
   it("keeps a snapshot an AI run belongs to", async () => {
     const pullRequestId = randomUUID();
     await db
