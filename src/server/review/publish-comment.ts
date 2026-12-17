@@ -25,6 +25,7 @@ import {
 } from "~/server/review/provider-thread";
 import { holdPublishedUnits } from "~/server/review/published-snapshots";
 import { unitVersionIdOfUnit } from "~/server/review/snapshot-units";
+import { reviewUnitStorageMode } from "~/server/review/unit-storage-mode";
 import { providerSyncErrorMessage } from "~/server/sync/error";
 import type { publishReviewCommentSchema } from "~/validators/review";
 
@@ -136,6 +137,10 @@ export async function publishReviewComment(
     source === "user"
       ? await findEquivalentUserComment(db, {
           unitId: scope.unitRowId,
+          unitVersionId:
+            reviewUnitStorageMode() === "versioned"
+              ? unitVersionIdOfUnit(scope.unitRowId)
+              : undefined,
           userId,
           body,
           line: input.line,

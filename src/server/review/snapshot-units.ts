@@ -242,13 +242,34 @@ export async function loadSnapshotUnits<
   if (query.readFrom === "rows" || reviewUnitStorageMode() === "legacy") {
     return loadUnitRows(db, scope, query);
   }
-  const columns = query.columns
+  const requested = query.columns
     ? (Object.keys(query.columns) as ReviewUnitColumn[])
     : undefined;
+  // Units read from both stores are merged in review order, which needs the
+  // columns that order is read from.
+  const columns =
+    requested && query.order !== "none"
+      ? [
+          ...new Set<ReviewUnitColumn>([
+            ...requested,
+            "reviewOrder",
+            ...(query.order === "reviewThenId" ? (["id"] as const) : []),
+          ]),
+        ]
+      : requested;
   if ("unitIds" in scope) {
-    const resolved = await resolveVersions(db, scope.unitIds);
+    if (query.ids !== undefined && !Array.isArray(query.ids)) {
+      return loadUnitRows(db, scope, query);
+    }
+    // The caller's own id filter narrows the named units before they are
+    // resolved, so it applies in the id each was named by.
+    const callerIds = query.ids as readonly string[] | undefined;
+    const unitIds = callerIds
+      ? scope.unitIds.filter((id) => callerIds.includes(id))
+      : scope.unitIds;
+    const resolved = await resolveVersions(db, unitIds);
     const named = new Set(resolved.map(({ requestedId }) => requestedId));
-    const unresolved = scope.unitIds.filter((id) => !named.has(id));
+    const unresolved = unitIds.filter((id) => !named.has(id));
     const versionsBySnapshot = new Map<string, string[]>();
     for (const { snapshotId, versionId } of resolved) {
       const versions = versionsBySnapshot.get(snapshotId);
@@ -264,12 +285,17 @@ export async function loadSnapshotUnits<
         ),
       ),
       unresolved.length > 0
-        ? loadUnitRows(db, { unitIds: unresolved }, query)
+        ? loadUnitRows(
+            db,
+            { unitIds: unresolved },
+            { ...query, ids: undefined, columns: columnSet(columns) },
+          )
         : [],
     ]);
-    const units = parts.flat();
-    return (
-      query.limit === undefined ? units : units.slice(0, query.limit)
+    return mergedUnits(
+      parts,
+      query,
+      requested,
     ) as SelectedReviewUnit<Columns>[];
   }
   const versioned = await versionedSnapshotsOfScope(db, scope);
@@ -285,17 +311,65 @@ export async function loadSnapshotUnits<
   if (legacySnapshots.length === 0) {
     return (await loadVersionedUnits(db, versionedScope, {
       ...query,
-      columns,
+      columns: requested,
     })) as SelectedReviewUnit<Columns>[];
   }
-  const [fromVersions, fromRows] = await Promise.all([
+  const parts = await Promise.all([
     loadVersionedUnits(db, versionedScope, { ...query, columns }),
-    loadUnitRows(db, { snapshotIds: legacySnapshots }, query),
+    loadUnitRows(
+      db,
+      { snapshotIds: legacySnapshots },
+      { ...query, columns: columnSet(columns) },
+    ),
   ]);
-  const units = [...fromVersions, ...fromRows];
-  return (
-    query.limit === undefined ? units : units.slice(0, query.limit)
-  ) as SelectedReviewUnit<Columns>[];
+  return mergedUnits(parts, query, requested) as SelectedReviewUnit<Columns>[];
+}
+
+/** Spells a column list as the column selection a unit-row query takes. */
+function columnSet(columns: readonly ReviewUnitColumn[] | undefined) {
+  return columns
+    ? (Object.fromEntries(
+        columns.map((column) => [column, true]),
+      ) as ReviewUnitColumns)
+    : undefined;
+}
+
+/**
+ * Merges units read in parts, each already in the query's order, into that
+ * order, keeps at most the query's limit, and leaves out the columns added
+ * only to order them.
+ */
+function mergedUnits(
+  parts: readonly (readonly Record<string, unknown>[])[],
+  query: Pick<SnapshotUnitQuery<undefined>, "order" | "limit">,
+  requested: readonly ReviewUnitColumn[] | undefined,
+) {
+  const filled = parts.filter((part) => part.length > 0);
+  let units = filled.flat();
+  if (filled.length > 1 && query.order !== "none") {
+    units = units.sort(
+      (left, right) =>
+        Number(left.reviewOrder) - Number(right.reviewOrder) ||
+        (query.order === "reviewThenId"
+          ? String(left.id) < String(right.id)
+            ? -1
+            : String(left.id) > String(right.id)
+              ? 1
+              : 0
+          : 0),
+    );
+  }
+  units = limited(units, query.limit);
+  if (!requested || query.order === "none") return units;
+  const added = ["reviewOrder", "id"].filter(
+    (column) => !requested.includes(column as ReviewUnitColumn),
+  );
+  if (added.length === 0) return units;
+  return units.map((unit) => {
+    const kept: Record<string, unknown> = {};
+    for (const column of requested) kept[column] = unit[column];
+    return kept;
+  });
 }
 
 /**
@@ -466,6 +540,39 @@ const NAMED_UNIT_PROVIDER_TABLES = {
 /** The tables a selection over client-named units and their provider may read. */
 export type NamedUnitProviderTables = typeof NAMED_UNIT_PROVIDER_TABLES;
 
+/**
+ * The snapshot of a unit resolved to its `review_unit` row, whose units are
+ * read from rows: its `unitStorage` reads 1 whatever the snapshot stores, so
+ * a caller that reads the snapshot's units again reads them in the same ids.
+ */
+const ROW_BACKED_SNAPSHOT = {
+  ...getTableColumns(reviewSnapshots),
+  unitStorage: sql<number>`1`.mapWith(Number),
+} as unknown as typeof reviewSnapshots;
+
+/** {@link NAMED_UNIT_TABLES} for units resolved to their rows. */
+const ROW_NAMED_UNIT_TABLES = {
+  ...NAMED_UNIT_TABLES,
+  snapshot: ROW_BACKED_SNAPSHOT,
+} as const;
+
+/** {@link NAMED_UNIT_PROVIDER_TABLES} for units resolved to their rows. */
+const ROW_NAMED_UNIT_PROVIDER_TABLES = {
+  ...NAMED_UNIT_PROVIDER_TABLES,
+  snapshot: ROW_BACKED_SNAPSHOT,
+} as const;
+
+/** Keeps the first of rows whose selected values are all equal. */
+function distinctRows<Row>(rows: readonly Row[]) {
+  const seen = new Set<string>();
+  return rows.filter((row) => {
+    const key = JSON.stringify(row);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 /** Marks which joined tables can be missing from a row. */
 type JoinedTables<
   Tables extends Record<string, Table>,
@@ -587,7 +694,7 @@ export async function resolveUnitsForMember<Selection extends SelectedFields>(
       : [],
     rowIds.length > 0
       ? withLimit(
-          selectNamed(db, options, select(NAMED_UNIT_TABLES))
+          selectNamed(db, options, select(ROW_NAMED_UNIT_TABLES))
             .from(reviewUnits)
             .innerJoin(
               reviewSnapshots,
@@ -610,8 +717,9 @@ export async function resolveUnitsForMember<Selection extends SelectedFields>(
         )
       : [],
   ]);
+  const rows = [...fromVersions, ...fromRows];
   return limited(
-    [...fromVersions, ...fromRows],
+    options.distinct ? distinctRows(rows) : rows,
     options.limit,
   ) as unknown as NamedUnitRow<Selection>[];
 }
@@ -727,7 +835,7 @@ export async function resolveUnitsWithProviderForMember<
     rowIds.length > 0
       ? withLimit(
           db
-            .select(select(NAMED_UNIT_PROVIDER_TABLES) as SelectedFields)
+            .select(select(ROW_NAMED_UNIT_PROVIDER_TABLES) as SelectedFields)
             .from(reviewUnits)
             .innerJoin(
               reviewSnapshots,
@@ -1394,6 +1502,64 @@ export function activeSignOffsOnUnits(
 }
 
 /**
+ * Reads one reviewer's active sign-offs on the code of these units by review
+ * key, wherever they were written, each with the unit whose code it names.
+ *
+ * Read from versions, such a sign-off shows a unit as signed off even when it
+ * sits on an earlier revision's row, as after the code returned to what was
+ * signed; taking the review back has to find it there. Read from rows, a
+ * unit's sign-offs are only those on its own row, so there are none here.
+ */
+export async function activeSignOffsOnCode(
+  db: SelectReader,
+  userId: string,
+  units: ReadonlyArray<{
+    id: string;
+    pullRequestId: string;
+    stableKey: string;
+    semanticHash: string;
+  }>,
+) {
+  if (reviewUnitStorageMode() === "legacy" || units.length === 0) return [];
+  const unitOfCode = new Map(
+    units.map((unit) => [
+      `${unit.pullRequestId}\u0000${unit.stableKey}\u0000${unit.semanticHash}`,
+      unit,
+    ]),
+  );
+  const keysByPullRequest = new Map<string, Set<string>>();
+  for (const unit of units) {
+    const keys = keysByPullRequest.get(unit.pullRequestId) ?? new Set();
+    keys.add(unit.stableKey);
+    keysByPullRequest.set(unit.pullRequestId, keys);
+  }
+  const rows = await db
+    .select()
+    .from(signOffs)
+    .where(
+      and(
+        eq(signOffs.userId, userId),
+        isNull(signOffs.invalidatedAt),
+        or(
+          ...[...keysByPullRequest].map(([pullRequestId, keys]) =>
+            and(
+              eq(signOffs.pullRequestId, pullRequestId),
+              inArray(signOffs.stableKey, [...keys]),
+            ),
+          ),
+        ),
+      ),
+    )
+    .orderBy(desc(signOffs.signedOffAt));
+  return rows.flatMap((signOff) => {
+    const unit = unitOfCode.get(
+      `${signOff.pullRequestId}\u0000${signOff.stableKey}\u0000${signOff.semanticHash}`,
+    );
+    return unit ? [{ unitId: unit.id, signOff }] : [];
+  });
+}
+
+/**
  * Reads one reviewer's active sign-offs on these units together with the
  * unit's complexity, pull request and stable key, which taking a review back
  * needs.
@@ -1796,10 +1962,15 @@ async function loadVersionedReviewerState(
       unitId: id,
       signedOffAt,
     })),
-    waits: waits.map(({ id, waitingSince }) => ({
-      unitId: id,
-      waitingSince,
-    })),
+    // Newest first, so a version waited on from several snapshots' rows
+    // shows the wait last started, the one its conversations are polled from.
+    waits: [
+      ...new Map(
+        waits
+          .toReversed()
+          .map(({ id, waitingSince }) => [id, { unitId: id, waitingSince }]),
+      ).values(),
+    ],
     changedSinceSignOffKeys: members.changed,
     previousStableKeys: new Set(),
     newStableKeys: members.added,
