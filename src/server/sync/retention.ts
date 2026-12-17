@@ -28,6 +28,7 @@ import {
   adaptiveBatchSizes,
   runAdaptiveBatch,
 } from "~/server/db/adaptive-batches";
+import { hasUnitRows } from "~/server/review/unit-storage-mode";
 import {
   boundedTransactions,
   SweepDeadlineReached,
@@ -60,6 +61,8 @@ interface RetentionSnapshot {
   id: string;
   version: number;
   createdAt: Date;
+  /** How the snapshot stores its units; one without it has rows. */
+  unitStorage?: number;
 }
 
 interface RetentionLimits {
@@ -248,7 +251,9 @@ function uuidArray(ids: readonly string[]) {
  * snapshots published before versions alone have: a reader of rows finds
  * them there. Deleting a snapshot detaches its review state rather than
  * deleting it, and a reader of versions finds that state by the code it
- * names, so a snapshot without rows holds no such history.
+ * names, so a snapshot without rows holds no such history. A newest snapshot
+ * without rows is read from versions in every mode, so it carries every
+ * sign-off by its code, and no older snapshot is kept for its sign-offs.
  */
 async function snapshotHoldsReviewHistory(
   tx: Transaction,
@@ -256,6 +261,7 @@ async function snapshotHoldsReviewHistory(
     pullRequestId: string;
     snapshotId: string;
     newestId: string;
+    newestHasRows: boolean;
     newerIds: string[];
   },
 ) {
@@ -284,6 +290,7 @@ async function snapshotHoldsReviewHistory(
       ))
     ) as held`);
   if (commented?.held) return true;
+  if (!scope.newestHasRows) return false;
   const {
     rows: [signedOff],
   } = await tx.execute<{ held: boolean }>(sql`
@@ -334,6 +341,7 @@ function reviewHistoryCheck(
       pullRequestId,
       snapshotId: snapshot.id,
       newestId: newest.id,
+      newestHasRows: hasUnitRows({ unitStorage: newest.unitStorage ?? 1 }),
       newerIds: newer.map(({ id }) => id),
     });
 }
@@ -345,6 +353,7 @@ function pullRequestSnapshots(tx: Transaction, pullRequestId: string) {
       id: reviewSnapshots.id,
       version: reviewSnapshots.version,
       createdAt: reviewSnapshots.createdAt,
+      unitStorage: reviewSnapshots.unitStorage,
     })
     .from(reviewSnapshots)
     .where(eq(reviewSnapshots.pullRequestId, pullRequestId));
