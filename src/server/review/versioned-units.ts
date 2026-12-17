@@ -1353,8 +1353,9 @@ export interface WritableVersion {
   /** The version id. */
   id: string;
   /**
-   * The newest snapshot that lists the version: a published one when any
-   * does, else the retired one a write then refuses.
+   * The snapshot the write is made on: the one the request came from when it
+   * is published and lists the version, else the newest published one that
+   * lists it, else the retired one a write then refuses.
    */
   snapshotId: string;
   /** How that snapshot stores its units. */
@@ -1382,13 +1383,19 @@ export interface WritableVersion {
  * snapshot names the version that snapshot lists for it. A row of a snapshot
  * stored without versions, or an id that names nothing, is absent: a write
  * keeps reading it as a row, as reads of that snapshot do.
+ *
+ * Each version is placed in the snapshot the request came from: the row's
+ * own snapshot, or for a version id the snapshot `requestedIn` names for it,
+ * such as the snapshot of the reviewer's session or of the file signed off.
  */
 export async function writableVersions(
   db: ExecuteReader,
   userId: string,
   ids: readonly string[],
+  requestedIn: ReadonlyMap<string, string> = new Map(),
 ): Promise<WritableVersion[]> {
   if (ids.length === 0) return [];
+  const distinctIds = [...new Set(ids)];
   const { rows } = await db.execute<{
     requested_id: string;
     id: string;
@@ -1407,14 +1414,19 @@ export async function writableVersions(
     complexity: number;
   }>(sql`
     with requested as (
-      select distinct id from unnest(${uuidArray(ids)}) as requested(id)
+      select id, snapshot_id
+      from unnest(
+        ${uuidArray(distinctIds)},
+        ${sql.param(distinctIds.map((id) => requestedIn.get(id) ?? null))}::uuid[]
+      ) as requested(id, snapshot_id)
     ),
     named as (
-      select requested.id as requested_id, version.id as version_id
+      select requested.id as requested_id, version.id as version_id,
+        requested.snapshot_id as requested_snapshot_id
       from requested
       join ${versionTable} version on version.id = requested.id
       union all
-      select requested.id, version.id
+      select requested.id, version.id, own.id
       from requested
       join ${unitTable} unit on unit.id = requested.id
       join ${snapshotTable} own
@@ -1467,6 +1479,7 @@ export async function writableVersions(
       on repository.id = pull_request."repositoryId"
     order by named.requested_id,
       (snapshot.version > 0) desc,
+      snapshot.id is not distinct from named.requested_snapshot_id desc,
       abs(snapshot.version) desc`);
   return rows.map((row) => ({
     requestedId: row.requested_id,
