@@ -117,9 +117,9 @@ function moduleSource(index: number, revision = 0) {
 }
 
 /**
- * Points the provider at a new head and publishes it as the newest snapshot,
- * which is stored as versions alone. A new snapshot is then given its unit
- * rows, so its versions can be compared with them and review state written
+ * Points the provider at a new head and publishes it as the newest snapshot.
+ * One published as versions alone is then given its unit rows, so every
+ * snapshot's versions can be compared with its rows and review state written
  * against both.
  */
 async function publish(sha: string, revisions = new Map<number, number>()) {

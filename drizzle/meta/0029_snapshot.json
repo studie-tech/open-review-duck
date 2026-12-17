@@ -7484,8 +7484,8 @@
           "method": "btree",
           "with": {}
         },
-        "review_wait_review_key_unique_idx": {
-          "name": "review_wait_review_key_unique_idx",
+        "review_wait_review_key_idx": {
+          "name": "review_wait_review_key_idx",
           "columns": [
             {
               "expression": "pullRequestId",
@@ -7512,7 +7512,7 @@
               "nulls": "last"
             }
           ],
-          "isUnique": true,
+          "isUnique": false,
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -7949,8 +7949,8 @@
           "method": "btree",
           "with": {}
         },
-        "sign_off_review_key_unique_idx": {
-          "name": "sign_off_review_key_unique_idx",
+        "sign_off_review_key_idx": {
+          "name": "sign_off_review_key_idx",
           "columns": [
             {
               "expression": "pullRequestId",
@@ -7977,7 +7977,7 @@
               "nulls": "last"
             }
           ],
-          "isUnique": true,
+          "isUnique": false,
           "where": "\"open_review_duck_sign_off\".\"invalidatedAt\" is null",
           "concurrently": false,
           "method": "btree",

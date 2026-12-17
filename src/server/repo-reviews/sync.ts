@@ -24,6 +24,7 @@ import {
 import type { db as database } from "~/server/db";
 import { selectByIdsInChunks } from "~/server/db/select-in-chunks";
 import { providerForConnection } from "~/server/providers/credentials";
+import { publishedUnitStorage } from "~/server/review/unit-storage-mode";
 import {
   persistSourceBlob,
   prepareSourceBlobs,
@@ -32,7 +33,6 @@ import {
 } from "~/server/storage/source-blobs";
 import {
   loadPriorUnits,
-  PUBLISHED_UNIT_STORAGE,
   persistSnapshotAnalysis,
   prepareSnapshotAnalysis,
   publishUnitVersions,
@@ -806,6 +806,7 @@ export async function syncRepositoryBranch(
       .returning();
     if (!pullRequest) throw new Error("Repository review subject not found");
 
+    const unitStorage = publishedUnitStorage();
     const versions = await publishUnitVersions(tx, {
       pullRequestId: pullRequest.id,
       units: analysis.units,
@@ -823,7 +824,7 @@ export async function syncRepositoryBranch(
         baseSha: previousSnapshot?.headSha ?? confirmed.sha,
         version: (currentSnapshot?.version ?? 0) + 1,
         analysisVersion: CURRENT_ANALYSIS_VERSION,
-        unitStorage: PUBLISHED_UNIT_STORAGE,
+        unitStorage,
         ...versions.counts,
       })
       .returning();
@@ -834,27 +835,33 @@ export async function syncRepositoryBranch(
       ...facts,
       ...snapshotFileUnitColumns(versions, facts.path),
     }));
+    const snapshotFileByPath = new Map<string, { id: string }>();
     for (
       let offset = 0;
       offset < snapshotFileValues.length;
       offset += SNAPSHOT_FILE_INSERT_BATCH_SIZE
     ) {
-      await tx
+      const inserted = await tx
         .insert(snapshotFiles)
         .values(
           snapshotFileValues.slice(
             offset,
             offset + SNAPSHOT_FILE_INSERT_BATCH_SIZE,
           ),
-        );
+        )
+        .returning({ id: snapshotFiles.id, path: snapshotFiles.path });
+      for (const file of inserted) snapshotFileByPath.set(file.path, file);
     }
     const { unitCount } = await persistSnapshotAnalysis(tx, {
       snapshotId: snapshot.id,
       pullRequestId: pullRequest.id,
+      unitStorage,
       units: analysis.units,
       prepared: preparedAnalysis,
       versions,
       storedFileByPath,
+      snapshotFileByPath,
+      priorSnapshot: previousSnapshot,
       priorByKey,
       reviewImpact,
       partitionFiles: files,

@@ -20,7 +20,15 @@ export type ReviewUnitStorageMode = "legacy" | "versioned";
  */
 export const VERSIONS_ONLY_UNIT_STORAGE = 3;
 
+/**
+ * The `unitStorage` a snapshot is published with: `2` stores its units both
+ * as versions and as `review_unit` rows, with copies of review state on the
+ * rows, and `3` as versions alone.
+ */
+export type PublishedUnitStorage = 2 | typeof VERSIONS_ONLY_UNIT_STORAGE;
+
 let modeOverride: ReviewUnitStorageMode | undefined;
+let publishedOverride: PublishedUnitStorage | undefined;
 
 /** The storage mode reads use, from `REVIEW_UNIT_STORAGE`. */
 export function reviewUnitStorageMode(): ReviewUnitStorageMode {
@@ -33,6 +41,19 @@ export function reviewUnitStorageMode(): ReviewUnitStorageMode {
  */
 export function overrideReviewUnitStorageMode(mode?: ReviewUnitStorageMode) {
   modeOverride = mode;
+}
+
+/** The `unitStorage` publication writes, from `PUBLISHED_UNIT_STORAGE`. */
+export function publishedUnitStorage(): PublishedUnitStorage {
+  return publishedOverride ?? env.PUBLISHED_UNIT_STORAGE;
+}
+
+/**
+ * Replaces the configured published storage until it is called again without
+ * one, so a test can publish snapshots both ways in one process.
+ */
+export function overridePublishedUnitStorage(storage?: PublishedUnitStorage) {
+  publishedOverride = storage;
 }
 
 /**

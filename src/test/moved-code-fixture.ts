@@ -13,9 +13,9 @@ import {
 import { analyzeFiles } from "~/server/analysis/engine";
 import type { SourceFile } from "~/server/analysis/types";
 import { db } from "~/server/db";
+import { publishedUnitStorage } from "~/server/review/unit-storage-mode";
 import { persistSourceBlob } from "~/server/storage/source-blobs";
 import {
-  PUBLISHED_UNIT_STORAGE,
   persistSnapshotAnalysis,
   prepareSnapshotAnalysis,
   publishUnitVersions,
@@ -134,6 +134,7 @@ export async function createMovedCodeFixture(
     files,
     storedFileByPath,
   );
+  const unitStorage = publishedUnitStorage();
   await db.transaction(async (tx) => {
     const versions = await publishUnitVersions(tx, {
       pullRequestId,
@@ -146,26 +147,31 @@ export async function createMovedCodeFixture(
     });
     await tx
       .update(reviewSnapshots)
-      .set({ unitStorage: PUBLISHED_UNIT_STORAGE, ...versions.counts })
+      .set({ unitStorage, ...versions.counts })
       .where(eq(reviewSnapshots.id, snapshotId));
-    await tx.insert(snapshotFiles).values(
-      stored.map(({ file, currentBlob, previousBlob }) => ({
-        snapshotId,
-        path: file.path,
-        language: "typescript",
-        changeType: file.changeType ?? "modified",
-        currentBlobId: currentBlob.id,
-        previousBlobId: previousBlob?.id,
-        additions: file.content.split("\n").length,
-        deletions: file.previousContent?.split("\n").length ?? 0,
-        ...snapshotFileUnitColumns(versions, file.path),
-      })),
-    );
+    const rows = await tx
+      .insert(snapshotFiles)
+      .values(
+        stored.map(({ file, currentBlob, previousBlob }) => ({
+          snapshotId,
+          path: file.path,
+          language: "typescript",
+          changeType: file.changeType ?? "modified",
+          currentBlobId: currentBlob.id,
+          previousBlobId: previousBlob?.id,
+          additions: file.content.split("\n").length,
+          deletions: file.previousContent?.split("\n").length ?? 0,
+          ...snapshotFileUnitColumns(versions, file.path),
+        })),
+      )
+      .returning({ id: snapshotFiles.id, path: snapshotFiles.path });
     await persistSnapshotAnalysis(tx, {
       snapshotId,
       pullRequestId,
+      unitStorage,
       units: analyzed.units,
       storedFileByPath,
+      snapshotFileByPath: new Map(rows.map((row) => [row.path, row])),
       prepared,
       versions,
       priorByKey: new Map(),

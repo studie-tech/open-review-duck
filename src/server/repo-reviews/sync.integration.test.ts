@@ -19,7 +19,12 @@ import {
   loadSnapshotUnits,
   snapshotReviewCounts,
 } from "~/server/review/snapshot-units";
-import { insertSignOffs, snapshotUnitRowCount } from "~/test/unit-storage";
+import {
+  insertSignOffs,
+  PUBLISHED_UNIT_STORAGES,
+  snapshotUnitRowCount,
+  withPublishedUnitStorage,
+} from "~/test/unit-storage";
 
 const branch = vi.hoisted(() => ({
   sha: "",
@@ -200,41 +205,54 @@ describe("repository branch synchronization", () => {
     expect(JSON.stringify(result).length).toBeLessThan(300);
   });
 
-  it("shows sign-offs of unchanged units on the next snapshot without copying them", async () => {
-    const published = await publishedHead("a1", 160);
-    const signed = (
-      await loadSnapshotUnits(db, { snapshotId: published.id })
-    ).filter(({ kind }) => kind === "function");
-    expect(signed.length).toBeGreaterThan(100);
-    await insertSignOffs(
-      signed.map((unit) => ({ unitId: unit.id, userId: fixture.userId })),
-    );
+  it.each(PUBLISHED_UNIT_STORAGES)(
+    "shows sign-offs of unchanged units on the next snapshot published with unitStorage %i",
+    (storage) =>
+      withPublishedUnitStorage(storage, async () => {
+        await db.delete(signOffs).where(eq(signOffs.userId, fixture.userId));
+        const published = await publishedHead(`a1${storage}`, 160);
+        const signed = (
+          await loadSnapshotUnits(db, { snapshotId: published.id })
+        ).filter(({ kind }) => kind === "function");
+        expect(signed.length).toBeGreaterThan(100);
+        await insertSignOffs(
+          signed.map((unit) => ({ unitId: unit.id, userId: fixture.userId })),
+        );
 
-    commit("a2", 160, new Map([[7, 1]]));
-    const next = await syncRepositoryBranch(db, fixture.monitorId);
+        commit(`a2${storage}`, 160, new Map([[7, 1]]));
+        const next = await syncRepositoryBranch(db, fixture.monitorId);
 
-    expect(next.snapshotCreated).toBe(true);
-    const [counts] = await snapshotReviewCounts(db, fixture.userId, [
-      next.snapshotId,
-    ]);
-    expect(counts).toMatchObject({
-      signed: signed.length - 1,
-      carried: signed.length - 1,
-      changed: 1,
-    });
-    const reviewer = await db
-      .select({ id: signOffs.id })
-      .from(signOffs)
-      .where(eq(signOffs.userId, fixture.userId));
-    expect(reviewer).toHaveLength(signed.length);
-    const [changed] = await loadSnapshotUnits(
-      db,
-      { snapshotId: next.snapshotId },
-      { names: ["read7"] },
-    );
-    expect(changed?.requiresReReview).toBe(true);
-    expect(await snapshotUnitRowCount(next.snapshotId)).toBe(0);
-  });
+        expect(next.snapshotCreated).toBe(true);
+        const [counts] = await snapshotReviewCounts(db, fixture.userId, [
+          next.snapshotId,
+        ]);
+        expect(counts).toMatchObject({
+          signed: signed.length - 1,
+          carried: signed.length - 1,
+          changed: 1,
+        });
+        const [changed] = await loadSnapshotUnits(
+          db,
+          { snapshotId: next.snapshotId },
+          { names: ["read7"] },
+        );
+        expect(changed?.requiresReReview).toBe(true);
+        // A snapshot with rows holds a copy of each sign-off it carried; one
+        // stored as versions alone holds neither rows nor copies.
+        const reviewer = await db
+          .select({ id: signOffs.id })
+          .from(signOffs)
+          .where(eq(signOffs.userId, fixture.userId));
+        const rows = await snapshotUnitRowCount(next.snapshotId);
+        if (storage === 2) {
+          expect(reviewer).toHaveLength(signed.length * 2 - 1);
+          expect(rows).toBeGreaterThan(0);
+        } else {
+          expect(reviewer).toHaveLength(signed.length);
+          expect(rows).toBe(0);
+        }
+      }),
+  );
 
   it("resumes from the snapshot an earlier attempt of the same run published", async () => {
     const latest = await publishedHead("a2", 160, new Map([[7, 1]]));

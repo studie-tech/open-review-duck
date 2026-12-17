@@ -495,9 +495,11 @@ export async function lockConceptLayoutForReviewer(
  * and monitored branches.
  *
  * A write resolves the units it names against the newest published snapshot,
- * and publication ends the waits on code it changes, so a write that ran
- * beside it could sign off code that just changed or start a wait that
- * publication would have ended. Retention takes the same lock before it
+ * and publication copies review state onto a snapshot with rows, or ends the
+ * waits on code it changes on one stored as versions alone, so a write that
+ * ran beside it could sign off code that just changed, have an undone review
+ * copied as active, or start a wait that publication would have ended.
+ * Retention takes the same lock before it
  * retires a snapshot, so a write never lands on a snapshot being deleted.
  * This coordinates with the publication step only, not with a sync's
  * downloads or analysis. Callers take it after their pull-request sign-off
