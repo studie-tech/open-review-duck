@@ -146,6 +146,7 @@ import {
   activeSignOffsOnUnits,
   activeSignOffsWithUnits,
   clientUnitIdsOf,
+  conceptSourceLayoutId,
   hasSignOffSinceSnapshot,
   loadConceptMemberIds,
   loadReviewerSnapshotState,
@@ -156,6 +157,7 @@ import {
   reviewerWaitsOnMembers,
   reviewStateForMembers,
   signedOffSinceSnapshot,
+  stableKeysOfNamedUnits,
   unitComments,
   unitRowIdsOf,
   unitsWithStableKeys,
@@ -522,7 +524,10 @@ export const reviewRouter = createTRPCRouter({
         layouts.find(({ userId }) => userId === null);
       const storedConcepts = activeLayout
         ? await ctx.db.query.reviewConcepts.findMany({
-            where: eq(reviewConcepts.layoutId, activeLayout.id),
+            where: eq(
+              reviewConcepts.layoutId,
+              conceptSourceLayoutId(activeLayout),
+            ),
             orderBy: [reviewConcepts.reviewOrder],
             columns: WORKSPACE_CONCEPT_COLUMNS,
           })
@@ -3269,6 +3274,21 @@ export const reviewRouter = createTRPCRouter({
           const unit = unitByKey.get(row.stableKey);
           if (unit && !byId.has(row.id)) byId.set(row.id, unit);
         }
+        // An id of another snapshot's unit, as a stored AI grouping can hold,
+        // names this snapshot's unit with the same stable key.
+        if (readsVersions) {
+          const unnamed = input.concepts
+            .flatMap(({ memberUnitIds }) => memberUnitIds)
+            .filter((id) => !byId.has(id));
+          for (const [id, stableKey] of await stableKeysOfNamedUnits(
+            tx,
+            input.pullRequestId,
+            unnamed,
+          )) {
+            const unit = unitByKey.get(stableKey);
+            if (unit) byId.set(id, unit);
+          }
+        }
         const seen = new Set<string>();
         for (const concept of input.concepts) {
           const members = concept.memberUnitIds.map((id) => {
@@ -3314,9 +3334,15 @@ export const reviewRouter = createTRPCRouter({
         const nextVersion = active.version + 1;
         let layoutId: string;
         if (personal) {
+          // A layout based on another shows that layout's concepts until the
+          // reviewer regroups; the grouping written below is its own.
           const [updated] = await tx
             .update(reviewConceptLayouts)
-            .set({ source: input.source, version: nextVersion })
+            .set({
+              source: input.source,
+              version: nextVersion,
+              baseLayoutId: null,
+            })
             .where(
               and(
                 eq(reviewConceptLayouts.id, personal.id),
