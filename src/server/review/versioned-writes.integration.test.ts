@@ -10,6 +10,8 @@ import {
   repositories,
   repositoryBranchMonitors,
   reviewComments,
+  reviewSessions,
+  reviewSnapshots,
   reviewUnits,
   reviewWaits,
   signOffs,
@@ -550,4 +552,118 @@ describeEachUnitStorageMode("review state written by its code", (mode) => {
       }),
     ).rejects.toThrow("No review context found");
   });
+
+  it("credits a sign-off to the revision the reviewer signed it off on", async () => {
+    const session = await caller().beginSession({
+      pullRequestId: fixture.pullRequestId,
+    });
+    if (!session) throw new Error("expected a review session");
+    const earlier = session.snapshotId;
+    const { workspace, byName } = await workspaceUnits();
+    const read5 = byName.get("read5");
+    const file6 = workspace.files.find(
+      ({ path }) => path === "src/m6/module.ts",
+    );
+    if (!read5 || !file6) throw new Error("expected read5 and src/m6");
+    // The next revision holds the same code, and the one after changes it,
+    // while a tab still shows the first.
+    await publish("e1", new Map([[4, 2]]));
+    await publish(
+      "f1",
+      new Map([
+        [4, 2],
+        [5, 1],
+        [6, 1],
+      ]),
+    );
+
+    await caller().signOff({
+      unitId: read5.id,
+      durationSeconds: 1,
+      sessionId: session.id,
+    });
+    const read5Row = await rowNamed(earlier, "read5");
+    expect(await activeSignOffsOn(read5Row.stableKey)).toEqual([
+      expect.objectContaining({ unitId: read5Row.id }),
+    ]);
+    const credited = await db.query.reviewSessions.findFirst({
+      where: eq(reviewSessions.id, session.id),
+    });
+    expect(credited?.reviewedUnits).toBe(1);
+
+    await caller().signOffFile({
+      snapshotFileId: file6.id,
+      durationSeconds: 2,
+      sessionId: session.id,
+    });
+    const read6Row = await rowNamed(earlier, "read6");
+    expect(await activeSignOffsOn(read6Row.stableKey)).toEqual([
+      expect.objectContaining({ unitId: read6Row.id }),
+    ]);
+  });
+
+  it.runIf(versioned)(
+    "takes back sign-offs on a snapshot read from rows by their rows",
+    async () => {
+      const snapshotId = latest;
+      const { workspace } = await workspaceUnits();
+      const file = workspace.files.find(
+        ({ path }) => path === "src/m2/module.ts",
+      );
+      if (!file) throw new Error("expected src/m2/module.ts");
+      await db
+        .update(reviewSnapshots)
+        .set({ unitStorage: 1 })
+        .where(eq(reviewSnapshots.id, snapshotId));
+      try {
+        /** Signs a unit off on its row alone, as a snapshot read from rows did. */
+        const signOnRow = async (name: string) => {
+          const row = await rowNamed(snapshotId, name);
+          await db.insert(signOffs).values({
+            unitId: row.id,
+            userId: fixture.userId,
+            semanticHash: row.semanticHash,
+          });
+          return row;
+        };
+        /** Reads whether the reviewer's sign-offs on a row are all taken back. */
+        const withdrawn = async (unitId: string) =>
+          (
+            await db
+              .select({ id: signOffs.id })
+              .from(signOffs)
+              .where(
+                and(
+                  eq(signOffs.unitId, unitId),
+                  eq(signOffs.userId, fixture.userId),
+                  isNull(signOffs.invalidatedAt),
+                ),
+              )
+          ).length === 0;
+
+        const read2 = await signOnRow("read2");
+        const keep2 = await signOnRow("keep2");
+        const undone = await caller().unreviewFile({
+          snapshotFileId: file.id,
+        });
+        expect([...undone.unreviewedUnitIds].sort()).toEqual(
+          [read2.id, keep2.id].sort(),
+        );
+        expect(await withdrawn(read2.id)).toBe(true);
+        expect(await withdrawn(keep2.id)).toBe(true);
+
+        const read3 = await signOnRow("read3");
+        const reset = await caller().reset({
+          pullRequestId: fixture.pullRequestId,
+        });
+        expect(reset.invalidated).toBeGreaterThan(0);
+        expect(await withdrawn(read3.id)).toBe(true);
+      } finally {
+        await db
+          .update(reviewSnapshots)
+          .set({ unitStorage: 2 })
+          .where(eq(reviewSnapshots.id, snapshotId));
+      }
+    },
+  );
 });

@@ -43,7 +43,6 @@ import {
   activeSignOffsOnCode,
   activeSignOffsOnUnits,
   activeSignOffsWithUnits,
-  clientUnitIdsOf,
   conceptMemberUnits,
   invalidateSignOffsByCode,
   type LatestMember,
@@ -698,29 +697,53 @@ async function withdrawSignOffsOnRows(
  * Inputs name units as clients do, and the outcomes stay keyed by those ids;
  * `rows` says the inputs name `review_unit` rows instead. A unit read from
  * versions is signed off by its code (see {@link persistSignOffsOnVersions});
- * any other unit by its row.
+ * any other unit by its row. A version is signed off on the snapshot the
+ * request came from: the named row's, else `snapshotId`, else the snapshot
+ * of the input's review session, when that snapshot lists it.
  */
 export async function persistSignOffs(
   tx: ReviewTransaction,
   userId: string,
   inputs: SignOffInput[],
-  options: { rows?: boolean } = {},
+  options: { rows?: boolean; snapshotId?: string } = {},
 ): Promise<Map<string, SignOffOutcome>> {
   const outcomes = new Map<string, SignOffOutcome>();
   if (inputs.length === 0) return outcomes;
-  const clientIdOf = options.rows
-    ? await clientUnitIdsOf(
-        tx,
-        inputs.map(({ unitId }) => unitId),
-      )
-    : undefined;
-  /** The id a client names an input's unit by. */
-  const named = (input: SignOffInput) =>
-    clientIdOf?.get(input.unitId) ?? input.unitId;
+  const sessionIds = [
+    ...new Set(inputs.flatMap(({ sessionId }) => sessionId ?? [])),
+  ];
+  const sessionSnapshotOf = new Map(
+    options.snapshotId || sessionIds.length === 0
+      ? []
+      : (
+          await tx
+            .select({
+              id: reviewSessions.id,
+              snapshotId: reviewSessions.snapshotId,
+            })
+            .from(reviewSessions)
+            .where(
+              and(
+                inArray(reviewSessions.id, sessionIds),
+                eq(reviewSessions.userId, userId),
+              ),
+            )
+        ).map(({ id, snapshotId }) => [id, snapshotId]),
+  );
+  const requestedIn = new Map<string, string>();
+  for (const { unitId, sessionId } of inputs) {
+    const snapshotId =
+      options.snapshotId ??
+      (sessionId ? sessionSnapshotOf.get(sessionId) : undefined);
+    if (snapshotId && !requestedIn.has(unitId)) {
+      requestedIn.set(unitId, snapshotId);
+    }
+  }
   const { versions, rest } = await writableVersionsForMember(
     tx,
     userId,
-    inputs.map(named),
+    inputs.map(({ unitId }) => unitId),
+    requestedIn,
   );
   const versionOf = new Map(
     versions.map((version) => [version.requestedId, version]),
@@ -732,7 +755,7 @@ export async function persistSignOffs(
     [];
   const onRows: SignOffInput[] = [];
   for (const input of inputs) {
-    const target = versionOf.get(named(input));
+    const target = versionOf.get(input.unitId);
     if (target) {
       onVersions.push({ input, target });
       continue;
@@ -760,7 +783,7 @@ export async function persistSignOffs(
   }
   const byRow = await persistSignOffRows(tx, userId, onRows);
   for (const input of inputs) {
-    if (versionOf.has(named(input))) continue;
+    if (versionOf.has(input.unitId)) continue;
     const unitId = rowOf.get(input.unitId);
     const outcome = unitId ? byRow.get(unitId) : undefined;
     if (!outcome) continue;

@@ -1289,7 +1289,8 @@ export function unitsWithStableKeys(
 
 /**
  * Selects every review unit any revision of one pull request has held,
- * optionally only those of one file, as a subquery.
+ * optionally only those of one file, or only those of revisions whose units
+ * are not stored as versions, as a subquery.
  *
  * A comment stays published when the pull request moves on, but the unit it
  * was recorded against belongs to the revision it was written on. Who wrote a
@@ -1299,19 +1300,21 @@ export function unitsWithStableKeys(
 export function pullRequestUnitIds(
   db: SelectReader,
   pullRequestId: string,
-  path?: string,
+  {
+    path,
+    readFromRows = false,
+  }: { path?: string; readFromRows?: boolean } = {},
 ) {
   return db
     .select({ id: reviewUnits.id })
     .from(reviewUnits)
     .innerJoin(reviewSnapshots, eq(reviewUnits.snapshotId, reviewSnapshots.id))
     .where(
-      path === undefined
-        ? eq(reviewSnapshots.pullRequestId, pullRequestId)
-        : and(
-            eq(reviewSnapshots.pullRequestId, pullRequestId),
-            eq(reviewUnits.path, path),
-          ),
+      and(
+        eq(reviewSnapshots.pullRequestId, pullRequestId),
+        path === undefined ? undefined : eq(reviewUnits.path, path),
+        readFromRows ? lt(reviewSnapshots.unitStorage, 2) : undefined,
+      ),
     );
 }
 
@@ -1335,7 +1338,7 @@ export function pullRequestComments(
   }
   return inArray(
     reviewComments.unitId,
-    pullRequestUnitIds(db, pullRequestId, path),
+    pullRequestUnitIds(db, pullRequestId, { path }),
   );
 }
 
@@ -1900,18 +1903,20 @@ export function reviewWaitsOnCodes(codes: readonly WaitedCode[]) {
 /**
  * Splits the ids a client sends to write review state into the versions of
  * snapshots read from versions, which the write keys by code, and the rest,
- * which it writes by row as before. Reading from rows, every id is the rest.
+ * which it writes by row. Reading from rows, every id is the rest. The
+ * versions are placed as {@link writableVersions} places them.
  */
 export async function writableVersionsForMember(
   db: ExecuteReader,
   userId: string,
   unitIds: readonly string[],
+  requestedIn?: ReadonlyMap<string, string>,
 ): Promise<{ versions: WritableVersion[]; rest: string[] }> {
   const ids = [...new Set(unitIds)];
   if (reviewUnitStorageMode() === "legacy" || ids.length === 0) {
     return { versions: [], rest: ids };
   }
-  const versions = await writableVersions(db, userId, ids);
+  const versions = await writableVersions(db, userId, ids, requestedIn);
   const named = new Set(versions.map(({ requestedId }) => requestedId));
   return { versions, rest: ids.filter((id) => !named.has(id)) };
 }
@@ -2184,7 +2189,7 @@ export async function snapshotUnitRecord(
       readFrom: "rows",
     },
   );
-  return row ? record : undefined;
+  return row ? { unitId: record.unitId, unitVersionId: null } : undefined;
 }
 
 /**

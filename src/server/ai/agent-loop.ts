@@ -23,7 +23,6 @@ import {
 import type { db as database } from "~/server/db";
 import { observeOperation } from "~/server/observability/sentry";
 import { loadSnapshotUnits } from "~/server/review/snapshot-units";
-import { reviewUnitStorageMode } from "~/server/review/unit-storage-mode";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
 import { aiResultSchema } from "~/validators/ai";
@@ -152,26 +151,24 @@ export async function executeAiTurn(
       { limit: 5_000 },
     ),
   );
-  // The unit a job is about is its version when units are read from
-  // versions, and otherwise its row.
-  const selectedUnitIds =
-    job.unitVersionId && reviewUnitStorageMode() === "versioned"
-      ? { ids: [job.unitVersionId] }
-      : job.unitId
-        ? { ids: [job.unitId], readFrom: "rows" as const }
-        : undefined;
-  const storedSelectedUnit = selectedUnitIds
-    ? (
-        await hydrateReviewUnits(
-          db,
-          await loadSnapshotUnits(
+  // The job names its unit's version and its row; the snapshot is read by
+  // whichever of the two it stores its units as.
+  const selectedUnitIds = [job.unitVersionId, job.unitId].filter(
+    (id): id is string => id !== null,
+  );
+  const storedSelectedUnit =
+    selectedUnitIds.length > 0
+      ? (
+          await hydrateReviewUnits(
             db,
-            { snapshotId: job.snapshotId },
-            { ...selectedUnitIds, order: "none", limit: 1 },
-          ),
-        )
-      ).at(0)
-    : undefined;
+            await loadSnapshotUnits(
+              db,
+              { snapshotId: job.snapshotId },
+              { ids: selectedUnitIds, order: "none", limit: 1 },
+            ),
+          )
+        ).at(0)
+      : undefined;
   const repositoryContext = await createAiRepositoryContext(db, job);
   const repositoryPaths = await repositoryContext.listFiles();
   const ignoredByRepository = aiIgnoreMatcher(

@@ -37,7 +37,6 @@ import {
   snapshotUnitRecord,
   unitVersionIdOfUnit,
 } from "~/server/review/snapshot-units";
-import { reviewUnitStorageMode } from "~/server/review/unit-storage-mode";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
 import { snapshotPublicationLockKey } from "~/server/sync/publication-lock";
 import { reviewJobTokenReservation } from "./turn-guards";
@@ -321,7 +320,7 @@ export async function createAiJob(
   if (!hasContext) throw new Error("No review context found");
   /** Matches the jobs about the same unit, or about none. */
   const sameUnit = unit
-    ? unit.unitVersionId && reviewUnitStorageMode() === "versioned"
+    ? unit.unitVersionId
       ? eq(aiJobs.unitVersionId, unit.unitVersionId)
       : eq(aiJobs.unitId, unit.unitId)
     : aiJobsAboutNoUnit(aiJobs);
@@ -381,7 +380,7 @@ export async function createAiJob(
         const sameRequest =
           existing.pullRequestId === input.pullRequestId &&
           (unit
-            ? unit.unitVersionId && reviewUnitStorageMode() === "versioned"
+            ? unit.unitVersionId
               ? existing.unitVersionId === unit.unitVersionId
               : existing.unitId === unit.unitId
             : existing.unitId === null && existing.unitVersionId === null) &&

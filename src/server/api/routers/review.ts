@@ -1438,9 +1438,9 @@ export const reviewRouter = createTRPCRouter({
             sql`select pg_advisory_xact_lock(hashtext(${`review-signoffs:${input.pullRequestId}:${ctx.auth.userId}`}))`,
           );
           await holdSnapshotPublication(tx, [current]);
-          // Every sign-off names its pull request, so reading review state
-          // from versions takes them back by it; from rows, by the units of
-          // every revision.
+          // A sign-off on a unit read from versions names its pull request,
+          // so it is taken back by it; one on a unit read from rows, by the
+          // units of every revision read from rows.
           const withdrawn = await tx
             .update(signOffs)
             .set({ invalidatedAt: new Date() })
@@ -1449,7 +1449,15 @@ export const reviewRouter = createTRPCRouter({
                 eq(signOffs.userId, ctx.auth.userId),
                 isNull(signOffs.invalidatedAt),
                 reviewUnitStorageMode() === "versioned"
-                  ? eq(signOffs.pullRequestId, input.pullRequestId)
+                  ? or(
+                      eq(signOffs.pullRequestId, input.pullRequestId),
+                      inArray(
+                        signOffs.unitId,
+                        pullRequestUnitIds(tx, input.pullRequestId, {
+                          readFromRows: true,
+                        }),
+                      ),
+                    )
                   : inArray(
                       signOffs.unitId,
                       pullRequestUnitIds(tx, input.pullRequestId),
@@ -3796,6 +3804,7 @@ export const reviewRouter = createTRPCRouter({
           tx,
           ctx.auth.userId,
           memberInputs,
+          { snapshotId: file.snapshotId },
         );
         const writes: PersistedSignOff[] = [];
         for (const { unitId } of memberInputs) {
@@ -3879,35 +3888,35 @@ export const reviewRouter = createTRPCRouter({
           return { snapshotFileId: file.id, unreviewedUnitIds: [] };
         }
         // Taking a file back withdraws every revision's sign-off of its
-        // units: by their stable keys reading from versions, through every
-        // revision's units with those keys reading from rows.
+        // units: by their stable keys when the snapshot is read from
+        // versions, through every revision's units with those keys when it
+        // is read from rows.
         const stableKeys = members.map(({ stableKey }) => stableKey);
-        const withdrawn =
-          reviewUnitStorageMode() === "versioned"
-            ? await invalidateSignOffsOnStableKeys(
-                tx,
-                ctx.auth.userId,
-                file.pullRequestId,
-                stableKeys,
-              )
-            : await tx
-                .update(signOffs)
-                .set({ invalidatedAt: new Date() })
-                .where(
-                  and(
-                    eq(signOffs.userId, ctx.auth.userId),
-                    isNull(signOffs.invalidatedAt),
-                    inArray(
-                      signOffs.unitId,
-                      (
-                        await unitsWithStableKeys(tx, [
-                          { pullRequestId: file.pullRequestId, stableKeys },
-                        ])
-                      ).map(({ id }) => id),
-                    ),
+        const withdrawn = readsUnitVersions(file)
+          ? await invalidateSignOffsOnStableKeys(
+              tx,
+              ctx.auth.userId,
+              file.pullRequestId,
+              stableKeys,
+            )
+          : await tx
+              .update(signOffs)
+              .set({ invalidatedAt: new Date() })
+              .where(
+                and(
+                  eq(signOffs.userId, ctx.auth.userId),
+                  isNull(signOffs.invalidatedAt),
+                  inArray(
+                    signOffs.unitId,
+                    (
+                      await unitsWithStableKeys(tx, [
+                        { pullRequestId: file.pullRequestId, stableKeys },
+                      ])
+                    ).map(({ id }) => id),
                   ),
-                )
-                .returning({ id: signOffs.id });
+                ),
+              )
+              .returning({ id: signOffs.id });
         recordSignOffChanges(tx, { removed: withdrawn.map(({ id }) => id) });
         if (input.sessionId) {
           const session = await tx.query.reviewSessions.findFirst({
