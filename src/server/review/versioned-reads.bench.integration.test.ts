@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, describe, expect, it } from "vitest";
 import {
   providerConnections,
   pullRequests,
   repositories,
+  reviewConceptLayouts,
+  reviewConceptMembers,
+  reviewConcepts,
   reviewSnapshots,
   reviewUnits,
   signOffs,
@@ -18,6 +21,10 @@ import { reviewRouter } from "~/server/api/routers/review";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
 import { overrideReviewUnitStorageMode } from "~/server/review/unit-storage-mode";
+import {
+  deleteReviewSnapshot,
+  type SnapshotDeletionStep,
+} from "~/server/sync/snapshot-deletion";
 import { storeUnitsAsVersions } from "~/test/unit-storage";
 import { persistSnapshotDependencyGraph } from "./unit-dependencies";
 
@@ -33,7 +40,10 @@ import { persistSnapshotDependencyGraph } from "./unit-dependencies";
  * The pull request has two revisions with ten units a file. The second
  * changes one unit in twenty, and the reviewer signed off a third of the
  * first revision's units, whose sign-offs the second revision carries where
- * the code did not change, as publication carries them.
+ * the code did not change, as publication carries them. The second revision
+ * groups each file's units into one concept, and in each mode a reviewer who
+ * has not signed off yet signs off one concept, which locks the grouping for
+ * them, before the workspace is read again.
  */
 const UNITS = Number(process.env.VERSIONED_READS_BENCH_UNITS ?? 0);
 const RUNS = Number(process.env.VERSIONED_READS_BENCH_RUNS ?? 7);
@@ -144,6 +154,51 @@ async function writeRevision(
   }
   units.sort((left, right) => left.reviewOrder - right.reviewOrder);
   const ids = units.map(({ id }) => id);
+  const [layout] = await db
+    .insert(reviewConceptLayouts)
+    .values({ snapshotId, source: "deterministic" })
+    .returning({ id: reviewConceptLayouts.id });
+  if (!layout) throw new Error("The bench layout was not written");
+  for (let offset = 0; offset < fileCount; offset += BATCH) {
+    const concepts = await db
+      .insert(reviewConcepts)
+      .values(
+        Array.from(
+          { length: Math.min(BATCH, fileCount - offset) },
+          (_, index) => ({
+            layoutId: layout.id,
+            stableKey: `concept:file-${offset + index}`,
+            title: `src/file-${offset + index}.ts`,
+            reviewOrder: offset + index,
+            changedLineCount: 4 * UNITS_PER_FILE,
+            fileCount: 1,
+          }),
+        ),
+      )
+      .returning({
+        id: reviewConcepts.id,
+        reviewOrder: reviewConcepts.reviewOrder,
+      });
+    const members = concepts.flatMap((concept) =>
+      units
+        .slice(
+          concept.reviewOrder * UNITS_PER_FILE,
+          (concept.reviewOrder + 1) * UNITS_PER_FILE,
+        )
+        .map((unit, memberOrder) => ({
+          layoutId: layout.id,
+          conceptId: concept.id,
+          unitId: unit.id,
+          snapshotId,
+          memberOrder,
+        })),
+    );
+    for (let start = 0; start < members.length; start += BATCH) {
+      await db
+        .insert(reviewConceptMembers)
+        .values(members.slice(start, start + BATCH));
+    }
+  }
   await db.transaction((tx) =>
     persistSnapshotDependencyGraph(tx, snapshotId, units, (unit) =>
       [1, 2, 7].flatMap((step) => {
@@ -155,13 +210,30 @@ async function writeRevision(
   return { snapshotId, ids };
 }
 
+/** A reviewer who has not signed off yet, one for each mode. */
+const lockingReviewers = {
+  legacy: `${fixture.ownerId}-legacy`,
+  versioned: `${fixture.ownerId}-versioned`,
+};
+
 afterAll(async () => {
   overrideReviewUnitStorageMode();
   if (UNITS === 0) return;
+  // One cascade over every row of two revisions outlasts the query timeout,
+  // so each snapshot is deleted a step at a time first.
+  const snapshots = await db
+    .select({ id: reviewSnapshots.id })
+    .from(reviewSnapshots)
+    .where(eq(reviewSnapshots.pullRequestId, fixture.pullRequestId));
+  /** Runs each deletion step in its own transaction. */
+  const step: SnapshotDeletionStep = (work) => db.transaction(work);
+  for (const { id } of snapshots) await deleteReviewSnapshot(step, id);
   await db
     .delete(pullRequests)
     .where(eq(pullRequests.id, fixture.pullRequestId));
-  await db.delete(users).where(eq(users.id, fixture.ownerId));
+  for (const userId of [fixture.ownerId, ...Object.values(lockingReviewers)]) {
+    await db.delete(users).where(eq(users.id, userId));
+  }
 });
 
 describe.skipIf(UNITS === 0)("reading a large pull request", () => {
@@ -178,6 +250,14 @@ describe.skipIf(UNITS === 0)("reading a large pull request", () => {
       userId: fixture.ownerId,
       role: "owner",
     });
+    for (const userId of Object.values(lockingReviewers)) {
+      await db.insert(users).values({ id: userId });
+      await db.insert(workspaceMembers).values({
+        workspaceId: fixture.workspaceId,
+        userId,
+        role: "member",
+      });
+    }
     await db.insert(providerConnections).values({
       id: fixture.connectionId,
       workspaceId: fixture.workspaceId,
@@ -244,6 +324,9 @@ describe.skipIf(UNITS === 0)("reading a large pull request", () => {
       "snapshot_file",
       "sign_off",
       "review_snapshot",
+      "review_concept_layout",
+      "review_concept",
+      "review_concept_member",
     ]) {
       await db.execute(sql.raw(`vacuum analyze open_review_duck_${table}`));
     }
@@ -281,6 +364,59 @@ describe.skipIf(UNITS === 0)("reading a large pull request", () => {
           `${mode} ${name}: median ${Math.round(median(times))} ms, fastest ${Math.round(Math.min(...times))} ms over ${RUNS} runs`,
         );
       }
+    }
+
+    for (const mode of ["legacy", "versioned"] as const) {
+      overrideReviewUnitStorageMode(mode);
+      const reviewer = createCallerFactory(reviewRouter)({
+        db,
+        auth: { userId: lockingReviewers[mode], has: () => true },
+        headers: new Headers(),
+      });
+      const before = await reviewer.workspace(input);
+      const layout = before.conceptLayout;
+      const concept = before.concepts[0];
+      if (!layout || !concept) throw new Error("expected a concept layout");
+      const locked = await timed(() =>
+        reviewer.signOffConcept({
+          layoutId: layout.id,
+          layoutVersion: layout.version,
+          conceptId: concept.id,
+          durationSeconds: concept.memberIds.length,
+        }),
+      );
+      const [personal] = await db
+        .select({ id: reviewConceptLayouts.id })
+        .from(reviewConceptLayouts)
+        .where(
+          and(
+            eq(reviewConceptLayouts.snapshotId, second.snapshotId),
+            eq(reviewConceptLayouts.userId, lockingReviewers[mode]),
+          ),
+        );
+      if (!personal) throw new Error("expected a personal layout");
+      const [copied] = await db
+        .select({
+          concepts: sql<number>`(select count(*)::int from ${reviewConcepts} where ${eq(reviewConcepts.layoutId, personal.id)})`,
+          members: sql<number>`(select count(*)::int from ${reviewConceptMembers} where ${eq(reviewConceptMembers.layoutId, personal.id)})`,
+        })
+        .from(sql`(select 1) as one`);
+      report(
+        `${mode} first concept sign-off: ${Math.round(locked.ms)} ms, personal layout holds ${copied?.concepts ?? 0} concepts and ${copied?.members ?? 0} member rows`,
+      );
+      await reviewer.workspace(input);
+      const times: number[] = [];
+      let after: Awaited<ReturnType<typeof reviewer.workspace>> | undefined;
+      for (let run = 0; run < RUNS; run++) {
+        const measured = await timed(() => reviewer.workspace(input));
+        times.push(measured.ms);
+        after = measured.value;
+      }
+      expect(after?.conceptLayout?.locked).toBe(true);
+      expect(after?.concepts.length).toBe(before.concepts.length);
+      report(
+        `${mode} workspace with a locked personal layout: median ${Math.round(median(times))} ms, fastest ${Math.round(Math.min(...times))} ms over ${RUNS} runs`,
+      );
     }
 
     /** Counts the workspace's units by review state as one mode read them. */
