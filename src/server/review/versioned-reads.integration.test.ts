@@ -759,4 +759,62 @@ describeEachUnitStorageMode("review state read from versions", (mode) => {
       expect(unitIds.has(comment.unitId)).toBe(true);
     }
   });
+
+  it("reads a row of a snapshot stored without versions as itself once its code changed", async () => {
+    const { workspace, byName } = await workspaceUnits();
+    const read3 = byName.get("read3");
+    if (!read3 || !workspace.snapshot) throw new Error("expected read3");
+    await caller().publishComment({
+      unitId: read3.id,
+      line: read3.startLine,
+      body: "Newest revision",
+    });
+    const earlier = await rowNamed(heads.b, "read3");
+    expect(earlier.semanticHash).not.toBe(
+      (await rowNamed(workspace.snapshot.id, "read3")).semanticHash,
+    );
+    await db
+      .update(reviewSnapshots)
+      .set({ unitStorage: 1 })
+      .where(eq(reviewSnapshots.id, heads.b));
+    try {
+      const discussion = await caller().unitDiscussion({ unitId: earlier.id });
+      expect(discussion.comments).toEqual([]);
+    } finally {
+      await db
+        .update(reviewSnapshots)
+        .set({ unitStorage: 2 })
+        .where(eq(reviewSnapshots.id, heads.b));
+    }
+  });
+
+  it.runIf(versioned)(
+    "checks the members of a snapshot stored without versions by their rows",
+    async () => {
+      const { workspace } = await workspaceUnits();
+      const snapshot = workspace.snapshot;
+      const file = workspace.files.find(
+        ({ path }) => path === "src/m9/module.ts",
+      );
+      if (!snapshot || !file) throw new Error("expected src/m9/module.ts");
+      await db
+        .update(reviewSnapshots)
+        .set({ unitStorage: 1 })
+        .where(eq(reviewSnapshots.id, snapshot.id));
+      try {
+        // Read from its rows, the code that returned is a change to review
+        // even though a review of it sits on an earlier revision's row.
+        const signed = await caller().signOffFile({
+          snapshotFileId: file.id,
+          durationSeconds: 1,
+        });
+        expect(signed.signedUnitIds).toHaveLength(1);
+      } finally {
+        await db
+          .update(reviewSnapshots)
+          .set({ unitStorage: 2 })
+          .where(eq(reviewSnapshots.id, snapshot.id));
+      }
+    },
+  );
 });

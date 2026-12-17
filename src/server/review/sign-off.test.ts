@@ -27,6 +27,7 @@ async function signOffFixture(options: {
                 1,
                 options.latest.requiresReReview ?? false,
                 "new-snapshot",
+                1,
                 "pr",
               ],
             ]
@@ -50,6 +51,7 @@ async function signOffFixture(options: {
                   "pr",
                   1,
                   "old-snapshot",
+                  1,
                   "repo",
                   42,
                   "pull-request-42",
