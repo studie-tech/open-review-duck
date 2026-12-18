@@ -203,7 +203,7 @@ describe("replyToThread on a revision retention retires", () => {
     ).toEqual([{ body: "Thanks" }]);
   });
 
-  it("does not fail a posted reply whose unit retention already removed", async () => {
+  it("keeps who wrote a posted reply whose unit retention already removed", async () => {
     remote.replyToInlineThread.mockImplementation(async () => {
       await db
         .delete(reviewUnitVersions)
@@ -218,5 +218,53 @@ describe("replyToThread on a revision retention retires", () => {
         body: "Thanks again",
       }),
     ).resolves.toMatchObject({ externalId: "reply-2" });
+    expect(
+      await db
+        .select({
+          userId: reviewComments.userId,
+          path: reviewComments.path,
+          unitVersionId: reviewComments.unitVersionId,
+          providerCommentExternalId: reviewComments.providerCommentExternalId,
+        })
+        .from(reviewComments)
+        .where(eq(reviewComments.body, "Thanks again")),
+    ).toEqual([
+      {
+        userId: fixture.userId,
+        path: "src/reply.ts",
+        unitVersionId: null,
+        providerCommentExternalId: expect.stringContaining("reply-2"),
+      },
+    ]);
+  });
+
+  it("does not fail a posted reply whose pull request was deleted", async () => {
+    const pullRequest = await db.query.pullRequests.findFirst({
+      where: eq(pullRequests.id, fixture.pullRequestId),
+    });
+    remote.replyToInlineThread.mockImplementation(async () => {
+      await db
+        .delete(pullRequests)
+        .where(eq(pullRequests.id, fixture.pullRequestId));
+      return { externalId: "reply-3" };
+    });
+
+    try {
+      await expect(
+        caller().replyToThread({
+          unitId: fixture.unitId,
+          threadExternalId: "thread-1",
+          body: "Thanks once more",
+        }),
+      ).resolves.toMatchObject({ externalId: "reply-3" });
+      expect(
+        await db
+          .select({ id: reviewComments.id })
+          .from(reviewComments)
+          .where(eq(reviewComments.body, "Thanks once more")),
+      ).toEqual([]);
+    } finally {
+      if (pullRequest) await db.insert(pullRequests).values(pullRequest);
+    }
   });
 });
