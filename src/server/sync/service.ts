@@ -28,7 +28,6 @@ import { analyzeFilesIncrementally } from "./incremental-analysis";
 import {
   loadPriorUnits,
   type PriorUnit,
-  PUBLISHED_UNIT_STORAGE,
   persistSnapshotAnalysis,
   prepareSnapshotAnalysis,
   publishUnitVersions,
@@ -439,7 +438,6 @@ export async function syncPullRequest(
         baseSha: confirmedRemote.baseSha,
         version: (currentSnapshot?.version ?? 0) + 1,
         analysisVersion: CURRENT_ANALYSIS_VERSION,
-        unitStorage: PUBLISHED_UNIT_STORAGE,
         ...versions.counts,
       })
       .returning();

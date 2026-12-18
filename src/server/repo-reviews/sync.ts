@@ -32,7 +32,6 @@ import {
 } from "~/server/storage/source-blobs";
 import {
   loadPriorUnits,
-  PUBLISHED_UNIT_STORAGE,
   persistSnapshotAnalysis,
   prepareSnapshotAnalysis,
   publishUnitVersions,
@@ -822,7 +821,6 @@ export async function syncRepositoryBranch(
         baseSha: previousSnapshot?.headSha ?? confirmed.sha,
         version: (currentSnapshot?.version ?? 0) + 1,
         analysisVersion: CURRENT_ANALYSIS_VERSION,
-        unitStorage: PUBLISHED_UNIT_STORAGE,
         ...versions.counts,
       })
       .returning();

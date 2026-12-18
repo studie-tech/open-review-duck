@@ -258,7 +258,6 @@ function pullRequestSnapshots(tx: Transaction, pullRequestId: string) {
       id: reviewSnapshots.id,
       version: reviewSnapshots.version,
       createdAt: reviewSnapshots.createdAt,
-      unitStorage: reviewSnapshots.unitStorage,
     })
     .from(reviewSnapshots)
     .where(eq(reviewSnapshots.pullRequestId, pullRequestId));
@@ -349,12 +348,6 @@ interface PlannedDeletion {
  * Chooses the next snapshot one pull request's retention deletes: one an
  * earlier sweep left half-deleted, or one {@link nextPrunableSnapshot} finds.
  *
- * A pull request with a snapshot whose units are not stored as versions
- * alone (`unitStorage` below 3), retired or not, loses none: deleting that
- * snapshot would cascade into the `review_unit` rows it still has and the
- * review state that names them. Those rows are dropped together, after which
- * every snapshot stores its units as versions alone.
- *
  * It runs without the publication lock; the sweep decides again under the
  * lock before it retires the snapshot.
  */
@@ -363,7 +356,6 @@ async function planNextDeletion(
   scope: RetentionScope,
 ): Promise<PlannedDeletion | undefined> {
   const snapshots = await pullRequestSnapshots(tx, scope.pullRequestId);
-  if (snapshots.some(({ unitStorage }) => unitStorage < 3)) return undefined;
   const retired = snapshots.find(isRetired);
   if (retired) return { snapshotId: retired.id, retired: true };
   const snapshotId = await nextPrunableSnapshot(
