@@ -6,7 +6,6 @@ import {
   pullRequests,
   repositories,
   reviewSnapshots,
-  reviewUnits,
   reviewWaits,
   signOffs,
   snapshotFiles,
@@ -15,15 +14,10 @@ import {
   workspaces,
 } from "@/drizzle/schema";
 import { db } from "~/server/db";
-import {
-  describeEachUnitStorageMode,
-  onRowSignOffs,
-  onRowWaits,
-  storeUnitsAsVersions,
-} from "~/test/unit-storage";
+import { insertUnits, keyedSignOffs, keyedWaits } from "~/test/unit-storage";
 import {
   hasSignOffSinceSnapshot,
-  latestMembersByStableKey,
+  latestVersionsOf,
   loadFileReviewFacts,
   loadFileUnitsWithReviewFacts,
   loadReviewerSnapshotState,
@@ -35,7 +29,6 @@ import {
   reviewStateForMembers,
   signedOffSinceSnapshot,
   snapshotReviewCounts,
-  unitsWithStableKeys,
 } from "./snapshot-units";
 
 const fixture = {
@@ -53,9 +46,14 @@ const secondPublished = new Date("2026-02-01T00:00:00Z");
 const HEAD = "b".repeat(40);
 const BASE = "0".repeat(40);
 
-/** Unit ids by snapshot and stable key, filled as the fixture is written. */
+/**
+ * Unit ids by snapshot and stable key, filled as the fixture is written. A
+ * unit whose code a later snapshot keeps has the same id in both.
+ */
 const unitIds = new Map<string, string>();
 const fileIds = new Map<string, string>();
+/** Version ids by the code they hold, so snapshots share unchanged code. */
+const versionIds = new Map<string, string>();
 
 /** Names one unit of one snapshot of the fixture. */
 function unitId(snapshot: "first" | "second", stableKey: string) {
@@ -73,7 +71,7 @@ interface SeedUnit {
   requiresReReview?: boolean;
 }
 
-/** Writes one snapshot with its files and units in the given review order. */
+/** Writes one snapshot and lists its units in the given review order. */
 async function seedSnapshot(
   label: "first" | "second",
   snapshot: { id: string; version: number; headSha: string; createdAt: Date },
@@ -84,43 +82,39 @@ async function seedSnapshot(
     pullRequestId: fixture.pullRequestId,
     baseSha: BASE,
   });
-  const paths = [...new Set(units.map(({ path }) => path))];
-  const files = await db
-    .insert(snapshotFiles)
-    .values(
-      paths.map((path) => ({
+  const listed = await insertUnits(
+    units.map((unit, reviewOrder) => {
+      const kind = unit.kind ?? "function";
+      const name = unit.name ?? unit.stableKey;
+      const semanticHash = unit.semanticHash ?? `semantic-${unit.stableKey}`;
+      const code = `${unit.stableKey}:${kind}:${name}:${semanticHash}`;
+      const id = versionIds.get(code) ?? randomUUID();
+      versionIds.set(code, id);
+      return {
+        id,
         snapshotId: snapshot.id,
-        path,
-        language: "typescript",
-        changeType: "modified" as const,
-      })),
-    )
-    .returning({ id: snapshotFiles.id, path: snapshotFiles.path });
-  for (const file of files) fileIds.set(`${label}:${file.path}`, file.id);
-  const inserted = await db
-    .insert(reviewUnits)
-    .values(
-      units.map((unit, reviewOrder) => ({
-        snapshotId: snapshot.id,
-        snapshotFileId: fileIds.get(`${label}:${unit.path}`),
         stableKey: unit.stableKey,
         path: unit.path,
         language: "typescript",
-        kind: unit.kind ?? "function",
-        name: unit.name ?? unit.stableKey,
+        kind,
+        name,
         startLine: reviewOrder + 1,
         endLine: reviewOrder + 2,
         contentHash: `content-${unit.semanticHash ?? unit.stableKey}`,
-        semanticHash: unit.semanticHash ?? `semantic-${unit.stableKey}`,
+        semanticHash,
         reviewOrder,
         requiresReReview: unit.requiresReReview ?? false,
-        createdAt: snapshot.createdAt,
-      })),
-    )
-    .returning({ id: reviewUnits.id, stableKey: reviewUnits.stableKey });
-  for (const unit of inserted) {
+      };
+    }),
+  );
+  for (const unit of listed) {
     unitIds.set(`${label}:${unit.stableKey}`, unit.id);
   }
+  const files = await db
+    .select({ id: snapshotFiles.id, path: snapshotFiles.path })
+    .from(snapshotFiles)
+    .where(eq(snapshotFiles.snapshotId, snapshot.id));
+  for (const file of files) fileIds.set(`${label}:${file.path}`, file.id);
 }
 
 beforeAll(async () => {
@@ -207,9 +201,8 @@ beforeAll(async () => {
     ],
   );
   await db.insert(signOffs).values(
-    onRowSignOffs([
-      // Reviewed on the first revision. A reviewer holds one sign-off on any
-      // code, which sits on the newest row that has it.
+    keyedSignOffs([
+      // Reviewed on the first revision, whose code the second keeps.
       {
         unitId: unitId("second", "carried"),
         userId: fixture.userId,
@@ -235,7 +228,7 @@ beforeAll(async () => {
   await db
     .insert(reviewWaits)
     .values(
-      onRowWaits([
+      keyedWaits([
         { unitId: unitId("second", "waiting"), userId: fixture.userId },
       ]),
     );
@@ -250,22 +243,13 @@ afterAll(async () => {
   await db.delete(users).where(eq(users.id, fixture.outsiderId));
 });
 
-describeEachUnitStorageMode("snapshot units", (mode) => {
-  const versioned = mode === "versioned";
-  const unitStorage = versioned ? 2 : 1;
+describe("snapshot units", () => {
   const secondSnapshot = {
     id: fixture.secondSnapshotId,
     pullRequestId: fixture.pullRequestId,
     version: 2,
     createdAt: secondPublished,
-    unitStorage,
   };
-
-  beforeAll(async () => {
-    // The fixture is written as rows; reading versions needs them stored as
-    // versions too, as the unit storage backfill stores them.
-    if (versioned) await storeUnitsAsVersions([fixture.pullRequestId]);
-  });
 
   describe("snapshot members and units", () => {
     it("lists a snapshot's members in review order with their file contexts", async () => {
@@ -342,10 +326,14 @@ describeEachUnitStorageMode("snapshot units", (mode) => {
       expect(
         keys(
           await loadSnapshotUnits(db, scope, {
-            ids: [unitId("second", "added"), unitId("first", "carried")],
+            ids: [
+              unitId("second", "added"),
+              unitId("first", "changed"),
+              unitId("first", "carried"),
+            ],
           }),
         ),
-      ).toEqual(["added"]);
+      ).toEqual(["carried", "added"]);
       expect(
         (
           await loadSnapshotUnits(
@@ -382,12 +370,10 @@ describeEachUnitStorageMode("snapshot units", (mode) => {
         pullRequestId: pullRequest.id,
       });
 
-      // Read from versions, the first revision's row names the version of the
-      // same code, which the newest revision still holds under the id of its
-      // own row.
-      const carried = versioned
-        ? { id: unitId("second", "carried"), version: 2 }
-        : { id: unitId("first", "carried"), version: 1 };
+      // The first revision's `carried` is the same code as the second's, so
+      // it resolves to the newest revision that holds it.
+      expect(unitId("first", "carried")).toBe(unitId("second", "carried"));
+      const carried = { id: unitId("second", "carried"), version: 2 };
       expect(
         (await resolveUnitsForMember(db, fixture.userId, named, select)).sort(
           (left, right) =>
@@ -417,12 +403,7 @@ describeEachUnitStorageMode("snapshot units", (mode) => {
         )
           .map(({ id }) => id)
           .sort(),
-      ).toEqual(
-        (versioned
-          ? [carried.id, unitId("second", "added")]
-          : [unitId("second", "added")]
-        ).sort(),
-      );
+      ).toEqual([carried.id, unitId("second", "added")].sort());
     });
 
     it("resolves the repository's provider connection with the unit", async () => {
@@ -437,12 +418,14 @@ describeEachUnitStorageMode("snapshot units", (mode) => {
       expect(scope?.connection?.id).toBe(fixture.connectionId);
     });
 
-    it("finds the newest member of each stable key and every earlier one", async () => {
-      const latest = await latestMembersByStableKey(
+    it("finds the member of each stable key in the newest snapshot", async () => {
+      const latest = await latestVersionsOf(
         db,
-        new Map([
-          [fixture.pullRequestId, new Set(["changed", "carried", "missing"])],
-        ]),
+        [
+          { stableKey: "changed", path: "src/x.ts" },
+          { stableKey: "carried", path: "src/x.ts" },
+          { stableKey: "missing", path: "src/x.ts" },
+        ].map((key) => ({ ...key, pullRequestId: fixture.pullRequestId })),
       );
       expect(
         latest
@@ -467,12 +450,6 @@ describeEachUnitStorageMode("snapshot units", (mode) => {
           requiresReReview: true,
         },
       ]);
-      const lineage = await unitsWithStableKeys(db, [
-        { pullRequestId: fixture.pullRequestId, stableKeys: ["changed"] },
-      ]);
-      expect(lineage.map(({ id }) => id).sort()).toEqual(
-        [unitId("first", "changed"), unitId("second", "changed")].sort(),
-      );
     });
   });
 
@@ -518,7 +495,6 @@ describeEachUnitStorageMode("snapshot units", (mode) => {
         db,
         fixture.userId,
         secondSnapshot,
-        { id: fixture.firstSnapshotId },
       );
       const states = reviewStateForMembers(members, reviewer, secondSnapshot);
       const byKey = Object.fromEntries(
@@ -534,7 +510,6 @@ describeEachUnitStorageMode("snapshot units", (mode) => {
         db,
         fixture.userId,
         secondSnapshot,
-        fixture.firstSnapshotId,
       );
       const perFile = Object.fromEntries(
         files.map(({ path, unitFacts }) => [
@@ -552,7 +527,6 @@ describeEachUnitStorageMode("snapshot units", (mode) => {
         db,
         fixture.userId,
         secondSnapshot,
-        fixture.firstSnapshotId,
         "src/x.ts",
         { id: true, stableKey: true },
       );
@@ -583,9 +557,8 @@ describeEachUnitStorageMode("snapshot units", (mode) => {
           snapshotId: fixture.firstSnapshotId,
           total: 4,
           // A sign-off names code, so the sign-offs on the second revision's
-          // unchanged `carried` and `current` count on the first revision
-          // too. Read from rows, only the sign-off on its own row does.
-          signed: versioned ? 3 : 1,
+          // unchanged `carried` and `current` count on the first revision too.
+          signed: 3,
           carried: 0,
           changed: 0,
           reviewableFiles: 2,
@@ -605,9 +578,7 @@ describeEachUnitStorageMode("snapshot units", (mode) => {
       expect(
         await hasSignOffSinceSnapshot(db, fixture.userId, {
           id: fixture.firstSnapshotId,
-          createdAt: firstPublished,
           pullRequestId: fixture.pullRequestId,
-          unitStorage,
         }),
       ).toBe(true);
       expect(

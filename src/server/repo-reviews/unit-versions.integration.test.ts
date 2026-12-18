@@ -12,10 +12,8 @@ import {
   repositoryBranchMonitors,
   reviewComments,
   reviewConceptLayouts,
-  reviewConceptMembers,
   reviewConcepts,
   reviewSnapshots,
-  reviewUnits,
   reviewUnitVersions,
   reviewWaits,
   signOffs,
@@ -25,7 +23,10 @@ import {
   workspaces,
 } from "@/drizzle/schema";
 import { db } from "~/server/db";
-import { snapshotReviewCounts } from "~/server/review/snapshot-units";
+import {
+  loadSnapshotUnits,
+  snapshotReviewCounts,
+} from "~/server/review/snapshot-units";
 import { UNIT_FLAGS } from "~/server/sync/persist-snapshot-analysis";
 import { snapshotPublicationLockKey } from "~/server/sync/publication-lock";
 import { pruneUnlistedUnitVersions } from "~/server/sync/retention";
@@ -34,7 +35,6 @@ import {
   type SnapshotDeletionStep,
 } from "~/server/sync/snapshot-deletion";
 import { UNIT_VERSION_PAYLOAD_COLUMNS } from "~/server/sync/unit-version";
-import { materializeUnitRows, snapshotUnitRowCount } from "~/test/unit-storage";
 
 const modelId = `unit-versions-${randomUUID()}`;
 
@@ -116,12 +116,7 @@ function moduleSource(index: number, revision = 0) {
   ].join("\n");
 }
 
-/**
- * Points the provider at a new head and publishes it as the newest snapshot.
- * One published as versions alone is then given its unit rows, so every
- * snapshot's versions can be compared with its rows and review state written
- * against both.
- */
+/** Points the provider at a new head and publishes it as the newest snapshot. */
 async function publish(sha: string, revisions = new Map<number, number>()) {
   branch.sha = sha.padEnd(40, "0");
   branch.files = new Map(
@@ -131,30 +126,23 @@ async function publish(sha: string, revisions = new Map<number, number>()) {
     ]),
   );
   const result = await syncRepositoryBranch(db, fixture.monitorId);
-  const published = await db.query.reviewSnapshots.findFirst({
-    where: eq(reviewSnapshots.id, result.snapshotId),
-  });
-  if (published?.unitStorage !== 2) {
-    expect(published?.unitStorage).toBe(3);
-    expect(await snapshotUnitRowCount(result.snapshotId)).toBe(0);
-    await materializeUnitRows([result.snapshotId]);
-  }
   const snapshot = await db.query.reviewSnapshots.findFirst({
     where: eq(reviewSnapshots.id, result.snapshotId),
   });
   if (!snapshot) throw new Error("expected a published snapshot");
+  expect(snapshot.unitStorage).toBe(3);
   return snapshot;
 }
 
-/** The version columns a unit row also has, with the same values. */
-const SHARED_COLUMNS = UNIT_VERSION_PAYLOAD_COLUMNS.filter(
+/** The columns a version's payload digest covers, without the analysis version. */
+const PAYLOAD_COLUMNS = UNIT_VERSION_PAYLOAD_COLUMNS.filter(
   (column) => column !== "analysisVersion",
 );
 
-/** Picks the version payload columns a unit row also has. */
-function sharedPayload(row: Record<string, unknown>) {
+/** Picks the payload columns of a version. */
+function payloadOf(row: Record<string, unknown>) {
   return Object.fromEntries(
-    SHARED_COLUMNS.map((column) => [column, row[column] ?? null]),
+    PAYLOAD_COLUMNS.map((column) => [column, row[column] ?? null]),
   );
 }
 
@@ -199,37 +187,28 @@ async function allVersionIds() {
 }
 
 /**
- * Checks that a snapshot's versions, arrays, counts and concept members say
- * what its unit rows say: the same units per file in the same order, with the
- * same payloads, review orders, depths and flags.
+ * Checks that a snapshot lists each of its units once, as a version of its
+ * pull request and analysis, in review order within the file that holds it,
+ * with the flags its code and the previous snapshot give it, and that its
+ * counts and shared concepts agree with what it lists.
  */
-async function expectVersionsMatchRows(
+async function expectListedVersions(
   snapshotId: string,
   previousSnapshotId?: string,
 ) {
   const snapshot = await db.query.reviewSnapshots.findFirst({
     where: eq(reviewSnapshots.id, snapshotId),
   });
-  expect(snapshot?.unitStorage).toBe(2);
-  const units = await db
-    .select()
-    .from(reviewUnits)
-    .where(eq(reviewUnits.snapshotId, snapshotId));
+  expect(snapshot?.unitStorage).toBe(3);
   const previousKeys = new Set(
-    previousSnapshotId
-      ? (
-          await db
-            .select({ stableKey: reviewUnits.stableKey })
-            .from(reviewUnits)
-            .where(eq(reviewUnits.snapshotId, previousSnapshotId))
-        ).map(({ stableKey }) => stableKey)
-      : [],
+    previousSnapshotId ? (await versionIdByKey(previousSnapshotId)).keys() : [],
   );
   const files = await db
     .select()
     .from(snapshotFiles)
     .where(eq(snapshotFiles.snapshotId, snapshotId));
   const ids = files.flatMap(({ unitIds }) => unitIds ?? []);
+  expect(ids.length).toBeGreaterThan(0);
   expect(new Set(ids).size).toBe(ids.length);
   const versions = await versionsById(ids);
   expect(versions.size).toBe(ids.length);
@@ -238,25 +217,24 @@ async function expectVersionsMatchRows(
     expect(version.analysisVersion).toBe(snapshot?.analysisVersion);
   }
   for (const file of files) {
-    const expected = units
-      .filter((unit) => unit.path === file.path)
-      .sort((left, right) => left.reviewOrder - right.reviewOrder)
-      .map((unit) => ({
-        payload: sharedPayload(unit),
-        reviewOrder: unit.reviewOrder,
-        depth: unit.depth,
-        flags:
-          (unit.requiresReReview ? UNIT_FLAGS.requiresReReview : 0) |
-          (previousKeys.has(unit.stableKey) ? UNIT_FLAGS.existedBefore : 0) |
-          (unit.kind === "file" ? UNIT_FLAGS.fileContext : 0),
-      }));
-    const actual = (file.unitIds ?? []).map((id, index) => ({
-      payload: sharedPayload(versions.get(id) ?? {}),
-      reviewOrder: file.unitReviewOrders?.[index],
-      depth: file.unitDepths?.[index],
-      flags: file.unitFlags?.[index],
-    }));
-    expect(actual).toEqual(expected);
+    const unitIds = file.unitIds ?? [];
+    expect(file.unitReviewOrders).toHaveLength(unitIds.length);
+    expect(file.unitDepths).toHaveLength(unitIds.length);
+    expect(file.unitFlags).toHaveLength(unitIds.length);
+    const orders = file.unitReviewOrders ?? [];
+    expect(orders).toEqual([...orders].sort((left, right) => left - right));
+    for (const [index, id] of unitIds.entries()) {
+      const version = versions.get(id);
+      expect(version?.path).toBe(file.path);
+      const flags = file.unitFlags?.[index] ?? 0;
+      expect({
+        existedBefore: (flags & UNIT_FLAGS.existedBefore) !== 0,
+        fileContext: (flags & UNIT_FLAGS.fileContext) !== 0,
+      }).toEqual({
+        existedBefore: previousKeys.has(version?.stableKey ?? ""),
+        fileContext: version?.kind === "file",
+      });
+    }
   }
   const [counts] = await snapshotReviewCounts(db, fixture.userId, [snapshotId]);
   expect({
@@ -268,12 +246,8 @@ async function expectVersionsMatchRows(
     changedUnitCount: counts?.changed,
     reviewableFileCount: counts?.reviewableFiles,
   });
-  const keyByUnitId = new Map(units.map((unit) => [unit.id, unit.stableKey]));
   const concepts = await db
-    .select({
-      id: reviewConcepts.id,
-      memberUnitIds: reviewConcepts.memberUnitIds,
-    })
+    .select({ memberUnitIds: reviewConcepts.memberUnitIds })
     .from(reviewConcepts)
     .innerJoin(
       reviewConceptLayouts,
@@ -287,14 +261,10 @@ async function expectVersionsMatchRows(
     );
   expect(concepts.length).toBeGreaterThan(0);
   for (const concept of concepts) {
-    const members = await db
-      .select({ unitId: reviewConceptMembers.unitId })
-      .from(reviewConceptMembers)
-      .where(eq(reviewConceptMembers.conceptId, concept.id))
-      .orderBy(asc(reviewConceptMembers.memberOrder));
-    expect(
-      (concept.memberUnitIds ?? []).map((id) => versions.get(id)?.stableKey),
-    ).toEqual(members.map(({ unitId }) => keyByUnitId.get(unitId)));
+    expect(concept.memberUnitIds?.length).toBeGreaterThan(0);
+    for (const id of concept.memberUnitIds ?? []) {
+      expect(versions.has(id)).toBe(true);
+    }
   }
 }
 
@@ -309,12 +279,11 @@ function caller() {
 
 /** Finds a reviewable unit of a snapshot by name. */
 async function unitNamed(snapshotId: string, name: string) {
-  const unit = await db.query.reviewUnits.findFirst({
-    where: and(
-      eq(reviewUnits.snapshotId, snapshotId),
-      eq(reviewUnits.name, name),
-    ),
-  });
+  const [unit] = await loadSnapshotUnits(
+    db,
+    { snapshotId },
+    { names: [name], include: "reviewable" },
+  );
   if (!unit) throw new Error(`expected a unit named ${name}`);
   return unit;
 }
@@ -399,60 +368,51 @@ describe("review unit versions", () => {
 
   it("writes each unit of a snapshot as a version its files list", async () => {
     heads.a = await publish("a1");
-    await expectVersionsMatchRows(heads.a.id);
+    await expectListedVersions(heads.a.id);
     const listed = await listedVersionIds(heads.a.id);
     expect(await allVersionIds()).toEqual(new Set(listed));
     heads.b = await publish("b1");
-    await expectVersionsMatchRows(heads.b.id, heads.a.id);
+    await expectListedVersions(heads.b.id, heads.a.id);
   });
 
   it("reuses the versions of unchanged units and inserts only the changed ones", async () => {
     const before = await allVersionIds();
     const previousByKey = await versionIdByKey(heads.b.id);
     heads.c = await publish("c1", changed);
-    await expectVersionsMatchRows(heads.c.id, heads.b.id);
+    await expectListedVersions(heads.c.id, heads.b.id);
 
-    const previousRows = new Map(
-      (
-        await db
-          .select()
-          .from(reviewUnits)
-          .where(eq(reviewUnits.snapshotId, heads.b.id))
-      ).map((unit) => [unit.stableKey, unit]),
-    );
-    const rows = await db
-      .select()
-      .from(reviewUnits)
-      .where(eq(reviewUnits.snapshotId, heads.c.id));
     const currentByKey = await versionIdByKey(heads.c.id);
+    const versions = await versionsById([
+      ...previousByKey.values(),
+      ...currentByKey.values(),
+    ]);
     let changedUnits = 0;
-    for (const unit of rows) {
-      const previous = previousRows.get(unit.stableKey);
+    for (const [key, id] of currentByKey) {
+      const previousId = previousByKey.get(key);
+      const previous = previousId ? versions.get(previousId) : undefined;
       const same =
         previous !== undefined &&
-        JSON.stringify(sharedPayload(previous)) ===
-          JSON.stringify(sharedPayload(unit));
+        JSON.stringify(payloadOf(previous)) ===
+          JSON.stringify(payloadOf(versions.get(id) ?? {}));
       if (same) {
-        expect(currentByKey.get(unit.stableKey)).toBe(
-          previousByKey.get(unit.stableKey),
-        );
+        expect(id).toBe(previousId);
       } else {
         changedUnits += 1;
-        expect(before.has(currentByKey.get(unit.stableKey) ?? "")).toBe(false);
+        expect(before.has(id)).toBe(false);
       }
     }
     expect(changedUnits).toBeGreaterThan(0);
-    expect(changedUnits).toBeLessThan(rows.length / 2);
+    expect(changedUnits).toBeLessThan(currentByKey.size / 2);
     const after = await allVersionIds();
     expect(after.size).toBe(before.size + changedUnits);
   });
 
   it("names an older version again when the code returns to it", async () => {
     heads.d = await publish("d1");
-    await expectVersionsMatchRows(heads.d.id, heads.c.id);
+    await expectListedVersions(heads.d.id, heads.c.id);
     const before = await allVersionIds();
     heads.e = await publish("e1", changed);
-    await expectVersionsMatchRows(heads.e.id, heads.d.id);
+    await expectListedVersions(heads.e.id, heads.d.id);
 
     // e compares the changed module with d exactly as c compared it with b,
     // so it lists the versions c created, which d does not list.
@@ -711,16 +671,11 @@ describe("review unit versions", () => {
 
   it("names the members' versions on a concept layout a reviewer writes", async () => {
     const snapshot = heads.e;
-    const reviewable = (
-      await db
-        .select({
-          id: reviewUnits.id,
-          path: reviewUnits.path,
-          kind: reviewUnits.kind,
-        })
-        .from(reviewUnits)
-        .where(eq(reviewUnits.snapshotId, snapshot.id))
-    ).filter(({ kind }) => kind !== "file");
+    const reviewable = await loadSnapshotUnits(
+      db,
+      { snapshotId: snapshot.id },
+      { include: "reviewable", columns: { id: true, path: true } },
+    );
     const byPath = new Map<string, string[]>();
     for (const unit of reviewable) {
       byPath.set(unit.path, [...(byPath.get(unit.path) ?? []), unit.id]);
@@ -732,73 +687,32 @@ describe("review unit versions", () => {
     expect(concepts.some(({ memberUnitIds }) => memberUnitIds.length > 1)).toBe(
       true,
     );
-    const keyByUnitId = new Map(
-      (
-        await db
-          .select({ id: reviewUnits.id, stableKey: reviewUnits.stableKey })
-          .from(reviewUnits)
-          .where(eq(reviewUnits.snapshotId, snapshot.id))
-      ).map(({ id, stableKey }) => [id, stableKey]),
-    );
-    let expectedVersion = 1;
-    /**
-     * Writes the reviewer's layout and reads back each concept's stored
-     * version ids beside its members' stable keys in member order.
-     */
-    const replace = async () => {
-      const { layoutId, version } = await caller().replacePersonalConceptLayout(
-        {
-          pullRequestId: fixture.pullRequestId,
-          snapshotId: snapshot.id,
-          expectedVersion,
-          source: "manual",
-          concepts,
-        },
-      );
-      expectedVersion = version;
-      const written = await db
-        .select({
-          id: reviewConcepts.id,
-          memberUnitIds: reviewConcepts.memberUnitIds,
-        })
-        .from(reviewConcepts)
-        .where(eq(reviewConcepts.layoutId, layoutId));
-      return Promise.all(
-        written.map(async (concept) => ({
-          memberUnitIds: concept.memberUnitIds,
-          memberKeys: (
-            await db
-              .select({ unitId: reviewConceptMembers.unitId })
-              .from(reviewConceptMembers)
-              .where(eq(reviewConceptMembers.conceptId, concept.id))
-              .orderBy(asc(reviewConceptMembers.memberOrder))
-          ).map(({ unitId }) => keyByUnitId.get(unitId)),
-        })),
-      );
-    };
-
-    // A snapshot stored without versions has none to name.
-    await db
-      .update(reviewSnapshots)
-      .set({ unitStorage: 1 })
-      .where(eq(reviewSnapshots.id, snapshot.id));
-    const unversioned = await replace().finally(() =>
-      db
-        .update(reviewSnapshots)
-        .set({ unitStorage: 2 })
-        .where(eq(reviewSnapshots.id, snapshot.id)),
-    );
-    expect(unversioned).toHaveLength(concepts.length);
-    for (const concept of unversioned) expect(concept.memberUnitIds).toBeNull();
-
-    const versioned = await replace();
-    const versions = await versionsById(await listedVersionIds(snapshot.id));
-    expect(versioned).toHaveLength(concepts.length);
-    for (const concept of versioned) {
-      expect(
-        (concept.memberUnitIds ?? []).map((id) => versions.get(id)?.stableKey),
-      ).toEqual(concept.memberKeys);
+    const listed = new Set(await listedVersionIds(snapshot.id));
+    for (const { memberUnitIds } of concepts) {
+      for (const id of memberUnitIds) expect(listed.has(id)).toBe(true);
     }
+
+    const { layoutId } = await caller().replacePersonalConceptLayout({
+      pullRequestId: fixture.pullRequestId,
+      snapshotId: snapshot.id,
+      expectedVersion: 1,
+      source: "manual",
+      concepts,
+    });
+    const written = await db
+      .select({
+        title: reviewConcepts.title,
+        memberUnitIds: reviewConcepts.memberUnitIds,
+      })
+      .from(reviewConcepts)
+      .where(eq(reviewConcepts.layoutId, layoutId));
+    expect(
+      written.sort((left, right) => left.title.localeCompare(right.title)),
+    ).toEqual(
+      [...concepts].sort((left, right) =>
+        left.title.localeCompare(right.title),
+      ),
+    );
     await db
       .delete(reviewConceptLayouts)
       .where(
@@ -818,7 +732,11 @@ describe("review unit versions", () => {
       .select()
       .from(signOffs)
       .where(
-        and(eq(signOffs.unitId, signed.id), isNull(signOffs.invalidatedAt)),
+        and(
+          eq(signOffs.userId, fixture.userId),
+          eq(signOffs.unitVersionId, signed.id),
+          isNull(signOffs.invalidatedAt),
+        ),
       );
     expect(signOff).toMatchObject({
       pullRequestId: fixture.pullRequestId,
@@ -841,7 +759,12 @@ describe("review unit versions", () => {
     const [wait] = await db
       .select()
       .from(reviewWaits)
-      .where(eq(reviewWaits.unitId, waited.id));
+      .where(
+        and(
+          eq(reviewWaits.userId, fixture.userId),
+          eq(reviewWaits.stableKey, waited.stableKey),
+        ),
+      );
     expect(wait).toMatchObject({
       pullRequestId: fixture.pullRequestId,
       stableKey: waited.stableKey,
@@ -879,31 +802,35 @@ describe("review unit versions", () => {
     expect(job.unitVersionId).toBe(versions.get(asked.stableKey));
     await db.delete(aiJobs).where(eq(aiJobs.id, job.id));
 
-    // Giving the next snapshot its rows moves the sign-off and the wait on
-    // its unchanged code onto them, with the same columns, and the next
-    // snapshot lists the same version.
+    // The next snapshot lists the same versions for the unchanged code, so
+    // the sign-off and the wait apply to it as they are.
     const next = await publish("f1", changed);
-    const nextVersions = await versionIdByKey(next.id);
     const carried = await unitNamed(next.id, "read5");
-    const [carriedSignOff] = await db
+    expect(carried.id).toBe(signed.id);
+    const signedOnKey = await db
       .select()
       .from(signOffs)
-      .where(eq(signOffs.unitId, carried.id));
-    expect(carriedSignOff).toMatchObject({
-      pullRequestId: fixture.pullRequestId,
-      stableKey: carried.stableKey,
-      unitVersionId: nextVersions.get(carried.stableKey),
-    });
+      .where(
+        and(
+          eq(signOffs.userId, fixture.userId),
+          eq(signOffs.stableKey, carried.stableKey),
+        ),
+      );
+    expect(signedOnKey).toEqual([signOff]);
+    const [counts] = await snapshotReviewCounts(db, fixture.userId, [next.id]);
+    expect(counts?.signed).toBe(1);
     const carriedWaitUnit = await unitNamed(next.id, "read7");
-    const [carriedWait] = await db
+    expect(carriedWaitUnit.contentHash).toBe(waited.contentHash);
+    const waitsOnKey = await db
       .select()
       .from(reviewWaits)
-      .where(eq(reviewWaits.unitId, carriedWaitUnit.id));
-    expect(carriedWait).toMatchObject({
-      pullRequestId: fixture.pullRequestId,
-      stableKey: carriedWaitUnit.stableKey,
-      contentHash: carriedWaitUnit.contentHash,
-    });
+      .where(
+        and(
+          eq(reviewWaits.userId, fixture.userId),
+          eq(reviewWaits.stableKey, carriedWaitUnit.stableKey),
+        ),
+      );
+    expect(waitsOnKey).toEqual([wait]);
   });
 
   it("stores each unit's version on sign-offs written together", async () => {
@@ -927,7 +854,6 @@ describe("review unit versions", () => {
     });
     const written = await db
       .select({
-        unitId: signOffs.unitId,
         pullRequestId: signOffs.pullRequestId,
         stableKey: signOffs.stableKey,
         unitVersionId: signOffs.unitVersionId,
@@ -935,8 +861,9 @@ describe("review unit versions", () => {
       .from(signOffs)
       .where(
         and(
+          eq(signOffs.userId, fixture.userId),
           inArray(
-            signOffs.unitId,
+            signOffs.unitVersionId,
             units.map(({ id }) => id),
           ),
           isNull(signOffs.invalidatedAt),
@@ -944,17 +871,18 @@ describe("review unit versions", () => {
       );
     expect(
       written.sort((left, right) =>
-        String(left.unitId).localeCompare(String(right.unitId)),
+        String(left.unitVersionId).localeCompare(String(right.unitVersionId)),
       ),
     ).toEqual(
       units
         .map((unit) => ({
-          unitId: unit.id,
           pullRequestId: fixture.pullRequestId,
           stableKey: unit.stableKey,
           unitVersionId: versions.get(unit.stableKey),
         }))
-        .sort((left, right) => left.unitId.localeCompare(right.unitId)),
+        .sort((left, right) =>
+          String(left.unitVersionId).localeCompare(String(right.unitVersionId)),
+        ),
     );
     expect(
       new Set(written.map(({ unitVersionId }) => unitVersionId)).size,
@@ -1008,7 +936,7 @@ describe("review unit versions", () => {
       throw new Error("expected the file in the older snapshot");
 
     // The older snapshot lists the version again after the deletion began and
-    // before it deletes versions, as a conversion of that snapshot would.
+    // before it deletes versions.
     let listedAgain = false;
     /** Runs each step on its own, listing the version before the first locked one. */
     const step: SnapshotDeletionStep = async (work, options) => {

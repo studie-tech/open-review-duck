@@ -12,7 +12,6 @@ import {
   repositoryBranchMonitors,
   repositoryBranchSyncRuns,
   reviewSnapshots,
-  reviewUnits,
   signOffs,
   snapshotFiles,
   users,
@@ -21,7 +20,7 @@ import {
 } from "@/drizzle/schema";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
-import { signOffKeyOfRow } from "~/test/unit-storage";
+import { insertUnits, signOffKeyOfUnit } from "~/test/unit-storage";
 import { repoReviewsRouter } from "./repo-reviews";
 
 const fixture = {
@@ -277,11 +276,10 @@ describe("repoReviews.list", () => {
         changeType: "added",
       },
     ]);
-    await db.insert(reviewUnits).values(
+    await insertUnits(
       unitIds.map((id, index) => ({
         id,
         snapshotId: fixture.snapshotId,
-        snapshotFileId: reviewableFileId,
         stableKey: `list-unit-${index}`,
         path: "src/reviewable.ts",
         language: "typescript",
@@ -300,10 +298,10 @@ describe("repoReviews.list", () => {
         { unitId: unitIds[0] ?? "", userId: fixture.userId },
         { unitId: unitIds[1] ?? "", userId: fixture.otherUserId },
         { unitId: unitIds[2] ?? "", userId: fixture.userId },
-      ].map((signOff) => ({
+      ].map(({ unitId, ...signOff }) => ({
         ...signOff,
-        semanticHash: "d",
-        ...signOffKeyOfRow(signOff.unitId),
+        semanticHash: "d".repeat(64),
+        ...signOffKeyOfUnit(unitId),
       })),
     );
     try {

@@ -1,23 +1,11 @@
-import {
-  and,
-  asc,
-  eq,
-  getTableName,
-  gt,
-  inArray,
-  isNull,
-  sql,
-} from "drizzle-orm";
+import { and, asc, eq, getTableName, gt, inArray, sql } from "drizzle-orm";
 import {
   reviewConceptDependencies,
   reviewConceptLayouts,
-  reviewConceptMembers,
   reviewConcepts,
   reviewSnapshots,
-  reviewUnits,
   reviewUnitVersions,
   reviewWaits,
-  signOffs,
   snapshotFiles,
 } from "@/drizzle/schema";
 import {
@@ -28,39 +16,33 @@ import { runCooperatively } from "~/server/analysis/cooperative";
 import type { AnalyzedUnit, SourceFile } from "~/server/analysis/types";
 import type { db as database } from "~/server/db";
 import { persistSnapshotDependencyGraph } from "~/server/review/unit-dependencies";
-import {
-  hasUnitRows,
-  type PublishedUnitStorage,
-} from "~/server/review/unit-storage-mode";
 import { canCarryReviewWait } from "~/server/review/waiting";
 import {
   indexSourceLines,
   persistedUnitSourceRange,
   previousSourceRange,
 } from "./source-range";
-import {
-  unitVersionBlobIds,
-  unitVersionDigest,
-  unitVersionPayload,
-} from "./unit-version";
+import { unitVersionDigest, unitVersionPayload } from "./unit-version";
 
 type Database = typeof database;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
-// A review unit row has 27 columns; 500 rows stay well inside the protocol's
+const CONCEPT_INSERT_BATCH_SIZE = 500;
+const CONCEPT_DEPENDENCY_INSERT_BATCH_SIZE = 1_000;
+// A version row has 26 columns; 500 rows stay well inside the protocol's
 // 65,535-parameter ceiling while a whole-repository snapshot of ten thousand
 // units needs about twenty round trips.
-const UNIT_INSERT_BATCH_SIZE = 500;
-const CONCEPT_INSERT_BATCH_SIZE = 500;
-const CONCEPT_MEMBER_INSERT_BATCH_SIZE = 1_000;
-const CONCEPT_DEPENDENCY_INSERT_BATCH_SIZE = 1_000;
-const REVIEW_STATE_INSERT_BATCH_SIZE = 500;
-// A version row has 26 columns, like a unit row.
 const UNIT_VERSION_INSERT_BATCH_SIZE = 500;
 /** Stable keys one statement ending waits on changed code names. */
 const WAIT_RELEASE_BATCH_SIZE = 1_000;
 /** Files of the previous snapshot one read of its units covers. */
 const PRIOR_FILE_PAGE_SIZE = 500;
+
+/**
+ * The `unitStorage` a snapshot is published with: its units are the versions
+ * its `snapshot_file` arrays list.
+ */
+export const PUBLISHED_UNIT_STORAGE = 3;
 
 /**
  * The per-snapshot facts `snapshot_file."unitFlags"` records about each unit,
@@ -88,28 +70,11 @@ export interface PriorUnit {
   contentHash: string;
 }
 
-/** A row a snapshot's units were inserted as, as publication reads it back. */
-interface InsertedReviewUnit {
-  id: string;
-  stableKey: string;
-  semanticHash: string;
-  contentHash: string;
-}
-
 interface PersistSnapshotAnalysisInput {
   snapshotId: string;
   pullRequestId: string;
-  /** The `unitStorage` the snapshot was inserted with. */
-  unitStorage: PublishedUnitStorage;
   units: AnalyzedUnit[];
   storedFileByPath: ReadonlyMap<string, SnapshotAnalysisStoredFile>;
-  /**
-   * The snapshot's `snapshot_file` rows by path, which the `review_unit` rows
-   * of a snapshot stored both ways name.
-   */
-  snapshotFileByPath: ReadonlyMap<string, { id: string }>;
-  /** The snapshot published before this one, whose review state is carried. */
-  priorSnapshot?: { id: string; unitStorage: number };
   priorByKey: ReadonlyMap<string, PriorUnit>;
   reviewImpact: ReadonlyMap<string, boolean>;
   /** The snapshot's unit versions, from {@link publishUnitVersions}. */
@@ -493,25 +458,14 @@ export async function publishUnitVersions(
  * Reads the units of a published snapshot that the next one is compared
  * against: each unit's stable key and hashes.
  *
- * A snapshot stored as versions is read from its unit arrays, a few hundred
- * files a statement, so a whole repository's units are never held twice while
- * a result arrives; an older one from its `review_unit` rows.
+ * They are read from its unit arrays, a few hundred files a statement, so a
+ * whole repository's units are never held twice while a result arrives.
  */
 export async function loadPriorUnits(
   db: Pick<Database, "select">,
-  snapshot: { id: string; unitStorage: number } | undefined,
+  snapshot: { id: string } | undefined,
 ): Promise<PriorUnit[]> {
   if (!snapshot) return [];
-  if (snapshot.unitStorage < 2) {
-    return db
-      .select({
-        stableKey: reviewUnits.stableKey,
-        semanticHash: reviewUnits.semanticHash,
-        contentHash: reviewUnits.contentHash,
-      })
-      .from(reviewUnits)
-      .where(eq(reviewUnits.snapshotId, snapshot.id));
-  }
   const units: PriorUnit[] = [];
   for (let after: string | undefined; ; ) {
     const files = await db
@@ -557,31 +511,19 @@ export async function loadPriorUnits(
 /**
  * Counts a published snapshot's reviewable units, leaving out whole-file
  * context units: the count publication stored on it, or counted from its
- * unit arrays or rows when it stored none.
+ * unit arrays when it stored none.
  */
 export async function snapshotReviewableUnitCount(
-  db: Pick<Database, "select" | "$count">,
+  db: Pick<Database, "select">,
   snapshotId: string,
 ) {
   const [snapshot] = await db
-    .select({
-      reviewableUnitCount: reviewSnapshots.reviewableUnitCount,
-      unitStorage: reviewSnapshots.unitStorage,
-    })
+    .select({ reviewableUnitCount: reviewSnapshots.reviewableUnitCount })
     .from(reviewSnapshots)
     .where(eq(reviewSnapshots.id, snapshotId));
   if (!snapshot) return 0;
   if (snapshot.reviewableUnitCount !== null)
     return snapshot.reviewableUnitCount;
-  if (snapshot.unitStorage < 2) {
-    return db.$count(
-      reviewUnits,
-      and(
-        eq(reviewUnits.snapshotId, snapshotId),
-        sql`${reviewUnits.kind} <> 'file'`,
-      ),
-    );
-  }
   const [counted] = await db
     .select({
       count: sql<number>`count(*)::int`,
@@ -629,25 +571,18 @@ export function publishedUnitCounts(
 }
 
 /**
- * Persists a new snapshot's units, dependency graph and concepts, and carries
- * its review state.
+ * Persists a new snapshot's dependency graph and concepts, and ends the waits
+ * on code it changed.
  *
- * Every snapshot's units are the versions its `snapshot_file` arrays list,
- * and its concepts name their members by version. A snapshot stored both
- * ways (`unitStorage = 2`) also gets a `review_unit` row per unit and a
- * concept member row per member, and each reviewer's sign-offs and waits on
- * the previous snapshot are copied onto the rows of the code they still
- * cover, which is how every release that reads rows finds them.
+ * A snapshot's units are the versions its `snapshot_file` arrays list, and
+ * its concepts name their members by version. Review state is keyed by code,
+ * a sign-off by `(pullRequestId, userId, stableKey, semanticHash)` and a wait
+ * by `(pullRequestId, userId, stableKey, contentHash)`, so a reviewer's
+ * sign-off on unchanged code already names it and nothing is copied.
  *
- * A snapshot published as versions alone (`unitStorage = 3`) gets none of
- * these: review state is keyed by code, a sign-off by `(pullRequestId,
- * userId, stableKey, semanticHash)` and a wait by `(pullRequestId, userId,
- * stableKey, contentHash)`, so a reviewer's sign-off on unchanged code
- * already names it.
- *
- * Either way a wait ends when the code it watches changes, so the waits on
- * any code of the previous snapshot that this one changed or removed are
- * deleted, and code that returns later is not waited on again.
+ * A wait ends when the code it watches changes, so the waits on any code of
+ * the previous snapshot that this one changed or removed are deleted, and
+ * code that returns later is not waited on again.
  */
 export async function persistSnapshotAnalysis(
   tx: Transaction,
@@ -660,9 +595,6 @@ export async function persistSnapshotAnalysis(
       input.partitionFiles,
       input.storedFileByPath,
     ));
-  const insertedByKey = hasUnitRows(input)
-    ? await insertUnitRows(tx, input, prepared)
-    : undefined;
   const analyzedByKey = new Map(
     input.units.map((unit) => [unit.stableKey, unit]),
   );
@@ -731,37 +663,6 @@ export async function persistSnapshotAnalysis(
   const insertedConceptByKey = new Map(
     insertedConcepts.map((concept) => [concept.stableKey, concept]),
   );
-  if (insertedByKey) {
-    const conceptMemberRows = conceptDefinitions.flatMap((concept) => {
-      const insertedConcept = insertedConceptByKey.get(concept.stableKey);
-      if (!insertedConcept) return [];
-      return concept.memberStableKeys.map((stableKey, memberOrder) => {
-        const unit = insertedByKey.get(stableKey);
-        if (!unit) throw new Error(input.missingMemberError(stableKey));
-        return {
-          layoutId: baselineLayout.id,
-          conceptId: insertedConcept.id,
-          unitId: unit.id,
-          snapshotId: input.snapshotId,
-          memberOrder,
-        };
-      });
-    });
-    for (
-      let offset = 0;
-      offset < conceptMemberRows.length;
-      offset += CONCEPT_MEMBER_INSERT_BATCH_SIZE
-    ) {
-      await tx
-        .insert(reviewConceptMembers)
-        .values(
-          conceptMemberRows.slice(
-            offset,
-            offset + CONCEPT_MEMBER_INSERT_BATCH_SIZE,
-          ),
-        );
-    }
-  }
   const conceptDependencyRows = conceptDefinitions.flatMap((concept) => {
     const insertedConcept = insertedConceptByKey.get(concept.stableKey);
     if (!insertedConcept) return [];
@@ -793,7 +694,6 @@ export async function persistSnapshotAnalysis(
       );
   }
 
-  if (insertedByKey) await carryReviewState(tx, input, insertedByKey);
   await releaseWaitsOnChangedCode(
     tx,
     input.pullRequestId,
@@ -801,290 +701,6 @@ export async function persistSnapshotAnalysis(
     analyzedByKey,
   );
   return publishedUnitCounts(input.units, input.priorByKey, input.reviewImpact);
-}
-
-/**
- * Inserts a `review_unit` row for each of a snapshot's units, built a batch
- * at a time so a tree's rows are never all held, and returns them by stable
- * key.
- */
-async function insertUnitRows(
-  tx: Transaction,
-  input: PersistSnapshotAnalysisInput,
-  prepared: PreparedSnapshotAnalysis,
-) {
-  /** Builds one unit row. */
-  const unitValue = (unit: AnalyzedUnit) => {
-    const snapshotFile = input.snapshotFileByPath.get(unit.path);
-    const storedFile = input.storedFileByPath.get(unit.path);
-    if (!snapshotFile || !storedFile) {
-      throw new Error(`Source object is missing for ${unit.path}`);
-    }
-    const persistedSource = prepared.sourceRanges.get(unit.stableKey);
-    if (!persistedSource)
-      throw new Error(`Source range is missing for ${unit.stableKey}`);
-    return {
-      snapshotId: input.snapshotId,
-      snapshotFileId: snapshotFile.id,
-      ...unitVersionBlobIds(persistedSource, storedFile),
-      stableKey: unit.stableKey,
-      path: unit.path,
-      language: unit.language,
-      kind: unit.kind,
-      name: unit.name,
-      signature: unit.signature,
-      startLine: unit.startLine,
-      endLine: unit.endLine,
-      startByte: persistedSource.startByte,
-      endByte: persistedSource.endByte,
-      previousStartByte: persistedSource.previousStartByte,
-      previousEndByte: persistedSource.previousEndByte,
-      relatedRanges: unit.relatedRanges,
-      contentHash: unit.contentHash,
-      semanticHash: unit.semanticHash,
-      changeType: unit.changeType,
-      depth: unit.depth,
-      reviewOrder: unit.reviewOrder,
-      complexity: unit.complexity,
-      changedLineCount: unit.changedLineCount,
-      requiresReReview: unitRequiresReReview(
-        unit,
-        input.priorByKey,
-        input.reviewImpact,
-      ),
-    };
-  };
-  const insertedByKey = new Map<string, InsertedReviewUnit>();
-  for (
-    let offset = 0;
-    offset < input.units.length;
-    offset += UNIT_INSERT_BATCH_SIZE
-  ) {
-    const inserted = await tx
-      .insert(reviewUnits)
-      .values(
-        input.units
-          .slice(offset, offset + UNIT_INSERT_BATCH_SIZE)
-          .map(unitValue),
-      )
-      .returning({
-        id: reviewUnits.id,
-        stableKey: reviewUnits.stableKey,
-        semanticHash: reviewUnits.semanticHash,
-        contentHash: reviewUnits.contentHash,
-      });
-    for (const unit of inserted) insertedByKey.set(unit.stableKey, unit);
-  }
-  return insertedByKey;
-}
-
-/**
- * Copies each reviewer's active sign-offs and waits on the previous snapshot
- * onto the rows of a snapshot stored both ways.
- *
- * A sign-off is copied onto a unit whose semantics did not change, and a
- * wait onto one whose content did not. Review state on a previous snapshot
- * with rows is read from them, so each copy is of what a reader of that
- * snapshot's rows saw; on one stored as versions alone it is read by code,
- * one sign-off and one wait per reviewer and code. The caller holds the
- * publication lock that sign-off and undo paths wait for, so a review taken
- * back while the snapshot was analyzed is not copied as active.
- */
-async function carryReviewState(
-  tx: Transaction,
-  input: PersistSnapshotAnalysisInput,
-  insertedByKey: ReadonlyMap<string, InsertedReviewUnit>,
-) {
-  const prior = input.priorSnapshot;
-  if (!prior) return;
-  const signedKeys = new Set<string>();
-  const waitedKeys = new Set<string>();
-  for (const unit of insertedByKey.values()) {
-    const previous = input.priorByKey.get(unit.stableKey);
-    if (!previous) continue;
-    if (
-      previous.semanticHash === unit.semanticHash &&
-      !input.reviewImpact.get(unit.stableKey)
-    ) {
-      signedKeys.add(unit.stableKey);
-    }
-    if (canCarryReviewWait(previous.contentHash, unit.contentHash)) {
-      waitedKeys.add(unit.stableKey);
-    }
-  }
-  const versionIdByKey = input.versions.versionIdByKey;
-  const priorSignOffs = await priorActiveSignOffs(
-    tx,
-    input.pullRequestId,
-    prior,
-    [...signedKeys].map((stableKey) => ({
-      stableKey,
-      hash: input.priorByKey.get(stableKey)?.semanticHash ?? "",
-    })),
-  );
-  const carriedSignOffs = priorSignOffs.flatMap(({ stableKey, signOff }) => {
-    const unit = insertedByKey.get(stableKey);
-    if (!unit || !signedKeys.has(stableKey)) return [];
-    return [
-      {
-        unitId: unit.id,
-        userId: signOff.userId,
-        semanticHash: unit.semanticHash,
-        pullRequestId: input.pullRequestId,
-        stableKey,
-        unitVersionId: versionIdByKey.get(stableKey) ?? null,
-        note: signOff.note,
-        durationSeconds: signOff.durationSeconds,
-        signedOffAt: signOff.signedOffAt,
-      },
-    ];
-  });
-  for (
-    let offset = 0;
-    offset < carriedSignOffs.length;
-    offset += REVIEW_STATE_INSERT_BATCH_SIZE
-  ) {
-    await tx
-      .insert(signOffs)
-      .values(
-        carriedSignOffs.slice(offset, offset + REVIEW_STATE_INSERT_BATCH_SIZE),
-      );
-  }
-
-  const priorWaits = await priorReviewWaits(
-    tx,
-    input.pullRequestId,
-    prior,
-    [...waitedKeys].map((stableKey) => ({
-      stableKey,
-      hash: input.priorByKey.get(stableKey)?.contentHash ?? "",
-    })),
-  );
-  const carriedWaits = priorWaits.flatMap(({ stableKey, wait }) => {
-    const unit = insertedByKey.get(stableKey);
-    if (!unit || !waitedKeys.has(stableKey)) return [];
-    return [
-      {
-        unitId: unit.id,
-        userId: wait.userId,
-        pullRequestId: input.pullRequestId,
-        stableKey,
-        contentHash: unit.contentHash,
-        providerThreadIds: wait.providerThreadIds,
-        observedCommentIds: wait.observedCommentIds,
-        waitingSince: wait.waitingSince,
-      },
-    ];
-  });
-  for (
-    let offset = 0;
-    offset < carriedWaits.length;
-    offset += REVIEW_STATE_INSERT_BATCH_SIZE
-  ) {
-    await tx
-      .insert(reviewWaits)
-      .values(
-        carriedWaits.slice(offset, offset + REVIEW_STATE_INSERT_BATCH_SIZE),
-      );
-  }
-}
-
-/** A stable key and the hash of the code under it that review state names. */
-interface CodeOfKey {
-  stableKey: string;
-  hash: string;
-}
-
-/**
- * Reads the active sign-offs a previous snapshot shows: those on its rows,
- * or, for one stored as versions alone, each reviewer's earliest active
- * sign-off on each named code.
- */
-async function priorActiveSignOffs(
-  tx: Transaction,
-  pullRequestId: string,
-  prior: { id: string; unitStorage: number },
-  codes: readonly CodeOfKey[],
-) {
-  if (codes.length === 0) return [];
-  if (hasUnitRows(prior)) {
-    return tx
-      .select({ stableKey: reviewUnits.stableKey, signOff: signOffs })
-      .from(signOffs)
-      .innerJoin(reviewUnits, eq(reviewUnits.id, signOffs.unitId))
-      .where(
-        and(
-          eq(reviewUnits.snapshotId, prior.id),
-          isNull(signOffs.invalidatedAt),
-        ),
-      );
-  }
-  const signed = await tx
-    .selectDistinctOn([signOffs.userId, signOffs.stableKey])
-    .from(signOffs)
-    .where(
-      and(
-        eq(signOffs.pullRequestId, pullRequestId),
-        isNull(signOffs.invalidatedAt),
-        sql`(${signOffs.stableKey}, ${signOffs.semanticHash}) in (
-          select * from unnest(
-            ${sql.param(codes.map(({ stableKey }) => stableKey))}::text[],
-            ${sql.param(codes.map(({ hash }) => hash))}::text[]
-          )
-        )`,
-      ),
-    )
-    .orderBy(
-      signOffs.userId,
-      signOffs.stableKey,
-      signOffs.signedOffAt,
-      signOffs.id,
-    );
-  return signed.map((signOff) => ({
-    stableKey: signOff.stableKey ?? "",
-    signOff,
-  }));
-}
-
-/**
- * Reads the waits a previous snapshot shows: those on its rows, or, for one
- * stored as versions alone, each reviewer's newest wait on each named code.
- */
-async function priorReviewWaits(
-  tx: Transaction,
-  pullRequestId: string,
-  prior: { id: string; unitStorage: number },
-  codes: readonly CodeOfKey[],
-) {
-  if (codes.length === 0) return [];
-  if (hasUnitRows(prior)) {
-    return tx
-      .select({ stableKey: reviewUnits.stableKey, wait: reviewWaits })
-      .from(reviewWaits)
-      .innerJoin(reviewUnits, eq(reviewUnits.id, reviewWaits.unitId))
-      .where(eq(reviewUnits.snapshotId, prior.id));
-  }
-  const waits = await tx
-    .selectDistinctOn([reviewWaits.userId, reviewWaits.stableKey])
-    .from(reviewWaits)
-    .where(
-      and(
-        eq(reviewWaits.pullRequestId, pullRequestId),
-        sql`(${reviewWaits.stableKey}, ${reviewWaits.contentHash}) in (
-          select * from unnest(
-            ${sql.param(codes.map(({ stableKey }) => stableKey))}::text[],
-            ${sql.param(codes.map(({ hash }) => hash))}::text[]
-          )
-        )`,
-      ),
-    )
-    .orderBy(
-      reviewWaits.userId,
-      reviewWaits.stableKey,
-      sql`${reviewWaits.waitingSince} desc`,
-      reviewWaits.id,
-    );
-  return waits.map((wait) => ({ stableKey: wait.stableKey ?? "", wait }));
 }
 
 /**

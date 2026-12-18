@@ -6,7 +6,6 @@ vi.mock("~/env", () => ({
   env: {
     ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef",
     AI_MAX_DURATION_MS: 600_000,
-    REVIEW_UNIT_STORAGE: "legacy",
   },
 }));
 
@@ -20,6 +19,16 @@ vi.mock("ai", () => ({
   generateText: vi.fn(async () => {
     throw new Error("generateText must not be reached by these tests");
   }),
+}));
+
+const unitLookups = vi.hoisted((): string[][] => []);
+
+// Every unit the fixture names is a version.
+vi.mock("~/server/review/snapshot-units", () => ({
+  unitVersionIdsAmong: async (_db: unknown, ids: readonly string[]) => {
+    unitLookups.push([...ids]);
+    return new Set(ids);
+  },
 }));
 
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
@@ -137,7 +146,7 @@ interface EvidenceLink {
 function fakeDatabase(rows: readonly FindingRow[]) {
   const updates: RecordedUpdate[] = [];
   const links: EvidenceLink[] = [];
-  const unitLookups: unknown[] = [];
+  unitLookups.length = 0;
   /** Records one update statement with the expressions it is given. */
   const update = () => ({
     set: (values: Record<string, unknown>) => ({
@@ -147,25 +156,6 @@ function fakeDatabase(rows: readonly FindingRow[]) {
     }),
   });
   const db = {
-    // Every unit of the fixture is named by its row, and the row's snapshot
-    // lists a version of the same name for it.
-    execute: async (query: unknown) => {
-      unitLookups.push(query);
-      const { sql: text, params } = dialect.sqlToQuery(query as SQL);
-      const [ids] = params as [string[]];
-      if (text.includes(" as via")) {
-        return {
-          rows: ids.map((id) => ({
-            requested_id: id,
-            unit_id: id,
-            via: "row",
-          })),
-        };
-      }
-      return {
-        rows: ids.map((id) => ({ unit_id: id, version_id: `version-${id}` })),
-      };
-    },
     select: () => ({
       from: () => ({
         where: async () =>
@@ -339,17 +329,12 @@ describe("anchoring", () => {
       endLine: 7,
       unitId: "unit-alpha",
     });
-    expect(boundParams(updates[0]?.values.unitId)).toEqual([
+    // The units are checked to be versions once for every settled unit.
+    expect(boundParams(updates[0]?.values.unitVersionId)).toEqual([
       "f1",
       "unit-alpha",
     ]);
-    // The units are resolved, and their versions read, once for every
-    // settled unit.
-    expect(boundParams(updates[0]?.values.unitVersionId)).toEqual([
-      "f1",
-      "version-unit-alpha",
-    ]);
-    expect(unitLookups).toHaveLength(2);
+    expect(unitLookups).toEqual([["unit-alpha"]]);
   });
 
   it("keeps a snippet that matches nothing, in the file-level bucket", async () => {
@@ -420,7 +405,7 @@ describe("anchoring", () => {
       "f2",
       null,
     ]);
-    expect(boundParams(updates[0]?.values.unitId)).toEqual([
+    expect(boundParams(updates[0]?.values.unitVersionId)).toEqual([
       "f1",
       "unit-alpha",
       "f2",

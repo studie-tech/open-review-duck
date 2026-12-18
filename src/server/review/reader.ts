@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, lt } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import {
   pullRequests,
   repositories,
@@ -15,17 +15,9 @@ import {
   loadFileUnitsWithReviewFacts,
   memberReviewState,
 } from "~/server/review/snapshot-units";
-import { readsUnitVersions } from "~/server/review/unit-storage-mode";
 import { workspaceFileContext } from "~/server/review/units";
 
 type Database = typeof database;
-
-interface ReaderSnapshot {
-  id: string;
-  pullRequestId: string;
-  version: number;
-  headSha: string;
-}
 
 /** Authorizes a pull request for one reviewer, or refuses as not found. */
 async function assertAccessiblePullRequest(
@@ -66,24 +58,6 @@ const READER_UNIT_COLUMNS = {
   previousEndByte: true,
 } as const;
 
-/** The snapshot published just before the given one, when there is one. */
-async function precedingSnapshotId(db: Database, snapshot: ReaderSnapshot) {
-  if (snapshot.version <= 1) return null;
-  const [previous] = await db
-    .select({ id: reviewSnapshots.id })
-    .from(reviewSnapshots)
-    .where(
-      and(
-        eq(reviewSnapshots.pullRequestId, snapshot.pullRequestId),
-        lt(reviewSnapshots.version, snapshot.version),
-        publishedSnapshot(),
-      ),
-    )
-    .orderBy(desc(reviewSnapshots.version))
-    .limit(1);
-  return previous?.id ?? null;
-}
-
 /**
  * Lists every file of a pull request's newest snapshot with one character of
  * review state per unit.
@@ -97,7 +71,7 @@ export async function readerIndex(
   userId: string,
   pullRequestId: string,
 ) {
-  const [, [snapshot, previous]] = await Promise.all([
+  const [, [snapshot]] = await Promise.all([
     assertAccessiblePullRequest(db, userId, pullRequestId),
     db
       .select({
@@ -105,7 +79,6 @@ export async function readerIndex(
         pullRequestId: reviewSnapshots.pullRequestId,
         version: reviewSnapshots.version,
         headSha: reviewSnapshots.headSha,
-        unitStorage: reviewSnapshots.unitStorage,
       })
       .from(reviewSnapshots)
       .where(
@@ -115,15 +88,10 @@ export async function readerIndex(
         ),
       )
       .orderBy(desc(reviewSnapshots.version))
-      .limit(2),
+      .limit(1),
   ]);
   if (!snapshot) return { snapshot: null, files: [] };
-  const files = await loadFileReviewFacts(
-    db,
-    userId,
-    snapshot,
-    previous?.id ?? null,
-  );
+  const files = await loadFileReviewFacts(db, userId, snapshot);
   return {
     snapshot: {
       id: snapshot.id,
@@ -162,7 +130,6 @@ export async function readerFile(
         pullRequestId: reviewSnapshots.pullRequestId,
         version: reviewSnapshots.version,
         headSha: reviewSnapshots.headSha,
-        unitStorage: reviewSnapshots.unitStorage,
       })
       .from(reviewSnapshots)
       .where(
@@ -174,16 +141,10 @@ export async function readerFile(
       .limit(1),
   ]);
   if (!snapshot) throw new TRPCError({ code: "NOT_FOUND" });
-  // Units read from versions carry whether they existed before in their
-  // flags, so only a snapshot read from rows looks at the one before it.
-  const previousSnapshotId = readsUnitVersions(snapshot)
-    ? null
-    : await precedingSnapshotId(db, snapshot);
   const rows = await loadFileUnitsWithReviewFacts(
     db,
     userId,
     snapshot,
-    previousSnapshotId,
     input.path,
     READER_UNIT_COLUMNS,
   );

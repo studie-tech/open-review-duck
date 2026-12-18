@@ -15,14 +15,14 @@ import {
   repositories,
   reviewComments,
   reviewSnapshots,
-  reviewUnits,
+  reviewUnitVersions,
   users,
   workspaceMembers,
   workspaces,
 } from "@/drizzle/schema";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
-import { RETIRED_SNAPSHOT_MESSAGE } from "~/server/review/published-snapshots";
+import { insertUnits } from "~/test/unit-storage";
 import { reviewRouter } from "./review";
 
 const remote = vi.hoisted(() => ({
@@ -145,20 +145,22 @@ beforeEach(async () => {
       version: 2,
     },
   ]);
-  await db.insert(reviewUnits).values({
-    id: fixture.unitId,
-    snapshotId: fixture.olderSnapshotId,
-    stableKey: "reply",
-    path: "src/reply.ts",
-    language: "typescript",
-    kind: "function",
-    name: "reply",
-    startLine: 1,
-    endLine: 10,
-    contentHash: "h",
-    semanticHash: "h",
-    reviewOrder: 0,
-  });
+  await insertUnits([
+    {
+      id: fixture.unitId,
+      snapshotId: fixture.olderSnapshotId,
+      stableKey: "reply",
+      path: "src/reply.ts",
+      language: "typescript",
+      kind: "function",
+      name: "reply",
+      startLine: 1,
+      endLine: 10,
+      contentHash: "h",
+      semanticHash: "h",
+      reviewOrder: 0,
+    },
+  ]);
 });
 
 afterAll(async () => {
@@ -167,7 +169,7 @@ afterAll(async () => {
 });
 
 describe("replyToThread on a revision retention retires", () => {
-  it("refuses before posting when the revision is already retired", async () => {
+  it("refuses before posting when only a retired revision lists the unit", async () => {
     await retireOlderSnapshot();
 
     await expect(
@@ -176,10 +178,7 @@ describe("replyToThread on a revision retention retires", () => {
         threadExternalId: "thread-1",
         body: "Thanks",
       }),
-    ).rejects.toMatchObject({
-      code: "CONFLICT",
-      message: RETIRED_SNAPSHOT_MESSAGE,
-    });
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
     expect(remote.replyToInlineThread).not.toHaveBeenCalled();
   });
 
@@ -200,13 +199,15 @@ describe("replyToThread on a revision retention retires", () => {
       await db
         .select({ body: reviewComments.body })
         .from(reviewComments)
-        .where(eq(reviewComments.unitId, fixture.unitId)),
+        .where(eq(reviewComments.unitVersionId, fixture.unitId)),
     ).toEqual([{ body: "Thanks" }]);
   });
 
   it("does not fail a posted reply whose unit retention already removed", async () => {
     remote.replyToInlineThread.mockImplementation(async () => {
-      await db.delete(reviewUnits).where(eq(reviewUnits.id, fixture.unitId));
+      await db
+        .delete(reviewUnitVersions)
+        .where(eq(reviewUnitVersions.id, fixture.unitId));
       return { externalId: "reply-2" };
     });
 

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, isNull } from "drizzle-orm";
-import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { and, desc, eq, isNull } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   aiJobs,
   managedAiModels,
@@ -10,11 +10,8 @@ import {
   repositoryBranchMonitors,
   reviewComments,
   reviewConceptLayouts,
-  reviewConceptMembers,
   reviewConcepts,
   reviewSnapshots,
-  reviewUnitDependencies,
-  reviewUnits,
   reviewWaits,
   signOffs,
   snapshotFiles,
@@ -24,15 +21,7 @@ import {
 } from "@/drizzle/schema";
 import { db } from "~/server/db";
 import { deleteReviewSnapshot } from "~/server/sync/snapshot-deletion";
-import {
-  describeEachUnitStorageMode,
-  materializePullRequestRows,
-  materializeUnitRows,
-  publishingUnitStorage,
-  snapshotUnitRowCount,
-} from "~/test/unit-storage";
 import { readerFile, readerIndex } from "./reader";
-import { overrideReviewUnitStorageMode } from "./unit-storage-mode";
 
 const modelId = `versions-only-${randomUUID()}`;
 
@@ -122,9 +111,7 @@ afterAll(async () => {
   await db.delete(managedAiModels).where(eq(managedAiModels.modelId, modelId));
 });
 
-publishingUnitStorage(3);
-
-describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
+describe("snapshots stored as versions alone", () => {
   const fixture = {
     userId: `versions-only-${randomUUID()}`,
     workspaceId: randomUUID(),
@@ -145,12 +132,12 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
 
   /**
    * Points the provider at a new head and publishes it, checking that it is
-   * stored as versions alone.
+   * published as versions.
    */
   async function publish(sha: string, revisions = new Map<number, number>()) {
     // Analysis is cached by commit, so these heads are named apart from
     // other suites' heads.
-    branch.sha = `v${mode}${sha}`.padEnd(40, "0");
+    branch.sha = `v${sha}`.padEnd(40, "0");
     branch.files = new Map(
       Array.from({ length: MODULES }, (_value, index) => [
         `src/m${index}/module.ts`,
@@ -163,7 +150,6 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
       .from(reviewSnapshots)
       .where(eq(reviewSnapshots.id, snapshotId));
     expect(snapshot?.unitStorage).toBe(3);
-    expect(await snapshotUnitRowCount(snapshotId)).toBe(0);
     published.push(snapshotId);
     return snapshotId;
   }
@@ -306,7 +292,7 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
     await db.delete(users).where(eq(users.id, fixture.userId));
   });
 
-  it("publishes no rows and reads the workspace and the reader from versions", async () => {
+  it("reads the workspace and the reader from the versions a snapshot lists", async () => {
     const latest = published.at(-1) ?? "";
     const { workspace } = await workspaceUnits();
     const listed = await listedVersionIds(latest);
@@ -317,32 +303,6 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
     for (const concept of workspace.concepts) {
       for (const id of concept.memberIds) expect(listed.has(id)).toBe(true);
     }
-
-    const layouts = await db
-      .select({ id: reviewConceptLayouts.id })
-      .from(reviewConceptLayouts)
-      .where(eq(reviewConceptLayouts.snapshotId, latest));
-    expect(
-      await db
-        .select({ id: reviewConceptMembers.unitId })
-        .from(reviewConceptMembers)
-        .where(
-          inArray(
-            reviewConceptMembers.layoutId,
-            layouts.map(({ id }) => id),
-          ),
-        ),
-    ).toEqual([]);
-    expect(
-      await db
-        .select({ id: reviewUnitDependencies.unitId })
-        .from(reviewUnitDependencies)
-        .innerJoin(
-          reviewUnits,
-          eq(reviewUnits.id, reviewUnitDependencies.unitId),
-        )
-        .where(eq(reviewUnits.snapshotId, latest)),
-    ).toEqual([]);
 
     const index = await readerIndex(db, fixture.userId, fixture.pullRequestId);
     expect(index.snapshot?.id).toBe(latest);
@@ -368,10 +328,7 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
     if (!keep1) throw new Error("expected keep1");
     await caller().signOff({ unitId: keep1.id, durationSeconds: 1 });
     expect(await activeSignOffsOn(keep1.stableKey)).toEqual([
-      expect.objectContaining({
-        unitId: null,
-        unitVersionId: keep1.id,
-      }),
+      expect.objectContaining({ unitVersionId: keep1.id }),
     ]);
     expect((await unitNamed("keep1")).status).toBe("signed_off");
     expect((await caller().unreview({ unitId: keep1.id })).unreviewed).toBe(
@@ -487,8 +444,9 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
       .select()
       .from(reviewWaits)
       .where(eq(reviewWaits.pullRequestId, fixture.pullRequestId));
-    expect(waits).toHaveLength(2);
-    for (const wait of waits) expect(wait.unitId).toBeNull();
+    expect(waits.map(({ stableKey }) => stableKey).sort()).toEqual(
+      [keep0.stableKey, read4.stableKey].sort(),
+    );
 
     await publish("d1", new Map([[4, 1]]));
     expect((await unitNamed("keep0")).status).toBe("waiting");
@@ -578,7 +536,6 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
       .from(reviewComments)
       .where(eq(reviewComments.pullRequestId, fixture.pullRequestId));
     expect(stored).toMatchObject({
-      unitId: null,
       unitVersionId: keep6.id,
       path: keep6.path,
     });
@@ -603,7 +560,7 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
     }).finally(() => {
       deployment.local = true;
     });
-    expect(job).toMatchObject({ unitId: null, unitVersionId: asked.id });
+    expect(job).toMatchObject({ unitVersionId: asked.id });
     await db.delete(aiJobs).where(eq(aiJobs.id, job.id));
   });
 
@@ -652,123 +609,29 @@ describeEachUnitStorageMode("snapshots stored as versions alone", (mode) => {
     ).toBe(1);
   });
 
-  // Read from versions, the older row names the same version as the newest
-  // unit, which is signed off as itself.
-  it.runIf(mode === "legacy")(
-    "refuses a sign-off on an older row while its code waits on a newer snapshot",
-    async () => {
-      const [oldest, next] = published;
-      if (!oldest || !next) throw new Error("expected published snapshots");
-      await materializeUnitRows([oldest]);
-      const keep3 = await unitNamed("keep3");
-      threadOn(keep3, "keep3");
-      await caller().awaitResponse({ unitId: keep3.id });
-      branch.threads = [];
-      /** The row a snapshot given its rows holds for keep3. */
-      const rowIn = async (snapshotId: string) => {
-        const [row] = await db
-          .select({ id: reviewUnits.id })
-          .from(reviewUnits)
-          .where(
-            and(
-              eq(reviewUnits.snapshotId, snapshotId),
-              eq(reviewUnits.stableKey, keep3.stableKey),
-            ),
-          );
-        if (!row) throw new Error("expected the snapshot's row");
-        return row.id;
-      };
-      const older = await rowIn(oldest);
-      // The wait was written on a snapshot without rows and names none.
-      await expect(
-        caller().signOff({ unitId: older, durationSeconds: 1 }),
-      ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
-      // Given rows, the next snapshot holds the wait on its own row.
-      await materializeUnitRows([next]);
-      const [wait] = await db
-        .select({ unitId: reviewWaits.unitId })
-        .from(reviewWaits)
-        .where(eq(reviewWaits.stableKey, keep3.stableKey));
-      expect(wait?.unitId).toBe(await rowIn(next));
-      await expect(
-        caller().signOff({ unitId: older, durationSeconds: 1 }),
-      ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
-      expect(await activeSignOffsOn(keep3.stableKey)).toHaveLength(0);
-      await caller().releaseReviewWaits({ unitIds: [keep3.id] });
-    },
-  );
-
-  it.runIf(mode === "versioned")(
-    "reads a snapshot given its rows back the same from rows and from versions",
-    async () => {
-      const keep2 = await unitNamed("keep2");
-      threadOn(keep2, "keep2");
-      await caller().awaitResponse({ unitId: keep2.id });
-      branch.threads = [];
-      for (const name of ["read1", "keep7"]) {
-        await caller().signOff({
-          unitId: (await unitNamed(name)).id,
-          durationSeconds: 1,
-        });
-      }
-      const latest = await publish("f1", new Map([[1, 1]]));
-      const versioned = await statesByKey();
-      expect(Object.values(versioned).map(({ status }) => status)).toEqual(
-        expect.arrayContaining(["signed_off", "waiting", "changed"]),
-      );
-
-      // The newest snapshot gets its rows first, as the script's `--latest`
-      // gives them, and then every other one, as `--all` gives them, since a
-      // read of rows looks at earlier snapshots' rows too. Review state on
-      // the newest snapshot's rows stays there.
-      await materializeUnitRows([latest]);
-      await materializePullRequestRows([fixture.pullRequestId]);
-      const [snapshot] = await db
-        .select({ unitStorage: reviewSnapshots.unitStorage })
-        .from(reviewSnapshots)
-        .where(eq(reviewSnapshots.id, latest));
-      expect(snapshot?.unitStorage).toBe(2);
-      expect(await snapshotUnitRowCount(latest)).toBe(
-        (await listedVersionIds(latest)).size,
-      );
-      // Running it again changes nothing.
-      await materializePullRequestRows([fixture.pullRequestId]);
-      await materializeUnitRows([latest]);
-      expect(await snapshotUnitRowCount(latest)).toBe(
-        (await listedVersionIds(latest)).size,
-      );
-      const rows = await db
-        .select({ id: reviewUnits.id })
-        .from(reviewUnits)
-        .where(eq(reviewUnits.snapshotId, latest));
-      const rowIds = new Set(rows.map(({ id }) => id));
-      const keep7 = (
-        await activeSignOffsOn((await unitNamed("keep7")).stableKey)
-      )[0];
-      expect(rowIds.has(keep7?.unitId ?? "")).toBe(true);
-      const [wait] = await db
-        .select({ unitId: reviewWaits.unitId })
-        .from(reviewWaits)
-        .where(eq(reviewWaits.pullRequestId, fixture.pullRequestId));
-      expect(rowIds.has(wait?.unitId ?? "")).toBe(true);
-
-      try {
-        overrideReviewUnitStorageMode("legacy");
-        const legacy = await workspaceUnits();
-        for (const unit of legacy.workspace.units) {
-          expect(rowIds.has(unit.id)).toBe(true);
-        }
-        expect(await statesByKey()).toEqual(versioned);
-        const concepts = legacy.workspace.concepts.map(
-          ({ memberIds }) => memberIds.length,
-        );
-        expect(concepts.reduce((sum, count) => sum + count, 0)).toBe(
-          legacy.workspace.units.length,
-        );
-      } finally {
-        overrideReviewUnitStorageMode(mode);
-      }
-      expect(await statesByKey()).toEqual(versioned);
-    },
-  );
+  it("reads signed off, waiting and changed code after a publication", async () => {
+    const keep2 = await unitNamed("keep2");
+    threadOn(keep2, "keep2");
+    await caller().awaitResponse({ unitId: keep2.id });
+    branch.threads = [];
+    for (const name of ["read1", "keep7"]) {
+      await caller().signOff({
+        unitId: (await unitNamed(name)).id,
+        durationSeconds: 1,
+      });
+    }
+    await publish("f1", new Map([[1, 1]]));
+    const states = await statesByKey();
+    expect(states[keep2.stableKey]?.status).toBe("waiting");
+    expect(states[(await unitNamed("read1")).stableKey]).toMatchObject({
+      status: "changed",
+      changedSinceSignOff: true,
+    });
+    expect(states[(await unitNamed("keep7")).stableKey]?.status).toBe(
+      "signed_off",
+    );
+    await caller().releaseReviewWaits({
+      unitIds: [(await unitNamed("keep2")).id],
+    });
+  });
 });

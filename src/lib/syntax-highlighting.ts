@@ -479,7 +479,7 @@ export function knownLanguage(language: string) {
 /**
  * Names a language the grammars cover, or throws.
  *
- * `review_unit.language` is stored unconstrained, so a value that predates a
+ * `review_unit_version.language` is stored unconstrained, so a value that predates a
  * grammar being renamed or removed can reach the client. Callers that only
  * want to know whether a feature applies ask `knownLanguage` instead.
  */

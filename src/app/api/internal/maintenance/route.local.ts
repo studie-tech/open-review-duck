@@ -16,17 +16,12 @@ import { pruneExpiredRateLimits } from "~/server/security/rate-limit";
 import { pruneAllOrphanSourceBlobs } from "~/server/storage/source-blobs";
 import { pruneUnlistedUnitVersions } from "~/server/sync/retention";
 import {
-  unitStorageVerificationRequest,
-  verifyUnitStorage,
-} from "~/server/sync/unit-storage-verification";
-import {
   recoverAbandonedAiJobs,
   recoverAbandonedPullRequestSyncs,
 } from "~/server/workflows/recovery";
 import { pruneReviewSnapshotsAndDrain } from "~/server/workflows/retention-drain-start";
 import { reopenPendingFollowUps } from "~/server/workflows/service";
 import { maintainDueRepositories } from "~/server/workflows/sync-settlement";
-import { backfillUnitStorageAndContinue } from "~/server/workflows/unit-storage-backfill-start";
 
 /** Performs authenticated local retention for the appliance maintenance loop. */
 export async function POST(request: Request) {
@@ -35,12 +30,6 @@ export async function POST(request: Request) {
   }
   const deadline = Date.now() + 60_000;
   const params = new URL(request.url).searchParams;
-  let verification: ReturnType<typeof unitStorageVerificationRequest>;
-  try {
-    verification = unitStorageVerificationRequest(params, deadline);
-  } catch (cause) {
-    return invalidRequest(cause);
-  }
   const tasks = {
     repositoryBranches: () =>
       reconcileRepositoryBranchMonitors(db, {
@@ -54,8 +43,6 @@ export async function POST(request: Request) {
     aiRuns: () => recoverAbandonedAiJobs(db),
     snapshots: () => pruneReviewSnapshotsAndDrain(db, undefined, deadline),
     unitVersions: () => pruneUnlistedUnitVersions(db, deadline),
-    unitStorage: () => backfillUnitStorageAndContinue(db, deadline),
-    unitStorageVerification: () => verifyUnitStorage(db, verification),
     reviewStats: () => reconcileReviewStats(db, { deadline }),
     rateLimits: () => pruneExpiredRateLimits(db),
     streamLeases: () => pruneExpiredAiStreamLeases(db),

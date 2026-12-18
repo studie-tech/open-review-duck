@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import { rowStoredSnapshotLookup } from "~/test/row-stored-snapshots";
 
 const mocks = vi.hoisted(() => ({
   exists: vi.fn(),
@@ -10,6 +9,11 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("./index", () => ({ sourceObjectStore: mocks.sourceObjectStore }));
+// Each stub database answers the snapshot unit read with its own units.
+vi.mock("~/server/review/snapshot-units", () => ({
+  loadSnapshotUnits: (database: { units: () => Promise<unknown> }) =>
+    database.units(),
+}));
 
 import {
   pullRequestsMissingSnapshotSources,
@@ -31,10 +35,9 @@ function batchedDatabase(input: {
     selectDistinctOn: vi.fn(() => ({
       from: () => ({ where: () => ({ orderBy }) }),
     })),
-    select: rowStoredSnapshotLookup(),
     update: () => ({ set: () => ({ where: async () => undefined }) }),
+    units: vi.fn(async () => input.units),
     query: {
-      reviewUnits: { findMany: vi.fn(async () => input.units) },
       sourceBlobs: {
         findMany: vi.fn(async () =>
           input.blobIds.map((id) => ({
@@ -54,14 +57,11 @@ function batchedDatabase(input: {
 function databaseWithReadyBlobs(count: number) {
   const ids = Array.from({ length: count }, (_, index) => `blob-${index}`);
   return {
-    select: rowStoredSnapshotLookup(),
     update: () => ({ set: () => ({ where: async () => undefined }) }),
+    units: vi.fn(async () =>
+      ids.map((id) => ({ currentBlobId: id, previousBlobId: null })),
+    ),
     query: {
-      reviewUnits: {
-        findMany: vi.fn(async () =>
-          ids.map((id) => ({ currentBlobId: id, previousBlobId: null })),
-        ),
-      },
       sourceBlobs: {
         findMany: vi.fn(async () =>
           ids.map((id) => ({
@@ -82,14 +82,11 @@ describe("snapshot source availability", () => {
     mocks.exists.mockReset();
     mocks.exists.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
     const database = {
-      select: rowStoredSnapshotLookup(),
       update: () => ({ set: () => ({ where: async () => undefined }) }),
+      units: vi.fn(async () => [
+        { currentBlobId: "current", previousBlobId: "previous" },
+      ]),
       query: {
-        reviewUnits: {
-          findMany: vi.fn(async () => [
-            { currentBlobId: "current", previousBlobId: "previous" },
-          ]),
-        },
         sourceBlobs: {
           findMany: vi.fn(async () => [
             {
@@ -118,14 +115,11 @@ describe("snapshot source availability", () => {
     mocks.exists.mockReset();
     mocks.exists.mockRejectedValue(new Error("probe failed"));
     const database = {
-      select: rowStoredSnapshotLookup(),
       update: () => ({ set: () => ({ where: async () => undefined }) }),
+      units: vi.fn(async () => [
+        { currentBlobId: "current", previousBlobId: null },
+      ]),
       query: {
-        reviewUnits: {
-          findMany: vi.fn(async () => [
-            { currentBlobId: "current", previousBlobId: null },
-          ]),
-        },
         sourceBlobs: {
           findMany: vi.fn(async () => [
             {
@@ -148,14 +142,11 @@ describe("snapshot source availability", () => {
     mocks.exists.mockReset();
     mocks.exists.mockResolvedValue(true);
     const database = {
-      select: rowStoredSnapshotLookup(),
       update: () => ({ set: () => ({ where: async () => undefined }) }),
+      units: vi.fn(async () => [
+        { currentBlobId: "current", previousBlobId: null },
+      ]),
       query: {
-        reviewUnits: {
-          findMany: vi.fn(async () => [
-            { currentBlobId: "current", previousBlobId: null },
-          ]),
-        },
         sourceBlobs: {
           findMany: vi.fn(async () => [
             {
@@ -220,7 +211,7 @@ describe("snapshot source availability", () => {
         "pull-request-2",
       ]),
     ).resolves.toEqual(new Set(["pull-request-1", "pull-request-2"]));
-    expect(database.query.reviewUnits.findMany).not.toHaveBeenCalled();
+    expect(database.units).not.toHaveBeenCalled();
   });
 
   it("checks many pull requests with three queries and one probe per object", async () => {
@@ -253,7 +244,7 @@ describe("snapshot source availability", () => {
       ]),
     ).resolves.toEqual(new Set());
     expect(database.selectDistinctOn).toHaveBeenCalledTimes(1);
-    expect(database.query.reviewUnits.findMany).toHaveBeenCalledTimes(1);
+    expect(database.units).toHaveBeenCalledTimes(1);
     expect(database.query.sourceBlobs.findMany).toHaveBeenCalledTimes(1);
     expect(mocks.exists.mock.calls.map(([key]) => key)).toEqual([
       "objects/shared",

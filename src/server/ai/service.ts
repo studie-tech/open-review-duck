@@ -33,12 +33,9 @@ import { isLocalDeployment } from "~/server/deployment";
 import {
   aiJobsAboutNoUnit,
   loadSnapshotUnits,
-  recordUnitId,
-  snapshotUnitRecord,
-  unitVersionIdOfUnit,
+  snapshotListsUnit,
 } from "~/server/review/snapshot-units";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
-import { snapshotPublicationLockKey } from "~/server/sync/publication-lock";
 import { reviewJobTokenReservation } from "./turn-guards";
 import { nonReducingAiUsage, type TokenUsage } from "./usage";
 
@@ -90,14 +87,7 @@ async function jobScope(
   const local = isLocalDeployment();
   const [scopes, snapshot] = await Promise.all([
     db
-      .select({
-        workspace: workspaces,
-        subject: {
-          repositoryId: pullRequests.repositoryId,
-          number: pullRequests.number,
-          externalId: pullRequests.externalId,
-        },
-      })
+      .select({ workspace: workspaces })
       .from(pullRequests)
       .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))
       .innerJoin(workspaces, eq(repositories.workspaceId, workspaces.id))
@@ -161,7 +151,6 @@ async function jobScope(
     maxReviewTokens: preference?.maxReviewTokens ?? null,
     useManagedQuota: !local,
     workspaceId: scope.workspace.id,
-    subject: scope.subject,
   };
 }
 
@@ -302,45 +291,31 @@ export async function createAiJob(
     );
     await recoverAbandonedAiJobs(db, { pullRequestId: input.pullRequestId });
   }
-  // A job about one unit of the snapshot names its version when the snapshot
-  // is read from versions, and the `review_unit` row the snapshot holds for
-  // it when it has rows; a client names the unit as it reads it.
-  const unit = input.unitId
-    ? await snapshotUnitRecord(db, scope.snapshot, input.unitId)
-    : undefined;
+  // A job about one unit of the snapshot names its version, which is the id
+  // a client names the unit by.
+  const unit =
+    input.unitId &&
+    (await snapshotListsUnit(db, scope.snapshot.id, input.unitId))
+      ? { unitVersionId: input.unitId }
+      : undefined;
   const hasContext = input.unitId
     ? unit !== undefined
     : (
         await loadSnapshotUnits(
           db,
-          {
-            snapshotId: scope.snapshot.id,
-            unitStorage: scope.snapshot.unitStorage,
-          },
+          { snapshotId: scope.snapshot.id },
           { columns: { id: true }, order: "none", limit: 1 },
         )
       ).length > 0;
   if (!hasContext) throw new Error("No review context found");
   /** Matches the jobs about the same unit, or about none. */
   const sameUnit = unit
-    ? unit.unitVersionId !== null
-      ? eq(aiJobs.unitVersionId, unit.unitVersionId)
-      : eq(aiJobs.unitId, unit.unitId)
+    ? eq(aiJobs.unitVersionId, unit.unitVersionId)
     : aiJobsAboutNoUnit(aiJobs);
   if (scope.useManagedQuota) {
     await managedReservationPricing(db, scope.model);
   }
   return db.transaction(async (tx) => {
-    if (input.unitId) {
-      // The job names the unit's version as the snapshot lists it now; a
-      // snapshot is completed under its publication lock, so holding that
-      // off until the job is stored lets the completion see the job. It is
-      // taken before any other lock, so a start that waits for a publication
-      // holds nothing other job starts wait for.
-      await tx.execute(
-        sql`select pg_advisory_xact_lock_shared(hashtext(${snapshotPublicationLockKey(scope.subject)}))`,
-      );
-    }
     // A PR-wide lock survives snapshot refreshes and agent upgrades. Check
     // before reserving quota so simultaneous starts reuse the same run.
     if (
@@ -382,11 +357,7 @@ export async function createAiJob(
       if (existing) {
         const sameRequest =
           existing.pullRequestId === input.pullRequestId &&
-          (unit
-            ? unit.unitVersionId
-              ? existing.unitVersionId === unit.unitVersionId
-              : existing.unitId === unit.unitId
-            : existing.unitId === null && existing.unitVersionId === null) &&
+          existing.unitVersionId === (unit?.unitVersionId ?? null) &&
           existing.kind === input.kind &&
           existing.question === (input.question ?? null) &&
           existing.focusLine === (input.focusLine ?? null) &&
@@ -403,7 +374,7 @@ export async function createAiJob(
       // answer. Anything else keys on the unit it reads.
       const reviewScope = input.reviewScope ?? "pull_request";
       const reviewPurpose = input.reviewPurpose ?? "code";
-      const dedupeKey = `${scope.snapshot.id}:${input.userId}:${input.kind}:automatic:${input.layoutKey ?? unit?.unitVersionId ?? unit?.unitId ?? "pull-request"}:${reviewScope}:${reviewPurpose}:${input.ruleConfigDigest ?? "default-rules"}`;
+      const dedupeKey = `${scope.snapshot.id}:${input.userId}:${input.kind}:automatic:${input.layoutKey ?? unit?.unitVersionId ?? "pull-request"}:${reviewScope}:${reviewPurpose}:${input.ruleConfigDigest ?? "default-rules"}`;
       await tx.execute(
         sql`select pg_advisory_xact_lock(hashtext(${dedupeKey}))`,
       );
@@ -456,12 +427,7 @@ export async function createAiJob(
         workspaceId: scope.workspaceId,
         pullRequestId: input.pullRequestId,
         snapshotId: scope.snapshot.id,
-        unitId: unit?.unitId ?? null,
-        // A snapshot the backfill completes meanwhile lists the row's version
-        // by now: the publication lock above holds its completion off.
-        unitVersionId: unit
-          ? (unit.unitVersionId ?? unitVersionIdOfUnit(unit.unitId))
-          : null,
+        unitVersionId: unit?.unitVersionId ?? null,
         userId: input.userId,
         kind: input.kind,
         question: input.question,
@@ -572,10 +538,10 @@ export async function acceptAiJobResult(
     | "cost_limit" = "answered",
 ) {
   const job = await db.query.aiJobs.findFirst({
-    columns: { kind: true, unitId: true, unitVersionId: true },
+    columns: { kind: true, unitVersionId: true },
     where: eq(aiJobs.id, jobId),
   });
-  const jobUnitId = job ? recordUnitId(job) : null;
+  const jobUnitId = job?.unitVersionId ?? null;
   let scopedResult = result;
   if (job?.kind === "explain" && jobUnitId) {
     const [unit] = await hydrateReviewUnits(

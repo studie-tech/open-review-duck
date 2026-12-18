@@ -32,7 +32,7 @@ function reviewer(
     signOffs: [],
     waits: [],
     changedSinceSignOffKeys: new Set(),
-    previousStableKeys: new Set(),
+    newStableKeys: new Set(),
     ...overrides,
   };
 }
@@ -132,7 +132,7 @@ describe("reviewStateForMembers", () => {
     ],
     waits: [{ unitId: "waiting", waitingSince: after }],
     changedSinceSignOffKeys: new Set(["c"]),
-    previousStableKeys: new Set(["a", "b", "c", "d", "e", "g"]),
+    newStableKeys: new Set(["f"]),
   });
 
   it("derives each reviewer state in the members' order", () => {

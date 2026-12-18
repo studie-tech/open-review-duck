@@ -1,250 +1,291 @@
-import { and, eq, gte, inArray, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe } from "vitest";
+import { randomBytes } from "node:crypto";
+import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import {
   reviewSnapshots,
-  reviewUnits,
   reviewUnitVersions,
   reviewWaits,
   signOffs,
+  snapshotFiles,
 } from "@/drizzle/schema";
 import { db } from "~/server/db";
-import { unitRecordIdsOf } from "~/server/review/snapshot-units";
-import {
-  overridePublishedUnitStorage,
-  overrideReviewUnitStorageMode,
-  type PublishedUnitStorage,
-  type ReviewUnitStorageMode,
-  reviewUnitStorageMode,
-} from "~/server/review/unit-storage-mode";
-import { backfillUnitStorage } from "~/server/sync/unit-storage-backfill";
-import { materializeSnapshot } from "../../scripts/materialize-review-units.mjs";
+import { UNIT_FLAGS } from "~/server/sync/persist-snapshot-analysis";
 
-/** Both ways a snapshot is published, with rows first. */
-export const PUBLISHED_UNIT_STORAGES = [
-  2, 3,
-] as const satisfies readonly PublishedUnitStorage[];
+type Database = typeof db;
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+type Writer = Database | Transaction;
+
+type VersionColumns = Omit<
+  typeof reviewUnitVersions.$inferInsert,
+  "pullRequestId" | "payloadDigest" | "analysisVersion"
+>;
 
 /**
- * Publishes every snapshot of the calling suite with this `unitStorage`,
- * whatever the configured one is.
+ * A unit a fixture lists in a snapshot: the payload of its version, with the
+ * defaults a fixture leaves out, and what the snapshot records about it.
  */
-export function publishingUnitStorage(storage: PublishedUnitStorage) {
-  beforeAll(() => overridePublishedUnitStorage(storage));
-  afterAll(() => overridePublishedUnitStorage());
-}
+export type FixtureUnit = Omit<
+  VersionColumns,
+  "startByte" | "endByte" | "complexity" | "changedLineCount" | "changeType"
+> &
+  Partial<
+    Pick<
+      VersionColumns,
+      "startByte" | "endByte" | "complexity" | "changedLineCount" | "changeType"
+    >
+  > & {
+    snapshotId: string;
+    reviewOrder: number;
+    depth?: number;
+    requiresReReview?: boolean;
+    /**
+     * Whether an earlier revision held the stable key; by default, whether
+     * the pull request's newest published snapshot before this one lists it.
+     */
+    existedBefore?: boolean;
+  };
 
 /**
- * Runs `work` with every snapshot it publishes stored with this
- * `unitStorage`.
+ * Lists units in snapshots as publication does: each unit's payload is a
+ * `review_unit_version` of the snapshot's pull request, and the file it sits
+ * in lists it, in review order, with its depth and flags.
+ *
+ * A unit whose `id` names an existing version lists that version again. A
+ * file the snapshot does not hold yet is created with the unit's language and
+ * change type. Returns the units as listed, in the order given.
  */
-export async function withPublishedUnitStorage<T>(
-  storage: PublishedUnitStorage,
-  work: () => Promise<T>,
+export async function insertUnits(
+  units: readonly FixtureUnit[],
+  writer: Writer = db,
 ) {
-  overridePublishedUnitStorage(storage);
-  try {
-    return await work();
-  } finally {
-    overridePublishedUnitStorage();
+  const snapshotIds = [...new Set(units.map(({ snapshotId }) => snapshotId))];
+  if (snapshotIds.length === 0) return [];
+  const snapshots = new Map(
+    (
+      await writer
+        .select({
+          id: reviewSnapshots.id,
+          pullRequestId: reviewSnapshots.pullRequestId,
+          version: reviewSnapshots.version,
+          analysisVersion: reviewSnapshots.analysisVersion,
+        })
+        .from(reviewSnapshots)
+        .where(inArray(reviewSnapshots.id, snapshotIds))
+    ).map((snapshot) => [snapshot.id, snapshot]),
+  );
+  const listed = new Map<
+    FixtureUnit,
+    typeof reviewUnitVersions.$inferSelect & {
+      snapshotId: string;
+      reviewOrder: number;
+      depth: number;
+      requiresReReview: boolean;
+    }
+  >();
+  for (const snapshotId of snapshotIds) {
+    const snapshot = snapshots.get(snapshotId);
+    if (!snapshot) throw new Error(`No snapshot ${snapshotId}`);
+    const own = units.filter((unit) => unit.snapshotId === snapshotId);
+    const earlierKeys = await earlierStableKeys(writer, snapshot);
+    const values = own.map(
+      ({
+        snapshotId: _snapshotId,
+        reviewOrder: _reviewOrder,
+        depth: _depth,
+        requiresReReview: _requiresReReview,
+        existedBefore: _existedBefore,
+        ...payload
+      }) => ({
+        startByte: 0,
+        endByte: 0,
+        complexity: 1,
+        changedLineCount: 1,
+        changeType: "modified" as const,
+        ...payload,
+        pullRequestId: snapshot.pullRequestId,
+        payloadDigest: randomBytes(32),
+        analysisVersion: snapshot.analysisVersion,
+      }),
+    );
+    await writer
+      .insert(reviewUnitVersions)
+      .values(values)
+      .onConflictDoNothing({ target: reviewUnitVersions.id });
+    const named = values.flatMap(({ id }) => (id ? [id] : []));
+    const versions = new Map(
+      (named.length > 0
+        ? await writer
+            .select()
+            .from(reviewUnitVersions)
+            .where(inArray(reviewUnitVersions.id, named))
+        : []
+      ).map((version) => [version.id, version]),
+    );
+    // Versions inserted without an id are found again by their digest.
+    const digests = values.filter(({ id }) => !id);
+    for (const { payloadDigest } of digests) {
+      const [version] = await writer
+        .select()
+        .from(reviewUnitVersions)
+        .where(
+          and(
+            eq(reviewUnitVersions.pullRequestId, snapshot.pullRequestId),
+            eq(reviewUnitVersions.payloadDigest, payloadDigest),
+          ),
+        );
+      if (version)
+        versions.set(`digest:${payloadDigest.toString("hex")}`, version);
+    }
+    const members = own.map((unit, index) => {
+      const value = values[index];
+      const version = value?.id
+        ? versions.get(value.id)
+        : versions.get(`digest:${value?.payloadDigest.toString("hex")}`);
+      if (!version) throw new Error(`Unit ${unit.stableKey} was not stored`);
+      return {
+        unit,
+        version,
+        reviewOrder: unit.reviewOrder,
+        depth: unit.depth ?? 0,
+        requiresReReview: unit.requiresReReview ?? false,
+        existedBefore: unit.existedBefore ?? earlierKeys.has(version.stableKey),
+      };
+    });
+    const byPath = new Map<string, typeof members>();
+    for (const member of members) {
+      const list = byPath.get(member.version.path) ?? [];
+      list.push(member);
+      byPath.set(member.version.path, list);
+    }
+    for (const [path, added] of byPath) {
+      await listInFile(writer, snapshotId, path, added);
+    }
+    for (const member of members) {
+      listed.set(member.unit, {
+        ...member.version,
+        snapshotId,
+        reviewOrder: member.reviewOrder,
+        depth: member.depth,
+        requiresReReview: member.requiresReReview,
+      });
+    }
   }
-}
-
-/** Both places review units are read from, legacy first. */
-export const UNIT_STORAGE_MODES = [
-  "legacy",
-  "versioned",
-] as const satisfies readonly ReviewUnitStorageMode[];
-
-/**
- * Declares a suite once for each storage mode, with reads set to that mode
- * while its tests run. The suites run one after the other, so the second sees
- * whatever the first left behind.
- */
-export function describeEachUnitStorageMode(
-  name: string,
-  body: (mode: ReviewUnitStorageMode) => void,
-) {
-  describe.each(UNIT_STORAGE_MODES)(`${name} (%s reads)`, (mode) => {
-    beforeAll(() => overrideReviewUnitStorageMode(mode));
-    afterAll(() => overrideReviewUnitStorageMode());
-    body(mode);
+  return units.map((unit) => {
+    const row = listed.get(unit);
+    if (!row) throw new Error(`Unit ${unit.stableKey} was not listed`);
+    return row;
   });
 }
 
-/**
- * Stores every snapshot of these pull requests as versions too, as the unit
- * storage backfill does for snapshots published before versions existed,
- * including the keys of their review state.
- */
-export async function storeUnitsAsVersions(pullRequestIds: readonly string[]) {
-  for (let sweep = 0; sweep < 100; sweep++) {
-    const result = await backfillUnitStorage(db, Date.now() + 60_000, {
-      idleRatio: 0,
-      pullRequestIds,
-    });
-    if (result.setAside > 0) {
-      throw new Error("The backfill set a fixture snapshot aside");
-    }
-    if (!result.more) {
-      const unconverted = await db
-        .select({ id: reviewSnapshots.id })
-        .from(reviewSnapshots)
-        .where(
-          and(
-            inArray(reviewSnapshots.pullRequestId, [...pullRequestIds]),
-            eq(reviewSnapshots.unitStorage, 1),
-          ),
-        );
-      if (unconverted.length > 0) {
-        throw new Error("The backfill left a fixture snapshot unconverted");
-      }
-      return;
-    }
-  }
-  throw new Error("The backfill did not finish");
-}
-
-/**
- * Stores these pull requests' snapshots as versions when units are read from
- * versions, so a suite written against unit rows reads what it wrote in
- * whichever mode the run uses.
- */
-export async function storeUnitsAsVersionsWhenRead(
-  pullRequestIds: readonly string[],
+/** The stable keys the pull request's snapshot before this one lists. */
+async function earlierStableKeys(
+  writer: Writer,
+  snapshot: { pullRequestId: string; version: number },
 ) {
-  if (reviewUnitStorageMode() === "versioned") {
-    await storeUnitsAsVersions(pullRequestIds);
-  }
-}
-
-/** Counts the `review_unit` rows a snapshot holds. */
-export async function snapshotUnitRowCount(snapshotId: string) {
-  const rows = await db
-    .select({ id: reviewUnits.id })
-    .from(reviewUnits)
-    .where(eq(reviewUnits.snapshotId, snapshotId));
-  return rows.length;
-}
-
-/**
- * Gives these snapshots, published as versions alone, their `review_unit`
- * rows, as scripts/materialize-review-units.mjs does, so a suite reads them
- * as snapshots stored both ways (`unitStorage = 2`).
- */
-export async function materializeUnitRows(snapshotIds: readonly string[]) {
-  const client = await db.$client.connect();
-  try {
-    for (const snapshotId of snapshotIds) {
-      await materializeSnapshot(client, snapshotId);
-    }
-  } finally {
-    client.release();
-  }
-}
-
-/**
- * Gives every snapshot of these pull requests published as versions alone
- * its `review_unit` rows, oldest first, as the script's `--all` does; see
- * {@link materializeUnitRows}.
- */
-export async function materializePullRequestRows(
-  pullRequestIds: readonly string[],
-) {
-  const snapshots = await db
+  const [previous] = await writer
     .select({ id: reviewSnapshots.id })
     .from(reviewSnapshots)
     .where(
       and(
-        inArray(reviewSnapshots.pullRequestId, [...pullRequestIds]),
-        gte(reviewSnapshots.unitStorage, 3),
+        eq(reviewSnapshots.pullRequestId, snapshot.pullRequestId),
+        lt(reviewSnapshots.version, snapshot.version),
+        sql`${reviewSnapshots.version} > 0`,
       ),
     )
-    .orderBy(reviewSnapshots.pullRequestId, reviewSnapshots.version);
-  await materializeUnitRows(snapshots.map(({ id }) => id));
+    .orderBy(desc(reviewSnapshots.version))
+    .limit(1);
+  if (!previous) return new Set<string>();
+  const { rows } = await writer.execute<{ stableKey: string }>(sql`
+    select version."stableKey"
+    from ${snapshotFiles} file
+    cross join lateral unnest(file."unitIds") as member(id)
+    join ${reviewUnitVersions} version on version.id = member.id
+    where file."snapshotId" = ${previous.id}`);
+  return new Set(rows.map(({ stableKey }) => stableKey));
 }
 
-/**
- * The review key columns every write gives a sign-off on a `review_unit`
- * row, read from the row, for fixtures that insert sign-offs directly.
- */
-export function signOffKeyOfRow(unitId: string) {
-  return {
-    pullRequestId: sql<string>`(
-      select ${reviewSnapshots.pullRequestId} from ${reviewSnapshots}
-      join ${reviewUnits} on ${reviewUnits.snapshotId} = ${reviewSnapshots.id}
-      where ${reviewUnits.id} = ${unitId}
-    )`,
-    stableKey: sql<string>`(
-      select ${reviewUnits.stableKey} from ${reviewUnits}
-      where ${reviewUnits.id} = ${unitId}
-    )`,
-  };
-}
-
-/** The review key columns of a wait on a `review_unit` row; see {@link signOffKeyOfRow}. */
-export function waitKeyOfRow(unitId: string) {
-  return {
-    ...signOffKeyOfRow(unitId),
-    contentHash: sql<string>`(
-      select ${reviewUnits.contentHash} from ${reviewUnits}
-      where ${reviewUnits.id} = ${unitId}
-    )`,
-  };
-}
-
-/**
- * Gives sign-offs a fixture writes on `review_unit` rows the review keys of
- * their rows; see {@link signOffKeyOfRow}.
- */
-export function onRowSignOffs<Row extends { unitId: string }>(rows: Row[]) {
-  return rows.map((row) => ({ ...signOffKeyOfRow(row.unitId), ...row }));
-}
-
-/**
- * Gives waits a fixture writes on `review_unit` rows the review keys of
- * their rows; see {@link waitKeyOfRow}.
- */
-export function onRowWaits<Row extends { unitId: string }>(rows: Row[]) {
-  return rows.map((row) => ({ ...waitKeyOfRow(row.unitId), ...row }));
-}
-
-/**
- * Finds how review state stores a unit a client names: its `review_unit`
- * row, null in a snapshot without rows, its version, null in a snapshot
- * without versions, and its review keys.
- */
-async function reviewTargetOf(unitId: string) {
-  const record = (await unitRecordIdsOf(db, [unitId])).get(unitId);
-  if (!record) throw new Error(`No review unit ${unitId}`);
-  if (record.unitVersionId) {
-    const [version] = await db
-      .select({
-        pullRequestId: reviewUnitVersions.pullRequestId,
-        stableKey: reviewUnitVersions.stableKey,
-        contentHash: reviewUnitVersions.contentHash,
-        semanticHash: reviewUnitVersions.semanticHash,
-      })
-      .from(reviewUnitVersions)
-      .where(eq(reviewUnitVersions.id, record.unitVersionId));
-    if (version) return { ...record, ...version };
+/** Adds units to the arrays of one file of a snapshot, in review order. */
+async function listInFile(
+  writer: Writer,
+  snapshotId: string,
+  path: string,
+  added: ReadonlyArray<{
+    version: typeof reviewUnitVersions.$inferSelect;
+    reviewOrder: number;
+    depth: number;
+    requiresReReview: boolean;
+    existedBefore: boolean;
+  }>,
+) {
+  const [file] = await writer
+    .select()
+    .from(snapshotFiles)
+    .where(
+      and(
+        eq(snapshotFiles.snapshotId, snapshotId),
+        eq(snapshotFiles.path, path),
+      ),
+    )
+    .limit(1);
+  const entries = (file?.unitIds ?? []).map((id, index) => ({
+    id,
+    reviewOrder: file?.unitReviewOrders?.[index] ?? 0,
+    depth: file?.unitDepths?.[index] ?? 0,
+    flags: file?.unitFlags?.[index] ?? 0,
+  }));
+  for (const member of added) {
+    if (entries.some(({ id }) => id === member.version.id)) continue;
+    entries.push({
+      id: member.version.id,
+      reviewOrder: member.reviewOrder,
+      depth: member.depth,
+      flags:
+        (member.requiresReReview ? UNIT_FLAGS.requiresReReview : 0) |
+        (member.existedBefore ? UNIT_FLAGS.existedBefore : 0) |
+        (member.version.kind === "file" ? UNIT_FLAGS.fileContext : 0),
+    });
   }
-  const [row] = await db
+  entries.sort((left, right) => left.reviewOrder - right.reviewOrder);
+  const arrays = {
+    unitIds: entries.map(({ id }) => id),
+    unitReviewOrders: entries.map(({ reviewOrder }) => reviewOrder),
+    unitDepths: entries.map(({ depth }) => depth),
+    unitFlags: entries.map(({ flags }) => flags),
+  };
+  if (file) {
+    await writer
+      .update(snapshotFiles)
+      .set(arrays)
+      .where(eq(snapshotFiles.id, file.id));
+    return;
+  }
+  const [first] = added;
+  await writer.insert(snapshotFiles).values({
+    snapshotId,
+    path,
+    language: first?.version.language ?? "typescript",
+    changeType: first?.version.changeType ?? "modified",
+    ...arrays,
+  });
+}
+
+/** Reads the review keys of a unit version. */
+async function reviewTargetOf(unitId: string) {
+  const [version] = await db
     .select({
-      pullRequestId: reviewSnapshots.pullRequestId,
-      stableKey: reviewUnits.stableKey,
-      contentHash: reviewUnits.contentHash,
-      semanticHash: reviewUnits.semanticHash,
+      pullRequestId: reviewUnitVersions.pullRequestId,
+      stableKey: reviewUnitVersions.stableKey,
+      contentHash: reviewUnitVersions.contentHash,
+      semanticHash: reviewUnitVersions.semanticHash,
     })
-    .from(reviewUnits)
-    .innerJoin(reviewSnapshots, eq(reviewSnapshots.id, reviewUnits.snapshotId))
-    .where(eq(reviewUnits.id, record.unitId ?? unitId));
-  if (!row) throw new Error(`No review unit ${unitId}`);
-  return { ...record, ...row };
+    .from(reviewUnitVersions)
+    .where(eq(reviewUnitVersions.id, unitId));
+  if (!version) throw new Error(`No review unit ${unitId}`);
+  return version;
 }
 
 /**
  * Records sign-offs on units a client names, on their current code, with
- * the row, version and keys every write gives them.
+ * the version and keys every write gives them.
  */
 export async function insertSignOffs(
   entries: readonly (Partial<typeof signOffs.$inferInsert> & {
@@ -254,15 +295,14 @@ export async function insertSignOffs(
 ) {
   if (entries.length === 0) return [];
   const values = [];
-  for (const entry of entries) {
-    const target = await reviewTargetOf(entry.unitId);
+  for (const { unitId, ...entry } of entries) {
+    const target = await reviewTargetOf(unitId);
     values.push({
       semanticHash: target.semanticHash,
       pullRequestId: target.pullRequestId,
       stableKey: target.stableKey,
-      unitVersionId: target.unitVersionId,
+      unitVersionId: unitId,
       ...entry,
-      unitId: target.unitId,
     });
   }
   return db.insert(signOffs).values(values).returning();
@@ -281,7 +321,6 @@ export async function insertWait(
   const [wait] = await db
     .insert(reviewWaits)
     .values({
-      unitId: target.unitId,
       userId,
       pullRequestId: target.pullRequestId,
       stableKey: target.stableKey,
@@ -291,4 +330,62 @@ export async function insertWait(
     .returning();
   if (!wait) throw new Error("The wait was not recorded");
   return wait;
+}
+
+/**
+ * The review key columns of a sign-off on a unit version, read from the
+ * version, for fixtures that insert sign-offs directly.
+ */
+export function signOffKeyOfUnit(unitId: string) {
+  return {
+    unitVersionId: unitId,
+    pullRequestId: sql<string>`(
+      select ${reviewUnitVersions.pullRequestId} from ${reviewUnitVersions}
+      where ${reviewUnitVersions.id} = ${unitId}
+    )`,
+    stableKey: sql<string>`(
+      select ${reviewUnitVersions.stableKey} from ${reviewUnitVersions}
+      where ${reviewUnitVersions.id} = ${unitId}
+    )`,
+  };
+}
+
+/** The review key columns of a wait on a unit version; see {@link signOffKeyOfUnit}. */
+export function waitKeyOfUnit(unitId: string) {
+  return {
+    pullRequestId: sql<string>`(
+      select ${reviewUnitVersions.pullRequestId} from ${reviewUnitVersions}
+      where ${reviewUnitVersions.id} = ${unitId}
+    )`,
+    stableKey: sql<string>`(
+      select ${reviewUnitVersions.stableKey} from ${reviewUnitVersions}
+      where ${reviewUnitVersions.id} = ${unitId}
+    )`,
+    contentHash: sql<string>`(
+      select ${reviewUnitVersions.contentHash} from ${reviewUnitVersions}
+      where ${reviewUnitVersions.id} = ${unitId}
+    )`,
+  };
+}
+
+/**
+ * Gives sign-offs a fixture writes on unit versions, each naming its unit
+ * as `unitId`, the keys of their versions; see {@link signOffKeyOfUnit}.
+ */
+export function keyedSignOffs<Row extends { unitId: string }>(rows: Row[]) {
+  return rows.map(({ unitId, ...row }) => ({
+    ...signOffKeyOfUnit(unitId),
+    ...row,
+  }));
+}
+
+/**
+ * Gives waits a fixture writes on unit versions, each naming its unit as
+ * `unitId`, the keys of their versions; see {@link waitKeyOfUnit}.
+ */
+export function keyedWaits<Row extends { unitId: string }>(rows: Row[]) {
+  return rows.map(({ unitId, ...row }) => ({
+    ...waitKeyOfUnit(unitId),
+    ...row,
+  }));
 }

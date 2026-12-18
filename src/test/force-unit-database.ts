@@ -5,8 +5,3 @@ const unitDatabaseUrl =
 
 process.env.DATABASE_URL = unitDatabaseUrl;
 process.env.MIGRATION_DATABASE_URL = unitDatabaseUrl;
-
-// Unit tests stand in for the database with stubs of its unit-row lookups, so
-// they read review units from their rows; the integration suites cover
-// reading them from versions.
-process.env.REVIEW_UNIT_STORAGE = "legacy";

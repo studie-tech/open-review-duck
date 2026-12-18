@@ -1,15 +1,11 @@
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { reviewSnapshots, users } from "@/drizzle/schema";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
 import { loadSnapshotUnits } from "~/server/review/snapshot-units";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
 import { createMovedCodeFixture } from "~/test/moved-code-fixture";
-import {
-  describeEachUnitStorageMode,
-  storeUnitsAsVersions,
-} from "~/test/unit-storage";
 import { reviewRouter } from "./review";
 
 let fixture: Awaited<ReturnType<typeof createMovedCodeFixture>>;
@@ -44,13 +40,7 @@ const SOURCE_RANGE_FIELDS = [
   "startByte",
 ];
 
-describeEachUnitStorageMode("review workspace payload", (mode) => {
-  beforeAll(async () => {
-    if (mode === "versioned") {
-      await storeUnitsAsVersions([fixture.pullRequestId]);
-    }
-  });
-
+describe("review workspace payload", () => {
   it("embeds only the unit fields the reader uses", async () => {
     const workspace = await readWorkspace();
     expect(workspace.units.length).toBeGreaterThan(0);

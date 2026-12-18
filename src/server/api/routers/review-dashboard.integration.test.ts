@@ -8,7 +8,6 @@ import {
   reviewEvents,
   reviewQueueItems,
   reviewSnapshots,
-  reviewUnits,
   signOffs,
   users,
   workspaceMembers,
@@ -16,7 +15,7 @@ import {
 } from "@/drizzle/schema";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
-import { onRowSignOffs } from "~/test/unit-storage";
+import { insertUnits, keyedSignOffs } from "~/test/unit-storage";
 import { reviewRouter } from "./review";
 
 const fixture = {
@@ -128,7 +127,7 @@ beforeAll(async () => {
       version: 2,
     },
   ]);
-  await db.insert(reviewUnits).values([
+  await insertUnits([
     unit(fixture.carriedUnitId, "function", 1),
     unit(fixture.freshUnitId, "function", 2),
     unit(fixture.openUnitId, "function", 3),
@@ -139,7 +138,7 @@ beforeAll(async () => {
     },
   ]);
   await db.insert(signOffs).values(
-    onRowSignOffs([
+    keyedSignOffs([
       {
         unitId: fixture.carriedUnitId,
         userId: fixture.userId,

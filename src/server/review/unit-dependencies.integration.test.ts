@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   type aiJobs,
@@ -9,8 +9,6 @@ import {
   reviewConcepts,
   reviewSnapshotDependencyGraphs,
   reviewSnapshots,
-  reviewUnitDependencies,
-  reviewUnits,
   users,
 } from "@/drizzle/schema";
 import { createCallerFactory } from "~/server/api/trpc";
@@ -18,10 +16,9 @@ import { db } from "~/server/db";
 import { exportRepositoryReviewData } from "~/server/providers/export";
 import type { DeepReviewContext } from "~/server/review/deep/context";
 import { deepReviewSurveyPromptInput } from "~/server/review/deep/survey";
-import { overrideReviewUnitStorageMode } from "~/server/review/unit-storage-mode";
 import { createMovedCodeFixture } from "~/test/moved-code-fixture";
-import { materializeUnitRows } from "~/test/unit-storage";
 import { reviewRouter } from "../api/routers/review";
+import { loadSnapshotUnits, type ReviewUnitRow } from "./snapshot-units";
 import {
   loadSnapshotDependencies,
   persistSnapshotDependencyGraph,
@@ -37,15 +34,11 @@ import {
 const createCaller = createCallerFactory(reviewRouter);
 
 let fixture: Awaited<ReturnType<typeof createMovedCodeFixture>>;
-let units: (typeof reviewUnits.$inferSelect)[];
+let units: ReviewUnitRow[];
 
 beforeAll(async () => {
   fixture = await createMovedCodeFixture();
-  // Per-edge rows name `review_unit` rows, which the snapshot is given.
-  await materializeUnitRows([fixture.snapshotId]);
-  units = await db.query.reviewUnits.findMany({
-    where: eq(reviewUnits.snapshotId, fixture.snapshotId),
-  });
+  units = await loadSnapshotUnits(db, { snapshotId: fixture.snapshotId });
 });
 afterAll(async () => {
   if (!fixture) return;
@@ -72,7 +65,7 @@ function edgeSet(edges: Iterable<{ unitId: string; dependencyId: string }>) {
 }
 
 describe("storing a snapshot's unit dependencies", () => {
-  it("writes one graph of the analyzed dependencies and no per-edge rows", async () => {
+  it("writes one graph of the analyzed dependencies", async () => {
     const [row] = await db
       .select()
       .from(reviewSnapshotDependencyGraphs)
@@ -81,16 +74,6 @@ describe("storing a snapshot's unit dependencies", () => {
     const graph = decodeUnitDependencyGraph(row?.graph ?? Uint8Array.of());
     expect(graph.edgeCount).toBe(row?.edgeCount);
     expect(graph.edgeCount).toBeGreaterThan(0);
-    const legacyRows = await db
-      .select()
-      .from(reviewUnitDependencies)
-      .where(
-        inArray(
-          reviewUnitDependencies.unitId,
-          units.map(({ id }) => id),
-        ),
-      );
-    expect(legacyRows).toEqual([]);
     // Read without the cache, which the next tests start without.
     const dependencies = snapshotUnitDependencies(
       snapshotUnitOrder(units),
@@ -132,11 +115,7 @@ describe("storing a snapshot's unit dependencies", () => {
   });
 });
 
-describe("reading unit dependencies from either storage", () => {
-  // Per-edge rows name rows, so the snapshot is read from its rows.
-  beforeAll(() => overrideReviewUnitStorageMode("legacy"));
-  afterAll(() => overrideReviewUnitStorageMode());
-
+describe("reading unit dependencies from the stored graph", () => {
   /**
    * Runs every reader of unit dependencies against the fixture snapshot and
    * returns what each one reports, in the order it reports it.
@@ -239,7 +218,7 @@ describe("reading unit dependencies from either storage", () => {
     };
   }
 
-  it("reports the same dependencies from per-edge rows and from the graph", async () => {
+  it("reports the graph's dependencies from every reader, and none without a graph", async () => {
     // A denser graph than the fixture's own, over every unit including the
     // file units, with self-edges and repeated draws.
     const next = random(7);
@@ -257,22 +236,25 @@ describe("reading unit dependencies from either storage", () => {
       expected.some((edge) => edge.split(">")[0] === edge.split(">")[1]),
     ).toBe(true);
 
-    // Per-edge rows only, as a snapshot written before the graph table has.
+    // A snapshot without a stored graph has no dependencies.
     await db
       .delete(reviewSnapshotDependencyGraphs)
       .where(eq(reviewSnapshotDependencyGraphs.snapshotId, fixture.snapshotId));
     expect(
       await readSnapshotDependencyGraph(db, fixture.snapshotId),
     ).toBeNull();
-    await db.insert(reviewUnitDependencies).values(
-      expected.map((edge) => {
-        const [unitId = "", dependencyId = ""] = edge.split(">");
-        return { unitId, dependencyId };
-      }),
-    );
-    const fromRows = await readAll(1);
+    const withoutGraph = await readAll(1);
+    expect(withoutGraph.exported ?? []).toEqual([]);
+    for (const unit of withoutGraph.workspace) {
+      expect(unit.dependencies).toEqual([]);
+    }
+    expect(withoutGraph.survey).toEqual([]);
+    expect(withoutGraph.surveyOfPrefix).toEqual([]);
+    expect(withoutGraph.conceptEdges).toEqual([]);
+    expect(withoutGraph.previousSync.flat()).toEqual([]);
+    expect(withoutGraph.dependents.flat()).toEqual([]);
+    expect(withoutGraph.semanticClustering.flat()).toEqual([]);
 
-    // The same edges as a graph, the per-edge rows still present but unread.
     await db.transaction(async (tx) => {
       const byUnit = new Map<string, string[]>();
       for (const { unitId, dependencyId } of drawn) {
@@ -285,15 +267,8 @@ describe("reading unit dependencies from either storage", () => {
         (unit) => byUnit.get(unit.id),
       );
     });
-    // With a graph stored, the per-edge rows are not read: dropping some of
-    // them changes nothing.
-    const [firstEdge = ""] = expected;
-    await db
-      .delete(reviewUnitDependencies)
-      .where(eq(reviewUnitDependencies.unitId, firstEdge.split(">")[0] ?? ""));
     const fromGraph = await readAll(2);
 
-    expect(fromGraph).toEqual(fromRows);
     expect(edgeSet(fromGraph.exported ?? [])).toEqual(expected);
     const expectedById = new Map<string, string[]>();
     for (const edge of expected) {
@@ -312,6 +287,12 @@ describe("reading unit dependencies from either storage", () => {
     expect(fromGraph.surveyOfPrefix.length).toBeGreaterThan(0);
     expect(fromGraph.surveyOfPrefix.length).toBeLessThan(expected.length);
     expect(fromGraph.conceptEdges.length).toBeGreaterThan(0);
+    // Readers given the units and readers that load them agree.
+    expect(fromGraph.semanticClustering).toEqual(fromGraph.previousSync);
+    expect(
+      fromGraph.previousSync.map((dependencies) => [...dependencies].sort()),
+    ).toEqual(units.map(({ id }) => expectedById.get(id) ?? []));
+    expect(fromGraph.dependents.flat().length).toBe(expected.length);
     const layouts = await db
       .select({ version: reviewConceptLayouts.version })
       .from(reviewConceptLayouts)

@@ -715,11 +715,10 @@ export const reviewSnapshots = createTable(
     version: integer().notNull(),
     analysisVersion: integer().notNull().default(1),
     /**
-     * Where this snapshot's units are stored: 1 in `review_unit` rows only,
-     * 2 in those rows and in the unit arrays of its `snapshot_file` rows, 3 in
-     * the unit arrays only. The arrays name `review_unit_version` rows.
+     * How this snapshot's units are stored: 3, in the unit arrays of its
+     * `snapshot_file` rows, which name `review_unit_version` rows.
      */
-    unitStorage: smallint().notNull().default(1),
+    unitStorage: smallint().notNull().default(3),
     /**
      * Units a reviewer can sign off, which leaves out whole-file context
      * units. Null when the snapshot was published without counting them.
@@ -853,78 +852,6 @@ export const snapshotFiles = createTable(
   ],
 );
 
-export const reviewUnits = createTable(
-  "review_unit",
-  {
-    id: uuid().primaryKey().defaultRandom(),
-    snapshotId: uuid()
-      .notNull()
-      .references(() => reviewSnapshots.id, { onDelete: "cascade" }),
-    snapshotFileId: uuid().references(() => snapshotFiles.id, {
-      onDelete: "cascade",
-    }),
-    currentBlobId: uuid().references(() => sourceBlobs.id, {
-      onDelete: "restrict",
-    }),
-    previousBlobId: uuid().references(() => sourceBlobs.id, {
-      onDelete: "restrict",
-    }),
-    stableKey: text().notNull(),
-    path: text().notNull(),
-    language: varchar({ length: 32 }).notNull(),
-    kind: symbolKindEnum().notNull(),
-    name: text().notNull(),
-    signature: text(),
-    startLine: integer().notNull(),
-    endLine: integer().notNull(),
-    startByte: integer().notNull().default(0),
-    endByte: integer().notNull().default(0),
-    previousStartByte: integer(),
-    previousEndByte: integer(),
-    relatedRanges:
-      jsonb().$type<
-        Array<{
-          startLine?: number;
-          endLine?: number;
-          previousStartLine?: number;
-          previousEndLine?: number;
-        }>
-      >(),
-    contentHash: varchar({ length: 64 }).notNull(),
-    semanticHash: varchar({ length: 64 }).notNull(),
-    changeType: sourceChangeTypeEnum().notNull().default("modified"),
-    depth: integer().notNull().default(0),
-    reviewOrder: integer().notNull(),
-    complexity: integer().notNull().default(1),
-    changedLineCount: integer().notNull().default(1),
-    requiresReReview: boolean().notNull().default(false),
-    createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
-  },
-  (t) => [
-    uniqueIndex("review_unit_key_idx").on(t.snapshotId, t.stableKey),
-    // Membership reaches a unit through the snapshot it claims, so the pair
-    // that identifies a unit inside its snapshot has to be referenceable.
-    uniqueIndex("review_unit_scope_idx").on(t.id, t.snapshotId),
-    index("review_order_idx").on(t.snapshotId, t.reviewOrder),
-    // Symbol peeks and unit selection ask for the units of one path, and a
-    // snapshot holds thousands, so the path has to be seekable next to the
-    // snapshot rather than filtered out of every row.
-    index("review_unit_path_idx").on(t.snapshotId, t.path),
-    // Snapshot pruning cascades from snapshot_file, and source-blob collection
-    // has to prove no unit still references a blob. Without these the referential
-    // triggers scan the whole unit table once per parent row.
-    index("review_unit_snapshot_file_idx").on(t.snapshotFileId),
-    // Progress counts only read these columns of a snapshot's reviewable
-    // units, so they are answered from the index without touching the wide
-    // unit rows.
-    index("review_unit_progress_idx")
-      .on(t.snapshotId, t.id, t.createdAt, t.requiresReReview, t.snapshotFileId)
-      .where(sql`${t.kind} <> 'file'`),
-    index("review_unit_current_blob_idx").on(t.currentBlobId),
-    index("review_unit_previous_blob_idx").on(t.previousBlobId),
-  ],
-);
-
 /**
  * One immutable review unit payload, shared by every snapshot of its pull
  * request that contains it unchanged.
@@ -1030,9 +957,6 @@ export const reviewConceptLayouts = createTable(
     uniqueIndex("review_concept_personal_idx")
       .on(t.snapshotId, t.userId)
       .where(sql`${t.userId} is not null`),
-    // Membership carries the snapshot as well, and that copy is only
-    // trustworthy if it can be tied back to the layout.
-    uniqueIndex("review_concept_layout_scope_idx").on(t.id, t.snapshotId),
     // The unique snapshot indexes are partial, so deleting a snapshot needs a
     // plain one to find every layout it cascades to.
     index("review_concept_layout_snapshot_idx").on(t.snapshotId),
@@ -1070,57 +994,9 @@ export const reviewConcepts = createTable(
   (t) => [
     uniqueIndex("review_concept_key_idx").on(t.layoutId, t.stableKey),
     uniqueIndex("review_concept_order_idx").on(t.layoutId, t.reviewOrder),
-    // Membership carries its own layoutId so one unit can be unique per layout.
-    // That copy is only trustworthy if it can be tied back to the concept, which
-    // needs the pair to be referenceable.
+    // A concept dependency carries its layout so both of its ends can be
+    // tied to that layout, which needs the pair to be referenceable.
     uniqueIndex("review_concept_scope_idx").on(t.id, t.layoutId),
-  ],
-);
-
-export const reviewConceptMembers = createTable(
-  "review_concept_member",
-  {
-    layoutId: uuid()
-      .notNull()
-      .references(() => reviewConceptLayouts.id, { onDelete: "cascade" }),
-    conceptId: uuid().notNull(),
-    unitId: uuid().notNull(),
-    // A layout partitions one snapshot's units. Carrying the snapshot lets
-    // both the layout and the unit be reached through it, so a membership
-    // cannot place a unit from one revision into a layout of another.
-    snapshotId: uuid()
-      .notNull()
-      .references(() => reviewSnapshots.id, { onDelete: "cascade" }),
-    memberOrder: integer().notNull(),
-  },
-  (t) => [
-    primaryKey({ columns: [t.conceptId, t.unitId] }),
-    uniqueIndex("review_concept_membership_idx").on(t.layoutId, t.unitId),
-    index("review_concept_member_order_idx").on(t.conceptId, t.memberOrder),
-    // Deleting a unit filters on unitId alone, which the layoutId-leading
-    // membership index cannot serve.
-    index("review_concept_member_unit_idx").on(t.unitId),
-    // Membership is the largest child of a snapshot, and snapshot pruning runs
-    // inside every sync. No other index leads with snapshotId, so the cascade
-    // would scan the whole table once per pruned snapshot.
-    index("review_concept_member_snapshot_idx").on(t.snapshotId),
-    // Reaching the concept through the layout the row already claims keeps the
-    // membership uniqueness above from being enforced against the wrong layout.
-    foreignKey({
-      columns: [t.conceptId, t.layoutId],
-      foreignColumns: [reviewConcepts.id, reviewConcepts.layoutId],
-    }).onDelete("cascade"),
-    foreignKey({
-      columns: [t.layoutId, t.snapshotId],
-      foreignColumns: [
-        reviewConceptLayouts.id,
-        reviewConceptLayouts.snapshotId,
-      ],
-    }).onDelete("cascade"),
-    foreignKey({
-      columns: [t.unitId, t.snapshotId],
-      foreignColumns: [reviewUnits.id, reviewUnits.snapshotId],
-    }).onDelete("cascade"),
   ],
 );
 
@@ -1156,28 +1032,6 @@ export const reviewConceptDependencies = createTable(
 );
 
 /**
- * Unit dependencies an edge a row. Nothing writes this table: it is read only
- * for snapshots that have no `reviewSnapshotDependencyGraphs` row.
- */
-export const reviewUnitDependencies = createTable(
-  "review_unit_dependency",
-  {
-    unitId: uuid()
-      .notNull()
-      .references(() => reviewUnits.id, { onDelete: "cascade" }),
-    dependencyId: uuid()
-      .notNull()
-      .references(() => reviewUnits.id, { onDelete: "cascade" }),
-  },
-  (t) => [
-    primaryKey({ columns: [t.unitId, t.dependencyId] }),
-    // The primary key only covers the dependent side of the edge, so the
-    // dependency side needs its own index for cascading unit deletes.
-    index("review_unit_dependency_dependency_idx").on(t.dependencyId),
-  ],
-);
-
-/**
  * One snapshot's whole unit dependency graph in one row.
  *
  * A repository snapshot holds about a million unit dependencies, most of them
@@ -1206,12 +1060,6 @@ export const signOffs = createTable(
   "sign_off",
   {
     id: uuid().primaryKey().defaultRandom(),
-    /**
-     * The `review_unit` row the sign-off was written on, in a snapshot that
-     * has rows. Null for one written on a snapshot published as versions
-     * alone, or detached when retention deleted the row's snapshot.
-     */
-    unitId: uuid().references(() => reviewUnits.id, { onDelete: "cascade" }),
     userId: text()
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
@@ -1231,19 +1079,13 @@ export const signOffs = createTable(
     invalidatedAt: timestamp({ withTimezone: true }),
   },
   (t) => [
-    index("sign_off_unit_user_idx").on(t.unitId, t.userId),
     index("sign_off_user_date_idx").on(t.userId, t.signedOffAt),
     // Deleting a pull request removes its sign-offs, active or not, through
     // this index; the review key index below only holds active ones.
     index("sign_off_pull_request_idx").on(t.pullRequestId),
-    // A reviewer's active sign-off on a unit is found by the code it names.
-    // While snapshots may still be published with rows, which hold a copy of
-    // each sign-off, the index cannot be unique. A database that publishes
-    // versions alone gets the unique `sign_off_review_key_unique_idx` in its
-    // place from scripts/review-state-unique-indexes.sql, which builds it
-    // concurrently once the copies are resolved; a migration would build it
-    // under a lock that blocks every sign-off.
-    index("sign_off_review_key_idx")
+    // A reviewer's active sign-off on a unit is found by the code it names,
+    // and a reviewer holds at most one active sign-off on any code.
+    uniqueIndex("sign_off_review_key_unique_idx")
       .on(t.pullRequestId, t.userId, t.stableKey, t.semanticHash)
       .where(sql`${t.invalidatedAt} is null`),
     foreignKey({
@@ -1261,10 +1103,9 @@ export const signOffs = createTable(
 /**
  * One review a reviewer completed, independent of the units it was saved on.
  *
- * Sign-off rows are copied onto every later snapshot and deleted with pruned
- * ones; a review event is written once when the reviewer signs off and is
- * only invalidated when they take that review back, so lifetime statistics
- * survive snapshot retention.
+ * Sign-offs are deleted with their pull request; a review event is written
+ * once when the reviewer signs off and is only invalidated when they take
+ * that review back, so lifetime statistics survive the pull request.
  *
  * A carried-over event stands for a review day, and the experience earned on
  * it, whose sign-off rows were pruned before review events existed. It has an
@@ -1555,7 +1396,6 @@ export const aiJobs = createTable(
     snapshotId: uuid()
       .notNull()
       .references(() => reviewSnapshots.id, { onDelete: "cascade" }),
-    unitId: uuid().references(() => reviewUnits.id, { onDelete: "cascade" }),
     /** The `review_unit_version` a unit-scoped job reviews. */
     unitVersionId: uuid(),
     userId: text()
@@ -1684,9 +1524,6 @@ export const aiJobs = createTable(
       t.kind,
       t.createdAt,
     ),
-    // The review lookup index leads with pullRequestId, so snapshot pruning could
-    // not use it and scanned every job row for each unit it removed.
-    index("ai_job_unit_idx").on(t.unitId),
     index("ai_job_snapshot_idx").on(t.snapshotId),
     uniqueIndex("ai_job_client_request_idx").on(t.userId, t.clientRequestId),
     foreignKey({
@@ -1905,7 +1742,6 @@ export const aiReviewFindings = createTable(
     startLine: integer(),
     endLine: integer(),
     anchorAmbiguous: boolean().notNull().default(false),
-    unitId: uuid().references(() => reviewUnits.id, { onDelete: "set null" }),
     /** The `review_unit_version` the finding is anchored to, if any. */
     unitVersionId: uuid(),
     mergedIntoId: varchar({ length: 64 }),
@@ -1916,10 +1752,6 @@ export const aiReviewFindings = createTable(
     index("ai_review_finding_item_idx").on(t.itemId),
     index("ai_review_finding_job_idx").on(t.jobId),
     index("ai_review_finding_state_idx").on(t.itemId, t.state),
-    // Deleting a review unit detaches the findings anchored to it.
-    index("ai_review_finding_unit_idx")
-      .on(t.unitId)
-      .where(sql`${t.unitId} is not null`),
     // Deleting a finding detaches the duplicates merged into it. Few findings
     // are merged, so the index holds only those.
     index("ai_review_finding_merged_idx")
@@ -2101,12 +1933,6 @@ export const reviewComments = createTable(
   "review_comment",
   {
     id: uuid().primaryKey().defaultRandom(),
-    /**
-     * The `review_unit` row the comment was written on, in a snapshot that
-     * has rows. Null for one written on a snapshot published as versions
-     * alone, or detached when retention deleted the row's snapshot.
-     */
-    unitId: uuid().references(() => reviewUnits.id, { onDelete: "cascade" }),
     /** The review subject the comment was written on. */
     pullRequestId: uuid(),
     /** The file the comment was written on. */
@@ -2154,19 +1980,13 @@ export const reviewComments = createTable(
       .$onUpdate(() => new Date()),
   },
   (t) => [
-    index("review_comment_unit_idx").on(t.unitId, t.createdAt),
-    // Every edit and delete asks who published one provider comment before
-    // it touches it.
-    index("review_comment_provider_comment_idx").on(
-      t.unitId,
-      t.providerCommentExternalId,
-    ),
     uniqueIndex("review_comment_ai_finding_idx").on(
       t.aiJobId,
       t.aiFindingIndex,
     ),
-    // Who published a provider comment is asked by pull request, and
-    // deleting a pull request finds its comments through the leading column.
+    // Every edit and delete asks who published one provider comment before
+    // it touches it, by pull request, and deleting a pull request finds its
+    // comments through the leading column.
     index("review_comment_pull_request_comment_idx").on(
       t.pullRequestId,
       t.providerCommentExternalId,
@@ -2191,12 +2011,6 @@ export const reviewWaits = createTable(
   "review_wait",
   {
     id: uuid().primaryKey().defaultRandom(),
-    /**
-     * The `review_unit` row the wait was started on, in a snapshot that has
-     * rows. Null for one started on a snapshot published as versions alone,
-     * or detached when retention deleted the row's snapshot.
-     */
-    unitId: uuid().references(() => reviewUnits.id, { onDelete: "cascade" }),
     /**
      * The review subject the wait belongs to. With `stableKey` and
      * `contentHash` it names the code being waited on in any snapshot of that
@@ -2225,14 +2039,11 @@ export const reviewWaits = createTable(
       .$onUpdate(() => new Date()),
   },
   (t) => [
-    uniqueIndex("review_wait_unit_user_idx").on(t.unitId, t.userId),
     index("review_wait_user_date_idx").on(t.userId, t.waitingSince),
-    // A reviewer's wait on a unit is found by the code it names, and
-    // deleting a pull request finds its waits through the leading column.
-    // scripts/review-state-unique-indexes.sql replaces it with the unique
-    // `review_wait_review_key_unique_idx` once waits have no copies, as it
-    // does the sign-off index.
-    index("review_wait_review_key_idx").on(
+    // A reviewer's wait on a unit is found by the code it names, a reviewer
+    // waits on any code at most once, and deleting a pull request finds its
+    // waits through the leading column.
+    uniqueIndex("review_wait_review_key_unique_idx").on(
       t.pullRequestId,
       t.userId,
       t.stableKey,
@@ -2348,20 +2159,9 @@ export const snapshotRelations = relations(
       fields: [reviewSnapshots.pullRequestId],
       references: [pullRequests.id],
     }),
-    units: many(reviewUnits),
     conceptLayouts: many(reviewConceptLayouts),
   }),
 );
-export const unitRelations = relations(reviewUnits, ({ one, many }) => ({
-  snapshot: one(reviewSnapshots, {
-    fields: [reviewUnits.snapshotId],
-    references: [reviewSnapshots.id],
-  }),
-  signOffs: many(signOffs),
-  waits: many(reviewWaits),
-  conceptMemberships: many(reviewConceptMembers),
-}));
-
 export const conceptLayoutRelations = relations(
   reviewConceptLayouts,
   ({ one, many }) => ({
@@ -2382,7 +2182,6 @@ export const conceptRelations = relations(reviewConcepts, ({ one, many }) => ({
     fields: [reviewConcepts.layoutId],
     references: [reviewConceptLayouts.id],
   }),
-  members: many(reviewConceptMembers),
   dependencies: many(reviewConceptDependencies, {
     relationName: "concept_dependencies",
   }),
@@ -2403,24 +2202,6 @@ export const conceptDependencyRelations = relations(
       fields: [reviewConceptDependencies.dependencyId],
       references: [reviewConcepts.id],
       relationName: "concept_dependents",
-    }),
-  }),
-);
-
-export const conceptMemberRelations = relations(
-  reviewConceptMembers,
-  ({ one }) => ({
-    layout: one(reviewConceptLayouts, {
-      fields: [reviewConceptMembers.layoutId],
-      references: [reviewConceptLayouts.id],
-    }),
-    concept: one(reviewConcepts, {
-      fields: [reviewConceptMembers.conceptId],
-      references: [reviewConcepts.id],
-    }),
-    unit: one(reviewUnits, {
-      fields: [reviewConceptMembers.unitId],
-      references: [reviewUnits.id],
     }),
   }),
 );

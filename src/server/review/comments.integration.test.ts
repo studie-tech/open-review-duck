@@ -8,14 +8,13 @@ import {
   repositories,
   reviewComments,
   reviewSnapshots,
-  reviewUnits,
   snapshotFiles,
   users,
   workspaceMembers,
   workspaces,
 } from "@/drizzle/schema";
 import { db } from "~/server/db";
-import { storeUnitsAsVersionsWhenRead } from "~/test/unit-storage";
+import { insertUnits } from "~/test/unit-storage";
 import {
   assertCommentIsTheReviewersToChange,
   type CommentLedgerScope,
@@ -73,7 +72,7 @@ function publishedRow(
   line = 36,
 ) {
   return {
-    unitId: fixture.firstUnitId,
+    unitVersionId: fixture.firstUnitId,
     pullRequestId: fixture.pullRequestId,
     path: "src/lib/discountCodes.ts",
     userId,
@@ -185,30 +184,18 @@ beforeAll(async () => {
     fixture.secondSnapshotId,
     fixture.otherSnapshotId,
   ];
-  const files = await db
-    .insert(snapshotFiles)
-    .values(
-      snapshotIds.map((snapshotId) => ({
-        snapshotId,
-        path: "src/lib/discountCodes.ts",
-        language: "typescript",
-        changeType: "modified" as const,
-      })),
-    )
-    .returning({ id: snapshotFiles.id, snapshotId: snapshotFiles.snapshotId });
-  const fileOf = new Map(files.map((file) => [file.snapshotId, file.id]));
-  await db
-    .insert(reviewUnits)
-    .values(
-      [
-        unit(fixture.firstUnitId, fixture.firstSnapshotId),
-        unit(fixture.secondUnitId, fixture.secondSnapshotId),
-        unit(fixture.otherUnitId, fixture.otherSnapshotId),
-      ].map((row) => ({ ...row, snapshotFileId: fileOf.get(row.snapshotId) })),
-    );
-  await storeUnitsAsVersionsWhenRead([
-    fixture.pullRequestId,
-    fixture.otherPullRequestId,
+  await db.insert(snapshotFiles).values(
+    snapshotIds.map((snapshotId) => ({
+      snapshotId,
+      path: "src/lib/discountCodes.ts",
+      language: "typescript",
+      changeType: "modified" as const,
+    })),
+  );
+  await insertUnits([
+    unit(fixture.firstUnitId, fixture.firstSnapshotId),
+    unit(fixture.secondUnitId, fixture.secondSnapshotId),
+    unit(fixture.otherUnitId, fixture.otherSnapshotId),
   ]);
 });
 
@@ -218,7 +205,7 @@ beforeEach(async () => {
   await db
     .delete(reviewComments)
     .where(
-      inArray(reviewComments.unitId, [
+      inArray(reviewComments.unitVersionId, [
         fixture.firstUnitId,
         fixture.secondUnitId,
         fixture.otherUnitId,
@@ -310,7 +297,7 @@ describe("published comment ledger across revisions", () => {
       db
         .select({ id: reviewComments.id })
         .from(reviewComments)
-        .where(eq(reviewComments.unitId, fixture.firstUnitId)),
+        .where(eq(reviewComments.unitVersionId, fixture.firstUnitId)),
     ).resolves.toEqual([]);
   });
 });

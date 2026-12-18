@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   isLocalDeployment: vi.fn(() => false),
   recoverAbandonedAiJobs: vi.fn(async () => 0),
+  unitLookup: vi.fn(),
 }));
 
 vi.mock("~/server/ai/plan", async (importOriginal) => ({
@@ -17,6 +18,19 @@ vi.mock("~/server/deployment", () => ({
 
 vi.mock("~/server/workflows/recovery", () => ({
   recoverAbandonedAiJobs: mocks.recoverAbandonedAiJobs,
+}));
+
+// The snapshot lists one unit, and every unit a job names is listed.
+vi.mock("~/server/review/snapshot-units", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  loadSnapshotUnits: async () => {
+    mocks.unitLookup();
+    return [{ id: "unit-1" }];
+  },
+  snapshotListsUnit: async () => {
+    mocks.unitLookup();
+    return true;
+  },
 }));
 
 import {
@@ -142,10 +156,9 @@ function databaseWithActiveReview(status: string) {
     select: () => chain,
     query: {
       reviewSnapshots: {
-        findFirst: async () => ({ id: "new-snapshot", unitStorage: 2 }),
+        findFirst: async () => ({ id: "new-snapshot" }),
       },
       aiPreferences: { findFirst: async () => undefined },
-      reviewUnits: { findMany: async () => [{ id: "unit-1" }] },
       managedAiModels: { findFirst: async () => ({ supportsTools: true }) },
     },
     transaction: async (run: (transaction: typeof tx) => Promise<unknown>) =>
@@ -202,32 +215,23 @@ function databaseWithAssistanceMode(
       { workspace: { id: "workspace-1", aiMode: workspaceMode } },
     ],
   };
-  const findMany = vi.fn(async () => [{ id: "unit-1" }]);
-  const unitId = "8c2b6f41-2a55-4f0e-9f7d-1b3c5a6e7d80";
-  // The first statement finds what the requested id names: a unit row.
-  const execute = vi
-    .fn()
-    .mockResolvedValueOnce({
-      rows: [{ requested_id: unitId, unit_id: unitId, via: "row" }],
-    })
-    .mockResolvedValue({ rows: [] });
+  mocks.unitLookup.mockClear();
   const db = {
     select: () => chain,
-    execute,
+    execute: vi.fn(async () => ({ rows: [] })),
     query: {
       reviewSnapshots: {
-        findFirst: async () => ({ id: "snapshot-1", unitStorage: 2 }),
+        findFirst: async () => ({ id: "snapshot-1" }),
       },
       aiPreferences: {
         findFirst: async () =>
           preferenceMode ? { mode: preferenceMode } : undefined,
       },
-      reviewUnits: { findMany },
     },
   };
   return {
     db: db as unknown as Parameters<typeof createAiJob>[0],
-    findMany,
+    unitLookup: mocks.unitLookup,
   };
 }
 
@@ -239,7 +243,7 @@ describe("AI assistance mode", () => {
       await expect(
         createAiJob(fixture.db, jobInput(kind, true)),
       ).rejects.toThrow(AI_ASSISTANCE_OFF_MESSAGE);
-      expect(fixture.findMany).not.toHaveBeenCalled();
+      expect(fixture.unitLookup).not.toHaveBeenCalled();
     },
   );
 
@@ -255,6 +259,6 @@ describe("AI assistance mode", () => {
     await expect(
       createAiJob(fixture.db, jobInput("explain", true)),
     ).rejects.not.toThrow(AI_ASSISTANCE_OFF_MESSAGE);
-    expect(fixture.findMany).toHaveBeenCalled();
+    expect(fixture.unitLookup).toHaveBeenCalled();
   });
 });

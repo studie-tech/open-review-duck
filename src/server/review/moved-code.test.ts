@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { db as database } from "~/server/db";
-import { rowStoredSnapshotLookup } from "~/test/row-stored-snapshots";
 
 const mocks = vi.hoisted(() => ({
   hydrate: vi.fn(),
@@ -10,6 +9,12 @@ const mocks = vi.hoisted(() => ({
 vi.mock("~/server/storage/review-units", () => ({
   hydrateReviewUnitsFromBlobs: mocks.hydrate,
   reviewUnitSourceBlobs: mocks.blobs,
+}));
+
+// Each stub database answers the snapshot unit read with its own units.
+vi.mock("~/server/review/snapshot-units", () => ({
+  loadSnapshotUnits: (database: { units: () => Promise<unknown> }) =>
+    database.units(),
 }));
 
 const { snapshotMovedCode } = await import("./moved-code");
@@ -49,14 +54,11 @@ function fakeDatabase(count: number) {
   const { contexts, files } = snapshotFiles(count);
   const reads = { contexts: 0, files: 0 };
   const db = {
-    select: rowStoredSnapshotLookup(),
+    units: async () => {
+      reads.contexts += 1;
+      return contexts;
+    },
     query: {
-      reviewUnits: {
-        findMany: async () => {
-          reads.contexts += 1;
-          return contexts;
-        },
-      },
       snapshotFiles: {
         findMany: async () => {
           reads.files += 1;

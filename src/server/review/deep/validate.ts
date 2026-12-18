@@ -15,7 +15,7 @@ import { resolveAiModel } from "~/server/ai/models";
 import { accumulateAiUsage, providerUsage } from "~/server/ai/usage";
 import type { db as database } from "~/server/db";
 import { observeOperation } from "~/server/observability/sentry";
-import { unitRecordIdsOf } from "~/server/review/snapshot-units";
+import { unitVersionIdsAmong } from "~/server/review/snapshot-units";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
 import {
   type AnchorRange,
@@ -722,16 +722,14 @@ async function persistValidation(
   findings: readonly DeepReviewValidatedFinding[],
   resealed: ReadonlyMap<string, string>,
 ): Promise<void> {
-  // A finding is anchored to a unit as the review read it, which may be its
-  // version; the finding row names that version and still the `review_unit`
-  // row of the same code.
-  const recordOf = await unitRecordIdsOf(
+  // A finding is anchored to a unit as the review read it, by its version.
+  const versions = await unitVersionIdsAmong(
     db,
     findings.flatMap(({ unitId }) => (unitId ? [unitId] : [])),
   );
-  /** The ids a finding's unit is stored as, if it has one. */
-  const unitRecord = (finding: DeepReviewValidatedFinding) =>
-    finding.unitId ? recordOf.get(finding.unitId) : undefined;
+  /** The version a finding's unit is, if it has one. */
+  const unitVersionOf = (finding: DeepReviewValidatedFinding) =>
+    finding.unitId && versions.has(finding.unitId) ? finding.unitId : null;
   const values: PgUpdateSetSource<typeof aiReviewFindings> = {
     state: settledColumn(
       findings,
@@ -773,15 +771,10 @@ async function persistValidation(
       aiReviewFindings.anchorAmbiguous,
       (finding) => finding.anchorAmbiguous,
     ),
-    unitId: settledColumn(
-      findings,
-      aiReviewFindings.unitId,
-      (finding) => unitRecord(finding)?.unitId ?? null,
-    ),
     unitVersionId: settledColumn(
       findings,
       aiReviewFindings.unitVersionId,
-      (finding) => unitRecord(finding)?.unitVersionId ?? null,
+      unitVersionOf,
     ),
   };
   if (resealed.size > 0) {

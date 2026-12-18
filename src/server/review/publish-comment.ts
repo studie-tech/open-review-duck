@@ -24,7 +24,6 @@ import {
   reviewUnitContainsLine,
 } from "~/server/review/provider-thread";
 import { holdPublishedSnapshots } from "~/server/review/published-snapshots";
-import { unitVersionIdOfUnit } from "~/server/review/snapshot-units";
 import { providerSyncErrorMessage } from "~/server/sync/error";
 import type { publishReviewCommentSchema } from "~/validators/review";
 
@@ -135,7 +134,6 @@ export async function publishReviewComment(
   let comment =
     source === "user"
       ? await findEquivalentUserComment(db, {
-          unitId: scope.unitRowId,
           pullRequestId: scope.pullRequestId,
           unitVersionId: scope.unitVersionId,
           userId,
@@ -171,13 +169,9 @@ export async function publishReviewComment(
       return tx
         .insert(reviewComments)
         .values({
-          unitId: scope.unitRowId,
           pullRequestId: scope.pullRequestId,
           path: scope.path,
-          unitVersionId:
-            scope.unitVersionId !== null
-              ? scope.unitVersionId
-              : unitVersionIdOfUnit(scope.unitRowId),
+          unitVersionId: scope.unitVersionId,
           userId,
           aiJobId: input.aiJobId,
           aiFindingIndex: aiResultIndex,

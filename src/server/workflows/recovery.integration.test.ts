@@ -18,13 +18,13 @@ import {
   repositoryBranchMonitors,
   repositoryBranchSyncRuns,
   reviewSnapshots,
-  reviewUnits,
   syncRuns,
   users,
   workflowRuns,
   workspaces,
 } from "@/drizzle/schema";
 import { db } from "~/server/db";
+import { insertUnits } from "~/test/unit-storage";
 import {
   ABANDONED_AI_JOB_MESSAGE,
   ABANDONED_PULL_REQUEST_SYNC_MESSAGE,
@@ -176,23 +176,25 @@ beforeAll(async () => {
     baseSha: "b".repeat(40),
     version: 1,
   });
-  await db.insert(reviewUnits).values({
-    snapshotId: fixture.snapshotId,
-    stableKey: "src/index.ts:main",
-    path: "src/index.ts",
-    language: "typescript",
-    kind: "function",
-    name: "main",
-    startLine: 1,
-    endLine: 3,
-    contentHash: "c".repeat(64),
-    semanticHash: "s".repeat(64),
-    changeType: "modified",
-    depth: 0,
-    reviewOrder: 0,
-    complexity: 1,
-    changedLineCount: 3,
-  });
+  await insertUnits([
+    {
+      snapshotId: fixture.snapshotId,
+      stableKey: "src/index.ts:main",
+      path: "src/index.ts",
+      language: "typescript",
+      kind: "function",
+      name: "main",
+      startLine: 1,
+      endLine: 3,
+      contentHash: "c".repeat(64),
+      semanticHash: "s".repeat(64),
+      changeType: "modified",
+      depth: 0,
+      reviewOrder: 0,
+      complexity: 1,
+      changedLineCount: 3,
+    },
+  ]);
   await db.insert(repositoryBranchMonitors).values({
     id: fixture.monitorId,
     workspaceId: fixture.workspaceId,

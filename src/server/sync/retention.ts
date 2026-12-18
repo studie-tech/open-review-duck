@@ -7,6 +7,7 @@ import {
   getTableName,
   gt,
   inArray,
+  isNull,
   like,
   lt,
   or,
@@ -17,18 +18,14 @@ import {
   pullRequests,
   rateLimits,
   repositories,
-  reviewComments,
   reviewSnapshots,
-  reviewUnits,
   reviewUnitVersions,
-  signOffs,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import {
   adaptiveBatchSizes,
   runAdaptiveBatch,
 } from "~/server/db/adaptive-batches";
-import { hasUnitRows } from "~/server/review/unit-storage-mode";
 import {
   boundedTransactions,
   SweepDeadlineReached,
@@ -61,8 +58,6 @@ interface RetentionSnapshot {
   id: string;
   version: number;
   createdAt: Date;
-  /** How the snapshot stores its units; one without it has rows. */
-  unitStorage?: number;
 }
 
 interface RetentionLimits {
@@ -221,114 +216,30 @@ export async function nextPrunableSnapshot(
   return undefined;
 }
 
-/** A list of ids as one uuid array parameter of a statement. */
-function uuidArray(ids: readonly string[]) {
-  return sql`${`{${ids.join(",")}}`}::uuid[]`;
-}
-
 /**
  * Reports whether a snapshot holds review history that would be lost with
- * it.
+ * it: an AI run on it. Review runs, repository reports and question threads
+ * are listed across revisions and belong to the snapshot they ran on.
  *
- * - **Re-review detection.** A unit that changed in a revision is marked
- *   "changed since your sign-off" when the reviewer holds an active sign-off
- *   on the same stable key in any earlier snapshot (`priorSignOffOfUnit`).
- *   That only needs one such snapshot per reviewer and stable key, so only
- *   the most recent one before the newest is kept. Nothing older is needed
- *   when the newest snapshot carries that sign-off forward unchanged: it
- *   becomes that snapshot itself once a newer revision arrives.
- * - **Published comments.** The comment ledger finds who wrote a provider
- *   comment through the unit it was recorded on, in any revision.
- * - **AI runs.** Review runs, repository reports and question threads are
- *   listed across revisions and belong to the snapshot they ran on.
- *
- * Every statement starts from this snapshot's units and reaches sign-offs,
- * comments and newer units through their indexes, so the cost follows one
- * snapshot's units and its sign-offs that the newest does not carry, however
- * many revisions the pull request has.
- *
- * Sign-offs and comments are weighed through `review_unit` rows, which only
- * snapshots published before versions alone have: a reader of rows finds
- * them there. Deleting a snapshot detaches its review state rather than
- * deleting it, and a reader of versions finds that state by the code it
- * names, so a snapshot without rows holds no such history. A newest snapshot
- * without rows is read from versions in every mode, so it carries every
- * sign-off by its code, and no older snapshot is kept for its sign-offs.
+ * Sign-offs, waits and comments name the code they were written on by its
+ * pull request and version, so they outlive every snapshot that holds it.
  */
 async function snapshotHoldsReviewHistory(
   tx: Transaction,
-  scope: {
-    pullRequestId: string;
-    snapshotId: string;
-    newestId: string;
-    newestHasRows: boolean;
-    newerIds: string[];
-  },
+  scope: { pullRequestId: string; snapshotId: string },
 ) {
-  const unitTable = sql.identifier(getTableName(reviewUnits));
-  const signOffTable = sql.identifier(getTableName(signOffs));
-  const commentTable = sql.identifier(getTableName(reviewComments));
-  const jobTable = sql.identifier(getTableName(aiJobs));
-  // One transaction runs one statement at a time, so these run in turn.
-  const {
-    rows: [ran],
-  } = await tx.execute<{ held: boolean }>(sql`
-    select exists (
-      select 1 from ${jobTable}
-      where "snapshotId" = ${scope.snapshotId}
-        and "pullRequestId" = ${scope.pullRequestId}
-        and "parentJobId" is null
-    ) as held`);
-  if (ran?.held) return true;
-  const {
-    rows: [commented],
-  } = await tx.execute<{ held: boolean }>(sql`
-    select exists (
-      select 1 from ${commentTable}
-      where "unitId" = any(array(
-        select id from ${unitTable} where "snapshotId" = ${scope.snapshotId}
-      ))
-    ) as held`);
-  if (commented?.held) return true;
-  if (!scope.newestHasRows) return false;
-  const {
-    rows: [signedOff],
-  } = await tx.execute<{ held: boolean }>(sql`
-    with own as materialized (
-      select unit."stableKey" as key, sign_off."userId" as user_id
-      from ${signOffTable} sign_off
-      join ${unitTable} unit on unit.id = sign_off."unitId"
-      where sign_off."unitId" = any(array(
-        select id from ${unitTable} where "snapshotId" = ${scope.snapshotId}
-      ))
-        and sign_off."invalidatedAt" is null
-    ), carried as materialized (
-      select unit."stableKey" as key, sign_off."userId" as user_id
-      from ${signOffTable} sign_off
-      join ${unitTable} unit on unit.id = sign_off."unitId"
-      where sign_off."unitId" = any(array(
-        select id from ${unitTable}
-        where "snapshotId" = ${scope.newestId} and not "requiresReReview"
-      ))
-        and sign_off."invalidatedAt" is null
-    ), uncarried as materialized (
-      select key, user_id from own
-      except
-      select key, user_id from carried
+  const [ran] = await tx
+    .select({ id: aiJobs.id })
+    .from(aiJobs)
+    .where(
+      and(
+        eq(aiJobs.snapshotId, scope.snapshotId),
+        eq(aiJobs.pullRequestId, scope.pullRequestId),
+        isNull(aiJobs.parentJobId),
+      ),
     )
-    select exists (
-      select 1 from uncarried pair
-      where not exists (
-        select 1 from ${unitTable} newer
-        join ${signOffTable} newer_sign_off
-          on newer_sign_off."unitId" = newer.id
-        where newer."snapshotId" = any(${uuidArray(scope.newerIds)})
-          and newer."stableKey" = pair.key
-          and newer_sign_off."userId" = pair.user_id
-          and newer_sign_off."invalidatedAt" is null
-      )
-    ) as held`);
-  return signedOff?.held ?? false;
+    .limit(1);
+  return ran !== undefined;
 }
 
 /** Asks the database which snapshots of a pull request hold review history. */
@@ -336,14 +247,8 @@ function reviewHistoryCheck(
   tx: Transaction,
   pullRequestId: string,
 ): ReviewHistoryCheck {
-  return (snapshot, { newest, newer }) =>
-    snapshotHoldsReviewHistory(tx, {
-      pullRequestId,
-      snapshotId: snapshot.id,
-      newestId: newest.id,
-      newestHasRows: hasUnitRows({ unitStorage: newest.unitStorage ?? 1 }),
-      newerIds: newer.map(({ id }) => id),
-    });
+  return (snapshot) =>
+    snapshotHoldsReviewHistory(tx, { pullRequestId, snapshotId: snapshot.id });
 }
 
 /** Reads the snapshots of one pull request, retired ones included. */
@@ -444,6 +349,12 @@ interface PlannedDeletion {
  * Chooses the next snapshot one pull request's retention deletes: one an
  * earlier sweep left half-deleted, or one {@link nextPrunableSnapshot} finds.
  *
+ * A pull request with a snapshot whose units are not stored as versions
+ * alone (`unitStorage` below 3), retired or not, loses none: deleting that
+ * snapshot would cascade into the `review_unit` rows it still has and the
+ * review state that names them. Those rows are dropped together, after which
+ * every snapshot stores its units as versions alone.
+ *
  * It runs without the publication lock; the sweep decides again under the
  * lock before it retires the snapshot.
  */
@@ -452,6 +363,7 @@ async function planNextDeletion(
   scope: RetentionScope,
 ): Promise<PlannedDeletion | undefined> {
   const snapshots = await pullRequestSnapshots(tx, scope.pullRequestId);
+  if (snapshots.some(({ unitStorage }) => unitStorage < 3)) return undefined;
   const retired = snapshots.find(isRetired);
   if (retired) return { snapshotId: retired.id, retired: true };
   const snapshotId = await nextPrunableSnapshot(

@@ -8,19 +8,13 @@ import {
   repositories,
   reviewSnapshotDependencyGraphs,
   reviewSnapshots,
-  reviewUnitDependencies,
-  reviewUnits,
   users,
   workspaces,
 } from "@/drizzle/schema";
 import { db } from "~/server/db";
-import { selectByIdsInChunks } from "~/server/db/select-in-chunks";
+import { insertUnits } from "~/test/unit-storage";
 import {
-  backfillUnitStorage,
-  UNIT_STORAGE_GRAPH_SWEEP_MILLISECONDS,
-  type UnitStorageBackfillSlice,
-} from "~/server/sync/unit-storage-backfill";
-import {
+  loadSnapshotDependencies,
   persistSnapshotDependencyGraph,
   readSnapshotDependencyGraph,
   snapshotDependencies,
@@ -33,8 +27,8 @@ import {
 } from "./unit-dependency-graph";
 
 /**
- * Compares storing and reading one repository snapshot's unit dependencies an
- * edge a row against one encoded graph. It only runs when asked for:
+ * Measures storing and reading one repository snapshot's unit dependencies as
+ * one encoded graph. It only runs when asked for:
  *
  *   UNIT_DEPENDENCY_BENCH_UNITS=46239 UNIT_DEPENDENCY_BENCH_DEGREE=21 \
  *   UNIT_DEPENDENCY_BENCH_REPORT=/tmp/unit-dependencies.txt \
@@ -156,29 +150,28 @@ describe.skipIf(UNITS === 0 && !GRAPH_FILE)("unit dependency storage", () => {
     });
     const units: { id: string; reviewOrder: number; stableKey: string }[] = [];
     for (let offset = 0; offset < adjacency.length; offset += 2_000) {
+      const listed = await insertUnits(
+        adjacency.slice(offset, offset + 2_000).map((_, index) => ({
+          id: randomUUID(),
+          snapshotId,
+          stableKey: `unit-${offset + index}`,
+          path: `src/file-${Math.floor((offset + index) / 10)}.ts`,
+          language: "typescript",
+          kind: "function" as const,
+          name: `unit${offset + index}`,
+          startLine: 1,
+          endLine: 2,
+          contentHash: "0".repeat(64),
+          semanticHash: "0".repeat(64),
+          reviewOrder: offset + index,
+        })),
+      );
       units.push(
-        ...(await db
-          .insert(reviewUnits)
-          .values(
-            adjacency.slice(offset, offset + 2_000).map((_, index) => ({
-              snapshotId,
-              stableKey: `unit-${offset + index}`,
-              path: `src/file-${Math.floor((offset + index) / 10)}.ts`,
-              language: "typescript",
-              kind: "function" as const,
-              name: `unit${offset + index}`,
-              startLine: 1,
-              endLine: 2,
-              contentHash: "0".repeat(64),
-              semanticHash: "0".repeat(64),
-              reviewOrder: offset + index,
-            })),
-          )
-          .returning({
-            id: reviewUnits.id,
-            reviewOrder: reviewUnits.reviewOrder,
-            stableKey: reviewUnits.stableKey,
-          })),
+        ...listed.map(({ id, reviewOrder, stableKey }) => ({
+          id,
+          reviewOrder,
+          stableKey,
+        })),
       );
     }
     const idOf = new Map(units.map(({ id, reviewOrder }) => [reviewOrder, id]));
@@ -208,21 +201,6 @@ describe.skipIf(UNITS === 0 && !GRAPH_FILE)("unit dependency storage", () => {
       `graph: build ${built.ms} ms, encode ${encoded.ms} ms, ${encoded.value.length} bytes (${(encoded.value.length / edgeCount).toFixed(2)} bytes an edge), decode ${decoded.ms} ms, reverse ${reversed.ms} ms`,
     );
 
-    const rowInsert = await timed(() =>
-      db.transaction(async (tx) => {
-        const rows = [...dependencyIds].flatMap(([unitId, targets]) =>
-          [...new Set(targets)].map((dependencyId) => ({
-            unitId,
-            dependencyId,
-          })),
-        );
-        for (let offset = 0; offset < rows.length; offset += 1_000) {
-          await tx
-            .insert(reviewUnitDependencies)
-            .values(rows.slice(offset, offset + 1_000));
-        }
-      }),
-    );
     const graphInsert = await timed(() =>
       db.transaction((tx) =>
         persistSnapshotDependencyGraph(tx, snapshotId, units, (unit) =>
@@ -231,42 +209,22 @@ describe.skipIf(UNITS === 0 && !GRAPH_FILE)("unit dependency storage", () => {
       ),
     );
     report(
-      `write: per-edge rows ${rowInsert.ms} ms in ${Math.ceil(edgeCount / 1_000)} inserts; graph ${graphInsert.ms} ms in one insert (build and encode included)`,
+      `write: graph ${graphInsert.ms} ms in one insert (build and encode included)`,
     );
 
-    await db.execute(
-      sql`vacuum analyze open_review_duck_review_unit_dependency`,
-    );
     await db.execute(
       sql`vacuum analyze open_review_duck_review_snapshot_dependency_graph`,
     );
     const [sizes] = (
-      await db.execute<{ rows: string; graph: string; stored: string }>(sql`
-        select pg_total_relation_size('open_review_duck_review_unit_dependency') as rows,
-               pg_total_relation_size('open_review_duck_review_snapshot_dependency_graph') as graph,
+      await db.execute<{ graph: string; stored: string }>(sql`
+        select pg_total_relation_size('open_review_duck_review_snapshot_dependency_graph') as graph,
                (select pg_column_size(graph) from open_review_duck_review_snapshot_dependency_graph
                  where "snapshotId" = ${snapshotId}) as stored`)
     ).rows;
     report(
-      `size: per-edge table with indexes ${sizes?.rows} bytes; graph table ${sizes?.graph} bytes, this graph ${sizes?.stored} bytes`,
+      `size: graph table ${sizes?.graph} bytes, this graph ${sizes?.stored} bytes`,
     );
 
-    const rowReadByIds = await timed(() =>
-      selectByIdsInChunks(
-        units.map(({ id }) => id),
-        (chunk) =>
-          db
-            .select({
-              unitId: reviewUnitDependencies.unitId,
-              dependencyId: reviewUnitDependencies.dependencyId,
-            })
-            .from(reviewUnitDependencies)
-            .where(sql`${reviewUnitDependencies.unitId} in ${chunk}`),
-      ),
-    );
-    const rowRead = await timed(() =>
-      snapshotDependencies(db, snapshotId, units, null),
-    );
     const graphRead = await timed(() =>
       readSnapshotDependencyGraph(db, snapshotId),
     );
@@ -283,11 +241,13 @@ describe.skipIf(UNITS === 0 && !GRAPH_FILE)("unit dependency storage", () => {
       }
       return total;
     });
+    // Reads the snapshot's members as well, as a caller without its units
+    // does; the graph itself comes from the cache.
+    const loaded = await timed(() => loadSnapshotDependencies(db, snapshotId));
     expect(allLists.value).toBe(edgeCount);
-    expect(rowReadByIds.value).toHaveLength(edgeCount);
-    expect([...rowRead.value.edges()]).toEqual([...viewed.value.edges()]);
+    expect([...loaded.value.edges()]).toEqual([...viewed.value.edges()]);
     report(
-      `read: per-edge rows by unit id ${rowReadByIds.ms} ms, by snapshot join ${rowRead.ms} ms; graph ${graphRead.ms} ms (fetch and decode), cached ${cachedRead.ms} ms, numbering ${viewed.ms} ms, every unit's list ${allLists.ms} ms`,
+      `read: graph ${graphRead.ms} ms (fetch and decode), cached ${cachedRead.ms} ms, numbering ${viewed.ms} ms, every unit's list ${allLists.ms} ms; with the snapshot's members ${loaded.ms} ms`,
     );
 
     const graphDelete = await timed(() =>
@@ -295,65 +255,6 @@ describe.skipIf(UNITS === 0 && !GRAPH_FILE)("unit dependency storage", () => {
         .delete(reviewSnapshotDependencyGraphs)
         .where(eq(reviewSnapshotDependencyGraphs.snapshotId, snapshotId)),
     );
-    /**
-     * Stores the graph again through the backfill's graph phase, and reports
-     * the transactions it took by step.
-     */
-    const backfillGraph = async (label: string, options: object) => {
-      await db
-        .delete(reviewSnapshotDependencyGraphs)
-        .where(eq(reviewSnapshotDependencyGraphs.snapshotId, snapshotId));
-      const slices: UnitStorageBackfillSlice[] = [];
-      const run = await timed(() =>
-        backfillUnitStorage(
-          db,
-          Date.now() + UNIT_STORAGE_GRAPH_SWEEP_MILLISECONDS,
-          {
-            phases: ["graphs"],
-            pullRequestIds: [pullRequestId],
-            observe: (slice) => {
-              slices.push(slice);
-            },
-            ...options,
-          },
-        ),
-      );
-      expect(run.value).toMatchObject({ graphs: 1, more: false });
-      const busy = slices.reduce(
-        (sum, { milliseconds }) => sum + milliseconds,
-        0,
-      );
-      const longest = Math.max(
-        ...slices.map(({ milliseconds }) => milliseconds),
-      );
-      const steps = [...new Set(slices.map(({ step }) => step))].map((step) => {
-        const of = slices.filter((slice) => slice.step === step);
-        return `${step} ${of.length} in ${Math.round(of.reduce((sum, { milliseconds }) => sum + milliseconds, 0))} ms`;
-      });
-      report(
-        `backfill ${label}: ${run.ms} ms in all, ${Math.round(busy)} ms in ${slices.length} transactions (${steps.join(", ")}), the longest ${Math.round(longest)} ms`,
-      );
-    };
-    await backfillGraph("without pauses", { idleRatio: 0 });
-    await backfillGraph("as a graph sweep runs it", {});
-    const [backfilled] = await db
-      .select()
-      .from(reviewSnapshotDependencyGraphs)
-      .where(eq(reviewSnapshotDependencyGraphs.snapshotId, snapshotId));
-    expect(backfilled?.edgeCount).toBe(edgeCount);
-    expect(Buffer.from(backfilled?.graph ?? [])).toEqual(
-      Buffer.from(encoded.value),
-    );
-
-    const rowDelete = await timed(() =>
-      db.execute(sql`
-        delete from open_review_duck_review_unit_dependency
-         where "unitId" in (
-           select id from open_review_duck_review_unit
-            where "snapshotId" = ${snapshotId})`),
-    );
-    report(
-      `delete: per-edge rows ${rowDelete.ms} ms; graph ${graphDelete.ms} ms`,
-    );
+    report(`delete: graph ${graphDelete.ms} ms`);
   });
 });

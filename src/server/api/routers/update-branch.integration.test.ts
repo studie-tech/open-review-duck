@@ -14,7 +14,6 @@ import {
   pullRequests,
   repositories,
   reviewSnapshots,
-  reviewUnits,
   signOffs,
   users,
   workspaceMembers,
@@ -27,7 +26,7 @@ import {
   ProviderError,
   type ProviderPullRequestLifecycle,
 } from "~/server/providers/types";
-import { signOffKeyOfRow } from "~/test/unit-storage";
+import { insertUnits, signOffKeyOfUnit } from "~/test/unit-storage";
 import { reviewRouter } from "./review";
 
 const remote = vi.hoisted(() => ({
@@ -129,25 +128,26 @@ beforeAll(async () => {
     baseSha,
     version: 1,
   });
-  await db.insert(reviewUnits).values({
-    id: fixture.unitId,
-    snapshotId: fixture.snapshotId,
-    stableKey: "test-function",
-    path: "src/test.ts",
-    language: "typescript",
-    kind: "function",
-    name: "test",
-    startLine: 1,
-    endLine: 3,
-    contentHash: "c".repeat(64),
-    semanticHash: "d".repeat(64),
-    reviewOrder: 1,
-  });
+  await insertUnits([
+    {
+      id: fixture.unitId,
+      snapshotId: fixture.snapshotId,
+      stableKey: "test-function",
+      path: "src/test.ts",
+      language: "typescript",
+      kind: "function",
+      name: "test",
+      startLine: 1,
+      endLine: 3,
+      contentHash: "c".repeat(64),
+      semanticHash: "d".repeat(64),
+      reviewOrder: 1,
+    },
+  ]);
   await db.insert(signOffs).values({
-    unitId: fixture.unitId,
     userId: fixture.userId,
     semanticHash: "d".repeat(64),
-    ...signOffKeyOfRow(fixture.unitId),
+    ...signOffKeyOfUnit(fixture.unitId),
   });
 });
 
@@ -160,7 +160,7 @@ beforeEach(async () => {
   await db
     .update(signOffs)
     .set({ invalidatedAt: null })
-    .where(eq(signOffs.unitId, fixture.unitId));
+    .where(eq(signOffs.unitVersionId, fixture.unitId));
   remote.load.mockResolvedValue({
     provider: {
       mergePullRequest: remote.merge,
@@ -246,7 +246,7 @@ describe("branch update authorization matches merge", () => {
     await db
       .update(signOffs)
       .set({ invalidatedAt: new Date() })
-      .where(eq(signOffs.unitId, fixture.unitId));
+      .where(eq(signOffs.unitVersionId, fixture.unitId));
     await expect(
       caller.updatePullRequestBranch({
         pullRequestId: fixture.pullRequestId,

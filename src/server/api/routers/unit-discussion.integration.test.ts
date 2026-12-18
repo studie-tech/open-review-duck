@@ -1,13 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   aiJobs,
   providerConnections,
   pullRequests,
   repositories,
   reviewSnapshots,
-  reviewUnits,
   snapshotFiles,
   users,
   workspaceMembers,
@@ -16,10 +15,7 @@ import {
 import { CURRENT_AI_AGENT_VERSION } from "~/server/ai/service";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
-import {
-  describeEachUnitStorageMode,
-  storeUnitsAsVersions,
-} from "~/test/unit-storage";
+import { insertUnits } from "~/test/unit-storage";
 import { reviewRouter } from "./review";
 
 const fixture = {
@@ -132,12 +128,10 @@ beforeAll(async () => {
     language: "typescript",
     changeType: "modified",
   });
-  await db
-    .insert(reviewUnits)
-    .values([
-      unit(fixture.functionUnitId, "function", 10, 20, 1),
-      unit(fixture.fileUnitId, "file", 1, 100, 2),
-    ]);
+  await insertUnits([
+    unit(fixture.functionUnitId, "function", 10, 20, 1),
+    unit(fixture.fileUnitId, "file", 1, 100, 2),
+  ]);
   await db.insert(aiJobs).values({
     id: fixture.jobId,
     workspaceId: fixture.workspaceId,
@@ -173,13 +167,7 @@ afterAll(async () => {
   await db.delete(users).where(eq(users.id, fixture.userId));
 });
 
-describeEachUnitStorageMode("unit discussion findings", (mode) => {
-  beforeAll(async () => {
-    if (mode === "versioned") {
-      await storeUnitsAsVersions([fixture.pullRequestId]);
-    }
-  });
-
+describe("unit discussion findings", () => {
   it("keeps each finding on the tightest unit that contains its line", async () => {
     const caller = createCaller({
       db,

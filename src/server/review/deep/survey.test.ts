@@ -8,6 +8,14 @@ vi.mock("~/env", () => ({
   },
 }));
 
+// A snapshot's members are what the stub database seeds as its members.
+vi.mock("~/server/review/snapshot-units", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  loadSnapshotMembers: async (database: {
+    members: () => Promise<unknown[]>;
+  }) => database.members(),
+}));
+
 import {
   aiJobEvidence,
   type aiJobs,
@@ -15,7 +23,6 @@ import {
   aiReviewFindings,
   aiReviewItems,
   reviewSnapshotDependencyGraphs,
-  reviewUnits,
 } from "@/drizzle/schema";
 import {
   encodeUnitDependencyGraph,
@@ -85,7 +92,6 @@ function tableName(table: unknown): string {
   if (table === aiJobEvidence) return "ai_job_evidence";
   if (table === reviewSnapshotDependencyGraphs)
     return "review_snapshot_dependency_graph";
-  if (table === reviewUnits) return "review_unit";
   return "unknown";
 }
 
@@ -113,6 +119,7 @@ function fakeDatabase(
     stored.set(name, byId);
   };
   const database = {
+    members: async () => rows.snapshot_member ?? [],
     query: {
       aiJobToolCalls: {
         findFirst: async () => undefined,
@@ -706,7 +713,7 @@ describe("validateDeepReviewSurveyFindings", () => {
 describe("deepReviewSurveyPromptInput", () => {
   it("carries the shape of the change and no file bodies", async () => {
     const { database } = fakeDatabase({
-      review_unit: [
+      snapshot_member: [
         { id: "unit-1", reviewOrder: 0, stableKey: "src/a.ts:compute" },
         { id: "unit-2", reviewOrder: 1, stableKey: "src/b.ts:use" },
       ],
@@ -790,7 +797,7 @@ describe("deepReviewSurveyPromptInput", () => {
     // The run loads only the first two of three units; the graph numbers all
     // three, and the edges touching the third are left out.
     const { database } = fakeDatabase({
-      review_unit: [
+      snapshot_member: [
         { id: "unit-3", reviewOrder: 2, stableKey: "src/c.ts:late" },
         { id: "unit-1", reviewOrder: 0, stableKey: "src/a.ts:compute" },
         { id: "unit-2", reviewOrder: 1, stableKey: "src/b.ts:use" },

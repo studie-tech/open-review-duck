@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -7,13 +6,10 @@ import {
   pullRequests,
   repositories,
   reviewConceptLayouts,
-  reviewConceptMembers,
   reviewConcepts,
   reviewEvents,
   reviewSnapshots,
-  reviewUnits,
   signOffs,
-  snapshotFiles,
   users,
   workspaceMembers,
   workspaces,
@@ -25,10 +21,7 @@ import {
   reconcileReviewStats,
   reviewExperience,
 } from "~/server/review/experience";
-import {
-  onRowSignOffs,
-  storeUnitsAsVersionsWhenRead,
-} from "~/test/unit-storage";
+import { insertUnits, keyedSignOffs } from "~/test/unit-storage";
 import { reviewRouter } from "./review";
 
 const dayMs = 86_400_000;
@@ -216,13 +209,11 @@ beforeAll(async () => {
     baseSha: "b".repeat(40),
     version: 1,
   });
-  await db
-    .insert(reviewUnits)
-    .values(
-      Object.values(signedUnits).map((entry, index) => unit(entry, index)),
-    );
+  await insertUnits(
+    Object.values(signedUnits).map((entry, index) => unit(entry, index)),
+  );
   await db.insert(signOffs).values(
-    onRowSignOffs([
+    keyedSignOffs([
       ...[fixture.ownerId, fixture.memberId].flatMap((userId) =>
         Object.values(signedUnits).map((entry) => ({
           unitId: entry.id,
@@ -452,29 +443,16 @@ async function pullRequestWith(
     baseSha: "b".repeat(40),
     version: 1,
   });
-  const files = await db
-    .insert(snapshotFiles)
-    .values(
-      entries.map((_entry, index) => ({
-        snapshotId,
-        path: `src/unit-${index}.ts`,
-        language: "typescript",
-        changeType: "modified" as const,
-      })),
-    )
-    .returning({ id: snapshotFiles.id });
   const unitIds = entries.map(() => randomUUID());
-  await db.insert(reviewUnits).values(
+  await insertUnits(
     entries.map((entry, index) => ({
       ...unit(
         { ...signedUnits.latest, ...entry, id: unitIds[index] ?? randomUUID() },
         index,
       ),
       snapshotId,
-      snapshotFileId: files[index]?.id,
     })),
   );
-  await storeUnitsAsVersionsWhenRead([pullRequestId]);
   return { pullRequestId, snapshotId, unitIds };
 }
 
@@ -491,38 +469,23 @@ async function eventsOf(userId: string) {
 }
 
 /**
- * Runs the review-event backfill of the migration for these reviewers only, so
- * reviewers of concurrently running tests keep their own events.
+ * Records a review event carried over from before events were kept: it holds
+ * experience or a review day without a sign-off behind it.
  */
-async function runMigrationBackfill(userIds: string[]) {
-  const migration = await readFile(
-    new URL(
-      "../../../../drizzle/0023_lifetime_review_events.sql",
-      import.meta.url,
-    ),
-    "utf8",
-  );
-  const scope = userIds.map((id) => `'${id}'`).join(", ");
-  const statements = migration
-    .split("--> statement-breakpoint")
-    .map((statement) => statement.trim())
-    .filter((statement) => statement.startsWith("INSERT INTO"))
-    .map((statement) =>
-      statement
-        .replace(
-          'FROM "open_review_duck_sign_off" s',
-          `FROM (select * from "open_review_duck_sign_off" where "userId" in (${scope})) s`,
-        )
-        .replace(
-          'FROM "open_review_duck_user" r',
-          `FROM (select * from "open_review_duck_user" where "id" in (${scope})) r`,
-        ),
-    );
-  expect(statements).toHaveLength(3);
-  for (const statement of statements) {
-    expect(statement).toContain(scope);
-    await db.execute(sql.raw(statement));
-  }
+async function carryOver(
+  userId: string,
+  signedOffAt: Date,
+  experience: number,
+) {
+  await db.insert(reviewEvents).values({
+    userId,
+    semanticHash: "",
+    signedOffAt,
+    durationSeconds: 0,
+    complexity: 0,
+    experience,
+    carriedOver: true,
+  });
 }
 
 describe("review events", () => {
@@ -555,7 +518,7 @@ describe("review events", () => {
     }
   });
 
-  it("keeps lifetime totals when retention prunes the snapshot", async () => {
+  it("keeps lifetime totals when the snapshot and then the pull request are deleted", async () => {
     const { userId, caller } = await reviewer();
     const { pullRequestId, snapshotId, unitIds } = await pullRequestWith([
       { semanticHash: "e".repeat(64), complexity: 4 },
@@ -573,9 +536,17 @@ describe("review events", () => {
         experiencePoints: reviewExperience(4, 90) + reviewExperience(1, 90),
       });
 
+      // Sign-offs belong to the pull request, so pruning a snapshot keeps
+      // them and deleting the pull request deletes them.
       await db
         .delete(reviewSnapshots)
         .where(eq(reviewSnapshots.id, snapshotId));
+      expect(
+        await db.select().from(signOffs).where(eq(signOffs.userId, userId)),
+      ).toHaveLength(2);
+      expect(await caller.gamification()).toEqual(before);
+
+      await db.delete(pullRequests).where(eq(pullRequests.id, pullRequestId));
       expect(
         await db.select().from(signOffs).where(eq(signOffs.userId, userId)),
       ).toEqual([]);
@@ -608,28 +579,22 @@ describe("review events", () => {
         baseSha: "b".repeat(40),
         version: 2,
       });
-      await db.insert(reviewUnits).values({
-        ...unit(
-          {
-            ...signedUnits.latest,
-            id: successorUnitId,
-            semanticHash: "e".repeat(64),
-            complexity: 2,
-          },
-          0,
-        ),
-        snapshotId: successorSnapshotId,
-      });
-      // The sign-off sits on the newest row with its code.
-      await db
-        .update(signOffs)
-        .set({ unitId: successorUnitId })
-        .where(
-          and(
-            eq(signOffs.userId, userId),
-            eq(signOffs.unitId, first.unitIds[0] ?? ""),
+      // The newer snapshot holds the signed code under the same stable key,
+      // so the sign-off applies to its unit.
+      await insertUnits([
+        {
+          ...unit(
+            {
+              ...signedUnits.latest,
+              id: successorUnitId,
+              semanticHash: "e".repeat(64),
+              complexity: 2,
+            },
+            0,
           ),
-        );
+          snapshotId: successorSnapshotId,
+        },
+      ]);
       await db
         .update(pullRequests)
         .set({ headSha: "c".repeat(40) })
@@ -763,7 +728,7 @@ describe("review events", () => {
     }
   });
 
-  it("keeps experience earned on pruned sign-offs through the migration carry-over", async () => {
+  it("keeps experience carried over for sign-offs that no longer exist", async () => {
     const { userId, caller } = await reviewer();
     const { pullRequestId, unitIds } = await pullRequestWith([
       { semanticHash: "e".repeat(64), complexity: 4 },
@@ -776,28 +741,27 @@ describe("review events", () => {
       await caller.signOffBatch({
         signOffs: unitIds.map((unitId) => ({ unitId, durationSeconds: 90 })),
       });
-      // The state before review events existed: the stored total still holds
-      // a review whose sign-off rows retention has already deleted.
-      await db.delete(reviewEvents).where(eq(reviewEvents.userId, userId));
-      await db.delete(reviewUnits).where(eq(reviewUnits.id, prunedId));
-      expect(await statsOf(userId)).toMatchObject({
-        experiencePoints: pruned + kept,
-      });
-
-      await runMigrationBackfill([userId]);
-
-      const events = await db
-        .select({
-          experience: reviewEvents.experience,
-          carriedOver: reviewEvents.carriedOver,
-        })
-        .from(reviewEvents)
-        .where(eq(reviewEvents.userId, userId))
-        .orderBy(reviewEvents.carriedOver);
-      expect(events).toEqual([
-        { experience: kept, carriedOver: false },
-        { experience: pruned, carriedOver: true },
-      ]);
+      // The pruned review's sign-off is gone and its experience is held by a
+      // carried-over event in place of the one its sign-off recorded.
+      const lastReviewDate = (await statsOf(userId))?.lastReviewDate;
+      if (!lastReviewDate) throw new Error("expected a review date");
+      await db
+        .delete(signOffs)
+        .where(
+          and(
+            eq(signOffs.userId, userId),
+            eq(signOffs.unitVersionId, prunedId),
+          ),
+        );
+      await db
+        .delete(reviewEvents)
+        .where(
+          and(
+            eq(reviewEvents.userId, userId),
+            eq(reviewEvents.semanticHash, "e".repeat(64)),
+          ),
+        );
+      await carryOver(userId, lastReviewDate, pruned);
 
       await reconcileReviewStats(db, { deadline: Date.now() + 60_000 });
       expect(await caller.gamification()).toMatchObject({
@@ -810,7 +774,6 @@ describe("review events", () => {
 
       // The carried-over review keeps its day after the last kept one is
       // taken back.
-      const lastReviewDate = (await statsOf(userId))?.lastReviewDate;
       await caller.unreview({ unitId: keptId });
       expect(await statsOf(userId)).toEqual({
         experiencePoints: pruned,
@@ -834,7 +797,8 @@ describe("review events", () => {
       await db.delete(pullRequests).where(eq(pullRequests.id, pullRequestId));
     }
   });
-  it("keeps the streaks that pruned review days belonged to through the migration", async () => {
+
+  it("keeps the streaks that carried-over review days belong to", async () => {
     const { userId, caller } = await reviewer();
     const { pullRequestId, unitIds } = await pullRequestWith([
       { semanticHash: "e".repeat(64), complexity: 2 },
@@ -843,12 +807,12 @@ describe("review events", () => {
     const [todayId, olderId] = unitIds as [string, string];
     const experience = reviewExperience(2, 60) + reviewExperience(3, 60);
     try {
-      // The state before review events existed: a five-day streak ending
-      // today, a longer one before it, and only the first and last day of the
-      // current streak still held by sign-off rows.
+      // A five-day streak ending today and a longer one before it, with only
+      // the first and last day of the current streak held by sign-offs and
+      // the days between them by carried-over events.
       await db.insert(signOffs).values([
         {
-          unitId: todayId,
+          unitVersionId: todayId,
           userId,
           semanticHash: "e".repeat(64),
           pullRequestId,
@@ -857,7 +821,7 @@ describe("review events", () => {
           signedOffAt: new Date(today),
         },
         {
-          unitId: olderId,
+          unitVersionId: olderId,
           userId,
           semanticHash: "f".repeat(64),
           pullRequestId,
@@ -866,6 +830,27 @@ describe("review events", () => {
           signedOffAt: new Date(today - 4 * dayMs),
         },
       ]);
+      await db.insert(reviewEvents).values([
+        {
+          userId,
+          semanticHash: "e".repeat(64),
+          signedOffAt: new Date(today),
+          durationSeconds: 60,
+          complexity: 2,
+          experience: reviewExperience(2, 60),
+        },
+        {
+          userId,
+          semanticHash: "f".repeat(64),
+          signedOffAt: new Date(today - 4 * dayMs),
+          durationSeconds: 60,
+          complexity: 3,
+          experience: reviewExperience(3, 60),
+        },
+      ]);
+      for (const day of [1, 2, 3]) {
+        await carryOver(userId, new Date(today - day * dayMs), 0);
+      }
       await db
         .update(users)
         .set({
@@ -876,7 +861,6 @@ describe("review events", () => {
         })
         .where(eq(users.id, userId));
 
-      await runMigrationBackfill([userId]);
       await recomputeReviewStats(db, userId);
       expect(await statsOf(userId)).toEqual({
         experiencePoints: experience,
@@ -929,8 +913,8 @@ describe("review events", () => {
         experiencePoints: signed,
       });
 
-      // A second snapshot holds the same code, and both sign-offs sit on
-      // its rows.
+      // A second snapshot holds the same code under the same stable keys,
+      // so both sign-offs apply to its units.
       const successorSnapshotId = randomUUID();
       const successorUnitIds = [randomUUID(), randomUUID()];
       await db.insert(reviewSnapshots).values({
@@ -940,7 +924,7 @@ describe("review events", () => {
         baseSha: "b".repeat(40),
         version: 2,
       });
-      await db.insert(reviewUnits).values(
+      await insertUnits(
         [
           { semanticHash: "e".repeat(64), complexity: 2 },
           { semanticHash: "f".repeat(64), complexity: 4 },
@@ -956,17 +940,6 @@ describe("review events", () => {
           snapshotId: successorSnapshotId,
         })),
       );
-      for (const [index, successorUnitId] of successorUnitIds.entries()) {
-        await db
-          .update(signOffs)
-          .set({ unitId: successorUnitId })
-          .where(
-            and(
-              eq(signOffs.userId, userId),
-              eq(signOffs.unitId, first.unitIds[index] ?? ""),
-            ),
-          );
-      }
       await db
         .update(pullRequests)
         .set({ headSha: "c".repeat(40) })
@@ -986,16 +959,8 @@ describe("review events", () => {
         reviewOrder: 0,
         changedLineCount: 20,
         fileCount: 2,
+        memberUnitIds: successorUnitIds,
       });
-      await db.insert(reviewConceptMembers).values(
-        successorUnitIds.map((unitId, memberOrder) => ({
-          layoutId,
-          conceptId,
-          unitId,
-          snapshotId: successorSnapshotId,
-          memberOrder,
-        })),
-      );
 
       await expect(
         caller.unreviewConcept({ conceptId, layoutId, layoutVersion: 1 }),
