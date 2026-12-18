@@ -117,6 +117,7 @@ import { publishReviewComment } from "~/server/review/publish-comment";
 import {
   holdPublishedSnapshots,
   publishedSnapshot,
+  RETIRED_SNAPSHOT_MESSAGE,
 } from "~/server/review/published-snapshots";
 import {
   removePullRequestFromQueue,
@@ -3099,10 +3100,13 @@ export const reviewRouter = createTRPCRouter({
       );
       return ctx.db.transaction(async (tx) => {
         await lockConceptLayoutScope(tx, ctx.auth.userId, input.snapshotId);
-        const [snapshot] = await tx
+        const [found] = await tx
           .select({
             id: reviewSnapshots.id,
             createdAt: reviewSnapshots.createdAt,
+            repositoryId: pullRequests.repositoryId,
+            number: pullRequests.number,
+            externalId: pullRequests.externalId,
           })
           .from(reviewSnapshots)
           .innerJoin(
@@ -3127,7 +3131,33 @@ export const reviewRouter = createTRPCRouter({
             ),
           )
           .limit(1);
-        if (!snapshot) throw new TRPCError({ code: "NOT_FOUND" });
+        if (!found) throw new TRPCError({ code: "NOT_FOUND" });
+        // Publication is held off while the layout is written, and the
+        // snapshot is checked to still be the pull request's revision once
+        // it is, so the layout never lands on a snapshot a newer one replaced.
+        await holdSnapshotPublication(tx, [found]);
+        const [current] = await tx
+          .select({ id: reviewSnapshots.id })
+          .from(reviewSnapshots)
+          .innerJoin(
+            pullRequests,
+            eq(reviewSnapshots.pullRequestId, pullRequests.id),
+          )
+          .where(
+            and(
+              eq(reviewSnapshots.id, found.id),
+              eq(reviewSnapshots.headSha, pullRequests.headSha),
+              eq(reviewSnapshots.baseSha, pullRequests.baseSha),
+              publishedSnapshot(),
+            ),
+          );
+        if (!current) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: RETIRED_SNAPSHOT_MESSAGE,
+          });
+        }
+        const snapshot = { id: found.id, createdAt: found.createdAt };
         if (
           await hasSignOffSinceSnapshot(tx, ctx.auth.userId, {
             ...snapshot,

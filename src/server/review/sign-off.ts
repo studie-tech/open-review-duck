@@ -649,16 +649,14 @@ async function persistSignOffsOnVersions(
   });
   if (live.length === 0) return outcomes;
 
-  // Historical callers checked waits on the code they displayed. Revalidate a
-  // successor's code under the same locks before signing it off.
-  const successors = live.filter(({ target, unit }) => target.id !== unit.id);
+  // Code the reviewer waits on a provider response for is not signed off,
+  // whether it is the code they named or the successor it moves to.
   if (
-    successors.length > 0 &&
     (
       await waitingUnits(
         tx,
         userId,
-        successors.map(({ target, unit }) => ({
+        live.map(({ target, unit }) => ({
           id: unit.id,
           pullRequestId: target.pullRequestId,
           stableKey: target.stableKey,
