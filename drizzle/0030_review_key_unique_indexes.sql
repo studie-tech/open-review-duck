@@ -56,11 +56,13 @@ SET LOCAL lock_timeout = '10s';
 -- is not retired, unless the reviewer holds another active sign-off there,
 -- so a reader of that snapshot's rows still finds it.
 --
--- A copy that records a review of its own, signed off at another millisecond
--- or for another duration, takes that review back as withdrawing it does:
--- its review event is invalidated unless an active sign-off of the same
--- millisecond still carries it, the reviewer's experience loses what the
--- event earned, and the reviewer's statistics are marked for the next
+-- A sign-off records the review event of its exact time, or, where no event
+-- has that time, as for a copy whose time was cut to milliseconds, those of
+-- its millisecond. A copy that records a review of its own, signed off at
+-- another time or for another duration, takes that review back as
+-- withdrawing it does: its review event is invalidated unless an active
+-- sign-off still records it, the reviewer's experience loses what the event
+-- earned, and the reviewer's statistics are marked for the next
 -- reconciliation, which rebuilds the streaks and the latest review day.
 DO $$
 BEGIN
@@ -257,28 +259,47 @@ BEGIN
     order by "userId"
   ) reviewers;
 
-  create temporary table withdrawn_review_events on commit drop as
-  select distinct event.id, event."userId", event.experience
-  from sign_off_copies copies
-  join open_review_duck_sign_off sign_off on sign_off.id = copies.id
+  -- The review event each sign-off of these reviewers records: the one of
+  -- its exact time, or, where no event has that time, as for a copy whose
+  -- time publication cut to milliseconds, those of its millisecond.
+  create temporary table sign_off_review_events on commit drop as
+  select sign_off.id as sign_off_id,
+    sign_off."invalidatedAt" is null as active,
+    event.id as event_id
+  from open_review_duck_sign_off sign_off
   join open_review_duck_review_event event
     on event."userId" = sign_off."userId"
     and date_trunc('milliseconds', event."signedOffAt")
       = date_trunc('milliseconds', sign_off."signedOffAt")
     and event."semanticHash" = sign_off."semanticHash"
     and event."durationSeconds" = sign_off."durationSeconds"
+  where sign_off."userId" in (
+      select "userId" from sign_off_copies where rank > 1
+    )
+    and (
+      event."signedOffAt" = sign_off."signedOffAt"
+      or not exists (
+        select 1
+        from open_review_duck_review_event exact
+        where exact."userId" = sign_off."userId"
+          and exact."signedOffAt" = sign_off."signedOffAt"
+          and exact."semanticHash" = sign_off."semanticHash"
+          and exact."durationSeconds" = sign_off."durationSeconds"
+      )
+    );
+
+  create temporary table withdrawn_review_events on commit drop as
+  select distinct event.id, event."userId", event.experience
+  from sign_off_copies copies
+  join sign_off_review_events discarded on discarded.sign_off_id = copies.id
+  join open_review_duck_review_event event on event.id = discarded.event_id
   where copies.rank > 1
     and event."invalidatedAt" is null
     and not event."carriedOver"
     and not exists (
       select 1
-      from open_review_duck_sign_off carried
-      where carried."userId" = event."userId"
-        and date_trunc('milliseconds', carried."signedOffAt")
-          = date_trunc('milliseconds', event."signedOffAt")
-        and carried."semanticHash" = event."semanticHash"
-        and carried."durationSeconds" = event."durationSeconds"
-        and carried."invalidatedAt" is null
+      from sign_off_review_events carried
+      where carried.event_id = event.id and carried.active
     );
 
   update open_review_duck_review_event event
