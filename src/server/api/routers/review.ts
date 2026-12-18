@@ -251,16 +251,24 @@ const RECENT_PULL_REQUEST_LIMIT = 6;
 /** Failed preparations listed at once; the inbox folds those past its first few. */
 const RECENT_SYNC_FAILURE_LIMIT = 20;
 
-/** Reports whether a write failed because a row it references is gone. */
-function isForeignKeyViolation(cause: unknown) {
+/**
+ * Names the foreign key a write broke because a row it references is gone, or
+ * returns null when the write failed for another reason.
+ */
+function violatedForeignKey(cause: unknown) {
   for (
     let current: unknown = cause, depth = 0;
     current && typeof current === "object" && depth < 4;
     current = (current as { cause?: unknown }).cause, depth++
   ) {
-    if ((current as { code?: unknown }).code === "23503") return true;
+    const { code, constraint } = current as {
+      code?: unknown;
+      constraint?: unknown;
+    };
+    if (code === "23503")
+      return typeof constraint === "string" ? constraint : "";
   }
-  return false;
+  return null;
 }
 
 export const reviewRouter = createTRPCRouter({
@@ -2394,14 +2402,14 @@ export const reviewRouter = createTRPCRouter({
         // A reply opens no conversation, so this row exists to say who wrote
         // it. Without it the reply would be the one thing ReviewDuck posts
         // that any other member could rewrite or remove. The provider has
-        // accepted the reply, so it is recorded even if retention retired the
+        // accepted the reply, so it is recorded even if retention removed the
         // revision meanwhile: refusing now would invite posting it twice.
-        await ctx.db
-          .insert(reviewComments)
-          .values({
+        /** Records the reply as written on the given version, if any. */
+        const record = (unitVersionId: string | null) =>
+          ctx.db.insert(reviewComments).values({
             pullRequestId: scope.pullRequestId,
             path: scope.path,
-            unitVersionId: scope.unitVersionId,
+            unitVersionId,
             userId: ctx.auth.userId,
             source: "user",
             body: input.body,
@@ -2414,10 +2422,28 @@ export const reviewRouter = createTRPCRouter({
               reply.externalId,
             ),
             publishedAt: new Date(),
-          })
-          .catch((cause: unknown) => {
-            if (!isForeignKeyViolation(cause)) throw cause;
           });
+        await record(scope.unitVersionId).catch(async (cause: unknown) => {
+          switch (violatedForeignKey(cause)) {
+            // Retention deleted the version: the row is kept as deleting it
+            // afterwards would have left it, without the version.
+            case "review_comment_unit_version_fk":
+              await record(null).catch((retry: unknown) => {
+                if (
+                  violatedForeignKey(retry) !== "review_comment_pull_request_fk"
+                ) {
+                  throw retry;
+                }
+              });
+              return;
+            // The pull request is gone, and its comments would have gone with
+            // it.
+            case "review_comment_pull_request_fk":
+              return;
+            default:
+              throw cause;
+          }
+        });
         return reply;
       } catch (cause) {
         throw providerThreadError(scope.connection.provider, cause);
