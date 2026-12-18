@@ -7,13 +7,159 @@
 -- statement, so the migration never holds one lock while it queues for
 -- another behind a writer that holds that one and waits for the first. The
 -- tables the dropped ones reference are among them, since dropping a
--- foreign key locks the table it points at too. A lock that is not granted
--- within ten seconds fails the migration rather than queueing every reader
--- and writer behind it. Nothing below rewrites a table: dropping a column or
--- a table only changes the catalog, so the locks are held briefly.
+-- foreign key locks the table it points at too. They are taken in the order
+-- writers take them: snapshots, their files and blobs first, as publication
+-- writes them, then concept layouts and concepts, waits, sign-offs and the
+-- records about units, and the dropped tables, which nothing writes, last.
+-- A lock that is not granted within ten seconds fails the migration rather
+-- than queueing every reader and writer behind it. Nothing below rewrites a
+-- table: dropping a column or a table only changes the catalog, so the
+-- locks are held briefly.
+--
+-- Before anything is dropped, the migration stops on data that still
+-- depends on the dropped tables: a snapshot that never named its units by
+-- version, a concept without version members, review state without a review
+-- key, an AI job, finding or comment that names a unit row but no version,
+-- and a snapshot whose dependencies were never copied to its dependency
+-- graph. Ids of unit rows in stored AI groupings are replaced by the
+-- versions their snapshots list for the same code.
 SET LOCAL lock_timeout = '10s';
 --> statement-breakpoint
-LOCK TABLE "open_review_duck_ai_job", "open_review_duck_ai_review_finding", "open_review_duck_review_comment", "open_review_duck_review_wait", "open_review_duck_sign_off", "open_review_duck_review_concept_member", "open_review_duck_review_unit_dependency", "open_review_duck_review_unit", "open_review_duck_review_concept", "open_review_duck_review_concept_layout", "open_review_duck_review_snapshot", "open_review_duck_snapshot_file", "open_review_duck_source_blob" IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE "open_review_duck_review_snapshot", "open_review_duck_snapshot_file", "open_review_duck_source_blob", "open_review_duck_review_concept_layout", "open_review_duck_review_concept", "open_review_duck_review_wait", "open_review_duck_sign_off", "open_review_duck_review_comment", "open_review_duck_ai_job", "open_review_duck_ai_review_finding", "open_review_duck_review_unit", "open_review_duck_review_unit_dependency", "open_review_duck_review_concept_member" IN ACCESS EXCLUSIVE MODE;
+--> statement-breakpoint
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM "open_review_duck_review_snapshot" WHERE "unitStorage" < 2
+  ) THEN
+    RAISE EXCEPTION 'Review snapshots were never copied to unit versions (open_review_duck_review_snapshot."unitStorage" < 2). Upgrade to the release after v0.5.0, which runs the unit storage backfill, let the backfill finish, and then upgrade to this release.';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM "open_review_duck_review_concept" WHERE "memberUnitIds" IS NULL
+  ) THEN
+    RAISE EXCEPTION 'Review concepts name their members only as review_unit rows (open_review_duck_review_concept."memberUnitIds" is null). Run the unit storage backfill of the release after v0.5.0 to completion first.';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM "open_review_duck_ai_job"
+    WHERE "unitId" IS NOT NULL AND "unitVersionId" IS NULL
+  ) OR EXISTS (
+    SELECT 1 FROM "open_review_duck_ai_review_finding"
+    WHERE "unitId" IS NOT NULL AND "unitVersionId" IS NULL
+  ) OR EXISTS (
+    SELECT 1 FROM "open_review_duck_review_comment"
+    WHERE "unitId" IS NOT NULL AND "unitVersionId" IS NULL
+  ) THEN
+    RAISE EXCEPTION 'AI jobs, AI findings or review comments name a review_unit row but no unit version ("unitId" set, "unitVersionId" null). Run the unit storage backfill of the release after v0.5.0 to completion first.';
+  END IF;
+  IF EXISTS (
+    SELECT 1
+    FROM "open_review_duck_review_snapshot" snapshot
+    WHERE NOT EXISTS (
+        SELECT 1 FROM "open_review_duck_review_snapshot_dependency_graph" graph
+        WHERE graph."snapshotId" = snapshot.id
+      )
+      AND EXISTS (
+        SELECT 1
+        FROM "open_review_duck_review_unit" unit
+        JOIN "open_review_duck_review_unit_dependency" dependency
+          ON dependency."unitId" = unit.id
+        WHERE unit."snapshotId" = snapshot.id
+      )
+  ) THEN
+    RAISE EXCEPTION 'Review snapshots hold unit dependencies only as review_unit_dependency rows, without a dependency graph. Run the unit storage backfill of the release after v0.5.0 to completion first.';
+  END IF;
+END $$;
+--> statement-breakpoint
+-- Review state without a review key cannot be read once the unitId columns
+-- are gone. Where migration 0029's checks are not yet validated, rows that
+-- lack a key stop the migration, and the checks are validated.
+DO $$
+BEGIN
+  IF NOT (
+    SELECT convalidated FROM pg_constraint
+    WHERE conname = 'sign_off_review_key_check'
+      AND conrelid = '"open_review_duck_sign_off"'::regclass
+  ) THEN
+    IF EXISTS (
+      SELECT 1 FROM "open_review_duck_sign_off"
+      WHERE "pullRequestId" IS NULL OR "stableKey" IS NULL
+    ) THEN
+      RAISE EXCEPTION 'Sign-offs without a review key remain (open_review_duck_sign_off."pullRequestId" or "stableKey" is null). Run the unit storage backfill of the release after v0.5.0 to completion first.';
+    END IF;
+    ALTER TABLE "open_review_duck_sign_off" VALIDATE CONSTRAINT "sign_off_review_key_check";
+  END IF;
+  IF NOT (
+    SELECT convalidated FROM pg_constraint
+    WHERE conname = 'review_wait_review_key_check'
+      AND conrelid = '"open_review_duck_review_wait"'::regclass
+  ) THEN
+    IF EXISTS (
+      SELECT 1 FROM "open_review_duck_review_wait"
+      WHERE "pullRequestId" IS NULL OR "stableKey" IS NULL
+        OR "contentHash" IS NULL
+    ) THEN
+      RAISE EXCEPTION 'Waits without a review key remain (open_review_duck_review_wait."pullRequestId", "stableKey" or "contentHash" is null). Run the unit storage backfill of the release after v0.5.0 to completion first.';
+    END IF;
+    ALTER TABLE "open_review_duck_review_wait" VALIDATE CONSTRAINT "review_wait_review_key_check";
+  END IF;
+END $$;
+--> statement-breakpoint
+-- A stored AI grouping names the units it groups by the ids the reviewer's
+-- workspace showed, which were review_unit rows on snapshots read by rows.
+-- Each such id becomes the version its snapshot lists with the same stable
+-- key; an id that names no row, or a row without a listed version, stays.
+UPDATE "open_review_duck_ai_job" job
+SET "result" = jsonb_set(job."result", '{concepts}', (
+  SELECT jsonb_agg(
+    CASE
+      WHEN jsonb_typeof(concept.value -> 'memberUnitIds') = 'array' THEN
+        jsonb_set(concept.value, '{memberUnitIds}', (
+          SELECT coalesce(
+            jsonb_agg(coalesce(to_jsonb(version.id::text), member.value) ORDER BY member.ordinality),
+            '[]'::jsonb
+          )
+          FROM jsonb_array_elements(concept.value -> 'memberUnitIds')
+            WITH ORDINALITY AS member(value, ordinality)
+          LEFT JOIN "open_review_duck_review_unit" unit
+            ON unit.id = CASE
+              WHEN member.value #>> '{}' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              THEN (member.value #>> '{}')::uuid
+            END
+          LEFT JOIN LATERAL (
+            SELECT listed.id
+            FROM "open_review_duck_snapshot_file" file
+            JOIN "open_review_duck_review_unit_version" listed
+              ON listed.id = ANY (file."unitIds")
+              AND listed.path = file.path
+            WHERE file."snapshotId" = unit."snapshotId"
+              AND listed."stableKey" = unit."stableKey"
+            LIMIT 1
+          ) version ON true
+        ))
+      ELSE concept.value
+    END
+    ORDER BY concept.ordinality
+  )
+  FROM jsonb_array_elements(job."result" -> 'concepts')
+    WITH ORDINALITY AS concept(value, ordinality)
+))
+WHERE jsonb_typeof(job."result" -> 'concepts') = 'array'
+  AND EXISTS (
+    SELECT 1
+    FROM jsonb_array_elements(job."result" -> 'concepts') concept
+    CROSS JOIN LATERAL jsonb_array_elements_text(
+      CASE
+        WHEN jsonb_typeof(concept -> 'memberUnitIds') = 'array'
+        THEN concept -> 'memberUnitIds'
+        ELSE '[]'::jsonb
+      END
+    ) member
+    JOIN "open_review_duck_review_unit" unit
+      ON unit.id = CASE
+        WHEN member ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        THEN member::uuid
+      END
+  );
 --> statement-breakpoint
 ALTER TABLE "open_review_duck_ai_job" DROP CONSTRAINT "open_review_duck_ai_job_unitId_open_review_duck_review_unit_id_";
 --> statement-breakpoint
