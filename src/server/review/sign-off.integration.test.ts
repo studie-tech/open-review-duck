@@ -190,6 +190,16 @@ describe("sign-off across revisions", () => {
     expect(await signOffsOf(pullRequestId)).toEqual([]);
   });
 
+  it("rejects a sign-off on the newest code while the reviewer waits on it", async () => {
+    const { reviewed, pullRequestId } = await pullRequestWith();
+    await insertWait(reviewed.id, fixture.userId);
+
+    await expect(signOff(reviewed.id)).rejects.toMatchObject({
+      code: "PRECONDITION_FAILED",
+    });
+    expect(await signOffsOf(pullRequestId)).toEqual([]);
+  });
+
   it("records the reviewed snapshot when it is the newest", async () => {
     const { reviewed, reviewedSnapshotId } = await pullRequestWith();
 
