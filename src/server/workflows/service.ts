@@ -1182,7 +1182,7 @@ export async function startAiJob(db: Database, jobId: string) {
               .where(eq(aiJobs.id, job.id));
             return {
               jobId,
-              isDeepReview: job.kind === "review" && job.unitId === null,
+              isDeepReview: job.kind === "review" && job.unitVersionId === null,
             };
           },
         });

@@ -23,6 +23,12 @@ vi.mock("~/server/storage/source-blobs", () => ({
 vi.mock("~/server/storage/review-units", () => ({
   hydrateReviewUnits: mocks.hydrateReviewUnits,
 }));
+// The stub database answers the snapshot unit read with its own units.
+vi.mock("~/server/review/snapshot-units", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  loadSnapshotUnits: (database: { units: () => Promise<unknown> }) =>
+    database.units(),
+}));
 
 import {
   clearDeepReviewContexts,
@@ -64,7 +70,7 @@ function fakeDatabase(rowsets: unknown[][], units: unknown[] = []) {
   return {
     database: {
       select,
-      query: { reviewUnits: { findMany } },
+      units: findMany,
     } as never,
     select,
     findMany,

@@ -693,7 +693,7 @@ async function closeAbandonedAiJob(
   job: typeof aiJobs.$inferSelect,
 ) {
   const sealedPlan =
-    job.kind === "review" && job.unitId === null
+    job.kind === "review" && job.unitVersionId === null
       ? await db.query.aiReviewItems.findFirst({
           columns: { id: true },
           where: eq(aiReviewItems.parentJobId, job.id),

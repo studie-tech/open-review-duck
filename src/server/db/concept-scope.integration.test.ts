@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   providerConnections,
@@ -7,10 +7,8 @@ import {
   repositories,
   reviewConceptDependencies,
   reviewConceptLayouts,
-  reviewConceptMembers,
   reviewConcepts,
   reviewSnapshots,
-  reviewUnits,
   users,
   workspaces,
 } from "@/drizzle/schema";
@@ -23,12 +21,10 @@ const fixture = {
   repositoryId: randomUUID(),
   pullRequestId: randomUUID(),
   snapshotId: randomUUID(),
-  unitId: randomUUID(),
   baselineLayoutId: randomUUID(),
   personalLayoutId: randomUUID(),
   personalConceptId: randomUUID(),
   baselineConceptId: randomUUID(),
-  foreignSnapshotId: randomUUID(),
 };
 
 beforeAll(async () => {
@@ -69,35 +65,12 @@ beforeAll(async () => {
     baseSha: "b".repeat(40),
     webUrl: "https://github.com/reviewduck/integration/pull/1",
   });
-  await db.insert(reviewSnapshots).values([
-    {
-      id: fixture.snapshotId,
-      pullRequestId: fixture.pullRequestId,
-      headSha: "a".repeat(40),
-      baseSha: "b".repeat(40),
-      version: 1,
-    },
-    {
-      id: fixture.foreignSnapshotId,
-      pullRequestId: fixture.pullRequestId,
-      headSha: "c".repeat(40),
-      baseSha: "b".repeat(40),
-      version: 2,
-    },
-  ]);
-  await db.insert(reviewUnits).values({
-    id: fixture.unitId,
-    snapshotId: fixture.snapshotId,
-    stableKey: "integration:unit",
-    path: "src/integration.ts",
-    language: "typescript",
-    kind: "function",
-    name: "integration",
-    startLine: 1,
-    endLine: 4,
-    contentHash: "c".repeat(64),
-    semanticHash: "d".repeat(64),
-    reviewOrder: 0,
+  await db.insert(reviewSnapshots).values({
+    id: fixture.snapshotId,
+    pullRequestId: fixture.pullRequestId,
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+    version: 1,
   });
   // A shared baseline and the reviewer's personal layout coexist on one
   // snapshot, which is exactly when a concept id can be paired with the wrong
@@ -141,23 +114,6 @@ afterAll(async () => {
   await db.delete(users).where(eq(users.id, fixture.userId));
 });
 
-describe("review concept membership snapshot scope", () => {
-  it("confines a member to a unit of the layout's own snapshot", async () => {
-    // A layout partitions one snapshot. A membership naming a unit from
-    // another revision would place work the reviewer is not looking at into
-    // the path they are.
-    await expect(
-      db.insert(reviewConceptMembers).values({
-        layoutId: fixture.personalLayoutId,
-        conceptId: fixture.personalConceptId,
-        unitId: fixture.unitId,
-        snapshotId: fixture.foreignSnapshotId,
-        memberOrder: 0,
-      }),
-    ).rejects.toMatchObject({ cause: { code: "23503" } });
-  });
-});
-
 describe("review concept dependency scope", () => {
   it("confines both ends of an edge to one layout", async () => {
     // An edge whose two concepts live in different layouts would order a
@@ -177,38 +133,5 @@ describe("review concept dependency scope", () => {
         dependencyId: fixture.baselineConceptId,
       }),
     ).rejects.toMatchObject({ cause: { code: "23503" } });
-  });
-});
-
-describe("review concept membership scope", () => {
-  it("confines a member to the layout its concept lives in", async () => {
-    await expect(
-      db.insert(reviewConceptMembers).values({
-        layoutId: fixture.baselineLayoutId,
-        conceptId: fixture.personalConceptId,
-        unitId: fixture.unitId,
-        snapshotId: fixture.snapshotId,
-        memberOrder: 0,
-      }),
-    ).rejects.toMatchObject({ cause: { code: "23503" } });
-
-    await db.insert(reviewConceptMembers).values({
-      layoutId: fixture.personalLayoutId,
-      conceptId: fixture.personalConceptId,
-      unitId: fixture.unitId,
-      snapshotId: fixture.snapshotId,
-      memberOrder: 0,
-    });
-    await db
-      .delete(reviewConcepts)
-      .where(eq(reviewConcepts.id, fixture.personalConceptId));
-    await expect(
-      db.query.reviewConceptMembers.findFirst({
-        where: and(
-          eq(reviewConceptMembers.layoutId, fixture.personalLayoutId),
-          eq(reviewConceptMembers.unitId, fixture.unitId),
-        ),
-      }),
-    ).resolves.toBeUndefined();
   });
 });

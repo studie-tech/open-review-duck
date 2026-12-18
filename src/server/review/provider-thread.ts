@@ -24,12 +24,9 @@ import {
 } from "~/server/providers/types";
 import { providerForReviewDecision } from "~/server/providers/user-credentials";
 import {
-  legacyUnitRow,
   type ReviewUnitRow,
   resolveUnitsWithProviderForMember,
-  unitRowIdsOf,
 } from "~/server/review/snapshot-units";
-import { readsUnitVersions } from "~/server/review/unit-storage-mode";
 import { enforceRateLimit } from "~/server/security/rate-limit";
 import { providerSyncErrorMessage } from "~/server/sync/error";
 
@@ -152,7 +149,6 @@ export async function providerScopeForUnit(
       changeType: unit.changeType,
       stableKey: unit.stableKey,
       snapshotId: unit.snapshotId,
-      unitStorage: snapshot.unitStorage,
       snapshotHeadSha: snapshot.headSha,
       snapshotBaseSha: snapshot.baseSha,
       pullRequestId: pullRequest.id,
@@ -166,23 +162,10 @@ export async function providerScopeForUnit(
   );
   // A unit of a repository without a provider has no conversations.
   if (!resolved?.connection) throw new TRPCError({ code: "NOT_FOUND" });
-  // A comment on a unit read from versions is recorded on its version, and on
-  // the `review_unit` row the snapshot it was resolved in holds for it, when
-  // that snapshot has rows; one read from rows on that row alone.
-  const record = readsUnitVersions(resolved)
-    ? {
-        unitRowId: await legacyUnitRow(db, resolved),
-        unitVersionId: resolved.unitId,
-      }
-    : {
-        unitRowId:
-          (await unitRowIdsOf(db, [resolved.unitId])).get(resolved.unitId) ??
-          resolved.unitId,
-        unitVersionId: null,
-      };
+  // A comment on a unit is recorded on its version.
   const scope = {
     ...resolved,
-    ...record,
+    unitVersionId: resolved.unitId,
     connection: resolved.connection,
   };
   if (

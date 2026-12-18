@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { rowStoredSnapshotLookup } from "~/test/row-stored-snapshots";
 
 const mocks = vi.hoisted(() => ({
   payload: vi.fn(),
@@ -12,6 +11,12 @@ vi.mock("~/server/review/deep/payload", () => ({
 
 vi.mock("~/server/review/publish-comment", () => ({
   publishReviewComment: mocks.publish,
+}));
+
+// Each stub database answers the snapshot unit read with its own units.
+vi.mock("~/server/review/snapshot-units", () => ({
+  loadSnapshotUnits: (database: { units: () => Promise<unknown> }) =>
+    database.units(),
 }));
 
 import {
@@ -122,13 +127,12 @@ describe("autoPublishDeepReviewFindings", () => {
 
   it("does nothing when the workspace asked to validate findings first", async () => {
     const db = {
-      select: rowStoredSnapshotLookup(),
+      units: async () => [],
       query: {
         aiJobs: { findFirst: async () => job },
         aiPreferences: {
           findFirst: async () => ({ autoPublishFindings: false }),
         },
-        reviewUnits: { findMany: async () => [] },
       },
     };
 
@@ -153,13 +157,12 @@ describe("autoPublishDeepReviewFindings", () => {
     });
     mocks.publish.mockResolvedValue({ id: "comment-1" });
     const db = {
-      select: rowStoredSnapshotLookup(),
+      units: async () => [unit({})],
       query: {
         aiJobs: { findFirst: async () => job },
         aiPreferences: {
           findFirst: async () => ({ autoPublishFindings: true }),
         },
-        reviewUnits: { findMany: async () => [unit({})] },
       },
     };
 
@@ -196,13 +199,12 @@ describe("autoPublishDeepReviewFindings", () => {
       .mockRejectedValueOnce(new Error("provider refused"))
       .mockResolvedValueOnce({ id: "comment-2" });
     const db = {
-      select: rowStoredSnapshotLookup(),
+      units: async () => [unit({})],
       query: {
         aiJobs: { findFirst: async () => job },
         aiPreferences: {
           findFirst: async () => ({ autoPublishFindings: true }),
         },
-        reviewUnits: { findMany: async () => [unit({})] },
       },
     };
 

@@ -73,18 +73,6 @@ export const env = createEnv({
       .min(0)
       .max(86_400)
       .default(900),
-    // Where review units are read from. `versioned` reads each snapshot's
-    // unit arrays and unit versions, except for a snapshot whose units are
-    // stored as rows only; `legacy` reads the rows of every snapshot.
-    REVIEW_UNIT_STORAGE: z.enum(["legacy", "versioned"]).default("versioned"),
-    // The `unitStorage` a published snapshot gets. `3` writes versions alone
-    // and keys review state by code; `2` also writes `review_unit` rows and
-    // copies review state onto them, for a rollback to a release that reads
-    // rows only.
-    PUBLISHED_UNIT_STORAGE: z
-      .enum(["2", "3"])
-      .default("3")
-      .transform((value) => (value === "3" ? 3 : 2)),
     MANAGED_AI_DAILY_REQUEST_LIMIT: z.coerce
       .number()
       .int()
@@ -246,8 +234,6 @@ export const env = createEnv({
     SOURCE_RETENTION_SNAPSHOTS: process.env.SOURCE_RETENTION_SNAPSHOTS,
     SYNC_QUIET_PERIOD_SECONDS: process.env.SYNC_QUIET_PERIOD_SECONDS,
     SYNC_MAX_DEFERRAL_SECONDS: process.env.SYNC_MAX_DEFERRAL_SECONDS,
-    REVIEW_UNIT_STORAGE: process.env.REVIEW_UNIT_STORAGE,
-    PUBLISHED_UNIT_STORAGE: process.env.PUBLISHED_UNIT_STORAGE,
     MANAGED_AI_DAILY_REQUEST_LIMIT: process.env.MANAGED_AI_DAILY_REQUEST_LIMIT,
     MANAGED_AI_USER_DAILY_REQUEST_LIMIT:
       process.env.MANAGED_AI_USER_DAILY_REQUEST_LIMIT,

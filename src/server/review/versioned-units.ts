@@ -7,14 +7,14 @@
  * `review_unit_version` row, shared by every snapshot of the pull request that
  * holds the same code, and its id is the version id a client names it by.
  *
- * A reviewer's state on a member is keyed by the code, not by a row: a
+ * A reviewer's state on a member is keyed by the code, not by a snapshot: a
  * sign-off by `(pullRequestId, userId, stableKey, semanticHash)` and a wait by
  * `(pullRequestId, userId, stableKey, contentHash)`. So the state of a whole
  * snapshot is read from the reviewer's own sign-offs and waits, and never
  * from one probe per unit.
  *
- * `snapshot-units.ts` decides, per snapshot, whether these reads or the row
- * reads answer; nothing else imports this module.
+ * `snapshot-units.ts` is the interface the rest of the server reads units
+ * through; nothing else imports this module.
  */
 import {
   type AnyColumn,
@@ -32,11 +32,8 @@ import {
 import {
   pullRequests,
   repositories,
-  reviewConceptLayouts,
-  reviewConceptMembers,
   reviewConcepts,
   reviewSnapshots,
-  reviewUnits,
   reviewUnitVersions,
   reviewWaits,
   signOffs,
@@ -44,7 +41,6 @@ import {
   workspaceMembers,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
-import { VERSIONS_ONLY_UNIT_STORAGE } from "~/server/review/unit-storage-mode";
 import { UNIT_FLAGS } from "~/server/sync/persist-snapshot-analysis";
 
 type Database = typeof database;
@@ -53,19 +49,34 @@ type Reader = Database | Transaction;
 type SelectReader = Pick<Database, "select">;
 type ExecuteReader = Pick<Reader, "execute">;
 
-type ReviewUnitRow = typeof reviewUnits.$inferSelect;
-type ReviewUnitColumn = keyof ReviewUnitRow;
-type ReviewUnitKind = ReviewUnitRow["kind"];
+/**
+ * One snapshot member with its unit's payload: the columns of its
+ * `review_unit_version`, keyed by the version id, together with what the
+ * snapshot records about it. Its `createdAt` is its snapshot's.
+ */
+export type ReviewUnitRow = Omit<
+  typeof reviewUnitVersions.$inferSelect,
+  "pullRequestId" | "payloadDigest" | "analysisVersion"
+> & {
+  snapshotId: string;
+  snapshotFileId: string;
+  depth: number;
+  reviewOrder: number;
+  requiresReReview: boolean;
+};
 
-const unitTable = sql.identifier(getTableName(reviewUnits));
+/** The name of one review-unit column. */
+export type ReviewUnitColumn = keyof ReviewUnitRow;
+
+/** The kinds of review unit, as the schema enumerates them. */
+export type ReviewUnitKind = ReviewUnitRow["kind"];
+
 const snapshotTable = sql.identifier(getTableName(reviewSnapshots));
 const fileTable = sql.identifier(getTableName(snapshotFiles));
 const versionTable = sql.identifier(getTableName(reviewUnitVersions));
 const signOffTable = sql.identifier(getTableName(signOffs));
 const waitTable = sql.identifier(getTableName(reviewWaits));
 const conceptTable = sql.identifier(getTableName(reviewConcepts));
-const conceptMemberTable = sql.identifier(getTableName(reviewConceptMembers));
-const layoutTable = sql.identifier(getTableName(reviewConceptLayouts));
 const pullRequestTable = sql.identifier(getTableName(pullRequests));
 const repositoryTable = sql.identifier(getTableName(repositories));
 const memberTable = sql.identifier(getTableName(workspaceMembers));
@@ -154,10 +165,39 @@ function compareIds(left: string, right: string) {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-/** Every review-unit column, in table order. */
-const ALL_UNIT_COLUMNS = Object.keys(
-  getTableColumns(reviewUnits),
-) as ReviewUnitColumn[];
+/** Every review-unit column. */
+const UNIT_COLUMNS = {
+  id: true,
+  snapshotId: true,
+  snapshotFileId: true,
+  currentBlobId: true,
+  previousBlobId: true,
+  stableKey: true,
+  path: true,
+  language: true,
+  kind: true,
+  name: true,
+  signature: true,
+  startLine: true,
+  endLine: true,
+  startByte: true,
+  endByte: true,
+  previousStartByte: true,
+  previousEndByte: true,
+  relatedRanges: true,
+  contentHash: true,
+  semanticHash: true,
+  changeType: true,
+  depth: true,
+  reviewOrder: true,
+  complexity: true,
+  changedLineCount: true,
+  requiresReReview: true,
+  createdAt: true,
+} as const satisfies Record<ReviewUnitColumn, true>;
+
+/** Every review-unit column, in the order units are shaped. */
+const ALL_UNIT_COLUMNS = Object.keys(UNIT_COLUMNS) as ReviewUnitColumn[];
 
 /**
  * Selects review-unit columns from a member and its version: what the
@@ -448,38 +488,12 @@ export interface ResolvedVersion {
 }
 
 /**
- * Which ids a client sent are read as versions: every id that names one, and
- * every `review_unit` row of the same code (`rows`, reading from versions),
- * or only ids that name a version and no row (`versionsOnly`, reading from
- * rows, where a client names a unit of a snapshot that has rows by its row
- * and a unit of one stored as versions alone by its version).
- */
-export type VersionResolution = "rows" | "versionsOnly";
-
-/** Keeps the requested ids a {@link VersionResolution} reads as versions. */
-function resolvedRequests(resolution: VersionResolution) {
-  return resolution === "rows"
-    ? sql`true`
-    : sql`not exists (
-        select 1 from ${unitTable} named_row where named_row.id = requested.id
-      )`;
-}
-
-/**
  * Resolves ids a client names units by to versions and the newest published
- * snapshot that lists each, among snapshots stored as versions.
- *
- * A version id names itself. An id of a `review_unit` row names the version
- * its own snapshot lists for the same code; a row of a snapshot stored
- * without versions names the version its pull request's newest snapshot
- * lists for the same code, the same stable key and semantic hash. An id that
- * resolves to nothing is absent, and a row is then read as itself. With
- * `versionsOnly`, rows are never resolved; see {@link VersionResolution}.
+ * snapshot that lists each. An id that names no listed version is absent.
  */
 export async function resolveVersions(
   db: ExecuteReader,
   ids: readonly string[],
-  resolution: VersionResolution = "rows",
 ): Promise<ResolvedVersion[]> {
   if (ids.length === 0) return [];
   const { rows } = await db.execute<{
@@ -487,72 +501,19 @@ export async function resolveVersions(
     version_id: string;
     snapshot_id: string;
   }>(sql`
-    with requested as (
-      select distinct id from unnest(${uuidArray(ids)}) as requested(id)
-    ),
-    unversioned as (
-      select requested.id
-      from requested
-      where not exists (
-        select 1 from ${versionTable} version where version.id = requested.id
-      )
-    ),
-    named as (
-      select requested.id as requested_id, version.id as version_id,
-        version."pullRequestId", version.path
-      from requested
-      join ${versionTable} version on version.id = requested.id
-      where ${resolvedRequests(resolution)}
-      union all
-      select unit.id, version.id, version."pullRequestId", version.path
-      from unversioned
-      join ${unitTable} unit
-        on unit.id = unversioned.id and ${sql.raw(resolution === "rows" ? "true" : "false")}
-      join ${snapshotTable} own
-        on own.id = unit."snapshotId" and own."unitStorage" >= 2
-      join ${fileTable} file
-        on file."snapshotId" = unit."snapshotId" and file.path = unit.path
-      join ${versionTable} version
-        on version."pullRequestId" = own."pullRequestId"
-        and version."stableKey" = unit."stableKey"
-        and version."semanticHash" = unit."semanticHash"
-        and version.id = any(file."unitIds")
-      union all
-      select unit.id, version.id, version."pullRequestId", version.path
-      from unversioned
-      join ${unitTable} unit
-        on unit.id = unversioned.id and ${sql.raw(resolution === "rows" ? "true" : "false")}
-      join ${snapshotTable} own
-        on own.id = unit."snapshotId" and own."unitStorage" < 2
-      cross join lateral (
-        select latest.id
-        from ${snapshotTable} latest
-        where latest."pullRequestId" = own."pullRequestId"
-          and latest.version > 0
-        order by latest.version desc
-        limit 1
-      ) latest
-      join ${versionTable} version
-        on version."pullRequestId" = own."pullRequestId"
-        and version."stableKey" = unit."stableKey"
-        and version."semanticHash" = unit."semanticHash"
-      join ${fileTable} file
-        on file."snapshotId" = latest.id
-        and file.path = version.path
-        and version.id = any(file."unitIds")
-    )
-    select distinct on (named.requested_id)
-      named.requested_id, named.version_id, snapshot.id as snapshot_id
-    from named
+    select distinct on (version.id)
+      version.id as requested_id, version.id as version_id,
+      snapshot.id as snapshot_id
+    from ${versionTable} version
     join ${snapshotTable} snapshot
-      on snapshot."pullRequestId" = named."pullRequestId"
+      on snapshot."pullRequestId" = version."pullRequestId"
       and snapshot.version > 0
-      and snapshot."unitStorage" >= 2
     join ${fileTable} file
       on file."snapshotId" = snapshot.id
-      and file.path = named.path
-      and named.version_id = any(file."unitIds")
-    order by named.requested_id, snapshot.version desc`);
+      and file.path = version.path
+      and version.id = any(file."unitIds")
+    where version.id = any(${uuidArray([...new Set(ids)])})
+    order by version.id, snapshot.version desc`);
   return rows.map((row) => ({
     requestedId: row.requested_id,
     versionId: row.version_id,
@@ -560,101 +521,20 @@ export async function resolveVersions(
   }));
 }
 
-/** How one id a client sent reaches a `review_unit` row. */
-export interface WritableUnitCandidates {
-  /** The id names a row itself. */
-  row?: string;
-  /**
-   * The id names a version: the row the newest snapshot that lists it holds
-   * for its code, null when that snapshot has no rows.
-   */
-  version?: { row: string | null };
-}
-
 /**
- * Finds, for each id a client names a unit by, the `review_unit` row it is
- * itself and the row of the newest snapshot that lists it as a version, in one
- * statement. A retired snapshot answers only when no published one lists the
- * version, so a write refuses it as it refuses any retired snapshot.
+ * The columns of a unit, as columns and expressions a statement selects or
+ * filters by, each typed by the value it reads.
  */
-export async function writableUnitCandidates(
-  db: ExecuteReader,
-  ids: readonly string[],
-): Promise<Map<string, WritableUnitCandidates>> {
-  const candidates = new Map<string, WritableUnitCandidates>();
-  if (ids.length === 0) return candidates;
-  const { rows } = await db.execute<{
-    requested_id: string;
-    unit_id: string | null;
-    via: "row" | "version";
-  }>(sql`
-    with requested as (
-      select distinct id from unnest(${uuidArray(ids)}) as requested(id)
-    )
-    select unit.id as requested_id, unit.id as unit_id, 'row' as via
-    from requested
-    join ${unitTable} unit on unit.id = requested.id
-    union all
-    select * from (
-      select distinct on (version.id)
-        version.id as requested_id, unit.id as unit_id, 'version' as via
-      from requested
-      join ${versionTable} version on version.id = requested.id
-      join ${snapshotTable} snapshot
-        on snapshot."pullRequestId" = version."pullRequestId"
-      join ${fileTable} file
-        on file."snapshotId" = snapshot.id
-        and file.path = version.path
-        and version.id = any(file."unitIds")
-      left join ${unitTable} unit
-        on unit."snapshotId" = snapshot.id
-        and unit."stableKey" = version."stableKey"
-      order by version.id, (snapshot.version > 0) desc, abs(snapshot.version) desc
-    ) listed`);
-  for (const row of rows) {
-    const entry = candidates.get(row.requested_id) ?? {};
-    if (row.via === "version") entry.version = { row: row.unit_id };
-    else if (row.unit_id) entry.row = row.unit_id;
-    candidates.set(row.requested_id, entry);
-  }
-  return candidates;
-}
-
-/**
- * Maps `review_unit` rows to the versions their snapshots list for them, for
- * snapshots stored as versions. A row of any other snapshot is absent.
- */
-export async function versionsOfUnitRows(
-  db: ExecuteReader,
-  unitIds: readonly string[],
-): Promise<Map<string, string>> {
-  if (unitIds.length === 0) return new Map();
-  const { rows } = await db.execute<{ unit_id: string; version_id: string }>(
-    sql`
-    select distinct on (unit.id) unit.id as unit_id, version.id as version_id
-    from ${unitTable} unit
-    join ${snapshotTable} snapshot
-      on snapshot.id = unit."snapshotId" and snapshot."unitStorage" >= 2
-    join ${fileTable} file
-      on file."snapshotId" = unit."snapshotId" and file.path = unit.path
-    join ${versionTable} version
-      on version."pullRequestId" = snapshot."pullRequestId"
-      and version."stableKey" = unit."stableKey"
-      and version."semanticHash" = unit."semanticHash"
-      and version.id = any(file."unitIds")
-    where unit.id = any(${uuidArray([...new Set(unitIds)])})
-    order by unit.id`,
-  );
-  return new Map(rows.map((row) => [row.unit_id, row.version_id]));
-}
+export type ReviewUnitFields = {
+  readonly [Column in ReviewUnitColumn]: SQL<ReviewUnitRow[Column]>;
+};
 
 /**
  * The columns of a version as one snapshot holds it, for a statement over a
  * client-named unit that joins `review_unit_version`, `review_snapshot` and
- * the `snapshot_file` that lists the version. Typed as review-unit columns,
- * which share every payload column's type.
+ * the `snapshot_file` that lists the version.
  */
-export function namedVersionColumns(): typeof reviewUnits {
+export function namedVersionColumns(): ReviewUnitFields {
   const member = listedMemberColumns();
   return Object.fromEntries(
     ALL_UNIT_COLUMNS.map((column) => [
@@ -663,7 +543,7 @@ export function namedVersionColumns(): typeof reviewUnits {
         ? reviewSnapshots.id
         : unitFields(member, [column])[column],
     ]),
-  ) as unknown as typeof reviewUnits;
+  ) as unknown as ReviewUnitFields;
 }
 
 /** Keeps the pairs of version and snapshot that named units resolved to. */
@@ -681,10 +561,8 @@ export function resolvedPairs(resolved: readonly ResolvedVersion[]) {
 // ---------------------------------------------------------------------------
 
 /**
- * Lists each concept's member versions in member order.
- *
- * A concept stored without its version array is read from its member rows,
- * each mapped to the version its snapshot lists for the same code.
+ * Lists each concept's member versions in member order. A concept stored
+ * without its version array lists none, and is reported.
  */
 export async function loadVersionedConceptMembers(
   db: ExecuteReader,
@@ -699,74 +577,39 @@ export async function loadVersionedConceptMembers(
     select concept.id as concept_id, concept."memberUnitIds" as member_ids
     from ${conceptTable} concept
     where concept.id = any(${uuidArray(conceptIds)})`);
-  const unlisted: string[] = [];
+  let unlisted = 0;
   for (const row of rows) {
     if (row.member_ids) membersByConcept.set(row.concept_id, row.member_ids);
-    else unlisted.push(row.concept_id);
+    else unlisted += 1;
   }
-  if (unlisted.length > 0) {
-    console.warn("Concepts of a versioned snapshot have no member versions", {
-      concepts: unlisted.length,
-    });
-    const { rows: members } = await db.execute<{
-      concept_id: string;
-      version_id: string;
-    }>(sql`
-      select member."conceptId" as concept_id, version.id as version_id
-      from ${conceptMemberTable} member
-      join ${unitTable} unit on unit.id = member."unitId"
-      join ${snapshotTable} snapshot on snapshot.id = unit."snapshotId"
-      join ${fileTable} file
-        on file."snapshotId" = unit."snapshotId" and file.path = unit.path
-      join ${versionTable} version
-        on version."pullRequestId" = snapshot."pullRequestId"
-        and version."stableKey" = unit."stableKey"
-        and version."semanticHash" = unit."semanticHash"
-        and version.id = any(file."unitIds")
-      where member."conceptId" = any(${uuidArray(unlisted)})
-      order by member."conceptId", member."memberOrder"`);
-    for (const member of members) {
-      const listed = membersByConcept.get(member.concept_id);
-      if (listed) listed.push(member.version_id);
-      else membersByConcept.set(member.concept_id, [member.version_id]);
-    }
+  if (unlisted > 0) {
+    console.warn("Concepts have no member versions", { concepts: unlisted });
   }
   return membersByConcept;
 }
 
-/** One member of a concept, as the unit review state is written on. */
+/** One member of a concept, as the version review state is written on. */
 export interface ConceptMemberRow {
-  /**
-   * The `review_unit` row the concept's snapshot holds for the member, or
-   * the member's version when the snapshot has no rows.
-   */
+  /** The member's version. */
   id: string;
   complexity: number;
   semanticHash: string;
   contentHash: string;
   stableKey: string;
-  unitStorage: number;
   memberOrder: number;
 }
 
 /**
- * Reads one concept's members from its version array, in member order, each
- * as the `review_unit` row its snapshot holds for the version's stable key,
- * or as the version itself when the snapshot was published as versions alone
- * and holds no rows.
+ * Reads one concept's members from its version array, in member order.
  *
- * Returns null for a concept stored without its version array. A listed
- * version that is missing, or that a snapshot with rows holds no row for, is
- * left out of `members` and counted in `missing`.
+ * A listed version that is missing is left out of `members` and counted in
+ * `missing`, and so is the whole concept when it was stored without its
+ * version array.
  */
 export async function loadVersionedConceptMemberRows(
   db: ExecuteReader,
   conceptId: string,
-): Promise<{
-  members: ConceptMemberRow[];
-  missing: number;
-  unitStorage: number | null;
-} | null> {
+): Promise<{ members: ConceptMemberRow[]; missing: number }> {
   const { rows } = await db.execute<{
     listed: boolean;
     member_id: string | null;
@@ -775,34 +618,25 @@ export async function loadVersionedConceptMemberRows(
     semantic_hash: string | null;
     content_hash: string | null;
     stable_key: string | null;
-    unit_storage: number;
     member_order: number | null;
   }>(sql`
     select
       concept."memberUnitIds" is not null as listed,
       member.id as member_id,
-      case when snapshot."unitStorage" >= ${flag(VERSIONS_ONLY_UNIT_STORAGE)}
-        then version.id else unit.id end as id,
+      version.id,
       version.complexity,
       version."semanticHash" as semantic_hash,
       version."contentHash" as content_hash,
       version."stableKey" as stable_key,
-      snapshot."unitStorage" as unit_storage,
       (member.ordinality - 1)::int as member_order
     from ${conceptTable} concept
-    join ${layoutTable} layout on layout.id = concept."layoutId"
-    join ${snapshotTable} snapshot on snapshot.id = layout."snapshotId"
     left join lateral unnest(concept."memberUnitIds")
       with ordinality as member(id, ordinality) on true
     left join ${versionTable} version on version.id = member.id
-    left join ${unitTable} unit
-      on snapshot."unitStorage" < ${flag(VERSIONS_ONLY_UNIT_STORAGE)}
-      and unit."snapshotId" = snapshot.id
-      and unit."stableKey" = version."stableKey"
     where concept.id = ${conceptId}::uuid
     order by member.ordinality`);
-  if (rows.length === 0) return { members: [], missing: 0, unitStorage: null };
-  if (!rows[0]?.listed) return null;
+  if (rows.length === 0) return { members: [], missing: 0 };
+  if (!rows[0]?.listed) return { members: [], missing: 1 };
   const members: ConceptMemberRow[] = [];
   let missing = 0;
   for (const row of rows) {
@@ -824,11 +658,10 @@ export async function loadVersionedConceptMemberRows(
       semanticHash: row.semantic_hash,
       contentHash: row.content_hash,
       stableKey: row.stable_key,
-      unitStorage: row.unit_storage,
       memberOrder: row.member_order,
     });
   }
-  return { members, missing, unitStorage: rows[0]?.unit_storage ?? null };
+  return { members, missing };
 }
 
 /** Selects the member versions of one layout's concepts, as a subquery. */
@@ -1397,8 +1230,6 @@ export interface WritableVersion {
    * lists it, else the retired one a write then refuses.
    */
   snapshotId: string;
-  /** How that snapshot stores its units. */
-  unitStorage: number;
   /** Whether that snapshot is the revision the pull request is at. */
   current: boolean;
   /** Whether the reviewer's workspaces reach the pull request. */
@@ -1415,24 +1246,18 @@ export interface WritableVersion {
 }
 
 /**
- * Resolves ids a client sends to write review state to versions of snapshots
- * stored as versions, in one statement.
+ * Resolves ids a client sends to write review state to versions, in one
+ * statement. An id that names no listed version is absent.
  *
- * A version id names itself, and the id of a `review_unit` row of such a
- * snapshot names the version that snapshot lists for it. A row of a snapshot
- * stored without versions, or an id that names nothing, is absent: a write
- * keeps reading it as a row, as reads of that snapshot do.
- *
- * Each version is placed in the snapshot the request came from: the row's
- * own snapshot, or for a version id the snapshot `requestedIn` names for it,
- * such as the snapshot of the reviewer's session or of the file signed off.
+ * Each version is placed in the snapshot the request came from, the one
+ * `requestedIn` names for it, such as the snapshot of the reviewer's session
+ * or of the file signed off.
  */
 export async function writableVersions(
   db: ExecuteReader,
   userId: string,
   ids: readonly string[],
   requestedIn: ReadonlyMap<string, string> = new Map(),
-  resolution: VersionResolution = "rows",
 ): Promise<WritableVersion[]> {
   if (ids.length === 0) return [];
   const distinctIds = [...new Set(ids)];
@@ -1440,7 +1265,6 @@ export async function writableVersions(
     requested_id: string;
     id: string;
     snapshot_id: string;
-    unit_storage: number;
     current: boolean;
     authorized: boolean;
     pull_request_id: string;
@@ -1465,31 +1289,11 @@ export async function writableVersions(
         requested.snapshot_id as requested_snapshot_id
       from requested
       join ${versionTable} version on version.id = requested.id
-      where ${resolvedRequests(resolution)}
-      union all
-      select requested.id, version.id, own.id
-      from requested
-      join ${unitTable} unit
-        on unit.id = requested.id and ${sql.raw(resolution === "rows" ? "true" : "false")}
-      join ${snapshotTable} own
-        on own.id = unit."snapshotId" and own."unitStorage" >= 2
-      join ${fileTable} file
-        on file."snapshotId" = unit."snapshotId" and file.path = unit.path
-      join ${versionTable} version
-        on version."pullRequestId" = own."pullRequestId"
-        and version."stableKey" = unit."stableKey"
-        and version."semanticHash" = unit."semanticHash"
-        and version.id = any(file."unitIds")
-      where not exists (
-        select 1 from ${versionTable} named_version
-        where named_version.id = requested.id
-      )
     )
     select distinct on (named.requested_id)
       named.requested_id,
       version.id,
       snapshot.id as snapshot_id,
-      snapshot."unitStorage" as unit_storage,
       snapshot."headSha" = pull_request."headSha"
         and snapshot."baseSha" = pull_request."baseSha" as current,
       exists (
@@ -1510,7 +1314,6 @@ export async function writableVersions(
     join ${versionTable} version on version.id = named.version_id
     join ${snapshotTable} snapshot
       on snapshot."pullRequestId" = version."pullRequestId"
-      and snapshot."unitStorage" >= 2
     join ${fileTable} file
       on file."snapshotId" = snapshot.id
       and file.path = version.path
@@ -1527,7 +1330,6 @@ export async function writableVersions(
     requestedId: row.requested_id,
     id: row.id,
     snapshotId: row.snapshot_id,
-    unitStorage: row.unit_storage,
     current: row.current,
     authorized: row.authorized,
     pullRequestId: row.pull_request_id,
@@ -1559,8 +1361,7 @@ export interface LatestVersion {
  * stable keys, reading only the files those keys belong to.
  *
  * The newest snapshot is chosen before keys are matched, so a key it no
- * longer has finds nothing. A newest snapshot stored without versions has no
- * members here.
+ * longer has finds nothing.
  */
 export async function latestVersionsByStableKey(
   db: ExecuteReader,
@@ -1590,7 +1391,7 @@ export async function latestVersionsByStableKey(
     ),
     latest as (
       select distinct on (snapshot."pullRequestId")
-        snapshot.id, snapshot."pullRequestId", snapshot."unitStorage"
+        snapshot.id, snapshot."pullRequestId"
       from ${snapshotTable} snapshot
       where snapshot."pullRequestId" in (
         select pull_request_id from requested
@@ -1609,7 +1410,6 @@ export async function latestVersionsByStableKey(
     from requested
     join latest
       on latest."pullRequestId" = requested.pull_request_id
-      and latest."unitStorage" >= 2
     join ${fileTable} file
       on file."snapshotId" = latest.id and file.path = requested.path
     join ${versionTable} version

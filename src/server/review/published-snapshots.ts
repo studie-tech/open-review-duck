@@ -2,7 +2,6 @@ import { TRPCError } from "@trpc/server";
 import { type AnyColumn, gt, inArray } from "drizzle-orm";
 import { reviewSnapshots } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
-import { lockSnapshotsOfUnits } from "./snapshot-units";
 
 type Database = typeof database;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -25,24 +24,11 @@ export function publishedSnapshot(
 }
 
 /**
- * Holds the snapshots of these units published until the transaction ends,
- * or refuses the write with CONFLICT when retention has retired one.
+ * Holds these snapshots published until the transaction ends, or refuses the
+ * write with CONFLICT when retention has retired one.
  *
  * Retiring a snapshot updates its row, so it waits for the share lock taken
  * here, and a lock taken after retirement reads the negated version.
- */
-export async function holdPublishedUnits(
-  tx: Transaction,
-  unitIds: readonly string[],
-) {
-  if (unitIds.length === 0) return;
-  refuseRetired(await lockSnapshotsOfUnits(tx, unitIds));
-}
-
-/**
- * Holds these snapshots published until the transaction ends, or refuses the
- * write with CONFLICT when retention has retired one, as
- * {@link holdPublishedUnits} does for the snapshots of units.
  */
 export async function holdPublishedSnapshots(
   tx: Transaction,

@@ -7,7 +7,6 @@ import {
   repositories,
   reviewQueueItems,
   reviewSnapshots,
-  reviewUnits,
   signOffs,
   users,
   workspaceMembers,
@@ -15,7 +14,7 @@ import {
 } from "@/drizzle/schema";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
-import { signOffKeyOfRow } from "~/test/unit-storage";
+import { insertUnits, signOffKeyOfUnit } from "~/test/unit-storage";
 import { reviewRouter } from "./review";
 
 const userId = `integration-${randomUUID()}`;
@@ -235,26 +234,27 @@ beforeAll(async () => {
     baseSha: "b".repeat(40),
     version: 1,
   });
-  await db.insert(reviewUnits).values({
-    id: historyUnitId,
-    snapshotId: historySnapshotId,
-    stableKey: "unit-1",
-    path: "src/unit.ts",
-    language: "typescript",
-    kind: "function",
-    name: "unit",
-    startLine: 1,
-    endLine: 10,
-    contentHash: "c".repeat(64),
-    semanticHash: "d".repeat(64),
-    reviewOrder: 1,
-  });
+  await insertUnits([
+    {
+      id: historyUnitId,
+      snapshotId: historySnapshotId,
+      stableKey: "unit-1",
+      path: "src/unit.ts",
+      language: "typescript",
+      kind: "function",
+      name: "unit",
+      startLine: 1,
+      endLine: 10,
+      contentHash: "c".repeat(64),
+      semanticHash: "d".repeat(64),
+      reviewOrder: 1,
+    },
+  ]);
   await db.insert(signOffs).values({
-    unitId: historyUnitId,
     userId,
     semanticHash: "d".repeat(64),
     durationSeconds: 30,
-    ...signOffKeyOfRow(historyUnitId),
+    ...signOffKeyOfUnit(historyUnitId),
   });
 });
 

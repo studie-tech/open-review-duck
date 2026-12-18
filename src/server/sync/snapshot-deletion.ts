@@ -4,7 +4,6 @@ import {
   eq,
   getTableName,
   gt,
-  gte,
   inArray,
   or,
   type SQL,
@@ -25,16 +24,11 @@ import {
   reviewComments,
   reviewConceptDependencies,
   reviewConceptLayouts,
-  reviewConceptMembers,
   reviewConcepts,
   reviewSessions,
   reviewSnapshotDependencyGraphs,
   reviewSnapshots,
-  reviewUnitDependencies,
-  reviewUnits,
   reviewUnitVersions,
-  reviewWaits,
-  signOffs,
   snapshotFiles,
   syncRuns,
 } from "@/drizzle/schema";
@@ -43,6 +37,7 @@ import {
   adaptiveBatchSizes,
   runAdaptiveBatch,
 } from "~/server/db/adaptive-batches";
+import { SweepDeadlineReached } from "./bounded-transactions";
 
 export { isStatementTimeout } from "~/server/db/adaptive-batches";
 
@@ -84,16 +79,12 @@ export class PublicationBusy extends Error {
 /**
  * How many rows each kind of step handles at once.
  *
- * Every unit, concept and file still fires its foreign keys' referential
- * actions once per row, so what fits in a statement depends on how busy and
- * how large the database is; {@link adaptiveBatchSizes} learns it per kind.
+ * Every concept and file still fires its foreign keys' referential actions
+ * once per row, so what fits in a statement depends on how busy and how large
+ * the database is; {@link adaptiveBatchSizes} learns it per kind.
  */
 const batchSizes = adaptiveBatchSizes({
-  reviewState: { start: 250, min: 10, max: 1_000 },
   aiJobs: { start: 5, min: 1, max: 25 },
-  memberships: { start: 250, min: 10, max: 1_000 },
-  unitEdges: { start: 1_000, min: 10, max: 10_000 },
-  units: { start: 100, min: 10, max: 1_000 },
   conceptEdges: { start: 1_000, min: 10, max: 10_000 },
   concepts: { start: 250, min: 10, max: 1_000 },
   files: { start: 100, min: 10, max: 1_000 },
@@ -103,7 +94,7 @@ const batchSizes = adaptiveBatchSizes({
 type BatchKind = keyof typeof batchSizes.limits;
 
 /**
- * How many units, concepts or files a deletion reads at a time. Their
+ * How many concepts or files a deletion reads at a time. Their
  * batches are slices of one such walk.
  */
 export const SNAPSHOT_DELETION_BATCH_SIZE = 1_000;
@@ -195,13 +186,13 @@ function uuidArray(ids: readonly string[]) {
 
 /**
  * Removes up to `limit` rows of an edge table that match `matches`, by
- * physical row address. An edge table has no single-column key, and a unit or
+ * physical row address. An edge table has no single-column key, and a
  * concept can have thousands of edges, so edges are counted out in rows
- * rather than in the units or concepts they belong to.
+ * rather than in the concepts they belong to.
  */
 async function deleteEdgeRows(
   tx: Transaction,
-  table: typeof reviewUnitDependencies | typeof reviewConceptDependencies,
+  table: typeof reviewConceptDependencies,
   matches: ReturnType<typeof sql>,
   limit: number,
 ) {
@@ -233,49 +224,15 @@ export async function retireSnapshot(tx: Transaction, snapshotId: string) {
 }
 
 /**
- * Detaches the review state reviewers keep on a snapshot's `review_unit`
- * rows from them: sign-offs, waits and comments, and the unit anchors of
- * findings filed from other snapshots. It goes first, so the review state of
- * a retired snapshot no longer names its rows within a few steps.
- *
- * Review state is keyed by the code it names, `(pullRequestId, stableKey,
- * hash)`, so it outlives the snapshot it was written on: a later snapshot
- * holding the same code reads it by that key. Only a record without a key,
- * which nothing could find once its row is gone, is deleted. A snapshot
- * published as versions alone has no rows and nothing to detach.
+ * Removes what a snapshot holds apart from its units: its review sessions,
+ * and the synchronization runs that name it as their result. Sign-offs, waits
+ * and comments name the code they were written on, by its pull request and
+ * version, so they outlive the snapshot.
  */
-async function deleteSnapshotReviewState(
+async function deleteSnapshotSessions(
   step: SnapshotDeletionStep,
   snapshotId: string,
 ) {
-  /** The snapshot's units, for the subqueries that find their review state. */
-  const units = (tx: Transaction) =>
-    tx
-      .select({ id: reviewUnits.id })
-      .from(reviewUnits)
-      .where(eq(reviewUnits.snapshotId, snapshotId));
-  await drain(step, "reviewState", (tx, limit) =>
-    detachSignOffs(tx, inArray(signOffs.unitId, units(tx)), limit),
-  );
-  await drain(step, "reviewState", (tx, limit) =>
-    detachReviewWaits(tx, inArray(reviewWaits.unitId, units(tx)), limit),
-  );
-  await drain(step, "reviewState", (tx, limit) =>
-    detachReviewComments(tx, inArray(reviewComments.unitId, units(tx)), limit),
-  );
-  await drain(step, "reviewState", async (tx, limit) => {
-    const batch = tx
-      .select({ id: aiReviewFindings.id })
-      .from(aiReviewFindings)
-      .where(inArray(aiReviewFindings.unitId, units(tx)))
-      .limit(limit);
-    const detached = await tx
-      .update(aiReviewFindings)
-      .set({ unitId: null })
-      .where(inArray(aiReviewFindings.id, batch))
-      .returning({ id: aiReviewFindings.id });
-    return detached.length;
-  });
   await step(async (tx) => {
     await tx
       .delete(reviewSessions)
@@ -288,104 +245,8 @@ async function deleteSnapshotReviewState(
 }
 
 /**
- * Detaches up to `limit` sign-offs that `matches` selects from their
- * `review_unit` rows, deleting those without a review key, and returns how
- * many it handled. Each write repeats `matches`, so a sign-off a concurrent
- * write moved onto another snapshot's row in the meantime keeps that row.
- */
-async function detachSignOffs(tx: Transaction, matches: SQL, limit: number) {
-  const batch = await tx
-    .select({ id: signOffs.id, keyed: sql<boolean>`${keyedSignOff()}` })
-    .from(signOffs)
-    .where(matches)
-    .limit(limit);
-  const keyed = batch.filter(({ keyed }) => keyed).map(({ id }) => id);
-  const unkeyed = batch.filter(({ keyed }) => !keyed).map(({ id }) => id);
-  if (keyed.length > 0) {
-    await tx
-      .update(signOffs)
-      .set({ unitId: null })
-      .where(and(inArray(signOffs.id, keyed), matches));
-  }
-  if (unkeyed.length > 0) {
-    await tx
-      .delete(signOffs)
-      .where(and(inArray(signOffs.id, unkeyed), matches));
-  }
-  return batch.length;
-}
-
-/** Whether a sign-off names the code it reviewed. */
-function keyedSignOff() {
-  return sql`(${signOffs.pullRequestId} is not null and ${signOffs.stableKey} is not null)`;
-}
-
-/** Detaches waits from their rows as {@link detachSignOffs} does sign-offs. */
-async function detachReviewWaits(tx: Transaction, matches: SQL, limit: number) {
-  const batch = await tx
-    .select({
-      id: reviewWaits.id,
-      keyed: sql<boolean>`(${reviewWaits.pullRequestId} is not null and ${reviewWaits.stableKey} is not null and ${reviewWaits.contentHash} is not null)`,
-    })
-    .from(reviewWaits)
-    .where(matches)
-    .limit(limit);
-  const keyed = batch.filter(({ keyed }) => keyed).map(({ id }) => id);
-  const unkeyed = batch.filter(({ keyed }) => !keyed).map(({ id }) => id);
-  if (keyed.length > 0) {
-    await tx
-      .update(reviewWaits)
-      .set({ unitId: null })
-      .where(and(inArray(reviewWaits.id, keyed), matches));
-  }
-  if (unkeyed.length > 0) {
-    await tx
-      .delete(reviewWaits)
-      .where(and(inArray(reviewWaits.id, unkeyed), matches));
-  }
-  return batch.length;
-}
-
-/**
- * Detaches comments from their rows as {@link detachSignOffs} does
- * sign-offs. A comment that names its pull request stays in the ledger of
- * who published what; one that does not is deleted.
- */
-async function detachReviewComments(
-  tx: Transaction,
-  matches: SQL,
-  limit: number,
-) {
-  const batch = await tx
-    .select({
-      id: reviewComments.id,
-      keyed: sql<boolean>`(${reviewComments.pullRequestId} is not null)`,
-    })
-    .from(reviewComments)
-    .where(matches)
-    .limit(limit);
-  const keyed = batch.filter(({ keyed }) => keyed).map(({ id }) => id);
-  const unkeyed = batch.filter(({ keyed }) => !keyed).map(({ id }) => id);
-  if (keyed.length > 0) {
-    await tx
-      .update(reviewComments)
-      .set({ unitId: null })
-      .where(and(inArray(reviewComments.id, keyed), matches));
-  }
-  if (unkeyed.length > 0) {
-    await tx
-      .delete(reviewComments)
-      .where(and(inArray(reviewComments.id, unkeyed), matches));
-  }
-  return batch.length;
-}
-
-/**
  * Picks AI jobs of a snapshot that no other job runs under: jobs run on the
- * snapshot or on one of its units, and the jobs they started, deepest first.
- *
- * The two kinds of root are separate selects, so each is answered by its own
- * index rather than one scan of every job testing both conditions.
+ * snapshot, and the jobs they started, deepest first.
  */
 async function childlessSnapshotJobs(
   tx: Transaction,
@@ -393,16 +254,9 @@ async function childlessSnapshotJobs(
   limit: number,
 ) {
   const jobTable = sql.identifier(getTableName(aiJobs));
-  const unitTable = sql.identifier(getTableName(reviewUnits));
   const { rows } = await tx.execute<{ id: string }>(sql`
     with recursive tree(id) as (
-      (
-        select id from ${jobTable} where "snapshotId" = ${snapshotId}
-        union
-        select job.id from ${jobTable} job
-        inner join ${unitTable} unit on unit.id = job."unitId"
-        where unit."snapshotId" = ${snapshotId}
-      )
+      select id from ${jobTable} where "snapshotId" = ${snapshotId}
       union
       select child.id from ${jobTable} child
       inner join tree on child."parentJobId" = tree.id
@@ -479,93 +333,8 @@ async function deleteSnapshotAiJobs(
 }
 
 /**
- * Removes the units of a snapshot, their concept memberships and every
- * dependency edge that touches them, a walk of units at a time.
- *
- * Both ends of an edge are deleted explicitly. An edge whose dependency is in
- * this walk but whose dependent is in a later one would otherwise be removed
- * by the unit's referential action, one statement per edge. Edges are counted
- * out in rows rather than units, since one unit can have thousands.
- *
- * The edges and memberships of a walk are committed before its units go.
- * Each unit still checks the referencing indexes for rows naming it, and once
- * those deletions are committed the checks can skip the dead entries instead
- * of visiting every deleted edge again, which halves the cost of the unit
- * step.
- */
-async function deleteSnapshotUnits(
-  step: SnapshotDeletionStep,
-  snapshotId: string,
-) {
-  // Review order need not be unique, so each walk starts at the last order
-  // the previous one reached; the units it removed there are gone already.
-  for (let after: number | undefined, more = true; more; ) {
-    const from = after;
-    const walk = await step((tx) =>
-      tx
-        .select({ id: reviewUnits.id, reviewOrder: reviewUnits.reviewOrder })
-        .from(reviewUnits)
-        .where(
-          and(
-            eq(reviewUnits.snapshotId, snapshotId),
-            from === undefined ? undefined : gte(reviewUnits.reviewOrder, from),
-          ),
-        )
-        .orderBy(asc(reviewUnits.reviewOrder))
-        .limit(SNAPSHOT_DELETION_BATCH_SIZE),
-    );
-    if (walk.length === 0) return;
-    const unitIds = walk.map(({ id }) => id);
-    // Review state was detached first; detaching any written since keeps
-    // it out of the units' referential actions.
-    await inBatches(step, "memberships", unitIds, async (tx, batch) => {
-      await tx
-        .delete(reviewConceptMembers)
-        .where(inArray(reviewConceptMembers.unitId, batch));
-      await detachReviewWaits(
-        tx,
-        inArray(reviewWaits.unitId, batch),
-        Number.MAX_SAFE_INTEGER,
-      );
-      await detachSignOffs(
-        tx,
-        inArray(signOffs.unitId, batch),
-        Number.MAX_SAFE_INTEGER,
-      );
-      await detachReviewComments(
-        tx,
-        inArray(reviewComments.unitId, batch),
-        Number.MAX_SAFE_INTEGER,
-      );
-    });
-    const walkIds = uuidArray(unitIds);
-    await drain(step, "unitEdges", (tx, limit) =>
-      deleteEdgeRows(
-        tx,
-        reviewUnitDependencies,
-        sql`"unitId" = any(${walkIds})`,
-        limit,
-      ),
-    );
-    await drain(step, "unitEdges", (tx, limit) =>
-      deleteEdgeRows(
-        tx,
-        reviewUnitDependencies,
-        sql`"dependencyId" = any(${walkIds})`,
-        limit,
-      ),
-    );
-    await inBatches(step, "units", unitIds, (tx, batch) =>
-      tx.delete(reviewUnits).where(inArray(reviewUnits.id, batch)),
-    );
-    after = walk.at(-1)?.reviewOrder;
-    more = walk.length === SNAPSHOT_DELETION_BATCH_SIZE;
-  }
-}
-
-/**
  * Removes the concept layouts of a snapshot: every edge of a layout first,
- * then its concepts a walk at a time. Their memberships went with the units.
+ * then its concepts a walk at a time.
  */
 async function deleteSnapshotConcepts(
   step: SnapshotDeletionStep,
@@ -709,9 +478,8 @@ export async function deleteReviewSnapshot(
       .where(eq(reviewSnapshots.id, snapshotId));
     return snapshot?.pullRequestId;
   });
-  await deleteSnapshotReviewState(step, snapshotId);
+  await deleteSnapshotSessions(step, snapshotId);
   await deleteSnapshotAiJobs(step, snapshotId);
-  await deleteSnapshotUnits(step, snapshotId);
   await deleteSnapshotConcepts(step, snapshotId);
   const listedVersions = new Set<string>();
   await deleteSnapshotFiles(step, snapshotId, listedVersions);
@@ -733,6 +501,12 @@ export async function deleteReviewSnapshot(
       if (cause instanceof PublicationBusy) {
         cause.snapshotRemoved = removed.length > 0;
       }
+      // The snapshot is gone, so the deadline only stops the collection of
+      // its versions, which the sweep of unlisted versions finishes. The
+      // caller counts the deletion and meets the deadline at its next step.
+      if (cause instanceof SweepDeadlineReached && removed.length > 0) {
+        return true;
+      }
       throw cause;
     }
   }
@@ -748,9 +522,8 @@ export async function deleteReviewSnapshot(
  * at that moment can only become unlisted later, by another deletion, and the
  * sweep of unlisted versions collects it then. The rest are deleted under the
  * publication lock, a batch at a time, and that statement checks every
- * snapshot of the pull request again: publication and the unit storage
- * backfill can list a version again, in a new snapshot or an older one, and
- * both do so under the same lock. A version can only be listed by a file
+ * snapshot of the pull request again: publication can list a version again
+ * in a new snapshot, and does so under the same lock. A version can only be listed by a file
  * with its own path, so each check reads one file of each snapshot.
  */
 async function deleteUnlistedUnitVersions(

@@ -138,7 +138,6 @@ function reviewChildJobRow(
     workspaceId: input.parent.workspaceId,
     pullRequestId: input.parent.pullRequestId,
     snapshotId: input.parent.snapshotId,
-    unitId: null,
     userId: input.parent.userId,
     kind: input.kind,
     parentJobId: input.parent.id,

@@ -9,7 +9,6 @@ import {
   lte,
   notExists,
   or,
-  sql,
 } from "drizzle-orm";
 import { reviewComments } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
@@ -85,18 +84,14 @@ export function publishedThreadForComment(
 
 /**
  * Finds the latest equivalent user comment so retries reuse one publication
- * record: on the same code of the same pull request when the unit is read
- * from versions, so a comment written on an earlier snapshot holding that
- * code is the same comment, and otherwise on the same `review_unit` row.
+ * record: on the same code of the same pull request, so a comment written on
+ * an earlier snapshot holding that code is the same comment.
  */
 export async function findEquivalentUserComment(
   db: Database,
   input: {
-    /** The unit's row, which a unit read from rows is matched by. */
-    unitId: string | null;
-    /** The pull request and version of a unit read from versions. */
     pullRequestId: string;
-    unitVersionId: string | null;
+    unitVersionId: string;
     userId: string;
     body: string;
     line: number;
@@ -104,14 +99,8 @@ export async function findEquivalentUserComment(
 ) {
   return db.query.reviewComments.findFirst({
     where: and(
-      input.unitVersionId
-        ? and(
-            eq(reviewComments.unitVersionId, input.unitVersionId),
-            eq(reviewComments.pullRequestId, input.pullRequestId),
-          )
-        : input.unitId === null
-          ? sql`false`
-          : eq(reviewComments.unitId, input.unitId),
+      eq(reviewComments.unitVersionId, input.unitVersionId),
+      eq(reviewComments.pullRequestId, input.pullRequestId),
       eq(reviewComments.userId, input.userId),
       eq(reviewComments.source, "user"),
       eq(reviewComments.body, input.body),
@@ -188,7 +177,6 @@ export function ledgerReplyId(
  * to any thread, so it matches only on this thread's file and line.
  */
 function replyRows(
-  db: Database,
   scope: CommentLedgerScope,
   thread: LedgerThread,
   commentIds: readonly string[],
@@ -205,7 +193,7 @@ function replyRows(
     and(
       inArray(reviewComments.providerCommentExternalId, [...commentIds]),
       eq(reviewComments.line, thread.line),
-      pullRequestComments(db, scope.pullRequestId, thread.path),
+      pullRequestComments(scope.pullRequestId, thread.path),
     ),
   );
 }
@@ -226,12 +214,12 @@ export function publishedCommentRows(
 ) {
   const conversationId = publishedCommentId(thread, commentExternalId);
   const reply = and(
-    pullRequestComments(db, scope.pullRequestId),
-    replyRows(db, scope, thread, [commentExternalId]),
+    pullRequestComments(scope.pullRequestId),
+    replyRows(scope, thread, [commentExternalId]),
   );
   if (!conversationId) return reply;
   return and(
-    pullRequestComments(db, scope.pullRequestId),
+    pullRequestComments(scope.pullRequestId),
     or(
       reply,
       and(
@@ -354,10 +342,10 @@ export async function forgetPublishedComments(
     ...(conversationIds.length
       ? [inArray(reviewComments.providerExternalId, conversationIds)]
       : []),
-    ...(commentIds.length ? [replyRows(db, scope, thread, commentIds)] : []),
+    ...(commentIds.length ? [replyRows(scope, thread, commentIds)] : []),
   ];
   if (named.length === 0) return;
   await db
     .delete(reviewComments)
-    .where(and(pullRequestComments(db, scope.pullRequestId), or(...named)));
+    .where(and(pullRequestComments(scope.pullRequestId), or(...named)));
 }

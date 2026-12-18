@@ -17,19 +17,18 @@ import { applySourceBudget } from "~/server/analysis/source-budget";
 import type { db as database } from "~/server/db";
 import { observeOperation } from "~/server/observability/sentry";
 import { providerForConnection } from "~/server/providers/credentials";
-import { publishedUnitStorage } from "~/server/review/unit-storage-mode";
 import { reviewSnapshotSourcesAvailable } from "~/server/storage/snapshot-sources";
 import {
   persistSourceBlob,
   prepareSourceBlobs,
 } from "~/server/storage/source-blobs";
 import { pruneReviewSnapshotsAndDrain } from "~/server/workflows/retention-drain-start";
-import { startUnitStorageBackfillQuietly } from "~/server/workflows/unit-storage-backfill-start";
 import { createSyncArtifactCache } from "./artifact-cache";
 import { analyzeFilesIncrementally } from "./incremental-analysis";
 import {
   loadPriorUnits,
   type PriorUnit,
+  PUBLISHED_UNIT_STORAGE,
   persistSnapshotAnalysis,
   prepareSnapshotAnalysis,
   publishUnitVersions,
@@ -423,7 +422,6 @@ export async function syncPullRequest(
       ]),
     );
 
-    const unitStorage = publishedUnitStorage();
     const versions = await publishUnitVersions(tx, {
       pullRequestId: pullRequest.id,
       units: analysis.units,
@@ -441,45 +439,37 @@ export async function syncPullRequest(
         baseSha: confirmedRemote.baseSha,
         version: (currentSnapshot?.version ?? 0) + 1,
         analysisVersion: CURRENT_ANALYSIS_VERSION,
-        unitStorage,
+        unitStorage: PUBLISHED_UNIT_STORAGE,
         ...versions.counts,
       })
       .returning();
     if (!snapshot) throw new Error("Could not create review snapshot");
 
-    const snapshotFileRows = await tx
-      .insert(snapshotFiles)
-      .values(
-        storedFiles.map(({ file, currentBlob, previousBlob }) => {
-          const representative = analysis.units.find(
-            (unit) => unit.path === file.path,
-          );
-          return {
-            snapshotId: snapshot.id,
-            path: file.path,
-            previousPath: file.previousPath,
-            language: representative?.language ?? "text",
-            changeType: file.changeType ?? "modified",
-            currentBlobId: currentBlob?.id,
-            previousBlobId: previousBlob?.id,
-            ...lineCounts.get(file.path),
-            isBinary: file.isBinary ?? false,
-            skipReason: file.skipReason,
-            ...snapshotFileUnitColumns(versions, file.path),
-          };
-        }),
-      )
-      .returning({ id: snapshotFiles.id, path: snapshotFiles.path });
+    await tx.insert(snapshotFiles).values(
+      storedFiles.map(({ file, currentBlob, previousBlob }) => {
+        const representative = analysis.units.find(
+          (unit) => unit.path === file.path,
+        );
+        return {
+          snapshotId: snapshot.id,
+          path: file.path,
+          previousPath: file.previousPath,
+          language: representative?.language ?? "text",
+          changeType: file.changeType ?? "modified",
+          currentBlobId: currentBlob?.id,
+          previousBlobId: previousBlob?.id,
+          ...lineCounts.get(file.path),
+          isBinary: file.isBinary ?? false,
+          skipReason: file.skipReason,
+          ...snapshotFileUnitColumns(versions, file.path),
+        };
+      }),
+    );
     const counts = await persistSnapshotAnalysis(tx, {
       snapshotId: snapshot.id,
       pullRequestId: pullRequest.id,
-      unitStorage,
       units: analysis.units,
       storedFileByPath,
-      snapshotFileByPath: new Map(
-        snapshotFileRows.map((file) => [file.path, file]),
-      ),
-      priorSnapshot: preexistingSnapshot,
       prepared: preparedAnalysis,
       priorByKey,
       reviewImpact,
@@ -531,7 +521,6 @@ export async function cleanupPullRequestSources(
 ) {
   try {
     await pruneReviewSnapshotsAndDrain(db, repositoryId, deadline);
-    await startUnitStorageBackfillQuietly(db);
   } catch (cause) {
     console.error("Source-retention cleanup will be retried", {
       name: cause instanceof Error ? cause.name : "UnknownError",

@@ -8,7 +8,6 @@ import {
   pullRequests,
   repositories,
   reviewSnapshots,
-  reviewUnits,
   users,
   workspaceMembers,
   workspaces,
@@ -32,6 +31,7 @@ vi.mock("~/server/ai/plan", () => ({
   managedSaasModel: () => modelId,
 }));
 
+import { insertUnits } from "~/test/unit-storage";
 import { createAiJob } from "./service";
 
 const fixture = {
@@ -103,20 +103,22 @@ beforeAll(async () => {
     baseSha: "b".repeat(40),
     version: 1,
   });
-  await db.insert(reviewUnits).values({
-    id: fixture.unitId,
-    snapshotId: fixture.snapshotId,
-    stableKey: "src/idempotent.ts:function:review",
-    path: "src/idempotent.ts",
-    language: "typescript",
-    kind: "function",
-    name: "review",
-    startLine: 1,
-    endLine: 20,
-    contentHash: "c".repeat(64),
-    semanticHash: "d".repeat(64),
-    reviewOrder: 1,
-  });
+  await insertUnits([
+    {
+      id: fixture.unitId,
+      snapshotId: fixture.snapshotId,
+      stableKey: "src/idempotent.ts:function:review",
+      path: "src/idempotent.ts",
+      language: "typescript",
+      kind: "function",
+      name: "review",
+      startLine: 1,
+      endLine: 20,
+      contentHash: "c".repeat(64),
+      semanticHash: "d".repeat(64),
+      reviewOrder: 1,
+    },
+  ]);
 });
 
 afterAll(async () => {

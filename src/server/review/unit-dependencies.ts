@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { reviewSnapshotDependencyGraphs } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
-import { loadSnapshotMembers, unitDependencyKeys } from "./snapshot-units";
+import { loadSnapshotMembers } from "./snapshot-units";
 import {
   buildSnapshotDependencyGraph,
   decodeUnitDependencyGraph,
@@ -27,7 +27,7 @@ const graphCache = unitDependencyGraphCache(4_000_000);
 
 /**
  * Reads and decodes a snapshot's stored graph, or returns null for a snapshot
- * whose dependencies are still kept an edge a row.
+ * that has none.
  */
 export async function readSnapshotDependencyGraph(
   db: Reader,
@@ -59,8 +59,7 @@ export async function readSnapshotDependencyGraph(
  *
  * `units` must be every unit of the snapshot, files included, since the graph
  * numbers all of them. Pass `graph` when it was read alongside the units; a
- * snapshot without a stored graph is read from its per-edge rows instead, and
- * comes back in the same order.
+ * snapshot without a stored graph has no dependencies.
  */
 export async function snapshotDependencies(
   db: Reader,
@@ -73,22 +72,7 @@ export async function snapshotDependencies(
       ? await readSnapshotDependencyGraph(db, snapshotId)
       : graph;
   if (stored) return snapshotUnitDependencies(snapshotUnitOrder(units), stored);
-  // Edges kept a row each name `review_unit` rows, so they are matched to
-  // the units by stable key, which names one member however it is read.
-  const rows = await unitDependencyKeys(db, snapshotId);
-  const dependencyKeys = new Map<string, string[]>();
-  for (const { stableKey, dependencyKey } of rows) {
-    const list = dependencyKeys.get(stableKey);
-    if (list) list.push(dependencyKey);
-    else dependencyKeys.set(stableKey, [dependencyKey]);
-  }
-  const idOfKey = new Map(units.map(({ id, stableKey }) => [stableKey, id]));
-  const built = buildSnapshotDependencyGraph(units, (unit) =>
-    dependencyKeys.get(unit.stableKey)?.flatMap((key) => {
-      const id = idOfKey.get(key);
-      return id === undefined ? [] : [id];
-    }),
-  );
+  const built = buildSnapshotDependencyGraph(units, () => undefined);
   return snapshotUnitDependencies(built.order, built.graph);
 }
 

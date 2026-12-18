@@ -385,7 +385,6 @@ describe("sealReviewPlan", () => {
       kind: "review_file",
       parentJobId: PARENT_ID,
       status: "queued",
-      unitId: null,
       reservedInputTokens: 0,
       reservedOutputTokens: 0,
       reservedMicroUsd: 0,

@@ -17,10 +17,8 @@ import {
   repositories,
   reviewComments,
   reviewSnapshots,
-  reviewUnits,
   reviewUnitVersions,
   signOffs,
-  snapshotFiles,
   users,
   workspaceMembers,
   workspaces,
@@ -28,14 +26,16 @@ import {
 import { reviewRouter } from "~/server/api/routers/review";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
+import { insertSignOffs, insertUnits } from "~/test/unit-storage";
 
 type Transaction = Parameters<Parameters<(typeof db)["transaction"]>[0]>[0];
 
 import {
-  holdPublishedUnits,
+  holdPublishedSnapshots,
   RETIRED_SNAPSHOT_MESSAGE,
 } from "~/server/review/published-snapshots";
 import { readerFile, readerIndex } from "~/server/review/reader";
+import { PUBLISHED_UNIT_STORAGE } from "./persist-snapshot-analysis";
 import {
   lockSnapshotPublication,
   snapshotPublicationLockKey,
@@ -179,6 +179,33 @@ async function survivingVersions(pullRequestId: string) {
   return rows.map(({ version }) => version);
 }
 
+/** Deletes the unit versions no snapshot of a pull request lists any more. */
+async function collectUnlistedVersions(pullRequestId: string) {
+  await pruneUnlistedUnitVersions(db, Date.now() + 60_000, {
+    createdBefore: new Date(Date.now() + 60_000),
+    pullRequestIds: [pullRequestId],
+    idleRatio: 0,
+  });
+}
+
+/** Adds a top-level AI run on a snapshot and returns its id. */
+async function runAiOn(
+  pullRequestId: string,
+  snapshotId: string,
+  writer: Pick<typeof db, "insert"> = db,
+) {
+  const id = randomUUID();
+  await writer.insert(aiJobs).values({
+    id,
+    workspaceId: fixture.workspaceId,
+    pullRequestId,
+    snapshotId,
+    userId: fixture.userId,
+    kind: "review",
+  });
+  return id;
+}
+
 describe("pruneExpiredReviewSnapshots", () => {
   beforeEach(async () => {
     await db
@@ -217,6 +244,35 @@ describe("pruneExpiredReviewSnapshots", () => {
       3, 4,
     ]);
     expect(await survivingVersions(fixture.singlePullRequestId)).toEqual([1]);
+  });
+
+  it("leaves a pull request alone while any of its snapshots is not stored as versions alone", async () => {
+    await db
+      .update(reviewSnapshots)
+      .set({ unitStorage: PUBLISHED_UNIT_STORAGE - 1 })
+      .where(
+        and(
+          eq(reviewSnapshots.pullRequestId, fixture.countedPullRequestId),
+          eq(reviewSnapshots.version, 4),
+        ),
+      );
+
+    // Only the newest snapshot stores its units otherwise, and it is never
+    // deleted itself, yet the whole pull request waits.
+    expect(await prunedCount(db, fixture.repositoryId)).toBe(1);
+    expect(await survivingVersions(fixture.countedPullRequestId)).toEqual([
+      1, 2, 3, 4,
+    ]);
+    expect(await survivingVersions(fixture.agedPullRequestId)).toEqual([2]);
+
+    await db
+      .update(reviewSnapshots)
+      .set({ unitStorage: PUBLISHED_UNIT_STORAGE })
+      .where(eq(reviewSnapshots.pullRequestId, fixture.countedPullRequestId));
+    expect(await prunedCount(db, fixture.repositoryId)).toBe(2);
+    expect(await survivingVersions(fixture.countedPullRequestId)).toEqual([
+      3, 4,
+    ]);
   });
 
   it("opens no transaction for pull requests that cannot lose a snapshot", async () => {
@@ -313,7 +369,10 @@ describe("pruneExpiredReviewSnapshots", () => {
   });
 });
 
-/** Seeds one heavy snapshot: files, units, edges, concepts and every per-unit record. */
+/**
+ * Seeds one heavy snapshot: unit versions listed by its files, concepts and
+ * their edges, review state on its units and every record of its AI runs.
+ */
 async function seedHeavySnapshot(input: {
   workspaceId: string;
   pullRequestId: string;
@@ -322,24 +381,23 @@ async function seedHeavySnapshot(input: {
   files: number;
   concepts: number;
 }) {
-  const { snapshotId, units, files, concepts } = input;
+  const { pullRequestId, snapshotId, units, files, concepts } = input;
   await db.execute(sql`
-    insert into open_review_duck_snapshot_file (id, "snapshotId", path, language, "changeType")
-    select md5(${snapshotId} || 'file' || g)::uuid, ${snapshotId}, 'src/file-' || g || '.ts', 'typescript', 'modified'
-    from generate_series(0, ${files - 1}) g`);
-  await db.execute(sql`
-    insert into open_review_duck_review_unit (id, "snapshotId", "snapshotFileId", "stableKey", path, language, kind, name, "startLine", "endLine", "contentHash", "semanticHash", "reviewOrder")
-    select md5(${snapshotId} || 'unit' || g)::uuid, ${snapshotId}, md5(${snapshotId} || 'file' || (g % ${files}))::uuid,
+    insert into open_review_duck_review_unit_version (id, "pullRequestId", "payloadDigest", "analysisVersion", "stableKey", path, language, kind, name, "startLine", "endLine", "startByte", "endByte", "contentHash", "semanticHash", "changeType", complexity, "changedLineCount")
+    select md5(${snapshotId} || 'unit' || g)::uuid, ${pullRequestId}, decode(md5(${snapshotId} || 'unit' || g), 'hex'), 1,
       'key-' || g, 'src/file-' || (g % ${files}) || '.ts', 'typescript',
-      (case when g % 8 = 0 then 'file' else 'function' end)::symbol_kind, 'unit' || g, 1, 2, md5(g::text), md5(g::text), g / 3
+      (case when g % 8 = 0 then 'file' else 'function' end)::symbol_kind, 'unit' || g, 1, 2, 0, 1,
+      md5(g::text), md5(g::text), 'modified', 1, 1
     from generate_series(0, ${units - 1}) g`);
-  // Each unit depends on units in far-away batches, so edges cross every
-  // batch boundary in both directions.
+  // Each file lists the units whose index falls on it, in review order.
   await db.execute(sql`
-    insert into open_review_duck_review_unit_dependency ("unitId", "dependencyId")
-    select distinct md5(${snapshotId} || 'unit' || g)::uuid, md5(${snapshotId} || 'unit' || ((g * 7 + j * 1013) % ${units}))::uuid
-    from generate_series(0, ${units - 1}) g cross join generate_series(1, 5) j
-    where g <> (g * 7 + j * 1013) % ${units}`);
+    insert into open_review_duck_snapshot_file (id, "snapshotId", path, language, "changeType", "unitIds", "unitReviewOrders", "unitDepths", "unitFlags")
+    select md5(${snapshotId} || 'file' || f)::uuid, ${snapshotId}, 'src/file-' || f || '.ts', 'typescript', 'modified',
+      array(select md5(${snapshotId} || 'unit' || g)::uuid from generate_series(f, ${units - 1}, ${files}) g order by g),
+      array(select g / 3 from generate_series(f, ${units - 1}, ${files}) g order by g),
+      array(select 0 from generate_series(f, ${units - 1}, ${files}) g),
+      array(select (case when g % 8 = 0 then 4 else 0 end)::smallint from generate_series(f, ${units - 1}, ${files}) g order by g)
+    from generate_series(0, ${files - 1}) f`);
   for (const [layout, userId] of [
     ["baseline", null],
     ["personal", fixture.userId],
@@ -348,13 +406,10 @@ async function seedHeavySnapshot(input: {
       insert into open_review_duck_review_concept_layout (id, "snapshotId", "userId", source)
       values (md5(${snapshotId} || ${layout})::uuid, ${snapshotId}, ${userId}, 'deterministic')`);
     await db.execute(sql`
-      insert into open_review_duck_review_concept (id, "layoutId", "stableKey", title, "reviewOrder", "changedLineCount", "fileCount")
-      select md5(${snapshotId} || ${layout} || g)::uuid, md5(${snapshotId} || ${layout})::uuid, 'concept-' || g, 'Concept', g, 1, 1
-      from generate_series(0, ${concepts - 1}) g`);
-    await db.execute(sql`
-      insert into open_review_duck_review_concept_member ("layoutId", "conceptId", "unitId", "snapshotId", "memberOrder")
-      select md5(${snapshotId} || ${layout})::uuid, md5(${snapshotId} || ${layout} || (g % ${concepts}))::uuid, md5(${snapshotId} || 'unit' || g)::uuid, ${snapshotId}, g
-      from generate_series(0, ${units - 1}) g where g % 8 <> 0`);
+      insert into open_review_duck_review_concept (id, "layoutId", "stableKey", title, "reviewOrder", "changedLineCount", "fileCount", "memberUnitIds")
+      select md5(${snapshotId} || ${layout} || c)::uuid, md5(${snapshotId} || ${layout})::uuid, 'concept-' || c, 'Concept', c, 1, 1,
+        array(select md5(${snapshotId} || 'unit' || g)::uuid from generate_series(c, ${units - 1}, ${concepts}) g where g % 8 <> 0 order by g)
+      from generate_series(0, ${concepts - 1}) c`);
     await db.execute(sql`
       insert into open_review_duck_review_concept_dependency ("layoutId", "conceptId", "dependencyId")
       select distinct md5(${snapshotId} || ${layout})::uuid, md5(${snapshotId} || ${layout} || g)::uuid, md5(${snapshotId} || ${layout} || ((g * 31 + j * 977) % ${concepts}))::uuid
@@ -362,38 +417,34 @@ async function seedHeavySnapshot(input: {
       where g <> (g * 31 + j * 977) % ${concepts}`);
   }
   await db.execute(sql`
-    insert into open_review_duck_sign_off ("unitId", "userId", "semanticHash", "pullRequestId", "stableKey")
-    select unit.id, ${fixture.userId}, md5(${snapshotId} || g), snapshot."pullRequestId", unit."stableKey"
-    from generate_series(1, ${units - 1}, 7) g
-    join open_review_duck_review_unit unit on unit.id = md5(${snapshotId} || 'unit' || g)::uuid
-    join open_review_duck_review_snapshot snapshot on snapshot.id = unit."snapshotId"`);
+    insert into open_review_duck_sign_off ("unitVersionId", "userId", "semanticHash", "pullRequestId", "stableKey")
+    select md5(${snapshotId} || 'unit' || g)::uuid, ${fixture.userId}, md5(${snapshotId} || g), ${pullRequestId}, 'key-' || g
+    from generate_series(1, ${units - 1}, 7) g`);
   await db.execute(sql`
-    insert into open_review_duck_review_wait ("unitId", "userId", "pullRequestId", "stableKey", "contentHash")
-    select unit.id, ${fixture.userId}, snapshot."pullRequestId", unit."stableKey", md5(${snapshotId} || g)
-    from generate_series(2, ${units - 1}, 50) g
-    join open_review_duck_review_unit unit on unit.id = md5(${snapshotId} || 'unit' || g)::uuid
-    join open_review_duck_review_snapshot snapshot on snapshot.id = unit."snapshotId"`);
+    insert into open_review_duck_review_wait ("userId", "pullRequestId", "stableKey", "contentHash")
+    select ${fixture.userId}, ${pullRequestId}, 'key-' || g, md5(${snapshotId} || g)
+    from generate_series(2, ${units - 1}, 50) g`);
   await db.execute(sql`
-    insert into open_review_duck_review_comment ("unitId", "userId", source, body, line)
-    select md5(${snapshotId} || 'unit' || g)::uuid, ${fixture.userId}, 'user', 'Comment', 1
+    insert into open_review_duck_review_comment ("pullRequestId", path, "unitVersionId", "userId", source, body, line)
+    select ${pullRequestId}, 'src/file-' || (g % ${files}) || '.ts', md5(${snapshotId} || 'unit' || g)::uuid, ${fixture.userId}, 'user', 'Comment', 1
     from generate_series(3, ${units - 1}, 100) g`);
   /** Builds a top-level AI job on this snapshot. */
-  const job = (kind: "review" | "explain", unitId: string | null) => ({
+  const job = (kind: "review" | "explain", unitVersionId: string | null) => ({
     id: randomUUID(),
     workspaceId: input.workspaceId,
-    pullRequestId: input.pullRequestId,
+    pullRequestId,
     snapshotId,
-    unitId,
+    unitVersionId,
     userId: fixture.userId,
     kind,
   });
   const review = job("review", null);
   const [explained] = await db
-    .select({ id: reviewUnits.id })
-    .from(reviewUnits)
-    .where(eq(reviewUnits.snapshotId, snapshotId))
-    .orderBy(asc(reviewUnits.reviewOrder))
-    .limit(1);
+    .select({ id: reviewUnitVersions.id })
+    .from(reviewUnitVersions)
+    .where(
+      eq(reviewUnitVersions.id, sql`md5(${snapshotId} || 'unit' || 0)::uuid`),
+    );
   await db
     .insert(aiJobs)
     .values([review, job("explain", explained?.id ?? null)]);
@@ -407,13 +458,13 @@ async function seedHeavySnapshot(input: {
   const blobId = randomUUID();
   await db.execute(sql`
     insert into open_review_duck_ai_job (id, "workspaceId", "pullRequestId", "snapshotId", "userId", kind, "parentJobId")
-    values (${childJobId}, ${input.workspaceId}, ${input.pullRequestId}, ${snapshotId}, ${fixture.userId}, 'review_file', ${review.id})`);
+    values (${childJobId}, ${input.workspaceId}, ${pullRequestId}, ${snapshotId}, ${fixture.userId}, 'review_file', ${review.id})`);
   await db.execute(sql`
     insert into open_review_duck_ai_review_item (id, "parentJobId", "childJobId", "workspaceId", path, "changeType", fingerprint)
     values (${itemId}, ${review.id}, ${childJobId}, ${input.workspaceId}, 'src/file-1.ts', 'modified', 'f1'),
       (${randomUUID()}, ${review.id}, null, ${input.workspaceId}, 'src/file-2.ts', 'modified', 'f2')`);
   await db.execute(sql`
-    insert into open_review_duck_ai_review_finding (id, "itemId", "jobId", "workspaceId", severity, category, "encryptedContent", "unitId")
+    insert into open_review_duck_ai_review_finding (id, "itemId", "jobId", "workspaceId", severity, category, "encryptedContent", "unitVersionId")
     values (${findingId}, ${itemId}, ${childJobId}, ${input.workspaceId}, 'high', 'bug', 'x', md5(${snapshotId} || 'unit' || 9)::uuid)`);
   await db.execute(sql`
     insert into open_review_duck_ai_review_finding_location ("findingId", position, path, "encryptedExistingCode")
@@ -443,10 +494,10 @@ async function seedHeavySnapshot(input: {
     values (${review.id}, ${fixture.userId}, now() + interval '1 hour')`);
   await db.execute(sql`
     insert into open_review_duck_ai_usage_ledger ("workspaceId", "jobId", month, kind, "microUsd", "providerReference")
-    values (${input.workspaceId}, ${review.id}, '2026-12', 'review', 1, ${input.pullRequestId})`);
+    values (${input.workspaceId}, ${review.id}, '2026-12', 'review', 1, ${pullRequestId})`);
   await db.execute(sql`
     insert into open_review_duck_review_session ("pullRequestId", "userId", "snapshotId")
-    values (${input.pullRequestId}, ${fixture.userId}, ${snapshotId})`);
+    values (${pullRequestId}, ${fixture.userId}, ${snapshotId})`);
   return { reviewJobId: review.id };
 }
 
@@ -497,7 +548,7 @@ async function seedPrunablePullRequest(
     insert into open_review_duck_ai_review_item (id, "parentJobId", "childJobId", "workspaceId", path, "changeType", fingerprint)
     values (${itemId}, ${reviewJobId}, ${childJobId}, ${fixture.workspaceId}, 'src/file-4.ts', 'modified', 'f')`);
   await db.execute(sql`
-    insert into open_review_duck_ai_review_finding (id, "itemId", "jobId", "workspaceId", severity, category, "encryptedContent", "unitId")
+    insert into open_review_duck_ai_review_finding (id, "itemId", "jobId", "workspaceId", severity, category, "encryptedContent", "unitVersionId")
     values (${randomUUID()}, ${itemId}, ${childJobId}, ${fixture.workspaceId}, 'high', 'bug', 'x', md5(${old.id} || 'unit' || 12)::uuid)`);
   await db.execute(sql`
     insert into open_review_duck_sync_run ("workspaceId", "repositoryId", "pullRequestNumber", "resultSnapshotId")
@@ -509,29 +560,42 @@ async function seedPrunablePullRequest(
   };
 }
 
+/**
+ * Deletes a snapshot by its row alone, leaving its children to the foreign
+ * keys' cascades, then collects the unit versions it alone listed.
+ */
+async function cascadeDelete(seeded: {
+  pullRequestId: string;
+  oldSnapshotId: string;
+}) {
+  await db
+    .delete(reviewSnapshots)
+    .where(eq(reviewSnapshots.id, seeded.oldSnapshotId));
+  await collectUnlistedVersions(seeded.pullRequestId);
+}
+
 /** Counts every row of a pull request's snapshot graph, table by table. */
 async function snapshotGraph(pullRequestId: string) {
   const { rows } = await db.execute<Record<string, string>>(sql`
     with s as (select id from open_review_duck_review_snapshot where "pullRequestId" = ${pullRequestId}),
-      u as (select id from open_review_duck_review_unit where "snapshotId" in (select id from s)),
       l as (select id from open_review_duck_review_concept_layout where "snapshotId" in (select id from s)),
       j as (select id from open_review_duck_ai_job where "pullRequestId" = ${pullRequestId})
     select
       (select count(*) from s) as snapshots,
       (select count(*) from open_review_duck_snapshot_file where "snapshotId" in (select id from s)) as files,
-      (select count(*) from u) as units,
-      (select count(*) from open_review_duck_review_unit_dependency where "unitId" in (select id from u) or "dependencyId" in (select id from u)) as dependencies,
+      (select count(*) from open_review_duck_review_unit_version where "pullRequestId" = ${pullRequestId}) as unit_versions,
       (select count(*) from l) as layouts,
       (select count(*) from open_review_duck_review_concept where "layoutId" in (select id from l)) as concepts,
-      (select count(*) from open_review_duck_review_concept_member where "layoutId" in (select id from l)) as members,
+      (select coalesce(sum(cardinality("memberUnitIds")), 0) from open_review_duck_review_concept where "layoutId" in (select id from l)) as members,
       (select count(*) from open_review_duck_review_concept_dependency where "layoutId" in (select id from l)) as concept_dependencies,
-      (select count(*) from open_review_duck_sign_off where "unitId" in (select id from u)) as sign_offs,
-      (select count(*) from open_review_duck_review_wait where "unitId" in (select id from u)) as waits,
-      (select count(*) from open_review_duck_review_comment where "unitId" in (select id from u)) as comments,
+      (select count(*) from open_review_duck_sign_off where "pullRequestId" = ${pullRequestId}) as sign_offs,
+      (select count(*) from open_review_duck_review_wait where "pullRequestId" = ${pullRequestId}) as waits,
+      (select count(*) from open_review_duck_review_comment where "pullRequestId" = ${pullRequestId}) as comments,
+      (select count(*) from open_review_duck_review_comment where "pullRequestId" = ${pullRequestId} and "unitVersionId" is null) as detached_comments,
       (select count(*) from j) as jobs,
       (select count(*) from open_review_duck_ai_job_evidence where "jobId" in (select id from j)) as evidence,
       (select count(*) from open_review_duck_ai_review_finding where "jobId" in (select id from j)) as findings,
-      (select count(*) from open_review_duck_ai_review_finding where "jobId" in (select id from j) and "unitId" is null) as unanchored_findings,
+      (select count(*) from open_review_duck_ai_review_finding where "jobId" in (select id from j) and "unitVersionId" is null) as unanchored_findings,
       (select count(*) from open_review_duck_ai_review_finding_location where "findingId" in (select id from open_review_duck_ai_review_finding where "jobId" in (select id from j))) as finding_locations,
       (select count(*) from open_review_duck_ai_review_finding_evidence where "jobId" in (select id from j)) as finding_evidence,
       (select count(*) from open_review_duck_ai_review_item where "parentJobId" in (select id from j)) as review_items,
@@ -547,6 +611,18 @@ async function snapshotGraph(pullRequestId: string) {
   return rows[0];
 }
 
+/** Reports whether a snapshot row is still stored, retired or not. */
+async function snapshotStored(snapshotId: string) {
+  return (
+    (
+      await db
+        .select({ id: reviewSnapshots.id })
+        .from(reviewSnapshots)
+        .where(eq(reviewSnapshots.id, snapshotId))
+    ).length === 1
+  );
+}
+
 describe("deleteReviewSnapshot", () => {
   it("leaves exactly what the cascading delete leaves", async () => {
     const cascaded = await seedPrunablePullRequest(101);
@@ -555,9 +631,7 @@ describe("deleteReviewSnapshot", () => {
       await snapshotGraph(cascaded.pullRequestId),
     );
 
-    await db
-      .delete(reviewSnapshots)
-      .where(eq(reviewSnapshots.id, cascaded.oldSnapshotId));
+    await cascadeDelete(cascaded);
     let steps = 0;
     expect(
       await deleteReviewSnapshot((work) => {
@@ -568,13 +642,15 @@ describe("deleteReviewSnapshot", () => {
 
     const remaining = await snapshotGraph(bulk.pullRequestId);
     expect(remaining).toEqual(await snapshotGraph(cascaded.pullRequestId));
-    // Only the current snapshot's own rows survive: the old snapshot's AI
-    // runs went with every record they kept, the current run lost the
-    // evidence quoting the old snapshot, its finding there lost its anchor,
-    // and the old run's usage stays on the books without its job.
+    // Only the current snapshot's own rows survive: the old snapshot's unit
+    // versions and AI runs went with every record they kept, the current run
+    // lost the evidence quoting the old snapshot, its finding there lost its
+    // anchor, and the old run's usage stays on the books without its job.
+    // Review state names code by its pull request and keys, so it all stays,
+    // and comments on the old versions lose only their anchor.
     expect(remaining).toMatchObject({
       snapshots: "1",
-      units: "40",
+      unit_versions: "40",
       jobs: "4",
       evidence: "1",
       findings: "2",
@@ -588,10 +664,14 @@ describe("deleteReviewSnapshot", () => {
       stream_leases: "1",
       usage: "2",
       detached_usage: "1",
+      sign_offs: "363",
+      waits: "51",
+      comments: "26",
+      detached_comments: "25",
       sync_runs: "1",
       detached_sync_runs: "1",
     });
-    // Units, concepts and files each took several bounded batches.
+    // Versions, concepts and files each took several bounded batches.
     expect(steps).toBeGreaterThan(8);
   });
 
@@ -650,26 +730,24 @@ describe("deleteReviewSnapshot", () => {
     ).toEqual([]);
   });
 
-  it("leaves nothing for a unit's or the snapshot's referential actions to remove", async () => {
+  it("leaves nothing for the snapshot's referential actions to remove", async () => {
     const seeded = await seedPrunablePullRequest(106);
     await db.execute(sql`
       insert into open_review_duck_review_snapshot_dependency_graph ("snapshotId", "unitCount", "edgeCount", graph)
       values (${seeded.oldSnapshotId}, 1, 0, '\\x00'::bytea)`);
     const { rows: tables } = await db.execute<{ name: string }>(sql`
       select distinct conrelid::regclass::text as name from pg_constraint
-      where contype = 'f' and confrelid in (
-        'open_review_duck_review_unit'::regclass,
-        'open_review_duck_review_snapshot'::regclass
-      )`);
-    // A referential action runs inside the client's delete of the unit or
-    // snapshot, so a row of another table changed during that statement
-    // was left to the action.
+      where contype = 'f'
+        and confrelid = 'open_review_duck_review_snapshot'::regclass`);
+    // A referential action runs inside the client's delete of the snapshot,
+    // so a row of another table changed during that statement was left to
+    // the action.
     const name = `retention_test_${randomUUID().replaceAll("-", "")}`;
     await db.execute(
       sql.raw(`
         create function ${name}() returns trigger language plpgsql as $$
         declare
-          deleting text := substring(current_query() from '^[[:space:]]*delete from "?(open_review_duck_review_(?:unit|snapshot))"?[[:space:]]');
+          deleting text := substring(current_query() from '^[[:space:]]*delete from "?(open_review_duck_review_snapshot)"?[[:space:]]');
         begin
           if current_setting('retention_test.watch', true) = 'on'
             and deleting is not null and deleting <> TG_TABLE_NAME then
@@ -694,19 +772,13 @@ describe("deleteReviewSnapshot", () => {
         return work(tx);
       });
     try {
-      const [signed] = await db
-        .select({ unitId: signOffs.unitId })
-        .from(signOffs)
-        .innerJoin(reviewUnits, eq(reviewUnits.id, signOffs.unitId))
-        .where(eq(reviewUnits.snapshotId, seeded.currentSnapshotId))
-        .limit(1);
-      if (!signed?.unitId) throw new Error("The fixture sign-off is missing");
-      const signedUnitId = signed.unitId;
-      // Deleting a signed-off unit directly leaves its sign-off to the
-      // cascade, which the trigger reports.
+      // Deleting the current snapshot's row directly leaves its files and
+      // sessions to the cascade, which the trigger reports.
       await expect(
         watched((tx) =>
-          tx.delete(reviewUnits).where(eq(reviewUnits.id, signedUnitId)),
+          tx
+            .delete(reviewSnapshots)
+            .where(eq(reviewSnapshots.id, seeded.currentSnapshotId)),
         ),
       ).rejects.toThrow();
 
@@ -724,13 +796,11 @@ describe("deleteReviewSnapshot", () => {
   it("can stop between any two steps and finish later", async () => {
     const cascaded = await seedPrunablePullRequest(103);
     const bulk = await seedPrunablePullRequest(104);
-    await db
-      .delete(reviewSnapshots)
-      .where(eq(reviewSnapshots.id, cascaded.oldSnapshotId));
+    await cascadeDelete(cascaded);
 
     for (let allowed = 1; ; allowed += 3) {
       let steps = 0;
-      const removed = await deleteReviewSnapshot((work) => {
+      await deleteReviewSnapshot((work) => {
         steps += 1;
         if (steps > allowed) throw new Error("deadline");
         return db.transaction(work);
@@ -743,8 +813,11 @@ describe("deleteReviewSnapshot", () => {
         .orderBy(sql`${reviewSnapshots.version} desc`)
         .limit(2);
       expect(latest?.id).toBe(bulk.currentSnapshotId);
-      if (removed) break;
+      if (!(await snapshotStored(bulk.oldSnapshotId))) break;
     }
+    // A deletion stopped after the snapshot row went leaves the versions it
+    // alone listed to the sweep of unlisted versions.
+    await collectUnlistedVersions(bulk.pullRequestId);
     expect(await snapshotGraph(bulk.pullRequestId)).toEqual(
       await snapshotGraph(cascaded.pullRequestId),
     );
@@ -758,7 +831,14 @@ interface UnitSpec {
   signedOff?: boolean;
 }
 
-/** Publishes one snapshot of the history pull request with the given units. */
+/**
+ * The version each piece of code of a pull request is stored as, keyed by
+ * pull request, stable key and semantic hash, so code published again lists
+ * the same version, as publication does.
+ */
+const versionOfCode = new Map<string, string>();
+
+/** Publishes one snapshot of a pull request with the given units. */
 async function publish(
   pullRequestId: string,
   version: number,
@@ -766,10 +846,13 @@ async function publish(
 ) {
   const published = snapshot(pullRequestId, version, hoursAgo(10 - version));
   await db.insert(reviewSnapshots).values(published);
-  const rows = await db
-    .insert(reviewUnits)
-    .values(
-      units.map((unit, reviewOrder) => ({
+  const listed = await insertUnits(
+    units.map((unit, reviewOrder) => {
+      const code = `${pullRequestId}:${unit.key}:${unit.semanticHash}`;
+      const id = versionOfCode.get(code) ?? randomUUID();
+      versionOfCode.set(code, id);
+      return {
+        id,
         snapshotId: published.id,
         stableKey: unit.key,
         path: "src/history.ts",
@@ -782,18 +865,16 @@ async function publish(
         semanticHash: unit.semanticHash,
         reviewOrder,
         requiresReReview: unit.requiresReReview ?? false,
-      })),
-    )
-    .returning({ id: reviewUnits.id, stableKey: reviewUnits.stableKey });
-  const idByKey = new Map(rows.map(({ id, stableKey }) => [stableKey, id]));
-  const signed = units.filter(({ signedOff }) => signedOff);
-  // A reviewer holds one active sign-off on any code, on the newest row
-  // that has it: a sign-off on unchanged code moves onto the new row.
-  for (const unit of signed) {
-    const unitId = idByKey.get(unit.key) as string;
-    const moved = await db
-      .update(signOffs)
-      .set({ unitId })
+      };
+    }),
+  );
+  const idByKey = new Map(listed.map(({ id, stableKey }) => [stableKey, id]));
+  // A reviewer holds one active sign-off on any code, so signing off code
+  // signed off before keeps the sign-off there is.
+  for (const unit of units.filter(({ signedOff }) => signedOff)) {
+    const [active] = await db
+      .select({ id: signOffs.id })
+      .from(signOffs)
       .where(
         and(
           eq(signOffs.pullRequestId, pullRequestId),
@@ -802,17 +883,15 @@ async function publish(
           eq(signOffs.semanticHash, unit.semanticHash),
           isNull(signOffs.invalidatedAt),
         ),
-      )
-      .returning({ id: signOffs.id });
-    if (moved.length > 0) continue;
-    await db.insert(signOffs).values({
-      unitId,
-      pullRequestId,
-      stableKey: unit.key,
-      userId: fixture.userId,
-      semanticHash: unit.semanticHash,
-      signedOffAt: hoursAgo(10 - version),
-    });
+      );
+    if (active) continue;
+    await insertSignOffs([
+      {
+        unitId: idByKey.get(unit.key) as string,
+        userId: fixture.userId,
+        signedOffAt: hoursAgo(10 - version),
+      },
+    ]);
   }
   return { snapshotId: published.id, idByKey };
 }
@@ -883,18 +962,21 @@ describe("history-preserving retention", () => {
       select md5(${pullRequestId} || v)::uuid, ${pullRequestId}, repeat('a', 40), repeat('b', 40), v,
         now() - (${revisions} - v) * interval '10 minutes'
       from generate_series(1, ${revisions}) v`);
+    // Every revision lists the same large file of unchanged units.
     await db.execute(sql`
-      insert into open_review_duck_review_unit (id, "snapshotId", "stableKey", path, language, kind, name, "startLine", "endLine", "contentHash", "semanticHash", "reviewOrder")
-      select md5(${pullRequestId} || v || '-' || g)::uuid, md5(${pullRequestId} || v)::uuid, 'key-' || g, 'src/large.ts', 'typescript', 'function', 'unit' || g, 1, 2, md5(g::text), md5(g::text), g
-      from generate_series(1, ${revisions}) v cross join generate_series(0, ${units - 1}) g`);
-    // Most units are signed off on every revision, each time on other code.
+      insert into open_review_duck_review_unit_version (id, "pullRequestId", "payloadDigest", "analysisVersion", "stableKey", path, language, kind, name, "startLine", "endLine", "startByte", "endByte", "contentHash", "semanticHash", "changeType", complexity, "changedLineCount")
+      select md5(${pullRequestId} || '-' || g)::uuid, ${pullRequestId}, decode(md5(${pullRequestId} || '-' || g), 'hex'), 1,
+        'key-' || g, 'src/large.ts', 'typescript', 'function', 'unit' || g, 1, 2, 0, 1, md5(g::text), md5(g::text), 'modified', 1, 1
+      from generate_series(0, ${units - 1}) g`);
     await db.execute(sql`
-      insert into open_review_duck_sign_off ("unitId", "userId", "semanticHash", "pullRequestId", "stableKey")
-      select md5(${pullRequestId} || v || '-' || g)::uuid, ${fixture.userId}, md5(v || '-' || g), ${pullRequestId}, 'key-' || g
-      from generate_series(1, ${revisions}) v cross join generate_series(0, ${units - 1}) g
-      where g % 4 <> 0`);
+      insert into open_review_duck_snapshot_file ("snapshotId", path, language, "changeType", "unitIds", "unitReviewOrders", "unitDepths", "unitFlags")
+      select md5(${pullRequestId} || v)::uuid, 'src/large.ts', 'typescript', 'modified',
+        array(select md5(${pullRequestId} || '-' || g)::uuid from generate_series(0, ${units - 1}) g order by g),
+        array(select g from generate_series(0, ${units - 1}) g order by g),
+        array_fill(0, array[${units}::int]), array_fill(0::smallint, array[${units}::int])
+      from generate_series(1, ${revisions}) v`);
     await db.execute(
-      sql`analyze open_review_duck_review_unit, open_review_duck_sign_off`,
+      sql`analyze open_review_duck_review_unit_version, open_review_duck_snapshot_file`,
     );
 
     const transaction = db.transaction.bind(db);
@@ -926,16 +1008,16 @@ describe("history-preserving retention", () => {
     expect(versions.at(-1)).toBe(revisions);
   });
 
-  it("keeps exactly the snapshots that review states read", async () => {
+  it("keeps review states while deleting the snapshots they were written on", async () => {
     const pullRequestId = randomUUID();
     await db
       .insert(pullRequests)
       .values(pullRequest(pullRequestId, 201, fixture.historyRepositoryId));
     // alpha: signed on v1, changed on v2 and again on v5, so v5 asks whether
-    //        it changed since the reviewer's sign-off, which only v1 holds.
+    //        it changed since the reviewer's sign-off.
     // beta:  signed on v2 and carried unchanged into the newest snapshot.
-    // gamma: signed on v3, changed on v4, unchanged on v5; only v3 can tell
-    //        a later revision that changes it again.
+    // gamma: signed on v3, changed on v4, unchanged on v5; a later revision
+    //        that changes it again still compares with the v3 sign-off.
     // delta: commented on v2 only.
     await publish(pullRequestId, 1, [
       { key: "alpha", semanticHash: "a1", signedOff: true },
@@ -965,7 +1047,9 @@ describe("history-preserving retention", () => {
       { key: "epsilon", semanticHash: "e1" },
     ]);
     await db.insert(reviewComments).values({
-      unitId: v2.idByKey.get("delta") as string,
+      pullRequestId,
+      path: "src/history.ts",
+      unitVersionId: v2.idByKey.get("delta") as string,
       userId: fixture.userId,
       source: "user",
       body: "Why?",
@@ -978,20 +1062,20 @@ describe("history-preserving retention", () => {
 
     await prunedCount(db, fixture.historyRepositoryId);
 
-    // v1 and v3 hold the only sign-offs on alpha and gamma, v2 a comment and
-    // v4 is the previous snapshot; with the comment gone v2 would go too.
-    expect(await survivingVersions(pullRequestId)).toEqual([1, 2, 3, 4, 5]);
-    await db
-      .delete(reviewComments)
-      .where(eq(reviewComments.unitId, v2.idByKey.get("delta") as string));
-    await prunedCount(db, fixture.historyRepositoryId);
-    expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 4, 5]);
+    // Sign-offs and comments name code by its pull request and keys, so
+    // only the previous snapshot is kept beside the newest.
+    expect(await survivingVersions(pullRequestId)).toEqual([4, 5]);
     expect(await reviewStates(pullRequestId, v5.snapshotId)).toEqual(before);
     expect(before.previousSnapshotId).toBe(v4.snapshotId);
+    expect(
+      await db
+        .select({ body: reviewComments.body })
+        .from(reviewComments)
+        .where(eq(reviewComments.pullRequestId, pullRequestId)),
+    ).toEqual([{ body: "Why?" }]);
 
-    // A later revision that changes gamma again still finds the sign-off v3
-    // holds, and v1 stays for alpha while v4, now older than the previous
-    // snapshot, holds nothing the newest does not repeat.
+    // A later revision that changes gamma again still finds the sign-off
+    // written on v3.
     const v6 = await publish(pullRequestId, 6, [
       { key: "alpha", semanticHash: "a3" },
       { key: "beta", semanticHash: "b1", signedOff: true },
@@ -999,48 +1083,11 @@ describe("history-preserving retention", () => {
       { key: "epsilon", semanticHash: "e1" },
     ]);
     await prunedCount(db, fixture.historyRepositoryId);
-    expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 5, 6]);
+    expect(await survivingVersions(pullRequestId)).toEqual([5, 6]);
     const after = await reviewStates(pullRequestId, v6.snapshotId);
     expect(
       after.workspace.find(({ stableKey }) => stableKey === "gamma"),
     ).toMatchObject({ status: "changed", changedSinceSignOff: true });
-  });
-
-  it("keeps no snapshot for its sign-offs once the newest has no rows", async () => {
-    const pullRequestId = randomUUID();
-    await db
-      .insert(pullRequests)
-      .values(pullRequest(pullRequestId, 260, fixture.historyRepositoryId));
-    // alpha: signed on v1 and changed on v2, so v1 holds the only sign-off
-    //        a reader of the newest snapshot's rows can find.
-    await publish(pullRequestId, 1, [
-      { key: "alpha", semanticHash: "a1", signedOff: true },
-    ]);
-    await publish(pullRequestId, 2, [
-      { key: "alpha", semanticHash: "a2", requiresReReview: true },
-    ]);
-    await publish(pullRequestId, 3, [{ key: "alpha", semanticHash: "a2" }]);
-    await prunedCount(db, fixture.historyRepositoryId);
-    expect(await survivingVersions(pullRequestId)).toEqual([1, 2, 3]);
-
-    // A newest snapshot stored as versions alone is read by code in every
-    // mode, which finds the sign-off once retention detaches it.
-    await db
-      .insert(reviewSnapshots)
-      .values({ ...snapshot(pullRequestId, 4, hoursAgo(6)), unitStorage: 3 });
-    await prunedCount(db, fixture.historyRepositoryId);
-    expect(await survivingVersions(pullRequestId)).toEqual([3, 4]);
-    expect(
-      await db
-        .select({ unitId: signOffs.unitId })
-        .from(signOffs)
-        .where(
-          and(
-            eq(signOffs.pullRequestId, pullRequestId),
-            isNull(signOffs.invalidatedAt),
-          ),
-        ),
-    ).toEqual([{ unitId: null }]);
   });
 
   it("keeps a snapshot an AI run belongs to", async () => {
@@ -1050,15 +1097,18 @@ describe("history-preserving retention", () => {
       .values(pullRequest(pullRequestId, 202, fixture.historyRepositoryId));
     const units = [{ key: "alpha", semanticHash: "a1" }];
     const v1 = await publish(pullRequestId, 1, units);
-    await publish(pullRequestId, 2, units);
+    const v2 = await publish(pullRequestId, 2, units);
     await publish(pullRequestId, 3, units);
     await publish(pullRequestId, 4, units);
+    const root = await runAiOn(pullRequestId, v1.snapshotId);
+    // A child agent of that run on v2 belongs to the run, not to v2.
     await db.insert(aiJobs).values({
       workspaceId: fixture.workspaceId,
       pullRequestId,
-      snapshotId: v1.snapshotId,
+      snapshotId: v2.snapshotId,
       userId: fixture.userId,
-      kind: "review",
+      kind: "review_file",
+      parentJobId: root,
     });
 
     await prunedCount(db, fixture.historyRepositoryId);
@@ -1134,20 +1184,14 @@ describe("history-preserving retention", () => {
           return rows[0]?.waiting;
         })
         .toBeGreaterThan(0);
-      await db.insert(reviewComments).values({
-        unitId: v1.idByKey.get("alpha") as string,
-        userId: fixture.userId,
-        source: "user",
-        body: "Still relevant",
-        line: 1,
-      });
+      await runAiOn(pullRequestId, v1.snapshotId);
       releaseLock();
       expect(await sweep).toBe(1);
     } finally {
       releaseLock();
       await contender;
     }
-    // The comment changed what v1 was judged on, so the sweep planned again
+    // The AI run changed what v1 was judged on, so the sweep planned again
     // and deleted v2 instead.
     expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 4]);
   });
@@ -1208,14 +1252,14 @@ async function someoneWaits() {
 }
 
 describe("concurrent retention", () => {
-  it("keeps a snapshot a comment holds while the sweep retires it", async () => {
+  it("keeps a snapshot an AI run starts on while the sweep retires it", async () => {
     const { repositoryId, pullRequestId, snapshots } =
       await seedLockedPullRequest(205, () => [
         { key: "alpha", semanticHash: "a1" },
       ]);
-    const unitId = snapshots[0]?.idByKey.get("alpha") as string;
-    // A reviewer's comment holds v1 published and has not been written yet
-    // when the sweep, which planned v1 without any lock, tries to retire it.
+    const snapshotId = snapshots[0]?.snapshotId as string;
+    // An AI run holds v1 published and has not been written yet when the
+    // sweep, which planned v1 without any lock, tries to retire it.
     let release!: () => void;
     const released = new Promise<void>((resolve) => {
       release = resolve;
@@ -1224,86 +1268,38 @@ describe("concurrent retention", () => {
     const holding = new Promise<void>((resolve) => {
       held = resolve;
     });
-    const comment = db.transaction(async (tx) => {
-      await holdPublishedUnits(tx, [unitId]);
+    const run = db.transaction(async (tx) => {
+      await holdPublishedSnapshots(tx, [snapshotId]);
       held();
       await released;
-      await tx.insert(reviewComments).values({
-        unitId,
-        userId: fixture.userId,
-        source: "user",
-        body: "Written while the sweep waited",
-        line: 1,
-      });
+      await runAiOn(pullRequestId, snapshotId, tx);
     });
     await holding;
     const sweep = prunedCount(db, repositoryId);
     await someoneWaits();
     release();
-    await comment;
+    await run;
 
     expect(await sweep).toBe(1);
     expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 4]);
     expect(
       await db
-        .select({ id: reviewComments.id })
-        .from(reviewComments)
-        .where(eq(reviewComments.unitId, unitId)),
+        .select({ id: aiJobs.id })
+        .from(aiJobs)
+        .where(eq(aiJobs.snapshotId, snapshotId)),
     ).toHaveLength(1);
   });
 
-  it("keeps a snapshot when a newer sign-off it depended on is withdrawn meanwhile", async () => {
-    // alpha is signed on v1, changes and is signed again on v2, and changes
-    // on v3, so v2 holds the sign-off the reader needs and v1 is not needed.
-    const { repositoryId, pullRequestId, snapshots } =
-      await seedLockedPullRequest(206, (version) => [
-        version <= 2
-          ? { key: "alpha", semanticHash: `a${version}`, signedOff: true }
-          : {
-              key: "alpha",
-              semanticHash: `a${version}`,
-              requiresReReview: true,
-            },
-      ]);
-    const publication = await holdLock((tx) =>
-      tx.execute(
-        sql`select pg_advisory_xact_lock(hashtext(${`${repositoryId}:206`}))`,
-      ),
-    );
-    let sweep: Promise<number>;
-    try {
-      sweep = prunedCount(db, repositoryId);
-      await someoneWaits();
-      // v2's sign-off is withdrawn while the sweep waits, so v1 now holds
-      // the only active one; v1's own sign-offs did not change.
-      await db
-        .update(signOffs)
-        .set({ invalidatedAt: new Date() })
-        .where(
-          eq(signOffs.unitId, snapshots[1]?.idByKey.get("alpha") as string),
-        );
-    } finally {
-      await publication.release();
-    }
-    expect(await sweep).toBe(1);
-    expect(await survivingVersions(pullRequestId)).toEqual([1, 3, 4]);
-  });
-
   it("deletes a snapshot that became unnecessary while it deleted another", async () => {
-    // alpha is signed on v1, changes and is signed again on v2, and changes
-    // on v3, so v2 holds the sign-off the reader needs and only v1 can go
-    // when the sweep plans.
+    // An AI run on v2 keeps it when the sweep plans, so only v1 can go.
     const { repositoryId, pullRequestId, snapshots } =
-      await seedLockedPullRequest(209, (version) => [
-        version <= 2
-          ? { key: "alpha", semanticHash: `a${version}`, signedOff: true }
-          : {
-              key: "alpha",
-              semanticHash: `a${version}`,
-              requiresReReview: true,
-            },
+      await seedLockedPullRequest(209, () => [
+        { key: "alpha", semanticHash: "a1" },
       ]);
-    const signedOnV2 = snapshots[1]?.idByKey.get("alpha") as string;
+    const runOnV2 = await runAiOn(
+      pullRequestId,
+      snapshots[1]?.snapshotId as string,
+    );
     const transaction = db.transaction.bind(db);
     let calls = 0;
     vi.spyOn(db, "transaction").mockImplementation((async (
@@ -1311,12 +1307,9 @@ describe("concurrent retention", () => {
     ) => {
       calls += 1;
       // After v1 is planned and retired, its first deletion step runs. The
-      // v2 sign-off is withdrawn before it, so v2 is no longer needed.
+      // run on v2 is removed before it, so v2 is no longer needed.
       if (calls === 3) {
-        await db
-          .update(signOffs)
-          .set({ invalidatedAt: new Date() })
-          .where(eq(signOffs.unitId, signedOnV2));
+        await db.delete(aiJobs).where(eq(aiJobs.id, runOnV2));
       }
       return transaction(...args);
     }) as typeof db.transaction);
@@ -1455,39 +1448,40 @@ async function seedRetiredTwins(numbers: [number, number]) {
   await db.insert(repositories).values(repository(repositoryId, 5));
   const cascaded = await seedPrunablePullRequest(numbers[0], repositoryId);
   const bulk = await seedPrunablePullRequest(numbers[1], repositoryId);
-  await db
-    .delete(reviewSnapshots)
-    .where(eq(reviewSnapshots.id, cascaded.oldSnapshotId));
+  await cascadeDelete(cascaded);
   await db.transaction((tx) => retireSnapshot(tx, bulk.oldSnapshotId));
   return { repositoryId, cascaded, bulk };
 }
+
+/** A condition on a deleted concept row `o` that it belongs to a snapshot. */
+const conceptOfSnapshot = (snapshotId: string) =>
+  `o."layoutId" in (select id from open_review_duck_review_concept_layout where "snapshotId" = '${snapshotId}')`;
 
 describe("adaptive deletion batches", () => {
   it("halves a step that times out and still finishes the snapshot", {
     timeout: 120_000,
   }, async () => {
     const { repositoryId, cascaded, bulk } = await seedRetiredTwins([301, 302]);
-    const snapshotId = `'${bulk.oldSnapshotId}'`;
     const restore = [
       await timeOutLargeDeletes(
-        "open_review_duck_review_unit",
-        `o."snapshotId" = ${snapshotId}`,
+        "open_review_duck_review_concept",
+        conceptOfSnapshot(bulk.oldSnapshotId),
         40,
       ),
       await timeOutLargeDeletes(
-        "open_review_duck_review_unit_dependency",
-        `exists (select 1 from open_review_duck_review_unit u where u.id = o."unitId" and u."snapshotId" = ${snapshotId})`,
-        300,
-      ),
-      await timeOutLargeDeletes(
         "open_review_duck_review_concept_dependency",
-        `o."layoutId" in (select id from open_review_duck_review_concept_layout where "snapshotId" = ${snapshotId})`,
+        conceptOfSnapshot(bulk.oldSnapshotId),
         200,
       ),
       await timeOutLargeDeletes(
         "open_review_duck_snapshot_file",
-        `o."snapshotId" = ${snapshotId}`,
+        `o."snapshotId" = '${bulk.oldSnapshotId}'`,
         30,
+      ),
+      await timeOutLargeDeletes(
+        "open_review_duck_review_unit_version",
+        `o."pullRequestId" = '${bulk.pullRequestId}'`,
+        300,
       ),
     ];
     try {
@@ -1496,10 +1490,10 @@ describe("adaptive deletion batches", () => {
       for (const remove of restore) await remove();
     }
 
-    expect(snapshotDeletionBatchSize("units")).toBeLessThanOrEqual(40);
-    expect(snapshotDeletionBatchSize("unitEdges")).toBeLessThanOrEqual(300);
+    expect(snapshotDeletionBatchSize("concepts")).toBeLessThanOrEqual(40);
     expect(snapshotDeletionBatchSize("conceptEdges")).toBeLessThanOrEqual(200);
     expect(snapshotDeletionBatchSize("files")).toBeLessThanOrEqual(30);
+    expect(snapshotDeletionBatchSize("unitVersions")).toBeLessThanOrEqual(300);
     expect(await snapshotGraph(bulk.pullRequestId)).toEqual(
       await snapshotGraph(cascaded.pullRequestId),
     );
@@ -1540,7 +1534,7 @@ describe("adaptive deletion batches", () => {
       await db.transaction((tx) => retireSnapshot(tx, snapshotId));
     }
     const restore = await timeOutLargeDeletes(
-      "open_review_duck_review_unit",
+      "open_review_duck_snapshot_file",
       `o."snapshotId" = '${stuckOld.snapshotId}'`,
       0,
     );
@@ -1562,42 +1556,13 @@ describe("adaptive deletion batches", () => {
     await db.insert(repositories).values(repository(repositoryId, 5));
     const publishing = pullRequest(randomUUID(), 321, repositoryId);
     await db.insert(pullRequests).values(publishing);
-    const units = [{ key: "alpha", semanticHash: "a1" }];
-    const old = await publish(publishing.id, 1, units);
-    await publish(publishing.id, 2, units);
-    const [version] = await db
-      .insert(reviewUnitVersions)
-      .values({
-        pullRequestId: publishing.id,
-        payloadDigest: Buffer.from(randomUUID().replaceAll("-", ""), "hex"),
-        analysisVersion: 1,
-        stableKey: "alpha",
-        path: "src/history.ts",
-        language: "typescript",
-        kind: "function",
-        name: "alpha",
-        startLine: 1,
-        endLine: 5,
-        startByte: 0,
-        endByte: 40,
-        contentHash: "a1",
-        semanticHash: "a1",
-        changeType: "modified",
-        complexity: 1,
-        changedLineCount: 1,
-      })
-      .returning({ id: reviewUnitVersions.id });
-    if (!version) throw new Error("The fixture is missing");
-    await db.insert(snapshotFiles).values({
-      snapshotId: old.snapshotId,
-      path: "src/history.ts",
-      language: "typescript",
-      changeType: "modified",
-      unitIds: [version.id],
-      unitReviewOrders: [0],
-      unitDepths: [0],
-      unitFlags: [0],
-    });
+    // The newer snapshot changes the unit, so only the old one lists the
+    // version it had.
+    const old = await publish(publishing.id, 1, [
+      { key: "alpha", semanticHash: "a1" },
+    ]);
+    await publish(publishing.id, 2, [{ key: "alpha", semanticHash: "a2" }]);
+    const versionId = old.idByKey.get("alpha") as string;
     await db.transaction((tx) => retireSnapshot(tx, old.snapshotId));
     /** Reports whether the version is still stored. */
     const versionKept = async () =>
@@ -1605,7 +1570,7 @@ describe("adaptive deletion batches", () => {
         await db
           .select({ id: reviewUnitVersions.id })
           .from(reviewUnitVersions)
-          .where(eq(reviewUnitVersions.id, version.id))
+          .where(eq(reviewUnitVersions.id, versionId))
       ).length === 1;
 
     // A publication of the pull request holds its lock throughout.
@@ -1639,7 +1604,7 @@ describe("adaptive deletion batches", () => {
       await db
         .update(reviewUnitVersions)
         .set({ createdAt: daysAgo(2) })
-        .where(eq(reviewUnitVersions.id, version.id));
+        .where(eq(reviewUnitVersions.id, versionId));
       const sweep = await pruneUnlistedUnitVersions(db, Date.now() + 60_000);
       expect(sweep.more).toBe(true);
       expect(await versionKept()).toBe(true);
@@ -1650,6 +1615,45 @@ describe("adaptive deletion batches", () => {
     }
     await pruneUnlistedUnitVersions(db, Date.now() + 60_000);
     expect(await versionKept()).toBe(false);
+  });
+
+  it("counts a snapshot whose row it removed when the deadline stops it before the unit versions", async () => {
+    const repositoryId = randomUUID();
+    await db.insert(repositories).values(repository(repositoryId, 5));
+    const pullRequestId = randomUUID();
+    await db
+      .insert(pullRequests)
+      .values(pullRequest(pullRequestId, 341, repositoryId));
+    const old = await publish(pullRequestId, 1, [
+      { key: "alpha", semanticHash: "a1" },
+    ]);
+    await publish(pullRequestId, 2, [{ key: "alpha", semanticHash: "a2" }]);
+    await db.transaction((tx) => retireSnapshot(tx, old.snapshotId));
+
+    // The deadline passes as soon as a step has removed the snapshot row.
+    const now = Date.now.bind(Date);
+    let late = false;
+    const transaction = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementation((async (
+      ...args: Parameters<typeof db.transaction>
+    ) => {
+      const result = await transaction(...args);
+      if (!(await snapshotStored(old.snapshotId))) late = true;
+      return result;
+    }) as typeof db.transaction);
+    vi.spyOn(Date, "now").mockImplementation(
+      () => now() + (late ? 3_600_000 : 0),
+    );
+
+    const sweep = await pruneExpiredReviewSnapshots(
+      db,
+      repositoryId,
+      now() + 60_000,
+    );
+    vi.restoreAllMocks();
+
+    expect(await survivingVersions(pullRequestId)).toEqual([2]);
+    expect(sweep).toEqual({ deleted: 1, more: true });
   });
 
   it("keeps the longer limit for steps that cannot shrink", async () => {
@@ -1686,20 +1690,19 @@ describe("adaptive deletion batches", () => {
     timeout: 120_000,
   }, async () => {
     const { repositoryId, cascaded, bulk } = await seedRetiredTwins([321, 322]);
-    const snapshotId = `'${bulk.oldSnapshotId}'`;
-    // Every unit or edge deleted costs time, so a statement deleting more
-    // than about 120 units or 2,400 edges runs into the 250 ms limit, which
+    // Every concept or file deleted costs time, so a statement deleting more
+    // than about 80 concepts or 120 files runs into the 250 ms limit, which
     // the batches reach as they grow.
     const restore = [
       await slowDeletes(
-        "open_review_duck_review_unit",
-        `o."snapshotId" = ${snapshotId}`,
-        2,
+        "open_review_duck_review_concept",
+        conceptOfSnapshot(bulk.oldSnapshotId),
+        3,
       ),
       await slowDeletes(
-        "open_review_duck_review_unit_dependency",
-        `exists (select 1 from open_review_duck_review_unit u where u.id = o."unitId" and u."snapshotId" = ${snapshotId})`,
-        0.1,
+        "open_review_duck_snapshot_file",
+        `o."snapshotId" = '${bulk.oldSnapshotId}'`,
+        2,
       ),
     ];
     try {
@@ -1712,8 +1715,8 @@ describe("adaptive deletion batches", () => {
       for (const remove of restore) await remove();
     }
 
-    expect(snapshotDeletionBatchSize("units")).toBeLessThanOrEqual(100);
-    expect(snapshotDeletionBatchSize("unitEdges")).toBeLessThanOrEqual(2_000);
+    expect(snapshotDeletionBatchSize("concepts")).toBeLessThanOrEqual(100);
+    expect(snapshotDeletionBatchSize("files")).toBeLessThanOrEqual(100);
     expect(await snapshotGraph(bulk.pullRequestId)).toEqual(
       await snapshotGraph(cascaded.pullRequestId),
     );
@@ -1741,8 +1744,8 @@ describe("retired snapshots", () => {
     expect(states.previousSnapshotId).toBe(v1.snapshotId);
     expect(states.index.snapshot?.id).toBe(v3.snapshotId);
 
-    // A reviewer whose page still shows v2 cannot sign off, wait on or
-    // comment on its units.
+    // A reviewer whose page still shows v2 cannot sign off its units, and
+    // nothing can hold v2 published for a new write.
     const caller = createCallerFactory(reviewRouter)({
       db,
       auth: { userId: fixture.userId, has: () => true },
@@ -1756,18 +1759,16 @@ describe("retired snapshots", () => {
       message: RETIRED_SNAPSHOT_MESSAGE,
     });
     await expect(
-      db.transaction((tx) => holdPublishedUnits(tx, [retiredUnitId])),
+      db.transaction((tx) => holdPublishedSnapshots(tx, [v2.snapshotId])),
     ).rejects.toMatchObject({ code: "CONFLICT" });
     await expect(
-      db.transaction((tx) =>
-        holdPublishedUnits(tx, [v3.idByKey.get("alpha") as string]),
-      ),
+      db.transaction((tx) => holdPublishedSnapshots(tx, [v3.snapshotId])),
     ).resolves.toBeUndefined();
     expect(
       await db
         .select({ id: signOffs.id })
         .from(signOffs)
-        .where(eq(signOffs.unitId, retiredUnitId)),
+        .where(eq(signOffs.unitVersionId, retiredUnitId)),
     ).toEqual([]);
   });
 });

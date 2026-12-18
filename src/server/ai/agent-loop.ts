@@ -151,20 +151,16 @@ export async function executeAiTurn(
       { limit: 5_000 },
     ),
   );
-  // The job names its unit's version and its row; the snapshot is read by
-  // whichever of the two it stores its units as.
-  const selectedUnitIds = [job.unitVersionId, job.unitId].filter(
-    (id): id is string => id !== null,
-  );
+  const selectedUnitId = job.unitVersionId;
   const storedSelectedUnit =
-    selectedUnitIds.length > 0
+    selectedUnitId !== null
       ? (
           await hydrateReviewUnits(
             db,
             await loadSnapshotUnits(
               db,
               { snapshotId: job.snapshotId },
-              { ids: selectedUnitIds, order: "none", limit: 1 },
+              { ids: [selectedUnitId], order: "none", limit: 1 },
             ),
           )
         ).at(0)
