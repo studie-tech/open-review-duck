@@ -15,7 +15,6 @@ import type { SourceFile } from "~/server/analysis/types";
 import { db } from "~/server/db";
 import { persistSourceBlob } from "~/server/storage/source-blobs";
 import {
-  PUBLISHED_UNIT_STORAGE,
   persistSnapshotAnalysis,
   prepareSnapshotAnalysis,
   publishUnitVersions,
@@ -146,7 +145,7 @@ export async function createMovedCodeFixture(
     });
     await tx
       .update(reviewSnapshots)
-      .set({ unitStorage: PUBLISHED_UNIT_STORAGE, ...versions.counts })
+      .set(versions.counts)
       .where(eq(reviewSnapshots.id, snapshotId));
     await tx.insert(snapshotFiles).values(
       stored.map(({ file, currentBlob, previousBlob }) => ({

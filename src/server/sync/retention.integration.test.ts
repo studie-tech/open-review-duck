@@ -35,7 +35,6 @@ import {
   RETIRED_SNAPSHOT_MESSAGE,
 } from "~/server/review/published-snapshots";
 import { readerFile, readerIndex } from "~/server/review/reader";
-import { PUBLISHED_UNIT_STORAGE } from "./persist-snapshot-analysis";
 import {
   lockSnapshotPublication,
   snapshotPublicationLockKey,
@@ -80,7 +79,6 @@ const snapshot = (pullRequestId: string, version: number, createdAt: Date) => ({
   baseSha: "b".repeat(40),
   version,
   createdAt,
-  unitStorage: PUBLISHED_UNIT_STORAGE,
 });
 
 /** Builds the columns a pull request needs beyond its identity. */
@@ -245,35 +243,6 @@ describe("pruneExpiredReviewSnapshots", () => {
       3, 4,
     ]);
     expect(await survivingVersions(fixture.singlePullRequestId)).toEqual([1]);
-  });
-
-  it("leaves a pull request alone while any of its snapshots is not stored as versions alone", async () => {
-    await db
-      .update(reviewSnapshots)
-      .set({ unitStorage: PUBLISHED_UNIT_STORAGE - 1 })
-      .where(
-        and(
-          eq(reviewSnapshots.pullRequestId, fixture.countedPullRequestId),
-          eq(reviewSnapshots.version, 4),
-        ),
-      );
-
-    // Only the newest snapshot stores its units otherwise, and it is never
-    // deleted itself, yet the whole pull request waits.
-    expect(await prunedCount(db, fixture.repositoryId)).toBe(1);
-    expect(await survivingVersions(fixture.countedPullRequestId)).toEqual([
-      1, 2, 3, 4,
-    ]);
-    expect(await survivingVersions(fixture.agedPullRequestId)).toEqual([2]);
-
-    await db
-      .update(reviewSnapshots)
-      .set({ unitStorage: PUBLISHED_UNIT_STORAGE })
-      .where(eq(reviewSnapshots.pullRequestId, fixture.countedPullRequestId));
-    expect(await prunedCount(db, fixture.repositoryId)).toBe(2);
-    expect(await survivingVersions(fixture.countedPullRequestId)).toEqual([
-      3, 4,
-    ]);
   });
 
   it("opens no transaction for pull requests that cannot lose a snapshot", async () => {
@@ -959,9 +928,9 @@ describe("history-preserving retention", () => {
     const revisions = 150;
     const units = 300;
     await db.execute(sql`
-      insert into open_review_duck_review_snapshot (id, "pullRequestId", "headSha", "baseSha", version, "createdAt", "unitStorage")
+      insert into open_review_duck_review_snapshot (id, "pullRequestId", "headSha", "baseSha", version, "createdAt")
       select md5(${pullRequestId} || v)::uuid, ${pullRequestId}, repeat('a', 40), repeat('b', 40), v,
-        now() - (${revisions} - v) * interval '10 minutes', ${PUBLISHED_UNIT_STORAGE}
+        now() - (${revisions} - v) * interval '10 minutes'
       from generate_series(1, ${revisions}) v`);
     // Every revision lists the same large file of unchanged units.
     await db.execute(sql`

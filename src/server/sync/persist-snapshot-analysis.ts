@@ -39,12 +39,6 @@ const WAIT_RELEASE_BATCH_SIZE = 1_000;
 const PRIOR_FILE_PAGE_SIZE = 500;
 
 /**
- * The `unitStorage` a snapshot is published with: its units are the versions
- * its `snapshot_file` arrays list.
- */
-export const PUBLISHED_UNIT_STORAGE = 3;
-
-/**
  * The per-snapshot facts `snapshot_file."unitFlags"` records about each unit,
  * as bits.
  */
