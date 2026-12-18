@@ -200,6 +200,39 @@ describe("sign-off across revisions", () => {
     expect(await signOffsOf(pullRequestId)).toEqual([]);
   });
 
+  it("rejects a sign-off on waited code whose successor has new content", async () => {
+    const { reviewed, newest, pullRequestId } = await pullRequestWith({
+      semanticHash: "reviewed-hash",
+      contentHash: "f".repeat(64),
+    });
+    if (!newest) throw new Error("The newest unit was not listed");
+    await insertWait(reviewed.id, fixture.userId);
+
+    await expect(signOff(reviewed.id)).rejects.toMatchObject({
+      code: "PRECONDITION_FAILED",
+    });
+    expect(await signOffsOf(pullRequestId)).toEqual([]);
+  });
+
+  it("records the reviewed snapshot while a newer head is still preparing", async () => {
+    const { reviewed, reviewedSnapshotId, pullRequestId } =
+      await pullRequestWith();
+    // The pull request moved to a head no snapshot was published for yet.
+    await db
+      .update(pullRequests)
+      .set({ headSha: "d".repeat(40) })
+      .where(eq(pullRequests.id, pullRequestId));
+
+    expect(await signOff(reviewed.id)).toMatchObject({
+      ok: true,
+      write: {
+        snapshotId: reviewedSnapshotId,
+        unitId: reviewed.id,
+        signOff: { unitVersionId: reviewed.id, stableKey },
+      },
+    });
+  });
+
   it("records the reviewed snapshot when it is the newest", async () => {
     const { reviewed, reviewedSnapshotId } = await pullRequestWith();
 

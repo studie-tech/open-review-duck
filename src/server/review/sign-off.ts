@@ -656,12 +656,20 @@ async function persistSignOffsOnVersions(
       await waitingUnits(
         tx,
         userId,
-        live.map(({ target, unit }) => ({
-          id: unit.id,
-          pullRequestId: target.pullRequestId,
-          stableKey: target.stableKey,
-          contentHash: unit.contentHash,
-        })),
+        live.flatMap(({ target, unit }) => [
+          {
+            id: target.id,
+            pullRequestId: target.pullRequestId,
+            stableKey: target.stableKey,
+            contentHash: target.contentHash,
+          },
+          {
+            id: unit.id,
+            pullRequestId: target.pullRequestId,
+            stableKey: target.stableKey,
+            contentHash: unit.contentHash,
+          },
+        ]),
         { limit: 1 },
       )
     ).length > 0
