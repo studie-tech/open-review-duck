@@ -1,10 +1,12 @@
 -- A reviewer holds at most one active sign-off and one wait on any code,
 -- which the unique review-key indexes enforce.
 --
--- Every snapshot has to name its units by version first. A database that
--- still holds snapshots stored only as review_unit rows (unitStorage below
--- 2) stops here, before anything else, until the release that runs the unit
--- storage backfill has converted them.
+-- Every published snapshot has to name its units by version first. A
+-- database that still holds published snapshots stored only as review_unit
+-- rows (unitStorage below 2) stops here, before anything else, until the
+-- release that runs the unit storage backfill has converted them. Retired
+-- snapshots (version 0 or below) are left out: the backfill skips them, no
+-- reader lists their units, and retention deletes them.
 --
 -- Where both unique indexes exist already, nothing below changes anything:
 -- the catalog is checked first, because CREATE INDEX IF NOT EXISTS locks its
@@ -24,9 +26,10 @@
 DO $$
 BEGIN
   IF EXISTS (
-    SELECT 1 FROM "open_review_duck_review_snapshot" WHERE "unitStorage" < 2
+    SELECT 1 FROM "open_review_duck_review_snapshot"
+    WHERE "unitStorage" < 2 AND version > 0
   ) THEN
-    RAISE EXCEPTION 'This database still holds review snapshots that were never copied to unit versions (open_review_duck_review_snapshot."unitStorage" < 2). Upgrade to the release after v0.5.0, which runs the unit storage backfill, let the backfill finish, and then upgrade to this release.';
+    RAISE EXCEPTION 'This database still holds published review snapshots that were never copied to unit versions (open_review_duck_review_snapshot."unitStorage" < 2 and version > 0). Upgrade to the release after v0.5.0, which runs the unit storage backfill, let the backfill finish, and then upgrade to this release.';
   END IF;
 END $$;
 --> statement-breakpoint
@@ -325,19 +328,3 @@ END $$;
 DROP INDEX IF EXISTS "sign_off_review_key_idx";
 --> statement-breakpoint
 DROP INDEX IF EXISTS "review_wait_review_key_idx";
---> statement-breakpoint
--- A snapshot stores its units as versions alone unless it says otherwise.
--- The default is changed only where it differs, since the change locks the
--- snapshot table.
-DO $$
-BEGIN
-  IF (
-    SELECT pg_get_expr(d.adbin, d.adrelid)
-    FROM pg_attrdef d
-    JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
-    WHERE d.adrelid = 'open_review_duck_review_snapshot'::regclass
-      AND a.attname = 'unitStorage'
-  ) IS DISTINCT FROM '3' THEN
-    ALTER TABLE "open_review_duck_review_snapshot" ALTER COLUMN "unitStorage" SET DEFAULT 3;
-  END IF;
-END $$;

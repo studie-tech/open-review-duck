@@ -80,6 +80,7 @@ const snapshot = (pullRequestId: string, version: number, createdAt: Date) => ({
   baseSha: "b".repeat(40),
   version,
   createdAt,
+  unitStorage: PUBLISHED_UNIT_STORAGE,
 });
 
 /** Builds the columns a pull request needs beyond its identity. */
@@ -958,9 +959,9 @@ describe("history-preserving retention", () => {
     const revisions = 150;
     const units = 300;
     await db.execute(sql`
-      insert into open_review_duck_review_snapshot (id, "pullRequestId", "headSha", "baseSha", version, "createdAt")
+      insert into open_review_duck_review_snapshot (id, "pullRequestId", "headSha", "baseSha", version, "createdAt", "unitStorage")
       select md5(${pullRequestId} || v)::uuid, ${pullRequestId}, repeat('a', 40), repeat('b', 40), v,
-        now() - (${revisions} - v) * interval '10 minutes'
+        now() - (${revisions} - v) * interval '10 minutes', ${PUBLISHED_UNIT_STORAGE}
       from generate_series(1, ${revisions}) v`);
     // Every revision lists the same large file of unchanged units.
     await db.execute(sql`

@@ -58,13 +58,17 @@ async function isolate(client: PoolClient) {
   await client.query("set search_path = pg_temp");
 }
 
-/** Runs the migration as the migrator does: every statement in one transaction. */
-async function migrate(client: PoolClient) {
+/**
+ * Runs the migration as the migrator does: every statement in one
+ * transaction, which `beforeCommit` can inspect before it commits.
+ */
+async function migrate(client: PoolClient, beforeCommit?: () => Promise<void>) {
   await client.query("begin");
   try {
     for (const statement of await migrationStatements()) {
       await client.query(statement);
     }
+    await beforeCommit?.();
     await client.query("commit");
   } catch (error) {
     await client.query("rollback");
@@ -437,6 +441,52 @@ describe("migration 0030_review_key_unique_indexes", () => {
     ]);
   });
 
+  it("returns before reading a row where both unique indexes exist", async () => {
+    await client.query(
+      `create unique index "sign_off_review_key_unique_idx"
+        on open_review_duck_sign_off
+        ("pullRequestId", "userId", "stableKey", "semanticHash")
+        where "invalidatedAt" is null`,
+    );
+    await client.query(
+      `create unique index "review_wait_review_key_unique_idx"
+        on open_review_duck_review_wait
+        ("pullRequestId", "userId", "stableKey", "contentHash")`,
+    );
+    const snapshotId = await snapshot(1);
+    const unitId = await unitRow(snapshotId);
+    await reviewEvent("2026-12-01 10:00:00.123456+00", 10);
+    await signOff(unitId, "2026-12-01 10:00:00.123456+00");
+    // The copy resolution would end this wait: no snapshot lists its code.
+    await wait(unitId, "2026-12-01 09:00:00+00", ["t1"], []);
+    /** Reads every row the copy resolution could change. */
+    const state = () =>
+      rows(
+        `select
+          (select jsonb_agg(row_to_json(row) order by id) from open_review_duck_sign_off row) as "signOffs",
+          (select jsonb_agg(row_to_json(row) order by id) from open_review_duck_review_wait row) as waits,
+          (select jsonb_agg(row_to_json(row) order by id) from open_review_duck_review_event row) as events,
+          (select jsonb_agg(row_to_json(row) order by id) from open_review_duck_user row) as reviewers`,
+      );
+    const before = await state();
+    let lockedTables: unknown[] = [];
+
+    await migrate(client, async () => {
+      lockedTables = await rows(
+        `select class.relname, locks.mode
+        from pg_locks locks
+        join pg_class class on class.oid = locks.relation
+        where locks.pid = pg_backend_pid()
+          and class.relname in
+            ('open_review_duck_sign_off', 'open_review_duck_review_wait')`,
+      );
+    });
+
+    // The migration neither locked nor read either table.
+    expect(lockedTables).toEqual([]);
+    expect(await state()).toEqual(before);
+  });
+
   it("changes nothing when there are no copies", async () => {
     const snapshotId = await snapshot(1);
     const unitId = await unitRow(snapshotId);
@@ -477,5 +527,18 @@ describe("migration 0030_review_key_unique_indexes", () => {
     );
     expect(await activeSignOffs()).toHaveLength(2);
     expect(await uniqueIndexes()).toEqual([]);
+  });
+
+  it("runs past a retired snapshot that was never copied to unit versions", async () => {
+    // Retention retires a snapshot by negating its version.
+    await unitRow(await snapshot(-1, 1));
+    await unitRow(await snapshot(2));
+
+    await migrate(client);
+
+    expect(await uniqueIndexes()).toEqual([
+      "review_wait_review_key_unique_idx",
+      "sign_off_review_key_unique_idx",
+    ]);
   });
 });
