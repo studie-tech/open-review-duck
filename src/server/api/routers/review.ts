@@ -1,5 +1,18 @@
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  gt,
+  gte,
+  inArray,
+  isNull,
+  ne,
+  notExists,
+  or,
+  sql,
+} from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import {
   aiJobs,
@@ -3133,9 +3146,12 @@ export const reviewRouter = createTRPCRouter({
           .limit(1);
         if (!found) throw new TRPCError({ code: "NOT_FOUND" });
         // Publication is held off while the layout is written, and the
-        // snapshot is checked to still be the pull request's revision once
-        // it is, so the layout never lands on a snapshot a newer one replaced.
+        // snapshot is checked to still be the pull request's revision and
+        // its newest published snapshot once it is, so the layout never
+        // lands on a snapshot a newer one replaced, even one a reanalysis
+        // published for the same commits.
         await holdSnapshotPublication(tx, [found]);
+        const newer = alias(reviewSnapshots, "newer");
         const [current] = await tx
           .select({ id: reviewSnapshots.id })
           .from(reviewSnapshots)
@@ -3149,6 +3165,17 @@ export const reviewRouter = createTRPCRouter({
               eq(reviewSnapshots.headSha, pullRequests.headSha),
               eq(reviewSnapshots.baseSha, pullRequests.baseSha),
               publishedSnapshot(),
+              notExists(
+                tx
+                  .select({ id: newer.id })
+                  .from(newer)
+                  .where(
+                    and(
+                      eq(newer.pullRequestId, reviewSnapshots.pullRequestId),
+                      gt(newer.version, reviewSnapshots.version),
+                    ),
+                  ),
+              ),
             ),
           );
         if (!current) {

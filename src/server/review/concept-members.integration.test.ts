@@ -8,6 +8,7 @@ import {
   repositoryBranchMonitors,
   reviewConceptLayouts,
   reviewConcepts,
+  reviewSnapshots,
   reviewUnitVersions,
   signOffs,
   users,
@@ -353,6 +354,47 @@ describe("concept members", () => {
     expect(baselineAfter.map(({ stableKey }) => stableKey)).toEqual(
       before.concepts.map(({ stableKey }) => stableKey),
     );
+  });
+
+  it("refuses a grouping for a snapshot a reanalysis of the same commits replaced", async () => {
+    const snapshotId = await publishRevision();
+    const before = await workspace();
+    const [published] = await db
+      .select()
+      .from(reviewSnapshots)
+      .where(eq(reviewSnapshots.id, snapshotId));
+    if (!published) throw new Error("expected the published snapshot");
+    // A reanalysis publishes a newer snapshot of the same head and base.
+    const [reanalysis] = await db
+      .insert(reviewSnapshots)
+      .values({
+        pullRequestId: fixture.pullRequestId,
+        headSha: published.headSha,
+        baseSha: published.baseSha,
+        version: published.version + 1,
+        unitStorage: published.unitStorage,
+      })
+      .returning({ id: reviewSnapshots.id });
+    if (!reanalysis) throw new Error("expected the reanalysis snapshot");
+    try {
+      await expect(
+        caller().replacePersonalConceptLayout({
+          pullRequestId: fixture.pullRequestId,
+          snapshotId,
+          expectedVersion: before.conceptLayout.version,
+          source: "manual",
+          concepts: before.units.map((unit) => ({
+            title: unit.name ?? unit.stableKey,
+            memberUnitIds: [unit.id],
+          })),
+        }),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(await personalOf(snapshotId)).toBeUndefined();
+    } finally {
+      await db
+        .delete(reviewSnapshots)
+        .where(eq(reviewSnapshots.id, reanalysis.id));
+    }
   });
 
   it("writes its own grouping into a layout based on the baseline at its first edit", async () => {

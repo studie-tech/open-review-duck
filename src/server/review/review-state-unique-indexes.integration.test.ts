@@ -56,6 +56,9 @@ async function isolate(client: PoolClient) {
     );
   }
   await client.query("set search_path = pg_temp");
+  // Times are read as text, which the session's zone and style decide.
+  await client.query("set time zone 'UTC'");
+  await client.query("set datestyle = 'ISO, YMD'");
 }
 
 /**
@@ -327,6 +330,42 @@ describe("migration 0030_review_key_unique_indexes", () => {
     );
     expect(await reviewer()).toEqual({
       experiencePoints: startingExperience - 7,
+      current: false,
+    });
+  });
+
+  it("takes back only the review of a copy signed off in the same millisecond at another microsecond", async () => {
+    const units = [
+      await unitRow(await snapshot(1)),
+      await unitRow(await snapshot(2)),
+    ];
+    // Two reviews of one code within one millisecond, each with its event.
+    const first = "2026-12-01 10:00:00.1231+00";
+    const second = "2026-12-01 10:00:00.1239+00";
+    const firstEvent = await reviewEvent(first, 10);
+    const secondEvent = await reviewEvent(second, 7);
+    await signOff(units[0] as string, first);
+    const secondId = await signOff(units[1] as string, second);
+
+    await migrate(client);
+
+    // Of two copies of one millisecond that both record their review, the
+    // newest sign-off is kept.
+    expect(await activeSignOffs()).toEqual([
+      { id: secondId, unitId: units[1], signedOffAt: second },
+    ]);
+    expect(
+      await rows(
+        `select id, "invalidatedAt" is not null as withdrawn
+        from open_review_duck_review_event
+        order by "signedOffAt"`,
+      ),
+    ).toEqual([
+      { id: firstEvent, withdrawn: true },
+      { id: secondEvent, withdrawn: false },
+    ]);
+    expect(await reviewer()).toEqual({
+      experiencePoints: startingExperience - 10,
       current: false,
     });
   });
