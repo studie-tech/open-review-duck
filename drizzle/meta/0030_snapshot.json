@@ -6208,7 +6208,7 @@
           "type": "smallint",
           "primaryKey": false,
           "notNull": true,
-          "default": 3
+          "default": 1
         },
         "reviewableUnitCount": {
           "name": "reviewableUnitCount",
