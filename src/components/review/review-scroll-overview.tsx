@@ -439,7 +439,10 @@ export function useReviewCodeOverview(
     if (code) observer.observe(code);
     return () => {
       observer.disconnect();
+      // A cancelled frame never clears its handle itself, and `update`
+      // queues nothing while one is recorded.
       if (frame.current) window.cancelAnimationFrame(frame.current);
+      frame.current = 0;
     };
   }, [codeRef, paneRef, resetKey, update]);
 
