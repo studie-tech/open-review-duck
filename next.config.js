@@ -63,6 +63,15 @@ const config = {
   ],
   productionBrowserSourceMaps: false,
   serverExternalPackages: ["web-tree-sitter"],
+  async redirects() {
+    return [
+      {
+        source: "/pull-requests",
+        destination: "/pullrequests",
+        permanent: true,
+      },
+    ];
+  },
   async rewrites() {
     return [
       {
