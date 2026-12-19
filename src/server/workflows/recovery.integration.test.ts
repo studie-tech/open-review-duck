@@ -763,4 +763,30 @@ describe("orphaned workflow mirrors", () => {
     expect(mocks.cancel).toHaveBeenCalledWith(superseded.providerRunId);
     expect(mocks.cancel).toHaveBeenCalledTimes(2);
   });
+
+  it("gives a mirror whose linked run already ended that run's status", async () => {
+    const syncId = randomUUID();
+    const completedAt = hoursAgo(40);
+    const repaired = await mirror("sync_pull_request", syncId, 48);
+    await db.insert(syncRuns).values({
+      id: syncId,
+      workspaceId: fixture.workspaceId,
+      repositoryId: fixture.repositoryId,
+      pullRequestNumber: 12,
+      workflowRunId: repaired.id,
+      status: "completed",
+      completedAt,
+    });
+
+    await expect(
+      closeOrphanedWorkflowMirrors(db, { workspaceId: fixture.workspaceId }),
+    ).resolves.toBe(1);
+
+    const row = await db.query.workflowRuns.findFirst({
+      columns: { status: true, error: true, completedAt: true },
+      where: eq(workflowRuns.id, repaired.id),
+    });
+    expect(row).toEqual({ status: "completed", error: null, completedAt });
+    expect(mocks.cancel).toHaveBeenCalledWith(repaired.providerRunId);
+  });
 });

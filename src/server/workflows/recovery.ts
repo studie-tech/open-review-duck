@@ -731,12 +731,14 @@ export const ORPHANED_WORKFLOW_MESSAGE =
   "The run this record mirrors no longer belongs to any synchronization or AI run.";
 
 /**
- * Closes open workflow mirrors that no application run links to any more.
+ * Closes open workflow mirrors that no live application run drives any more.
  *
  * Recovery reaches a mirror through the run that links it, so a mirror whose
  * run was deleted, or whose run finished under a newer workflow, would stay
- * open forever. Every kind of run ends or is recovered well inside a day, so
- * a mirror that old with no run pointing at it has nothing left to drive.
+ * open forever; those are failed. A worker can also die between finishing a
+ * run and its mirror, and the retry that repairs the mirror may never come;
+ * those take the status their run ended with. Every kind of run ends or is
+ * recovered well inside a day, so only mirrors older than that are touched.
  */
 export async function closeOrphanedWorkflowMirrors(
   db: Database,
@@ -744,11 +746,20 @@ export async function closeOrphanedWorkflowMirrors(
   options: { now?: Date } = {},
 ) {
   const now = options.now ?? new Date();
+  const stale = and(
+    scope.workspaceId
+      ? eq(workflowRuns.workspaceId, scope.workspaceId)
+      : undefined,
+    inArray(workflowRuns.status, ["queued", "running"]),
+    lt(workflowRuns.createdAt, new Date(now.getTime() - AI_JOB_MAX_AGE_MS)),
+  );
+  const runTables = [
+    ["ai_job", aiJobs],
+    ["sync_pull_request", syncRuns],
+    ["sync_repository_branch", repositoryBranchSyncRuns],
+  ] as const;
   /** Matches a mirror of `kind` that its run in `table` still links to. */
-  const linked = (
-    kind: WorkflowKind,
-    table: typeof aiJobs | typeof syncRuns | typeof repositoryBranchSyncRuns,
-  ) =>
+  const linked = (kind: WorkflowKind, table: (typeof runTables)[number][1]) =>
     sql`(${workflowRuns.kind} = ${kind} and exists (select 1 from ${table} where ${table.id} = ${workflowRuns.targetId} and ${table.workflowRunId} = ${workflowRuns.id}))`;
   const closed = await db
     .update(workflowRuns)
@@ -759,15 +770,34 @@ export async function closeOrphanedWorkflowMirrors(
     })
     .where(
       and(
-        scope.workspaceId
-          ? eq(workflowRuns.workspaceId, scope.workspaceId)
-          : undefined,
-        inArray(workflowRuns.status, ["queued", "running"]),
-        lt(workflowRuns.createdAt, new Date(now.getTime() - AI_JOB_MAX_AGE_MS)),
-        sql`not (${linked("ai_job", aiJobs)} or ${linked("sync_pull_request", syncRuns)} or ${linked("sync_repository_branch", repositoryBranchSyncRuns)})`,
+        stale,
+        sql`not (${sql.join(
+          runTables.map(([kind, table]) => linked(kind, table)),
+          sql` or `,
+        )})`,
       ),
     )
     .returning({ providerRunId: workflowRuns.providerRunId });
+  for (const [kind, table] of runTables) {
+    const settled = await db
+      .update(workflowRuns)
+      .set({
+        status: sql`${table.status}::text::workflow_run_status`,
+        completedAt: sql`coalesce(${table.completedAt}, ${now.toISOString()}::timestamptz)`,
+      })
+      .from(table)
+      .where(
+        and(
+          stale,
+          eq(workflowRuns.kind, kind),
+          eq(table.id, workflowRuns.targetId),
+          eq(table.workflowRunId, workflowRuns.id),
+          inArray(table.status, ["completed", "failed", "cancelled"]),
+        ),
+      )
+      .returning({ providerRunId: workflowRuns.providerRunId });
+    closed.push(...settled);
+  }
   for (const { providerRunId } of closed) await cancelQuietly(providerRunId);
   return closed.length;
 }
