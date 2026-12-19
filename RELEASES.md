@@ -5,6 +5,43 @@ container workflow publishes the tag and digest, attaches build provenance and
 an SBOM, scans the image, and signs the digest with Sigstore keyless signing.
 Consumers should pin a digest for production use and verify the signature.
 
+## v0.6.0
+
+- Stores review units once per distinct piece of code instead of once per
+  snapshot. Sign-offs, waits and comments follow code that did not change
+  between revisions, a revert restores an earlier sign-off, and older sign-offs
+  keep showing what changed since. The database stays a fraction of its former
+  size and syncs write far less.
+- Stores each snapshot's unit dependencies as one compact graph, deletes expired
+  snapshots in small bounded steps, drains retention backlogs with a durable
+  workflow and coalesces automatic pull request and branch synchronizations.
+- Splits repository branch sync into bounded, resumable steps that stay well
+  under 1 GB of memory on large repositories, and recovers syncs and AI runs
+  whose durable workflow died.
+- Adds a repository reader with single-unit sign-off, search for repositories
+  and pull requests from quick actions, updating a branch that is behind its
+  target from ReviewDuck, and confirm, follow and stop controls for repository
+  runs.
+- Keeps large pull request diffs responsive, raises the pull request source
+  budget to 50 MB, shows file sizes in Files mode, and fits the review workspace
+  and completion page to phone, tablet and wide screens.
+- Explains the current unit from what the reviewer has actually reviewed, ends
+  review streaks after a missed day, and gives achievements tiers.
+- Fixes many defects found in a full audit: inbox and repository views, AI and
+  provider settings, modals, comment drafts, discussions, merge status, PR
+  import, error pages, form controls, light-theme contrast, focus rings and
+  toasts. Pins semver 6 to the release that fixes a range-parsing ReDoS.
+
+Startup creates a verified database backup and then applies migrations 0020
+through 0029. Afterwards the appliance copies every existing review snapshot to
+the new unit storage in the background, starting as soon as it is healthy.
+
+Do not skip this release when upgrading from v0.5.0: leave v0.6.0 running until
+that copy finishes before installing a later release. The release after this
+one removes the old storage and refuses to migrate while any snapshot is still
+uncopied; it stops with a message saying so and changes nothing. Reuse the same
+volume and never delete `open-review-duck-data` when updating.
+
 ## v0.5.0
 
 - Adds rendered Markdown diffs, opt-in Mermaid diagrams, Jupyter notebook
