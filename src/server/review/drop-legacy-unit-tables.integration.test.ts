@@ -84,9 +84,10 @@ async function isolate(
         foreign key ("unitId") references open_review_duck_review_unit (id)`,
     );
   }
+  // Migration 0032 drops the column this migration settles.
   await client.query(
     `alter table open_review_duck_review_snapshot
-      alter column "unitStorage" set default 1`,
+      add column if not exists "unitStorage" smallint not null default 1`,
   );
   await client.query(
     `create unique index "review_concept_layout_scope_idx"
