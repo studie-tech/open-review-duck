@@ -726,3 +726,48 @@ async function settleAbandonedAiJob(
     failWorkflowMirror(tx, job.workflowRunId, ABANDONED_AI_JOB_MESSAGE),
   );
 }
+
+export const ORPHANED_WORKFLOW_MESSAGE =
+  "The run this record mirrors no longer belongs to any synchronization or AI run.";
+
+/**
+ * Closes open workflow mirrors that no application run links to any more.
+ *
+ * Recovery reaches a mirror through the run that links it, so a mirror whose
+ * run was deleted, or whose run finished under a newer workflow, would stay
+ * open forever. Every kind of run ends or is recovered well inside a day, so
+ * a mirror that old with no run pointing at it has nothing left to drive.
+ */
+export async function closeOrphanedWorkflowMirrors(
+  db: Database,
+  scope: { workspaceId?: string } = {},
+  options: { now?: Date } = {},
+) {
+  const now = options.now ?? new Date();
+  /** Matches a mirror of `kind` that its run in `table` still links to. */
+  const linked = (
+    kind: WorkflowKind,
+    table: typeof aiJobs | typeof syncRuns | typeof repositoryBranchSyncRuns,
+  ) =>
+    sql`(${workflowRuns.kind} = ${kind} and exists (select 1 from ${table} where ${table.id} = ${workflowRuns.targetId} and ${table.workflowRunId} = ${workflowRuns.id}))`;
+  const closed = await db
+    .update(workflowRuns)
+    .set({
+      status: "failed",
+      error: ORPHANED_WORKFLOW_MESSAGE,
+      completedAt: now,
+    })
+    .where(
+      and(
+        scope.workspaceId
+          ? eq(workflowRuns.workspaceId, scope.workspaceId)
+          : undefined,
+        inArray(workflowRuns.status, ["queued", "running"]),
+        lt(workflowRuns.createdAt, new Date(now.getTime() - AI_JOB_MAX_AGE_MS)),
+        sql`not (${linked("ai_job", aiJobs)} or ${linked("sync_pull_request", syncRuns)} or ${linked("sync_repository_branch", repositoryBranchSyncRuns)})`,
+      ),
+    )
+    .returning({ providerRunId: workflowRuns.providerRunId });
+  for (const { providerRunId } of closed) await cancelQuietly(providerRunId);
+  return closed.length;
+}

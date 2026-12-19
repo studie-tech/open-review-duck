@@ -26,6 +26,7 @@ vi.mock("~/server/sync/retention", () => ({
   pruneUnlistedUnitVersions: mocks.task,
 }));
 vi.mock("~/server/workflows/recovery", () => ({
+  closeOrphanedWorkflowMirrors: mocks.task,
   recoverAbandonedAiJobs: mocks.task,
   recoverAbandonedPullRequestSyncs: mocks.task,
 }));
