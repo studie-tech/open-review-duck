@@ -29,6 +29,8 @@ import {
   ABANDONED_AI_JOB_MESSAGE,
   ABANDONED_PULL_REQUEST_SYNC_MESSAGE,
   ABANDONED_REPOSITORY_SYNC_MESSAGE,
+  closeOrphanedWorkflowMirrors,
+  ORPHANED_WORKFLOW_MESSAGE,
   recoverAbandonedAiJobs,
   recoverAbandonedPullRequestSyncs,
   recoverAbandonedRepositorySyncs,
@@ -691,5 +693,74 @@ describe("recovery paging", () => {
     await expect(
       db.query.syncRuns.findFirst({ where: eq(syncRuns.id, abandonedId) }),
     ).resolves.toMatchObject({ status: "failed" });
+  });
+});
+
+describe("orphaned workflow mirrors", () => {
+  /** Inserts an open workflow mirror of the given age. */
+  async function mirror(
+    kind: "sync_pull_request" | "ai_job",
+    targetId: string,
+    hours: number,
+  ) {
+    const [row] = await db
+      .insert(workflowRuns)
+      .values({
+        workspaceId: fixture.workspaceId,
+        providerRunId: `wrun_${randomUUID()}`,
+        kind,
+        targetId,
+        status: "running",
+        createdAt: hoursAgo(hours),
+      })
+      .returning();
+    if (!row) throw new Error("mirror fixture was not created");
+    return row;
+  }
+
+  /** Reads the status a mirror ended with. */
+  async function statusOf(id: string) {
+    const row = await db.query.workflowRuns.findFirst({
+      columns: { status: true, error: true },
+      where: eq(workflowRuns.id, id),
+    });
+    return row;
+  }
+
+  it("closes old mirrors no run links to and keeps linked or recent ones open", async () => {
+    const deletedTarget = await mirror("ai_job", randomUUID(), 48);
+    const finishedSyncId = randomUUID();
+    const superseded = await mirror("sync_pull_request", finishedSyncId, 48);
+    const current = await mirror("sync_pull_request", finishedSyncId, 47);
+    await db.insert(syncRuns).values({
+      id: finishedSyncId,
+      workspaceId: fixture.workspaceId,
+      repositoryId: fixture.repositoryId,
+      pullRequestNumber: 11,
+      workflowRunId: current.id,
+      status: "running",
+    });
+    const recent = await mirror("ai_job", randomUUID(), 2);
+
+    await expect(
+      closeOrphanedWorkflowMirrors(db, { workspaceId: fixture.workspaceId }),
+    ).resolves.toBe(2);
+
+    await expect(statusOf(deletedTarget.id)).resolves.toEqual({
+      status: "failed",
+      error: ORPHANED_WORKFLOW_MESSAGE,
+    });
+    await expect(statusOf(superseded.id)).resolves.toMatchObject({
+      status: "failed",
+    });
+    await expect(statusOf(current.id)).resolves.toMatchObject({
+      status: "running",
+    });
+    await expect(statusOf(recent.id)).resolves.toMatchObject({
+      status: "running",
+    });
+    expect(mocks.cancel).toHaveBeenCalledWith(deletedTarget.providerRunId);
+    expect(mocks.cancel).toHaveBeenCalledWith(superseded.providerRunId);
+    expect(mocks.cancel).toHaveBeenCalledTimes(2);
   });
 });

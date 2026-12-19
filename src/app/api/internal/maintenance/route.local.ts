@@ -16,6 +16,7 @@ import { pruneExpiredRateLimits } from "~/server/security/rate-limit";
 import { pruneAllOrphanSourceBlobs } from "~/server/storage/source-blobs";
 import { pruneUnlistedUnitVersions } from "~/server/sync/retention";
 import {
+  closeOrphanedWorkflowMirrors,
   recoverAbandonedAiJobs,
   recoverAbandonedPullRequestSyncs,
 } from "~/server/workflows/recovery";
@@ -41,6 +42,7 @@ export async function POST(request: Request) {
     pullRequestFollowUps: () => reopenPendingFollowUps(db, { deadline }),
     repositorySyncMaintenance: () => maintainDueRepositories(db, { deadline }),
     aiRuns: () => recoverAbandonedAiJobs(db),
+    workflowMirrors: () => closeOrphanedWorkflowMirrors(db),
     snapshots: () => pruneReviewSnapshotsAndDrain(db, undefined, deadline),
     unitVersions: () => pruneUnlistedUnitVersions(db, deadline),
     reviewStats: () => reconcileReviewStats(db, { deadline }),
