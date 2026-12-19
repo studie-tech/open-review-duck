@@ -7549,7 +7549,9 @@ export function ReviewWorkspace({
                 updateSelectedCardChrome();
               }}
               {...peekHandlers}
-              className="min-h-0 flex-1 overflow-auto bg-code pb-5 font-mono text-xs leading-[21px] font-medium [overflow-anchor:auto]"
+              // A narrow pane gives code the width a four-digit line
+              // number does not need.
+              className="min-h-0 flex-1 overflow-auto bg-code pb-5 font-mono text-xs leading-[21px] font-medium [overflow-anchor:auto] @max-2xl/review-pane:[--diff-gutter:2.75rem]"
             >
               <div aria-hidden="true" className="h-5" />
               {keyboardLine !== undefined && (

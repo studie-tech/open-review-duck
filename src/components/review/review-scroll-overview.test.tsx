@@ -316,4 +316,47 @@ describe("useReviewCodeOverview", () => {
     );
     expect(onRender).toHaveBeenCalledTimes(rendersWhileScrolling);
   });
+
+  it("keeps measuring after the unit changes while a frame is queued", () => {
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrame = 0;
+    vi.stubGlobal("ResizeObserver", StubResizeObserver);
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      nextFrame += 1;
+      frames.set(nextFrame, callback);
+      return nextFrame;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
+    const { code, pane, position } = createPane();
+    const updateRef = { current: () => {} };
+
+    /** Renders the hook and reports whether the pane has scrolled. */
+    function Harness({ unit }: { unit: string }) {
+      const { scrolled, update } = useReviewCodeOverview(
+        { current: pane },
+        { current: code },
+        unit,
+      );
+      updateRef.current = update;
+      return <output>{scrolled ? "scrolled" : "at top"}</output>;
+    }
+
+    /** Runs every animation frame the hook has queued. */
+    function flushFrames() {
+      const pending = [...frames.values()];
+      frames.clear();
+      act(() => {
+        for (const callback of pending) callback(0);
+      });
+    }
+
+    const { rerender } = render(<Harness unit="first" />);
+    rerender(<Harness unit="second" />);
+    flushFrames();
+
+    position.top = 40;
+    act(() => updateRef.current());
+    flushFrames();
+    expect(screen.getByRole("status")).toHaveTextContent("scrolled");
+  });
 });

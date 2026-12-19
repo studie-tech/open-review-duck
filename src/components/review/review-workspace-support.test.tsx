@@ -4238,7 +4238,7 @@ describe("SideBySideUnitDiff", () => {
     );
 
     const splitColumns =
-      '[class*="grid-cols-[56px_minmax(0,1fr)_56px_minmax(0,1fr)]"]';
+      '[class*="grid-cols-[var(--diff-gutter,56px)_minmax(0,1fr)_var(--diff-gutter,56px)_minmax(0,1fr)]"]';
     expect(container.querySelectorAll("[data-review-scope]")).toHaveLength(2);
     expect(container.querySelectorAll(splitColumns)).toHaveLength(2);
 

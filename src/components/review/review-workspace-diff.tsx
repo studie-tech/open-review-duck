@@ -570,7 +570,7 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
         {...historyAttributes}
         data-review-scope={reviewLine === undefined ? "context" : "unit"}
         className={cn(
-          "group relative grid grid-cols-[56px_minmax(0,1fr)_56px_minmax(0,1fr)]",
+          "group relative grid grid-cols-[var(--diff-gutter,56px)_minmax(0,1fr)_var(--diff-gutter,56px)_minmax(0,1fr)]",
           reviewLine === undefined &&
             "bg-surface-subtle/15 opacity-55 transition-opacity hover:opacity-80",
           historyClassName,
@@ -595,7 +595,7 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
               onSelect(event, previousReviewLine, historyRow ?? -1, "previous")
             }
             className={cn(
-              "group col-span-2 grid min-w-0 cursor-pointer grid-cols-[56px_minmax(0,1fr)] bg-red-400/15 text-left transition select-text hover:bg-red-400/22 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-cyan",
+              "group col-span-2 grid min-w-0 cursor-pointer grid-cols-[var(--diff-gutter,56px)_minmax(0,1fr)] bg-red-400/15 text-left transition select-text hover:bg-red-400/22 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-cyan",
               previousMoveClass,
               isFinding && FINDING_LINE_HIGHLIGHT,
               selected && "bg-violet/[.055]",
@@ -641,7 +641,7 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
           <div
             data-moved-code={currentMoved || undefined}
             className={cn(
-              "col-span-2 grid min-w-0 grid-cols-[56px_minmax(0,1fr)] text-fog",
+              "col-span-2 grid min-w-0 grid-cols-[var(--diff-gutter,56px)_minmax(0,1fr)] text-fog",
               (kind === "added" || kind === "modified") && "bg-addition/15",
               currentMoveClass,
             )}
@@ -671,7 +671,7 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
               onSelect(event, currentReviewLine, historyRow ?? -1)
             }
             className={cn(
-              "group col-span-2 grid min-w-0 cursor-pointer grid-cols-[56px_minmax(0,1fr)] text-left text-fog transition select-text hover:bg-cyan/[.045] focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-cyan",
+              "group col-span-2 grid min-w-0 cursor-pointer grid-cols-[var(--diff-gutter,56px)_minmax(0,1fr)] text-left text-fog transition select-text hover:bg-cyan/[.045] focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-cyan",
               (kind === "added" || kind === "modified") &&
                 "bg-addition/15 hover:bg-addition/22",
               currentMoveClass,
@@ -717,7 +717,7 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
         <div
           data-moved-code={currentMoved || previousMoved || undefined}
           className={cn(
-            "relative grid grid-cols-[56px_56px_minmax(0,1fr)]",
+            "relative grid grid-cols-[var(--diff-gutter,56px)_var(--diff-gutter,56px)_minmax(0,1fr)]",
             movedRowClass(currentMoved || previousMoved, {
               isFinding,
               keyboardFocused,
@@ -735,7 +735,7 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
             onOpen={onOpenLineComment}
           />
           <LineCommentGutter
-            className="left-[56px]"
+            className="left-[var(--diff-gutter,56px)]"
             markers={currentMarkers}
             onOpen={onOpenLineComment}
           />
@@ -749,7 +749,7 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
               onClick={(event) =>
                 onSelect(event, currentReviewLine, historyRow ?? -1)
               }
-              className="group col-span-2 grid min-w-0 cursor-pointer grid-cols-[56px_minmax(0,1fr)] text-left text-fog transition select-text hover:bg-cyan/[.045] focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-cyan"
+              className="group col-span-2 grid min-w-0 cursor-pointer grid-cols-[var(--diff-gutter,56px)_minmax(0,1fr)] text-left text-fog transition select-text hover:bg-cyan/[.045] focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-cyan"
             >
               <span className="flex items-center justify-end border-r border-line/60 px-2 transition select-none group-hover:text-cyan">
                 {currentLineNumber}
@@ -798,7 +798,7 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
                     )
                   }
                   className={cn(
-                    "group grid w-full cursor-pointer grid-cols-[56px_56px_minmax(0,1fr)] bg-red-400/15 text-left transition select-text hover:bg-red-400/22 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-cyan",
+                    "group grid w-full cursor-pointer grid-cols-[var(--diff-gutter,56px)_var(--diff-gutter,56px)_minmax(0,1fr)] bg-red-400/15 text-left transition select-text hover:bg-red-400/22 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-cyan",
                     previousMoveClass,
                     isFinding && FINDING_LINE_HIGHLIGHT,
                     selected && "bg-violet/[.055]",
@@ -820,7 +820,7 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
                 data-moved-code={previousMoved || undefined}
                 title={previousCommentHint}
                 className={cn(
-                  "relative grid grid-cols-[56px_56px_minmax(0,1fr)] bg-red-400/15",
+                  "relative grid grid-cols-[var(--diff-gutter,56px)_var(--diff-gutter,56px)_minmax(0,1fr)] bg-red-400/15",
                   previousMoveClass,
                 )}
               >
@@ -854,7 +854,7 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
                     onSelect(event, currentReviewLine, historyRow ?? -1)
                   }
                   className={cn(
-                    "group grid w-full cursor-pointer grid-cols-[56px_56px_minmax(0,1fr)] bg-addition/15 text-left transition select-text hover:bg-addition/22 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-cyan",
+                    "group grid w-full cursor-pointer grid-cols-[var(--diff-gutter,56px)_var(--diff-gutter,56px)_minmax(0,1fr)] bg-addition/15 text-left transition select-text hover:bg-addition/22 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-cyan",
                     currentMoveClass,
                     isFinding && FINDING_LINE_HIGHLIGHT,
                     selected && "bg-violet/[.055]",
@@ -880,7 +880,7 @@ const SplitUnitDiffRow = memo(function SplitUnitDiffRow({
               <div
                 data-moved-code={currentMoved || undefined}
                 className={cn(
-                  "relative grid grid-cols-[56px_56px_minmax(0,1fr)] bg-addition/15",
+                  "relative grid grid-cols-[var(--diff-gutter,56px)_var(--diff-gutter,56px)_minmax(0,1fr)] bg-addition/15",
                   currentMoveClass,
                 )}
               >
