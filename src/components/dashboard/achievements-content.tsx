@@ -232,7 +232,7 @@ export function AchievementsContent({
             <p className="text-mist mt-3 text-[11px] leading-4 @min-[36rem]/achievements:mt-6 @min-[36rem]/achievements:text-xs">
               {label}
             </p>
-            <p className="mt-1 truncate text-lg font-semibold tabular-nums @min-[36rem]/achievements:mt-2 @min-[36rem]/achievements:text-2xl">
+            <p className="mt-1 text-lg font-semibold break-words tabular-nums @min-[36rem]/achievements:mt-2 @min-[36rem]/achievements:text-2xl">
               {value}
             </p>
             <p className="text-fog mt-1 hidden truncate text-xs @min-[36rem]/achievements:block">
@@ -276,8 +276,11 @@ export function AchievementsContent({
                   >
                     <Icon className="size-4" aria-hidden="true" />
                   </span>
-                  <span className="text-fog font-mono text-xs whitespace-nowrap">
-                    {progressText}
+                  {/* May break after the slash in a narrow card. */}
+                  <span className="text-fog min-w-0 text-right font-mono text-xs">
+                    {numberFormat.format(shown)}/<wbr />
+                    {numberFormat.format(target)}
+                    {unit ? ` ${unit}` : ""}
                   </span>
                 </div>
                 <h2 className="mt-5 text-sm font-medium">{title}</h2>

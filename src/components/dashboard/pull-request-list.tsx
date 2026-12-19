@@ -234,7 +234,7 @@ export function PullRequestList({
                 <Link
                   href={`/review/${pullRequest.id}`}
                   className={cn(
-                    "grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2.5 p-4",
+                    "grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-1.5 p-4",
                     compact
                       ? "p-3"
                       : "@xl/prlist:flex @xl/prlist:items-center @xl/prlist:gap-4 @xl/prlist:p-5",
@@ -269,8 +269,15 @@ export function PullRequestList({
                       }
                     />
                   </span>
+                  {/* Below the wide layout the lines are grid items of the
+                    link: the icon shares the first line, and the rest use the
+                    card's full width instead of an icon-wide gutter. */}
                   <span
-                    className={cn("min-w-0", !compact && "@xl/prlist:flex-1")}
+                    className={cn(
+                      "contents",
+                      !compact &&
+                        "@xl/prlist:block @xl/prlist:min-w-0 @xl/prlist:flex-1",
+                    )}
                   >
                     <span className="flex min-w-0 items-center gap-2">
                       <Badge>{providerLabel(pullRequest.provider)}</Badge>
@@ -279,10 +286,10 @@ export function PullRequestList({
                         {pullRequest.repositoryName} #{pullRequest.number}
                       </span>
                     </span>
-                    <span className="mt-1.5 block text-sm leading-5 font-medium @xl/prlist:truncate">
+                    <span className="col-span-full block text-sm leading-5 font-medium @xl/prlist:mt-1.5 @xl/prlist:truncate">
                       {pullRequest.title}
                     </span>
-                    <span className="text-mist mt-1.5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[11px] leading-4">
+                    <span className="text-mist col-span-full flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[11px] leading-4 @xl/prlist:mt-1.5">
                       <span
                         className="flex min-w-0 max-w-full items-center gap-1.5 @xl/prlist:max-w-[min(28rem,55%)]"
                         title={`${pullRequest.sourceBranch} → ${pullRequest.targetBranch}`}
@@ -292,7 +299,7 @@ export function PullRequestList({
                           className="size-3 shrink-0 text-fog"
                         />
                         <span className="sr-only">Source branch</span>
-                        <span className="min-w-0 truncate font-mono">
+                        <span className="min-w-0 font-mono break-all @xl/prlist:truncate @xl/prlist:break-normal">
                           {pullRequest.sourceBranch}
                         </span>
                         <ArrowRight
@@ -314,7 +321,7 @@ export function PullRequestList({
                         {formatRelativeTime(pullRequest.lastSyncedAt, now)}
                       </time>
                     </span>
-                    <span className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                    <span className="col-span-full flex flex-wrap items-center gap-x-3 gap-y-1 text-xs @xl/prlist:mt-1.5">
                       <span className="text-fog min-w-0 truncate">
                         by {pullRequest.authorLogin}
                       </span>
@@ -339,7 +346,7 @@ export function PullRequestList({
                   </span>
                   <span
                     className={cn(
-                      "col-start-2 flex min-h-9 min-w-0 flex-wrap items-center gap-x-3 gap-y-1 pr-20",
+                      "col-span-full flex min-h-9 min-w-0 flex-wrap items-center gap-x-3 gap-y-1 pr-20",
                       !compact &&
                         "@xl/prlist:col-auto @xl/prlist:ml-auto @xl/prlist:min-h-0 @xl/prlist:shrink-0 @xl/prlist:flex-col @xl/prlist:flex-nowrap @xl/prlist:items-end @xl/prlist:gap-0 @xl/prlist:pr-0 @xl/prlist:text-right",
                     )}
@@ -356,7 +363,7 @@ export function PullRequestList({
                           ? "No supported review units"
                           : pullRequest.signedUnits > 0
                             ? `${pullRequest.signedUnits}/${pullRequest.totalUnits} units reviewed`
-                            : `${pullRequest.totalUnits} review units`}
+                            : `${pullRequest.totalUnits} review ${pullRequest.totalUnits === 1 ? "unit" : "units"}`}
                       </span>
                     )}
                     {(kind === "reviewed" ||

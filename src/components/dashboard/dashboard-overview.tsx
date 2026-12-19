@@ -336,10 +336,10 @@ export function DashboardOverview({
                   <span className="text-fog text-[10px] font-semibold tracking-[.1em] uppercase">
                     Next pull request
                   </span>
-                  <span className="mt-1 block truncate text-sm font-medium">
+                  <span className="mt-1 line-clamp-2 text-sm font-medium break-words">
                     {nextPullRequest.title}
                   </span>
-                  <span className="mt-1 block truncate text-xs text-mist">
+                  <span className="mt-1 block text-xs text-mist break-words">
                     {nextPullRequest.repositoryOwner}/
                     {nextPullRequest.repositoryName} #{nextPullRequest.number} ·{" "}
                     {nextPullRequest.signedUnits}/{nextPullRequest.totalUnits}{" "}
@@ -407,10 +407,10 @@ export function DashboardOverview({
                           ? "Continue reading"
                           : "Latest repository"}
                   </span>
-                  <span className="mt-1 block truncate text-sm font-medium">
+                  <span className="mt-1 line-clamp-2 text-sm font-medium break-words">
                     {nextMonitor.repositoryOwner}/{nextMonitor.repositoryName}
                   </span>
-                  <span className="mt-1 block truncate text-xs text-mist">
+                  <span className="mt-1 block text-xs text-mist break-words">
                     {nextMonitor.branch} · {nextMonitor.progress.signed}/
                     {nextMonitor.progress.total} read
                   </span>
@@ -563,7 +563,7 @@ function ReviewModeCard({
               >
                 <span className="flex items-start justify-between gap-1">
                   <span className="text-xl font-semibold tabular-nums">
-                    {value}
+                    {metricValueLabel(value)}
                   </span>
                   <ArrowRight
                     aria-hidden="true"
@@ -647,6 +647,19 @@ function ModeEmptyState({
   );
 }
 
+/**
+ * Shortens counts of five digits or more, so a three-up tile row keeps the
+ * number clear of its arrow on a phone; the tile's label keeps the exact count.
+ */
+function metricValueLabel(value: number) {
+  return value < 10_000
+    ? value.toLocaleString("en-US")
+    : new Intl.NumberFormat("en-US", {
+        notation: "compact",
+        maximumFractionDigits: 1,
+      }).format(value);
+}
+
 /** Renders one event in the cross-workspace activity feed. */
 function ActivityRow({ item, now }: { item: WorkspaceActivity; now: number }) {
   const Icon =
@@ -673,9 +686,16 @@ function ActivityRow({ item, now }: { item: WorkspaceActivity; now: number }) {
         <Icon className="size-4" />
       </span>
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-sm font-medium">{item.title}</span>
-        <span className="mt-1 block truncate text-xs text-mist">
+        <span className="line-clamp-2 text-sm font-medium break-words">
+          {item.title}
+        </span>
+        <span className="mt-1 block text-xs text-mist break-words">
           {item.detail}
+          {/* The time has its own column from `sm` up. */}
+          <span className="sm:hidden">
+            {" · "}
+            {formatRelativeTime(item.date, now)}
+          </span>
         </span>
       </span>
       <span className="hidden shrink-0 text-[11px] text-fog sm:block">

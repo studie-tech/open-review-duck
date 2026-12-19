@@ -666,7 +666,17 @@ export function AppShell({
               initialPlanUsage={initialAiPlanUsage}
             />
             <ThemeToggle />
-            {deploymentMode === "saas" && <UserButton />}
+            {deploymentMode === "saas" && (
+              <UserButton
+                appearance={{
+                  // The header's other controls are 40px squares; the
+                  // default 28px avatar is a small target beside them.
+                  elements: {
+                    avatarBox: { width: "2.5rem", height: "2.5rem" },
+                  },
+                }}
+              />
+            )}
           </div>
         </header>
         <div
@@ -687,7 +697,7 @@ export function AppShell({
             href="https://github.com/studie-tech/open-review-duck"
             target="_blank"
             rel="noreferrer"
-            className="hover:text-cloud transition"
+            className="hover:text-cloud inline-flex min-h-8 items-center transition"
           >
             Source
           </a>
@@ -695,7 +705,7 @@ export function AppShell({
             href="https://github.com/studie-tech/open-review-duck/blob/main/LICENSE"
             target="_blank"
             rel="noreferrer"
-            className="hover:text-cloud transition"
+            className="hover:text-cloud inline-flex min-h-8 items-center transition"
           >
             AGPL-3.0
           </a>

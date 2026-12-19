@@ -308,6 +308,13 @@ function CopyReviewTextButton({
   );
 }
 
+/**
+ * Hides a detail of the selected card while its header is pinned above the
+ * code of a narrow review pane, where every row it keeps is a row of code the
+ * reader cannot see. The details return when the card scrolls back into place.
+ */
+export const PINNED_DETAIL = "@max-2xl/review-pane:in-data-stuck:hidden";
+
 /** Path, copy control, and meta for a card title that must stay selectable. */
 export function ReviewCardPathTitle({
   deleted = false,
@@ -359,7 +366,9 @@ export function ReviewCardPathTitle({
             <CopyReviewPathButton path={path} />
           </span>
         </span>
-        <span className="text-fog mt-0.5 block truncate text-[9px]">
+        <span
+          className={`text-fog mt-0.5 block truncate text-[9px] ${PINNED_DETAIL}`}
+        >
           {subtitle}
         </span>
       </span>
@@ -501,10 +510,12 @@ export function ReviewFileCardHeader({
           }
           meta={
             <>
-              {actions}
+              {actions && (
+                <span className={`contents ${PINNED_DETAIL}`}>{actions}</span>
+              )}
               {itemLabel === "File" && (
                 <span
-                  className="text-fog pointer-events-auto whitespace-nowrap tabular-nums"
+                  className={`text-fog pointer-events-auto whitespace-nowrap tabular-nums ${PINNED_DETAIL}`}
                   title={
                     fileSizeBytes != null
                       ? `${deleted ? "Last version before removal" : "File size"}: ${fileSizeBytes.toLocaleString("en-US")} bytes`
@@ -561,9 +572,11 @@ export function ReviewFileCardHeader({
                     Waiting
                   </span>
                 ))}
-              <CopyReviewFileButton
-                source={first.kind === "binary" ? undefined : fileContents}
-              />
+              <span className={`contents ${PINNED_DETAIL}`}>
+                <CopyReviewFileButton
+                  source={first.kind === "binary" ? undefined : fileContents}
+                />
+              </span>
             </>
           }
         />

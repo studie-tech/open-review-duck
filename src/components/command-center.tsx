@@ -94,7 +94,14 @@ export function ShortcutHint({
   useEffect(() => setApple(isApplePlatform()), []);
 
   return (
-    <span className={cn("inline-flex items-center gap-1", className)}>
+    <span
+      className={cn(
+        "inline-flex items-center gap-1",
+        className,
+        // A touch screen has no keyboard to press it on.
+        "pointer-coarse:hidden!",
+      )}
+    >
       <span className="sr-only">
         {formatShortcut(shortcut, apple).join(" then ")}
       </span>

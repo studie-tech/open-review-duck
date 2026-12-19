@@ -706,7 +706,7 @@ function RepositoryCockpit({
         <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="truncate text-xl font-semibold text-cloud">
+              <h2 className="min-w-0 text-xl font-semibold break-words text-cloud">
                 {monitor.repositoryOwner}/{monitor.repositoryName}
               </h2>
               <Badge>{providerLabel(monitor.provider)}</Badge>
