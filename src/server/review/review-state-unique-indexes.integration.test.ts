@@ -47,6 +47,11 @@ async function isolate(client: PoolClient) {
       "stableKey" text not null,
       "contentHash" varchar(64) not null
     )`);
+  // Migration 0032 drops the column this migration's snapshots still carry.
+  await client.query(
+    `alter table open_review_duck_review_snapshot
+      add column if not exists "unitStorage" smallint not null default 2`,
+  );
   for (const table of [
     "open_review_duck_sign_off",
     "open_review_duck_review_wait",

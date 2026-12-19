@@ -225,6 +225,13 @@
       "when": 1797592403167,
       "tag": "0031_drop_legacy_unit_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1797684937926,
+      "tag": "0032_drop_snapshot_unit_storage",
+      "breakpoints": true
     }
   ]
 }
