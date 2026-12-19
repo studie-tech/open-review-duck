@@ -1,5 +1,6 @@
 import { performance } from "node:perf_hooks";
 import { describe, expect, it, vi } from "vitest";
+import { REPOSITORY_SCALE_TIMEOUT_MS } from "~/test/timeouts";
 import {
   clusterReviewConcepts,
   MAX_CONCEPT_CHANGED_LINES,
@@ -530,7 +531,9 @@ describe("clusterReviewConcepts", () => {
     }
   }
 
-  it("merges a 50,000-unit chain of unchanged units in near-linear time", () => {
+  it("merges a 50,000-unit chain of unchanged units in near-linear time", {
+    timeout: REPOSITORY_SCALE_TIMEOUT_MS,
+  }, () => {
     const count = 50_000;
     const units = unchangedUnits(count, (index) =>
       index + 1 < count ? [index + 1] : [],
@@ -541,9 +544,11 @@ describe("clusterReviewConcepts", () => {
     validateConceptPartition(units, concepts, []);
     expect(concepts.length).toBeLessThan(count / 2);
     expectDependenciesFirst(concepts);
-  }, 30_000);
+  });
 
-  it("keeps apart every unit of a 50,000-unit dependency ring", () => {
+  it("keeps apart every unit of a 50,000-unit dependency ring", {
+    timeout: REPOSITORY_SCALE_TIMEOUT_MS,
+  }, () => {
     // Merging any two neighbours would leave the rest of the ring both before
     // and after them, so none may merge, and each merge attempt must see that
     // without walking round the ring.
@@ -554,9 +559,11 @@ describe("clusterReviewConcepts", () => {
 
     validateConceptPartition(units, concepts, []);
     expect(concepts).toHaveLength(count);
-  }, 30_000);
+  });
 
-  it("clusters 50,000 chained units that all depend on one hub", () => {
+  it("clusters 50,000 chained units that all depend on one hub", {
+    timeout: REPOSITORY_SCALE_TIMEOUT_MS,
+  }, () => {
     // Every attempt to merge a unit into the hub is refused, because the next
     // unit in the chain already leads there, and each refusal must cost far
     // less than the hub's 50,000 dependents.
@@ -569,9 +576,11 @@ describe("clusterReviewConcepts", () => {
 
     validateConceptPartition(units, concepts, []);
     expectDependenciesFirst(concepts);
-  }, 30_000);
+  });
 
-  it("clusters a 4,000-declaration file whose declarations all call one another", () => {
+  it("clusters a 4,000-declaration file whose declarations all call one another", {
+    timeout: REPOSITORY_SCALE_TIMEOUT_MS,
+  }, () => {
     // A large bundled file: every declaration calls sixty of the two hundred
     // before it. Groups grow to the changed-line limit and each has hundreds
     // of neighbours, every one of which proposes a merge.
@@ -604,7 +613,7 @@ describe("clusterReviewConcepts", () => {
     validateConceptPartition(units, concepts, []);
     expect(concepts.length).toBeLessThan(count / 10);
     expectDependenciesFirst(concepts);
-  }, 30_000);
+  });
 
   it("substantially reduces a 139-unit dependency-rich review fixture", () => {
     const units = Array.from({ length: 139 }, (_, index) => {

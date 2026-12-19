@@ -1,6 +1,7 @@
 import { performance } from "node:perf_hooks";
 import { describe, expect, it } from "vitest";
 import type { AnalyzedUnit, SourceFile } from "~/server/analysis/types";
+import { REPOSITORY_SCALE_TIMEOUT_MS } from "~/test/timeouts";
 import {
   prepareSnapshotAnalysis,
   snapshotUnitMembership,
@@ -46,7 +47,9 @@ function callingUnits(
 }
 
 describe("snapshot analysis preparation", () => {
-  it("lays out a 50,000-unit call ring while letting the event loop run", async () => {
+  it("lays out a 50,000-unit call ring while letting the event loop run", {
+    timeout: REPOSITORY_SCALE_TIMEOUT_MS,
+  }, async () => {
     // Units with no changed lines may merge, so every merge attempt around
     // the ring asks whether the rest of the ring sits between the two halves.
     const count = 50_000;
@@ -75,9 +78,11 @@ describe("snapshot analysis preparation", () => {
     }
     longestPause = Math.max(longestPause, performance.now() - lastTick);
     expect(longestPause).toBeLessThan(2_000);
-  }, 60_000);
+  });
 
-  it("lays out 50,000 units that form one dependency chain", async () => {
+  it("lays out 50,000 units that form one dependency chain", {
+    timeout: REPOSITORY_SCALE_TIMEOUT_MS,
+  }, async () => {
     // Every unit calls the next and comes before it in review order, and each
     // carries enough changed lines that no two merge, so laying out concepts
     // dependencies-first walks a chain 50,000 concepts long.
@@ -125,7 +130,7 @@ describe("snapshot analysis preparation", () => {
     expect(conceptDefinitions.at(-1)?.memberStableKeys).toEqual([
       units[0]?.stableKey,
     ]);
-  }, 60_000);
+  });
 });
 
 describe("snapshot unit membership", () => {

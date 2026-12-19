@@ -12,6 +12,10 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // Every worker shares the machine, so a cold grammar compile or a
+    // repository-sized input that takes two seconds alone can take several
+    // times that while the rest of the suite runs beside it.
+    testTimeout: 30_000,
     setupFiles: [
       "./src/test/setup-environment.ts",
       "./src/test/force-unit-database.ts",

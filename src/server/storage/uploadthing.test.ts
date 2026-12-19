@@ -20,6 +20,11 @@ const mocks = vi.hoisted(() => ({
   })),
 }));
 
+// Upload retries back off for real seconds; the tests only count the attempts.
+vi.mock("node:timers/promises", () => ({
+  setTimeout: vi.fn(async () => undefined),
+}));
+
 vi.mock("uploadthing/server", () => ({
   UTApi: class {
     deleteFiles = mocks.deleteFiles;
