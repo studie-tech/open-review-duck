@@ -381,6 +381,21 @@ function modelResult(overrides: Record<string, unknown> = {}) {
   };
 }
 
+/**
+ * Runs a turn whose model call keeps failing with a transient error, letting
+ * the provider retry backoff elapse on a fake clock instead of in real time.
+ */
+async function runWithInstantBackoff<T>(run: () => Promise<T>) {
+  vi.useFakeTimers({ toFake: ["setTimeout"] });
+  try {
+    const result = run();
+    await vi.runAllTimersAsync();
+    return await result;
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.deepReviewFileTools.mockReturnValue({
@@ -692,11 +707,13 @@ describe("executeReviewFileTurn", () => {
       new Error("Provider request failed with status 503"),
     );
 
-    const result = await executeReviewFileTurn(db, {
-      childJobId,
-      turnIndex: 0,
-      context: fakeRepository(),
-    });
+    const result = await runWithInstantBackoff(() =>
+      executeReviewFileTurn(db, {
+        childJobId,
+        turnIndex: 0,
+        context: fakeRepository(),
+      }),
+    );
 
     expect(result).toMatchObject({ done: true, state: "failed" });
     expect(result.failureClass).toBe("provider");
@@ -774,11 +791,13 @@ describe("executeReviewFileTurn", () => {
       new Error("provider rejected Authorization: Bearer sk-abcdef0123456789"),
     );
 
-    const result = await executeReviewFileTurn(db, {
-      childJobId,
-      turnIndex: 0,
-      context: fakeRepository(),
-    });
+    const result = await runWithInstantBackoff(() =>
+      executeReviewFileTurn(db, {
+        childJobId,
+        turnIndex: 0,
+        context: fakeRepository(),
+      }),
+    );
 
     expect(result.reason).not.toContain("sk-abcdef0123456789");
     expect(result.reason).toContain("[REDACTED]");
@@ -1026,11 +1045,13 @@ describe("executeReviewFileTurn", () => {
     const { db } = createFakeDb(state);
     mocks.generateText.mockRejectedValue(new Error("fetch failed"));
 
-    await executeReviewFileTurn(db, {
-      childJobId,
-      turnIndex: 0,
-      context: fakeRepository(),
-    });
+    await runWithInstantBackoff(() =>
+      executeReviewFileTurn(db, {
+        childJobId,
+        turnIndex: 0,
+        context: fakeRepository(),
+      }),
+    );
 
     expect(mocks.validateFileFindings).not.toHaveBeenCalled();
   });

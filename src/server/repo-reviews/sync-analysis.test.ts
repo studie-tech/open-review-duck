@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SourceFile } from "~/server/analysis/types";
+import { REPOSITORY_SCALE_TIMEOUT_MS } from "~/test/timeouts";
 import { repositoryAnalysis } from "./repository-analysis";
 
 /** A whole-repository file as the branch sync downloads it. */
@@ -24,7 +25,9 @@ function reviewPositions(units: { stableKey: string; reviewOrder: number }[]) {
 }
 
 describe("repository analysis of large and deep input", () => {
-  it("orders a dependency chain running through 20,000 files", async () => {
+  it("orders a dependency chain running through 20,000 files", {
+    timeout: REPOSITORY_SCALE_TIMEOUT_MS,
+  }, async () => {
     const files = callChain(20_000);
 
     const { units } = await repositoryAnalysis(files);
@@ -37,9 +40,11 @@ describe("repository analysis of large and deep input", () => {
         expect(position.get(dependency)).toBeLessThan(unit.reviewOrder);
       }
     }
-  }, 60_000);
+  });
 
-  it("settles dependency depths around a cycle through 3,000 files", async () => {
+  it("settles dependency depths around a cycle through 3,000 files", {
+    timeout: REPOSITORY_SCALE_TIMEOUT_MS,
+  }, async () => {
     const files = callChain(3_000, true);
 
     const { units } = await repositoryAnalysis(files);
@@ -51,5 +56,5 @@ describe("repository analysis of large and deep input", () => {
     expect(new Set(functions.map(({ depth }) => depth))).toEqual(
       new Set([files.length]),
     );
-  }, 60_000);
+  });
 });

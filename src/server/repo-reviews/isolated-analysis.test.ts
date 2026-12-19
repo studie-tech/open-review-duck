@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AnalysisResult, SourceFile } from "~/server/analysis/types";
+import { REPOSITORY_SCALE_TIMEOUT_MS } from "~/test/timeouts";
 import { treeSitterLanguageFixtures } from "~/test/tree-sitter-language-fixtures";
 import { packAnalysis, unpackAnalysis } from "./analysis-transfer";
 import {
@@ -63,13 +64,15 @@ function repositoryTree(): SourceFile[] {
 }
 
 describe("repository analysis on its own thread", () => {
-  it("produces exactly the analysis made in place", async () => {
+  it("produces exactly the analysis made in place", {
+    timeout: REPOSITORY_SCALE_TIMEOUT_MS,
+  }, async () => {
     const inPlace = await repositoryAnalysis(repositoryTree());
     const isolated = await analyzeRepositoryInWorker(repositoryTree());
 
     expect(isolated.units.length).toBeGreaterThan(20);
     expect(JSON.stringify(isolated)).toBe(JSON.stringify(inPlace));
-  }, 60_000);
+  });
 
   it("hands sources back as spans of the texts the caller holds", async () => {
     const files = repositoryTree();
