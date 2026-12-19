@@ -8,10 +8,12 @@ import { repositoryAnalysis } from "./repository-analysis";
 /**
  * The bundled entry of the analysis thread, written by
  * scripts/build-analysis-worker.mjs and traced into the deployment the way
- * the Tree-sitter grammars are.
+ * the Tree-sitter grammars are. Turbopack must not resolve the path: as a
+ * pattern it also matches scripts/build-analysis-worker.mjs and would bundle
+ * esbuild into every page that reaches this module.
  */
 export const ANALYSIS_WORKER_PATH = join(
-  process.cwd(),
+  /* turbopackIgnore: true */ process.cwd(),
   "dist",
   "analysis-worker.mjs",
 );
