@@ -5594,7 +5594,15 @@ export function ReviewWorkspace({
             onClick={openAiQuestion}
           >
             <MessageSquareText className="size-3.5 shrink-0" />
-            <span className="truncate">Ask</span>
+            <span
+              className={
+                layout === "inline"
+                  ? "sr-only @3xl/review-pane:not-sr-only @3xl/review-pane:truncate"
+                  : "truncate"
+              }
+            >
+              Ask
+            </span>
             <ShortcutHint
               shortcut={reviewShortcuts.askAi}
               className={hintClass}
@@ -5632,7 +5640,15 @@ export function ReviewWorkspace({
             ) : (
               <Sparkles className="size-3.5 shrink-0" />
             )}
-            <span className="whitespace-nowrap">AI review</span>
+            <span
+              className={
+                layout === "inline"
+                  ? "sr-only @3xl/review-pane:not-sr-only @3xl/review-pane:whitespace-nowrap"
+                  : "whitespace-nowrap"
+              }
+            >
+              AI review
+            </span>
             <ShortcutHint
               shortcut={reviewShortcuts.reviewPullRequest}
               className={hintClass}
@@ -7252,7 +7268,14 @@ export function ReviewWorkspace({
                       )
                     )}
                   </div>
-                  <p className="text-fog mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px]">
+                  <p
+                    className={cn(
+                      "text-fog mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px]",
+                      // The file card below names the same file, so a narrow
+                      // pane gives this line to code once reading starts.
+                      codePaneScrolled && "@max-2xl/review-pane:hidden",
+                    )}
+                  >
                     <span
                       className={cn(
                         "min-w-0 truncate font-mono",
@@ -7301,7 +7324,7 @@ export function ReviewWorkspace({
                     )}
                   </p>
                 </div>
-                <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
+                <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2 @max-2xl/review-pane:w-full @max-2xl/review-pane:flex-nowrap @max-2xl/review-pane:justify-start @max-2xl/review-pane:overflow-x-auto @max-2xl/review-pane:[scrollbar-width:none]">
                   {pendingSourceNavigation && (
                     <span
                       role="status"
@@ -7595,7 +7618,10 @@ export function ReviewWorkspace({
                 data-selected="true"
                 className="mx-4 scroll-mt-5"
               >
-                <div className="sticky top-0 z-20">
+                <div
+                  className="sticky top-0 z-20"
+                  data-stuck={selectedCardStuck ? "" : undefined}
+                >
                   <div
                     aria-hidden="true"
                     className={cn(
@@ -8253,8 +8279,9 @@ export function ReviewWorkspace({
             <div
               className={cn(
                 "border-violet/15 bg-violet/[.025] flex items-center gap-2 border-t px-3 py-2 sm:px-4",
-                // Wide panes carry these controls in the action bar instead.
-                !isMerged && "@3xl/review-pane:hidden",
+                // The action bar carries these controls unless the review is
+                // merged, when the merged footer replaces that bar.
+                !isMerged && "hidden",
                 !insightsPanelCollapsed && "2xl:hidden",
               )}
             >
@@ -8281,10 +8308,8 @@ export function ReviewWorkspace({
             >
               <div
                 className={cn(
-                  "hidden items-center gap-2",
-                  insightsPanelCollapsed
-                    ? "@3xl/review-pane:flex"
-                    : "max-2xl:@3xl/review-pane:flex",
+                  "flex items-center gap-2 max-sm:mr-auto",
+                  !insightsPanelCollapsed && "2xl:hidden",
                 )}
               >
                 {renderAiActionButtons("inline")}

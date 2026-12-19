@@ -13,6 +13,7 @@ import {
 } from "react";
 import type { SideBySideDiffRow } from "~/lib/side-by-side-diff";
 import { cn } from "~/lib/utils";
+import { PINNED_DETAIL } from "./review-file-card";
 
 export type ReviewOverviewKind = "added" | "deleted" | "modified";
 
@@ -346,7 +347,12 @@ export function ReviewScrollOverview({
           </p>
         )}
       </div>
-      <p className="text-fog mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[9px]">
+      <p
+        className={cn(
+          "text-fog mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[9px]",
+          PINNED_DETAIL,
+        )}
+      >
         <span>File map · click to jump</span>
         {marks.some((mark) => mark.kind === "added") && (
           <span className="inline-flex items-center gap-1">

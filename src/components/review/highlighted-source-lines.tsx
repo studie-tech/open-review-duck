@@ -91,7 +91,7 @@ export function HighlightedSourceLines({
                       onSelectLine(lineNumber, event.shiftKey)
                     }
                     className={cn(
-                      "border-line/60 bg-code text-fog group-hover:bg-surface-hover sticky left-0 flex w-16 shrink-0 items-center justify-end gap-1 border-r pr-3 text-right select-none",
+                      "border-line/60 bg-code text-fog group-hover:bg-surface-hover sticky left-0 flex w-12 shrink-0 items-center justify-end gap-1 border-r pr-2 text-right select-none md:w-16 md:pr-3",
                       selected && "bg-cyan/[.09] text-cyan",
                     )}
                   >
@@ -101,11 +101,13 @@ export function HighlightedSourceLines({
                     {lineNumber}
                   </button>
                 ) : (
-                  <span className="border-line/60 bg-code text-fog group-hover:bg-surface-hover sticky left-0 w-16 shrink-0 border-r pr-3 text-right select-none">
+                  <span className="border-line/60 bg-code text-fog group-hover:bg-surface-hover sticky left-0 w-12 shrink-0 border-r pr-2 text-right select-none md:w-16 md:pr-3">
                     {lineNumber}
                   </span>
                 )}
-                <code className="syntax-code px-4 whitespace-pre text-cloud">
+                {/* A phone wraps long lines rather than sliding the whole
+                  card, unit headers included, sideways to read them. */}
+                <code className="syntax-code min-w-0 px-3 whitespace-pre-wrap break-words text-cloud md:px-4 md:whitespace-pre md:break-normal">
                   <HighlightedTokens tokens={line.tokens} />
                 </code>
               </div>
