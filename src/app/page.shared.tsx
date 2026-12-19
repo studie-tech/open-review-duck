@@ -108,7 +108,7 @@ const questions = [
   ],
   [
     "What does ReviewDuck cost?",
-    "Running it yourself is free. The hosted service has a free plan that includes a monthly allowance of managed AI. Paid plans start at $20 per month, add AI review of the full pull request with automatic publishing of findings, and raise the monthly AI allowance.",
+    "Running it yourself is free. The hosted service has a free plan with a monthly allowance of managed AI, enough for AI review of about twenty typical pull requests. Paid plans start at $20 per month and raise the monthly AI allowance.",
   ],
   [
     "Which programming languages can it analyze?",

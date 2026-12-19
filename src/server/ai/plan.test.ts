@@ -5,8 +5,14 @@ vi.mock("~/env", () => ({
     OPENROUTER_MODEL_ALLOWLIST: "provider/model",
     MANAGED_AI_FREE_MONTHLY_TOKEN_LIMIT: 100_000,
     MANAGED_AI_PAID_MONTHLY_TOKEN_LIMIT: 20_000_000,
+    MANAGED_AI_GROWTH_MONTHLY_TOKEN_LIMIT: 60_000_000,
     MANAGED_AI_SCALE_MONTHLY_TOKEN_LIMIT: 200_000_000,
     MANAGED_AI_ULTRA_MONTHLY_TOKEN_LIMIT: 1_000_000_000,
+    MANAGED_AI_USER_DAILY_REQUEST_LIMIT: 10,
+    MANAGED_AI_PAID_USER_DAILY_REQUEST_LIMIT: 100,
+    MANAGED_AI_GROWTH_USER_DAILY_REQUEST_LIMIT: 200,
+    MANAGED_AI_SCALE_USER_DAILY_REQUEST_LIMIT: 300,
+    MANAGED_AI_ULTRA_USER_DAILY_REQUEST_LIMIT: 1_000,
   },
 }));
 
@@ -21,6 +27,7 @@ import {
   managedAiMonthWindow,
   managedAiPlanTier,
   managedAiPlanUsage,
+  managedAiUserDailyRequestLimit,
   managedSaasModel,
 } from "./plan";
 
@@ -28,8 +35,17 @@ describe("managed AI plans", () => {
   it("uses the configured allowance for every plan", () => {
     expect(managedAiMonthlyTokenLimit("free")).toBe(100_000);
     expect(managedAiMonthlyTokenLimit("pro")).toBe(20_000_000);
+    expect(managedAiMonthlyTokenLimit("growth")).toBe(60_000_000);
     expect(managedAiMonthlyTokenLimit("scale")).toBe(200_000_000);
     expect(managedAiMonthlyTokenLimit("ultra")).toBe(1_000_000_000);
+  });
+
+  it("grows the daily start cap with the plan", () => {
+    expect(managedAiUserDailyRequestLimit("free")).toBe(10);
+    expect(managedAiUserDailyRequestLimit("pro")).toBe(100);
+    expect(managedAiUserDailyRequestLimit("growth")).toBe(200);
+    expect(managedAiUserDailyRequestLimit("scale")).toBe(300);
+    expect(managedAiUserDailyRequestLimit("ultra")).toBe(1_000);
   });
 
   it("chooses the highest account entitlement", () => {
@@ -39,7 +55,14 @@ describe("managed AI plans", () => {
     );
     expect(
       managedAiPlanTier((feature) =>
-        ["paid_ai_models", "managed_ai_scale"].includes(feature),
+        ["paid_ai_models", "managed_ai_growth"].includes(feature),
+      ),
+    ).toBe("growth");
+    expect(
+      managedAiPlanTier((feature) =>
+        ["paid_ai_models", "managed_ai_growth", "managed_ai_scale"].includes(
+          feature,
+        ),
       ),
     ).toBe("scale");
     expect(managedAiPlanTier(() => true)).toBe("ultra");
@@ -78,6 +101,13 @@ describe("managed AI plans", () => {
       limitTokens: 100_000,
       remainingTokens: 35_000,
       resetsAt: new Date("2026-09-01T00:00:00Z"),
+      planLimits: {
+        free: 100_000,
+        pro: 20_000_000,
+        growth: 60_000_000,
+        scale: 200_000_000,
+        ultra: 1_000_000_000,
+      },
     });
     expect(monthlyUsage.read).toHaveBeenCalledWith(db, {
       userId: "user_1",

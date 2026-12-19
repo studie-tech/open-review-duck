@@ -13,6 +13,12 @@ export interface MonthlyTokenUsage {
   /** Tokens already spent by jobs whose quota has not been settled yet. */
   runningTokens: number;
   /**
+   * Tokens live jobs may still spend: each one's reservation less what it has
+   * already spent. A new job is admitted only into what is left after these,
+   * so jobs running side by side cannot together spend past the allowance.
+   */
+  reservedTokens: number;
+  /**
    * Unsettled jobs that are still live. A run that was just started has spent
    * nothing yet, so this rather than `runningTokens` says whether usage is
    * about to move.
@@ -39,6 +45,15 @@ export async function readMonthlyTokenUsage(
   input: { userId: string; startsAt: Date; resetsAt: Date },
 ): Promise<MonthlyTokenUsage> {
   const job = sql.raw(`"${getTableName(aiJobs)}"`);
+  const spent = sql`greatest(
+    ${job}."inputTokens" + ${job}."outputTokens",
+    coalesce((
+      select sum(unsettled_child."inputTokens" + unsettled_child."outputTokens")
+      from ${job} as unsettled_child
+      where unsettled_child."parentJobId" = ${job}."id"
+    ), 0)
+  )`;
+  const live = sql`${job}."status" in ('queued', 'running', 'waiting_for_provider', 'streaming')`;
   const [row] = await db
     .select({
       settled: sql<string>`(
@@ -48,15 +63,12 @@ export async function readMonthlyTokenUsage(
           and ${aiUsage.day} >= ${input.startsAt}
           and ${aiUsage.day} < ${input.resetsAt}
       )`,
-      running: sql<string>`coalesce(sum(greatest(
-        ${job}."inputTokens" + ${job}."outputTokens",
-        coalesce((
-          select sum(unsettled_child."inputTokens" + unsettled_child."outputTokens")
-          from ${job} as unsettled_child
-          where unsettled_child."parentJobId" = ${job}."id"
-        ), 0)
-      )), 0)`,
-      active: sql<string>`count(*) filter (where ${job}."status" in ('queued', 'running', 'waiting_for_provider', 'streaming'))`,
+      running: sql<string>`coalesce(sum(${spent}), 0)`,
+      reserved: sql<string>`coalesce(sum(greatest(
+        0,
+        ${job}."reservedInputTokens" + ${job}."reservedOutputTokens" - ${spent}
+      )) filter (where ${live}), 0)`,
+      active: sql<string>`count(*) filter (where ${live})`,
     })
     .from(aiJobs)
     .where(
@@ -71,6 +83,7 @@ export async function readMonthlyTokenUsage(
   return {
     settledTokens: Number(row?.settled ?? 0),
     runningTokens: Number(row?.running ?? 0),
+    reservedTokens: Number(row?.reserved ?? 0),
     activeJobs: Number(row?.active ?? 0),
   };
 }

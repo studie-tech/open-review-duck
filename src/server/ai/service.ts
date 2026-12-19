@@ -26,6 +26,7 @@ import {
   type ManagedAiPlanTier,
   managedAiMonthlyTokenLimit,
   managedAiMonthWindow,
+  managedAiUserDailyRequestLimit,
   managedSaasModel,
 } from "~/server/ai/plan";
 import type { db as database } from "~/server/db";
@@ -36,7 +37,7 @@ import {
   snapshotListsUnit,
 } from "~/server/review/snapshot-units";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
-import { reviewJobTokenReservation } from "./turn-guards";
+import { jobTokenReservation } from "./turn-guards";
 import { nonReducingAiUsage, type TokenUsage } from "./usage";
 
 type Database = typeof database;
@@ -45,6 +46,13 @@ type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 export type { TokenUsage } from "./usage";
 
 export const CURRENT_AI_AGENT_VERSION = 14;
+
+/**
+ * The refusal a start gets while running work holds the rest of the month's
+ * allowance in reservation. It frees up as that work finishes or is stopped.
+ */
+export const MONTHLY_ALLOWANCE_RESERVED_MESSAGE =
+  "AI work that is still running holds the rest of your monthly tokens. Try again when it finishes.";
 
 /** The refusal a caller without a deep-review entitlement is told verbatim. */
 export const DEEP_REVIEW_UNENTITLED_MESSAGE =
@@ -57,6 +65,9 @@ export const AI_ASSISTANCE_OFF_MESSAGE =
 /**
  * Reports whether an account may run a deep review of a pull request.
  *
+ * Free accounts may when `MANAGED_AI_FREE_DEEP_REVIEW` allows it; the monthly
+ * allowance then bounds what their reviews can spend.
+ *
  * The disjunction is load-bearing rather than redundant. `jobScope` below
  * forces `subscribed` to false on a local deployment, because it is derived
  * from a Clerk entitlement and there is no Clerk on the appliance — so writing
@@ -67,7 +78,7 @@ export const AI_ASSISTANCE_OFF_MESSAGE =
  * and the appliance has none.
  */
 export function deepReviewAvailable(subscribed: boolean) {
-  return subscribed || isLocalDeployment();
+  return subscribed || env.MANAGED_AI_FREE_DEEP_REVIEW || isLocalDeployment();
 }
 
 /** Authorizes and resolves the immutable workspace, revision, and model scope. */
@@ -147,6 +158,7 @@ async function jobScope(
     model: selectedModel,
     provider,
     snapshot,
+    planTier,
     monthlyTokenLimit: managedAiMonthlyTokenLimit(planTier),
     maxReviewTokens: preference?.maxReviewTokens ?? null,
     useManagedQuota: !local,
@@ -154,13 +166,19 @@ async function jobScope(
   };
 }
 
-/** Records a start against daily request caps and the settled monthly token ceiling. */
+/**
+ * Records a start against the daily request caps and the monthly allowance.
+ *
+ * Returns how much of the allowance is left for the new job once spent tokens
+ * and the unspent reservations of jobs still running are taken off.
+ */
 async function reserveManagedQuota(
   tx: Transaction,
   input: {
     workspaceId: string;
     userId: string;
     requests: number;
+    planTier: ManagedAiPlanTier;
     monthlyTokenLimit: number;
   },
 ) {
@@ -174,22 +192,26 @@ async function reserveManagedQuota(
   await tx.execute(
     sql`select pg_advisory_xact_lock(hashtext(${`ai-quota:user:${input.userId}`}))`,
   );
-  const [daily] = await tx
-    .select({
-      requests: sum(aiUsage.requests),
-    })
-    .from(aiUsage)
-    .where(
-      and(
-        eq(aiUsage.workspaceId, input.workspaceId),
-        gte(aiUsage.day, dayStart),
-      ),
-    );
-  if (
-    Number(daily?.requests ?? 0) + input.requests >
-    env.MANAGED_AI_DAILY_REQUEST_LIMIT
-  ) {
-    throw new Error("Daily managed AI request limit reached");
+  // The shared workspace cap limits free use only: a paying account is held
+  // to its own daily cap and allowance, not to what its teammates spent.
+  if (input.planTier === "free") {
+    const [daily] = await tx
+      .select({
+        requests: sum(aiUsage.requests),
+      })
+      .from(aiUsage)
+      .where(
+        and(
+          eq(aiUsage.workspaceId, input.workspaceId),
+          gte(aiUsage.day, dayStart),
+        ),
+      );
+    if (
+      Number(daily?.requests ?? 0) + input.requests >
+      env.MANAGED_AI_DAILY_REQUEST_LIMIT
+    ) {
+      throw new Error("Daily managed AI request limit reached");
+    }
   }
   const [userDaily] = await tx
     .select({ requests: sum(aiUsage.requests) })
@@ -203,21 +225,27 @@ async function reserveManagedQuota(
     );
   if (
     Number(userDaily?.requests ?? 0) + input.requests >
-    env.MANAGED_AI_USER_DAILY_REQUEST_LIMIT
+    managedAiUserDailyRequestLimit(input.planTier)
   ) {
     throw new Error("Daily user AI request limit reached");
   }
-  // Running work counts too: a deep review settles only when it ends, so an
-  // allowance read from settled usage alone would admit new work for as long
-  // as a run that already crossed it keeps going.
+  // Running work counts too, both what it has spent and what it may still
+  // spend: a deep review settles only when it ends, so an allowance read from
+  // settled usage alone would admit new work for as long as a run that
+  // already crossed it keeps going.
   const monthly = await readMonthlyTokenUsage(tx, {
     userId: input.userId,
     startsAt: monthStart,
     resetsAt: monthEnd,
   });
-  const usedMonthlyTokens = monthly.settledTokens + monthly.runningTokens;
-  if (usedMonthlyTokens >= input.monthlyTokenLimit) {
+  const unspentAllowance =
+    input.monthlyTokenLimit - monthly.settledTokens - monthly.runningTokens;
+  if (unspentAllowance <= 0) {
     throw new Error("Monthly AI token limit reached");
+  }
+  const remainingAllowance = unspentAllowance - monthly.reservedTokens;
+  if (remainingAllowance <= 0) {
+    throw new Error(MONTHLY_ALLOWANCE_RESERVED_MESSAGE);
   }
   await tx
     .insert(aiUsage)
@@ -233,6 +261,7 @@ async function reserveManagedQuota(
         requests: sql`${aiUsage.requests} + ${input.requests}`,
       },
     });
+  return remainingAllowance;
 }
 
 /** Loads catalog pricing and rejects models that cannot run the investigation tools. */
@@ -407,18 +436,20 @@ export async function createAiJob(
       });
       if (existing) return existing;
     }
-    if (scope.useManagedQuota) {
-      await reserveManagedQuota(tx, {
-        workspaceId: scope.workspaceId,
-        userId: input.userId,
-        requests: 1,
-        monthlyTokenLimit: scope.monthlyTokenLimit,
-      });
-    }
-    const reservation =
-      input.kind === "review"
-        ? reviewJobTokenReservation(scope.maxReviewTokens)
-        : { input: 0, output: 0 };
+    const remainingAllowance = scope.useManagedQuota
+      ? await reserveManagedQuota(tx, {
+          workspaceId: scope.workspaceId,
+          userId: input.userId,
+          requests: 1,
+          planTier: scope.planTier,
+          monthlyTokenLimit: scope.monthlyTokenLimit,
+        })
+      : null;
+    const reservation = jobTokenReservation({
+      kind: input.kind,
+      maxReviewTokens: scope.maxReviewTokens,
+      remainingAllowance,
+    });
     const jobId = crypto.randomUUID();
     const [job] = await tx
       .insert(aiJobs)

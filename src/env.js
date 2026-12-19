@@ -83,16 +83,47 @@ export const env = createEnv({
       .int()
       .positive()
       .default(10),
+    MANAGED_AI_PAID_USER_DAILY_REQUEST_LIMIT: z.coerce
+      .number()
+      .int()
+      .positive()
+      .default(100),
+    MANAGED_AI_GROWTH_USER_DAILY_REQUEST_LIMIT: z.coerce
+      .number()
+      .int()
+      .positive()
+      .default(200),
+    MANAGED_AI_SCALE_USER_DAILY_REQUEST_LIMIT: z.coerce
+      .number()
+      .int()
+      .positive()
+      .default(300),
+    MANAGED_AI_ULTRA_USER_DAILY_REQUEST_LIMIT: z.coerce
+      .number()
+      .int()
+      .positive()
+      .default(1000),
     MANAGED_AI_FREE_MONTHLY_TOKEN_LIMIT: z.coerce
       .number()
       .int()
       .positive()
-      .default(100_000),
+      .default(5_000_000),
+    // Whether free accounts may run full pull-request reviews and publish
+    // their findings automatically, within the free monthly allowance.
+    MANAGED_AI_FREE_DEEP_REVIEW: z
+      .enum(["true", "false"])
+      .default("true")
+      .transform((value) => value === "true"),
     MANAGED_AI_PAID_MONTHLY_TOKEN_LIMIT: z.coerce
       .number()
       .int()
       .positive()
       .default(20_000_000),
+    MANAGED_AI_GROWTH_MONTHLY_TOKEN_LIMIT: z.coerce
+      .number()
+      .int()
+      .positive()
+      .default(60_000_000),
     MANAGED_AI_SCALE_MONTHLY_TOKEN_LIMIT: z.coerce
       .number()
       .int()
@@ -237,10 +268,21 @@ export const env = createEnv({
     MANAGED_AI_DAILY_REQUEST_LIMIT: process.env.MANAGED_AI_DAILY_REQUEST_LIMIT,
     MANAGED_AI_USER_DAILY_REQUEST_LIMIT:
       process.env.MANAGED_AI_USER_DAILY_REQUEST_LIMIT,
+    MANAGED_AI_PAID_USER_DAILY_REQUEST_LIMIT:
+      process.env.MANAGED_AI_PAID_USER_DAILY_REQUEST_LIMIT,
+    MANAGED_AI_GROWTH_USER_DAILY_REQUEST_LIMIT:
+      process.env.MANAGED_AI_GROWTH_USER_DAILY_REQUEST_LIMIT,
+    MANAGED_AI_SCALE_USER_DAILY_REQUEST_LIMIT:
+      process.env.MANAGED_AI_SCALE_USER_DAILY_REQUEST_LIMIT,
+    MANAGED_AI_ULTRA_USER_DAILY_REQUEST_LIMIT:
+      process.env.MANAGED_AI_ULTRA_USER_DAILY_REQUEST_LIMIT,
     MANAGED_AI_FREE_MONTHLY_TOKEN_LIMIT:
       process.env.MANAGED_AI_FREE_MONTHLY_TOKEN_LIMIT,
+    MANAGED_AI_FREE_DEEP_REVIEW: process.env.MANAGED_AI_FREE_DEEP_REVIEW,
     MANAGED_AI_PAID_MONTHLY_TOKEN_LIMIT:
       process.env.MANAGED_AI_PAID_MONTHLY_TOKEN_LIMIT,
+    MANAGED_AI_GROWTH_MONTHLY_TOKEN_LIMIT:
+      process.env.MANAGED_AI_GROWTH_MONTHLY_TOKEN_LIMIT,
     MANAGED_AI_SCALE_MONTHLY_TOKEN_LIMIT:
       process.env.MANAGED_AI_SCALE_MONTHLY_TOKEN_LIMIT,
     MANAGED_AI_ULTRA_MONTHLY_TOKEN_LIMIT:

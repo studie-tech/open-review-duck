@@ -7,10 +7,11 @@ import type { db as database } from "~/server/db";
 type Database = typeof database;
 
 export const PAID_AI_FEATURE = "paid_ai_models";
+export const GROWTH_AI_FEATURE = "managed_ai_growth";
 export const SCALE_AI_FEATURE = "managed_ai_scale";
 export const ULTRA_AI_FEATURE = "managed_ai_ultra";
 
-export type ManagedAiPlanTier = "free" | "pro" | "scale" | "ultra";
+export type ManagedAiPlanTier = "free" | "pro" | "growth" | "scale" | "ultra";
 
 /** Resolves the highest managed-AI entitlement attached to an account. */
 export function managedAiPlanTier(
@@ -18,6 +19,7 @@ export function managedAiPlanTier(
 ): ManagedAiPlanTier {
   if (hasFeature(ULTRA_AI_FEATURE)) return "ultra";
   if (hasFeature(SCALE_AI_FEATURE)) return "scale";
+  if (hasFeature(GROWTH_AI_FEATURE)) return "growth";
   if (hasFeature(PAID_AI_FEATURE)) return "pro";
   return "free";
 }
@@ -48,11 +50,45 @@ export function managedAiMonthlyTokenLimit(tier: ManagedAiPlanTier) {
       return env.MANAGED_AI_ULTRA_MONTHLY_TOKEN_LIMIT;
     case "scale":
       return env.MANAGED_AI_SCALE_MONTHLY_TOKEN_LIMIT;
+    case "growth":
+      return env.MANAGED_AI_GROWTH_MONTHLY_TOKEN_LIMIT;
     case "pro":
       return env.MANAGED_AI_PAID_MONTHLY_TOKEN_LIMIT;
     case "free":
       return env.MANAGED_AI_FREE_MONTHLY_TOKEN_LIMIT;
   }
+}
+
+/**
+ * Selects how many managed AI starts one account may make per workspace a day.
+ *
+ * The cap guards against runaway clients rather than rationing the plan, so it
+ * grows with the plan: the monthly token allowance is what a plan sells.
+ */
+export function managedAiUserDailyRequestLimit(tier: ManagedAiPlanTier) {
+  switch (tier) {
+    case "ultra":
+      return env.MANAGED_AI_ULTRA_USER_DAILY_REQUEST_LIMIT;
+    case "scale":
+      return env.MANAGED_AI_SCALE_USER_DAILY_REQUEST_LIMIT;
+    case "growth":
+      return env.MANAGED_AI_GROWTH_USER_DAILY_REQUEST_LIMIT;
+    case "pro":
+      return env.MANAGED_AI_PAID_USER_DAILY_REQUEST_LIMIT;
+    case "free":
+      return env.MANAGED_AI_USER_DAILY_REQUEST_LIMIT;
+  }
+}
+
+/** Lists every plan's monthly token allowance, for the plan picker's copy. */
+export function managedAiPlanTokenLimits() {
+  return {
+    free: managedAiMonthlyTokenLimit("free"),
+    pro: managedAiMonthlyTokenLimit("pro"),
+    growth: managedAiMonthlyTokenLimit("growth"),
+    scale: managedAiMonthlyTokenLimit("scale"),
+    ultra: managedAiMonthlyTokenLimit("ultra"),
+  } satisfies Record<ManagedAiPlanTier, number>;
 }
 
 /**
@@ -86,5 +122,6 @@ export async function managedAiPlanUsage(
     limitTokens,
     remainingTokens: Math.max(0, limitTokens - usedTokens),
     resetsAt,
+    planLimits: managedAiPlanTokenLimits(),
   };
 }

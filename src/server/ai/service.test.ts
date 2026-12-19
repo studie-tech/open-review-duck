@@ -7,6 +7,20 @@ const mocks = vi.hoisted(() => ({
   unitLookup: vi.fn(),
 }));
 
+const freeDeepReview = vi.hoisted(() => ({ enabled: false }));
+
+vi.mock("~/env", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("~/env")>();
+  return {
+    env: new Proxy(actual.env, {
+      get: (target, key, receiver) =>
+        key === "MANAGED_AI_FREE_DEEP_REVIEW"
+          ? freeDeepReview.enabled
+          : Reflect.get(target, key, receiver),
+    }),
+  };
+});
+
 vi.mock("~/server/ai/plan", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/server/ai/plan")>()),
   managedSaasModel: () => "test-model",
@@ -78,6 +92,7 @@ function jobInput(
 
 beforeEach(() => {
   mocks.isLocalDeployment.mockReturnValue(false);
+  freeDeepReview.enabled = false;
 });
 
 describe("deep review entitlement", () => {
@@ -87,6 +102,11 @@ describe("deep review entitlement", () => {
 
   it("refuses an unsubscribed hosted account", () => {
     expect(deepReviewAvailable(false)).toBe(false);
+  });
+
+  it("admits an unsubscribed hosted account when free review is on", () => {
+    freeDeepReview.enabled = true;
+    expect(deepReviewAvailable(false)).toBe(true);
   });
 
   it("admits the local appliance, which can never report a subscription", () => {
