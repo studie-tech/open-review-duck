@@ -146,11 +146,6 @@ describe("snapshots stored as versions alone", () => {
       ]),
     );
     const { snapshotId } = await syncRepositoryBranch(db, fixture.monitorId);
-    const [snapshot] = await db
-      .select({ unitStorage: reviewSnapshots.unitStorage })
-      .from(reviewSnapshots)
-      .where(eq(reviewSnapshots.id, snapshotId));
-    expect(snapshot?.unitStorage).toBe(3);
     published.push(snapshotId);
     return snapshotId;
   }
@@ -503,7 +498,6 @@ describe("snapshots stored as versions alone", () => {
         headSha: current.headSha,
         baseSha: current.baseSha,
         version: current.version + 1,
-        unitStorage: 3,
       });
     };
     try {

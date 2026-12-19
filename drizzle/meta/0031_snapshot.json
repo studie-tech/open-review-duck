@@ -6203,13 +6203,6 @@
           "notNull": true,
           "default": 1
         },
-        "unitStorage": {
-          "name": "unitStorage",
-          "type": "smallint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 3
-        },
         "reviewableUnitCount": {
           "name": "reviewableUnitCount",
           "type": "integer",
