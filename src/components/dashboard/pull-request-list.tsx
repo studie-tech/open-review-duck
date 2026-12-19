@@ -286,12 +286,12 @@ export function PullRequestList({
                         {pullRequest.repositoryName} #{pullRequest.number}
                       </span>
                     </span>
-                    <span className="col-span-full block text-sm leading-5 font-medium @xl/prlist:mt-1.5 @xl/prlist:truncate">
+                    <span className="col-span-full block text-sm leading-5 font-medium break-words @xl/prlist:mt-1.5">
                       {pullRequest.title}
                     </span>
                     <span className="text-mist col-span-full flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[11px] leading-4 @xl/prlist:mt-1.5">
                       <span
-                        className="flex min-w-0 max-w-full items-center gap-1.5 @xl/prlist:max-w-[min(28rem,55%)]"
+                        className="flex min-w-0 max-w-full items-center gap-1.5"
                         title={`${pullRequest.sourceBranch} → ${pullRequest.targetBranch}`}
                       >
                         <GitBranch
@@ -299,7 +299,7 @@ export function PullRequestList({
                           className="size-3 shrink-0 text-fog"
                         />
                         <span className="sr-only">Source branch</span>
-                        <span className="min-w-0 font-mono break-all @xl/prlist:truncate @xl/prlist:break-normal">
+                        <span className="min-w-0 font-mono break-all">
                           {pullRequest.sourceBranch}
                         </span>
                         <ArrowRight
@@ -307,7 +307,7 @@ export function PullRequestList({
                           className="size-3 shrink-0 text-fog"
                         />
                         <span className="sr-only">into target branch</span>
-                        <span className="max-w-[40%] shrink-0 truncate font-mono @xl/prlist:max-w-28">
+                        <span className="min-w-0 font-mono break-all">
                           {pullRequest.targetBranch}
                         </span>
                       </span>
