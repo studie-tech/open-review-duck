@@ -526,13 +526,12 @@ async function timedPublication(label: string) {
   const wal = await walSince(walAtSaving);
   const [stored] = await db
     .select({
-      unitStorage: reviewSnapshots.unitStorage,
       versions: sql<number>`(select coalesce(sum(cardinality(${snapshotFiles.unitIds})), 0)::int from ${snapshotFiles} where ${eq(snapshotFiles.snapshotId, reviewSnapshots.id)})`,
     })
     .from(reviewSnapshots)
     .where(eq(reviewSnapshots.id, result.snapshotId));
   report(
-    `publish ${label}: ${Math.round(endedAt - savingAt)} ms publication, ${Math.round(endedAt - startedAt)} ms whole sync, ${(wal / 1024 / 1024).toFixed(1)} MB write-ahead log; unitStorage ${stored?.unitStorage}, ${stored?.versions} members`,
+    `publish ${label}: ${Math.round(endedAt - savingAt)} ms publication, ${Math.round(endedAt - startedAt)} ms whole sync, ${(wal / 1024 / 1024).toFixed(1)} MB write-ahead log; ${stored?.versions} members`,
   );
   return result;
 }

@@ -231,11 +231,6 @@ describe("repository branch synchronization", () => {
     expect(changed?.requiresReReview).toBe(true);
     // The snapshot is stored as versions alone, so carrying a sign-off
     // writes nothing: the reviewer still holds one sign-off per unit.
-    const [stored] = await db
-      .select({ unitStorage: reviewSnapshots.unitStorage })
-      .from(reviewSnapshots)
-      .where(eq(reviewSnapshots.id, next.snapshotId));
-    expect(stored?.unitStorage).toBe(3);
     const reviewer = await db
       .select({ id: signOffs.id })
       .from(signOffs)

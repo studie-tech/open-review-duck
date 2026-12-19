@@ -131,7 +131,6 @@ async function publish(sha: string, revisions = new Map<number, number>()) {
     where: eq(reviewSnapshots.id, result.snapshotId),
   });
   if (!snapshot) throw new Error("expected a published snapshot");
-  expect(snapshot.unitStorage).toBe(3);
   return snapshot;
 }
 
@@ -200,7 +199,6 @@ async function expectListedVersions(
   const snapshot = await db.query.reviewSnapshots.findFirst({
     where: eq(reviewSnapshots.id, snapshotId),
   });
-  expect(snapshot?.unitStorage).toBe(3);
   const previousKeys = new Set(
     previousSnapshotId ? (await versionIdByKey(previousSnapshotId)).keys() : [],
   );

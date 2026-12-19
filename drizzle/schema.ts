@@ -715,11 +715,6 @@ export const reviewSnapshots = createTable(
     version: integer().notNull(),
     analysisVersion: integer().notNull().default(1),
     /**
-     * How this snapshot's units are stored: 3, in the unit arrays of its
-     * `snapshot_file` rows, which name `review_unit_version` rows.
-     */
-    unitStorage: smallint().notNull().default(3),
-    /**
      * Units a reviewer can sign off, which leaves out whole-file context
      * units. Null when the snapshot was published without counting them.
      */

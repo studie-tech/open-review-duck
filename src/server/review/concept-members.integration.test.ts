@@ -372,7 +372,6 @@ describe("concept members", () => {
         headSha: published.headSha,
         baseSha: published.baseSha,
         version: published.version + 1,
-        unitStorage: published.unitStorage,
       })
       .returning({ id: reviewSnapshots.id });
     if (!reanalysis) throw new Error("expected the reanalysis snapshot");
