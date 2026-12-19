@@ -69,6 +69,7 @@ vi.mock("~/server/deployment", () => ({
 }));
 vi.mock("~/server/ai/plan", () => ({
   managedAiMonthlyTokenLimit: () => 1_000_000,
+  managedAiUserDailyRequestLimit: () => 1_000,
   managedAiMonthWindow: (now: Date) => ({
     startsAt: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)),
     resetsAt: new Date(

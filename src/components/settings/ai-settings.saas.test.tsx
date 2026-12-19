@@ -50,6 +50,13 @@ const freeUsage: PlanUsage = {
   limitTokens: 100_000,
   remainingTokens: 87_500,
   resetsAt: new Date("2026-09-01T00:00:00Z"),
+  planLimits: {
+    free: 100_000,
+    pro: 20_000_000,
+    growth: 60_000_000,
+    scale: 200_000_000,
+    ultra: 1_000_000_000,
+  },
 };
 
 /** Renders SaaS settings with concise configuration and usage variations. */
@@ -163,7 +170,7 @@ describe("SaasAiSettings", () => {
       }),
     ).toBeDisabled();
     expect(
-      screen.getByText(/Pull-request review is a Pro capability/),
+      screen.getByText(/Pull-request review needs a paid plan/),
     ).toBeVisible();
     expect(
       screen.getByRole("button", { name: "Save preferences" }),
@@ -252,7 +259,7 @@ describe("SaasAiSettings", () => {
     );
   });
 
-  it("shows subscription management without the upgrade table for Pro", () => {
+  it("shows subscription management and the plan picker for Pro", async () => {
     renderSaasSettings({
       configuration: {
         mode: "automatic",
@@ -285,12 +292,31 @@ describe("SaasAiSettings", () => {
       }),
     ).toBeEnabled();
     expect(
-      screen.queryByText(/Pull-request review is a Pro capability/),
+      screen.queryByText(/Pull-request review needs a paid plan/),
     ).not.toBeInTheDocument();
-    expect(screen.queryByTestId("clerk-pricing-table")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Change plan" })).toBeVisible();
+    expect(screen.getByText(/^You are on Pro\./)).toBeVisible();
+    expect(await screen.findByTestId("clerk-pricing-table")).toBeVisible();
+  });
+
+  it("describes each plan from the allowances the server enforces", () => {
+    renderSaasSettings({
+      usage: {
+        planLimits: {
+          free: 250_000,
+          pro: 12_000_000,
+          growth: 30_000_000,
+          scale: 60_000_000,
+          ultra: 125_000_000,
+        },
+      },
+    });
+
     expect(
-      screen.queryByRole("heading", { name: "Plans" }),
-    ).not.toBeInTheDocument();
+      screen.getByText(
+        "The free plan includes 250,000 managed AI tokens a month. Paid plans include 12 million tokens a month on Pro ($20), 30 million on Growth ($50), 60 million on Scale ($100), or 125 million on Ultra ($200), priced in USD. You can change or cancel at any time.",
+      ),
+    ).toBeVisible();
   });
 
   it("validates and normalizes the token cap before saving", async () => {

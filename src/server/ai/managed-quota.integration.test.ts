@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { and, eq, inArray } from "drizzle-orm";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   aiJobs,
   aiUsage,
@@ -23,6 +31,8 @@ vi.mock("~/server/deployment", () => ({
 
 vi.mock("~/server/ai/plan", () => ({
   managedAiMonthlyTokenLimit: () => 100_000,
+  managedAiUserDailyRequestLimit: (tier: string) =>
+    tier === "free" ? 10 : 100,
   managedAiMonthWindow: (now: Date) => ({
     startsAt: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)),
     resetsAt: new Date(
@@ -34,10 +44,15 @@ vi.mock("~/server/ai/plan", () => ({
 
 import { insertUnits } from "~/test/unit-storage";
 import { readMonthlyTokenUsage } from "./monthly-usage";
-import { createAiJob, settleAiJobQuota } from "./service";
+import {
+  createAiJob,
+  MONTHLY_ALLOWANCE_RESERVED_MESSAGE,
+  settleAiJobQuota,
+} from "./service";
 
 const fixture = {
   userId: `managed-quota-${randomUUID()}`,
+  teammateId: `managed-quota-teammate-${randomUUID()}`,
   workspaceId: randomUUID(),
   connectionId: randomUUID(),
   repositoryId: randomUUID(),
@@ -56,7 +71,9 @@ beforeAll(async () => {
     supportsTools: true,
     synchronizedAt: new Date(),
   });
-  await db.insert(users).values({ id: fixture.userId });
+  await db
+    .insert(users)
+    .values([{ id: fixture.userId }, { id: fixture.teammateId }]);
   await db.insert(workspaces).values({
     id: fixture.workspaceId,
     ownerId: fixture.userId,
@@ -124,7 +141,9 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await db.delete(users).where(eq(users.id, fixture.userId));
+  await db
+    .delete(users)
+    .where(inArray(users.id, [fixture.userId, fixture.teammateId]));
   await db.delete(managedAiModels).where(eq(managedAiModels.modelId, modelId));
 });
 
@@ -141,6 +160,50 @@ function explainInput() {
     unitId: fixture.unitId,
     userId: fixture.userId,
   };
+}
+
+/**
+ * Stops the jobs earlier tests left queued.
+ *
+ * Each managed start reserves part of the allowance until it ends, so a job
+ * a previous test created would otherwise hold tokens the next test needs.
+ */
+beforeEach(async () => {
+  await db
+    .update(aiJobs)
+    .set({ status: "cancelled" })
+    .where(
+      and(
+        eq(aiJobs.userId, fixture.userId),
+        inArray(aiJobs.status, [
+          "queued",
+          "running",
+          "waiting_for_provider",
+          "streaming",
+        ]),
+      ),
+    );
+});
+
+/** Sets the fixture user's usage for today in the shared workspace. */
+async function setTodayUsage(values: {
+  requests?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+}) {
+  const row = { requests: 0, inputTokens: 0, outputTokens: 0, ...values };
+  await db
+    .insert(aiUsage)
+    .values({
+      workspaceId: fixture.workspaceId,
+      userId: fixture.userId,
+      day: utcDayStart(),
+      ...row,
+    })
+    .onConflictDoUpdate({
+      target: [aiUsage.workspaceId, aiUsage.userId, aiUsage.day],
+      set: row,
+    });
 }
 
 /** Returns midnight UTC for the current day, matching reserveManagedQuota. */
@@ -221,6 +284,93 @@ describe("managed AI quota", () => {
     await expect(createAiJob(db, explainInput())).rejects.toThrow(
       "Monthly AI token limit reached",
     );
+  });
+
+  it("bounds a job's reservation by what is left of the allowance", async () => {
+    await setTodayUsage({ inputTokens: 50_000, outputTokens: 20_000 });
+
+    const job = await createAiJob(db, explainInput());
+
+    expect(job.reservedInputTokens + job.reservedOutputTokens).toBe(30_000);
+  });
+
+  it("refuses a start while running work holds the rest of the allowance", async () => {
+    await setTodayUsage({ inputTokens: 50_000, outputTokens: 20_000 });
+    await createAiJob(db, explainInput());
+
+    await expect(createAiJob(db, explainInput())).rejects.toThrow(
+      MONTHLY_ALLOWANCE_RESERVED_MESSAGE,
+    );
+  });
+
+  it("holds concurrent starts to one allowance between them", async () => {
+    await setTodayUsage({ inputTokens: 50_000, outputTokens: 20_000 });
+
+    const results = await Promise.allSettled([
+      createAiJob(db, explainInput()),
+      createAiJob(db, explainInput()),
+      createAiJob(db, explainInput()),
+    ]);
+
+    const jobs = results.flatMap((result) =>
+      result.status === "fulfilled" ? [result.value] : [],
+    );
+    expect(jobs).toHaveLength(1);
+    expect(
+      jobs.reduce(
+        (total, job) =>
+          total + job.reservedInputTokens + job.reservedOutputTokens,
+        0,
+      ),
+    ).toBe(30_000);
+  });
+
+  it("holds free starts to the workspace cap but not paid ones", async () => {
+    await setTodayUsage({});
+    await db
+      .insert(aiUsage)
+      .values({
+        workspaceId: fixture.workspaceId,
+        userId: fixture.teammateId,
+        day: utcDayStart(),
+        requests: 40,
+      })
+      .onConflictDoUpdate({
+        target: [aiUsage.workspaceId, aiUsage.userId, aiUsage.day],
+        set: { requests: 40 },
+      });
+    try {
+      await expect(createAiJob(db, explainInput())).rejects.toThrow(
+        "Daily managed AI request limit reached",
+      );
+      await expect(
+        createAiJob(db, {
+          ...explainInput(),
+          subscribed: true,
+          planTier: "pro",
+        }),
+      ).resolves.toMatchObject({ status: "queued" });
+    } finally {
+      await db
+        .delete(aiUsage)
+        .where(
+          and(
+            eq(aiUsage.workspaceId, fixture.workspaceId),
+            eq(aiUsage.userId, fixture.teammateId),
+          ),
+        );
+    }
+  });
+
+  it("lets a paid account start past the free daily cap", async () => {
+    await setTodayUsage({ requests: 10 });
+
+    await expect(createAiJob(db, explainInput())).rejects.toThrow(
+      "Daily user AI request limit reached",
+    );
+    await expect(
+      createAiJob(db, { ...explainInput(), subscribed: true, planTier: "pro" }),
+    ).resolves.toMatchObject({ status: "queued" });
   });
 
   it("settles usage once and ignores a second settle", async () => {
@@ -335,6 +485,7 @@ describe("managed AI quota", () => {
         await expect(monthlyUsage()).resolves.toEqual({
           settledTokens: 0,
           runningTokens: 100_000,
+          reservedTokens: 0,
           activeJobs: idle + 1,
         });
         await expect(createAiJob(db, explainInput())).rejects.toThrow(
@@ -358,6 +509,7 @@ describe("managed AI quota", () => {
         await expect(monthlyUsage()).resolves.toEqual({
           settledTokens: 0,
           runningTokens: 50_000,
+          reservedTokens: 0,
           activeJobs: idle + 1,
         });
 
@@ -371,6 +523,7 @@ describe("managed AI quota", () => {
         await expect(monthlyUsage()).resolves.toEqual({
           settledTokens: 50_000,
           runningTokens: 0,
+          reservedTokens: 0,
           activeJobs: idle,
         });
       } finally {

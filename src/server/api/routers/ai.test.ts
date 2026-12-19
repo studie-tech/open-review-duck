@@ -33,6 +33,20 @@ const mocks = vi.hoisted(() => {
   };
 });
 
+const freeDeepReview = vi.hoisted(() => ({ enabled: false }));
+
+vi.mock("~/env", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("~/env")>();
+  return {
+    env: new Proxy(actual.env, {
+      get: (target, key, receiver) =>
+        key === "MANAGED_AI_FREE_DEEP_REVIEW"
+          ? freeDeepReview.enabled
+          : Reflect.get(target, key, receiver),
+    }),
+  };
+});
+
 vi.mock("~/server/deployment", () => ({
   isLocalDeployment: mocks.isLocalDeployment,
 }));
@@ -75,6 +89,7 @@ vi.mock("~/server/ai/plan", () => ({
   managedSaasModel: () => "managed-model",
   managedAiPlanUsage: vi.fn(),
   managedAiMonthlyTokenLimit: () => 100_000,
+  managedAiUserDailyRequestLimit: () => 1_000,
   managedAiMonthWindow: () => ({ startsAt: new Date(), resetsAt: new Date() }),
 }));
 // Partial: `createAiJob` stays real so the refusal it throws is the one the
@@ -167,6 +182,7 @@ beforeEach(() => {
   mocks.order.length = 0;
   vi.clearAllMocks();
   mocks.isLocalDeployment.mockReturnValue(false);
+  freeDeepReview.enabled = false;
   mocks.personalWorkspace.mockResolvedValue(mocks.workspace);
   mocks.requireAdmin.mockResolvedValue(mocks.workspace);
 });
@@ -183,6 +199,14 @@ describe("ai.configuration deep review availability", () => {
     const { db } = createFakeDb();
     await expect(caller(db, false).configuration()).resolves.toMatchObject({
       deepReviewAvailable: false,
+    });
+  });
+
+  it("advertises deep review to a free account when free review is on", async () => {
+    freeDeepReview.enabled = true;
+    const { db } = createFakeDb();
+    await expect(caller(db, false).configuration()).resolves.toMatchObject({
+      deepReviewAvailable: true,
     });
   });
 

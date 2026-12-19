@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  ASSISTANT_JOB_TOKEN_RESERVATION,
   acceptFirstFinalSubmission,
   boundedTurnOutput,
   estimatePendingInputTokens,
-  reviewJobTokenReservation,
+  jobTokenReservation,
 } from "./turn-guards";
 
 describe("AI turn guards", () => {
@@ -81,19 +82,74 @@ describe("AI turn guards", () => {
   });
 });
 
-describe("reviewJobTokenReservation", () => {
-  it("stores no cap when the reviewer left the field empty", () => {
-    expect(reviewJobTokenReservation(null)).toEqual({ input: 0, output: 0 });
-    expect(reviewJobTokenReservation(undefined)).toEqual({
-      input: 0,
-      output: 0,
-    });
+describe("jobTokenReservation", () => {
+  it("stores no cap for a self-hosted job without a review cap", () => {
+    for (const maxReviewTokens of [null, undefined, 0]) {
+      expect(
+        jobTokenReservation({
+          kind: "review",
+          maxReviewTokens,
+          remainingAllowance: null,
+        }),
+      ).toEqual({ input: 0, output: 0 });
+    }
+    expect(
+      jobTokenReservation({
+        kind: "explain",
+        maxReviewTokens: 50_000,
+        remainingAllowance: null,
+      }),
+    ).toEqual({ input: 0, output: 0 });
   });
 
-  it("stores a positive cap on the job input reservation", () => {
-    expect(reviewJobTokenReservation(50_000)).toEqual({
-      input: 50_000,
-      output: 0,
-    });
+  it("stores the reviewer's cap on a self-hosted review", () => {
+    expect(
+      jobTokenReservation({
+        kind: "review",
+        maxReviewTokens: 50_000,
+        remainingAllowance: null,
+      }),
+    ).toEqual({ input: 50_000, output: 0 });
+  });
+
+  it("bounds a managed review by what is left of the allowance", () => {
+    expect(
+      jobTokenReservation({
+        kind: "review",
+        maxReviewTokens: null,
+        remainingAllowance: 3_000_000,
+      }),
+    ).toEqual({ input: 3_000_000, output: 0 });
+    expect(
+      jobTokenReservation({
+        kind: "review",
+        maxReviewTokens: 50_000,
+        remainingAllowance: 3_000_000,
+      }),
+    ).toEqual({ input: 50_000, output: 0 });
+    expect(
+      jobTokenReservation({
+        kind: "review",
+        maxReviewTokens: 5_000_000,
+        remainingAllowance: 12_345,
+      }),
+    ).toEqual({ input: 12_345, output: 0 });
+  });
+
+  it("keeps a managed question small so other work can still start", () => {
+    expect(
+      jobTokenReservation({
+        kind: "explain",
+        maxReviewTokens: null,
+        remainingAllowance: 20_000_000,
+      }),
+    ).toEqual({ input: ASSISTANT_JOB_TOKEN_RESERVATION, output: 0 });
+    expect(
+      jobTokenReservation({
+        kind: "explain",
+        maxReviewTokens: 50_000,
+        remainingAllowance: 80_000,
+      }),
+    ).toEqual({ input: 80_000, output: 0 });
   });
 });

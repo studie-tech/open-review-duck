@@ -145,6 +145,13 @@ describe("SettingsOverview", () => {
           limitTokens: 100_000,
           remainingTokens: 75_000,
           resetsAt: new Date("2026-09-01T00:00:00Z"),
+          planLimits: {
+            free: 100_000,
+            pro: 20_000_000,
+            growth: 60_000_000,
+            scale: 200_000_000,
+            ultra: 1_000_000_000,
+          },
         }}
       />,
     );

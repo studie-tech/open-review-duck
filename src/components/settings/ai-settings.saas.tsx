@@ -36,17 +36,17 @@ const saasPreferenceDeployment = {
   deepReviewDescription: {
     available: "Request evidence-backed findings after a new revision syncs.",
     unavailable:
-      "Pull-request review is a Pro capability. A full review fans out one agent per changed file, which the free monthly token allowance cannot fund.",
+      "Pull-request review needs a paid plan. A full review fans out one agent per changed file.",
   },
   autoPublishDescription: {
     available:
       "Post each publishable finding to the pull request when a review finishes. Leave this off to validate findings first.",
     unavailable:
-      "Publishing findings automatically is a Pro capability. Free accounts review and post each finding themselves.",
+      "Publishing findings automatically needs a paid plan. Free accounts review and post each finding themselves.",
   },
   tokenCapDescription:
-    "Optional cap on one review. Leave empty for no limit. New reviews cannot start after your monthly plan tokens are used up.",
-  unavailableBadge: "Pro",
+    "Optional cap on one review. Leave empty to let a review use what is left of your monthly plan tokens. Work stops when they run out.",
+  unavailableBadge: "Paid",
 } as const;
 
 const pricingTableFallback = (
@@ -81,9 +81,31 @@ const AiPlansPricingTable = dynamic(
 const planDetails = {
   free: { name: "Free", monthlyPrice: null },
   pro: { name: "Pro", monthlyPrice: 20 },
+  growth: { name: "Growth", monthlyPrice: 50 },
   scale: { name: "Scale", monthlyPrice: 100 },
   ultra: { name: "Ultra", monthlyPrice: 200 },
 } as const;
+
+const paidPlanTiers = ["pro", "growth", "scale", "ultra"] as const;
+
+const allowanceFormat = new Intl.NumberFormat("en-US", {
+  notation: "compact",
+  compactDisplay: "long",
+  maximumFractionDigits: 1,
+});
+
+/** Spells an allowance out for prose: "100,000" or "20 million". */
+function allowanceLabel(tokens: number) {
+  return tokens >= 1_000_000
+    ? allowanceFormat.format(tokens)
+    : tokens.toLocaleString("en-US");
+}
+
+/** Joins phrases as prose: "a", "a or b", "a, b, or c". */
+function listOr(items: readonly string[]) {
+  if (items.length <= 2) return items.join(" or ");
+  return `${items.slice(0, -1).join(", ")}, or ${items.at(-1)}`;
+}
 
 const tokenUses = [
   {
@@ -170,20 +192,20 @@ export function SaasAiSettings({
           </h1>
           <p className="text-mist mt-2 max-w-2xl text-sm leading-6">
             ReviewDuck manages one privacy-protected model for every account.
-            Your plan controls how many tokens you can use each month. A review
-            that is already running can finish even if it crosses that monthly
-            allowance.
+            Your plan controls how many tokens you can use each month. Work that
+            is running when the allowance runs out stops there, and the
+            allowance resets at the start of each month.
           </p>
         </div>
-        {usage.subscribed ? (
-          <ManageSubscriptionButton />
-        ) : (
+        <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row">
+          {usage.subscribed && <ManageSubscriptionButton />}
           <Button asChild variant="secondary" className="w-full sm:w-auto">
             <a href="#plans">
-              View plans <ArrowUpRight className="size-4" />
+              {usage.subscribed ? "Change plan" : "View plans"}{" "}
+              <ArrowUpRight className="size-4" />
             </a>
           </Button>
-        )}
+        </div>
       </div>
 
       <div className="mt-8 grid gap-4 lg:grid-cols-2 lg:items-stretch">
@@ -349,31 +371,37 @@ export function SaasAiSettings({
       )}
       {leaveGuard}
 
-      {!usage.subscribed && (
-        <section
-          id="plans"
-          aria-labelledby="ai-plans-heading"
-          className="mt-4 scroll-mt-32 md:scroll-mt-20"
-        >
-          <div className="bg-surface/70 overflow-hidden rounded-2xl border border-line">
-            <div className="border-b border-line px-5 py-5 sm:px-6">
-              <h2 id="ai-plans-heading" className="text-base font-medium">
-                Plans
-              </h2>
-              <p className="text-mist mt-1 max-w-2xl text-sm leading-6">
-                Choose 20 million, 200 million, or 1 billion managed AI tokens
-                per month. Plans start at $20 USD and can be managed here at any
-                time.
-              </p>
-            </div>
-            <div className="p-5 sm:p-6">
-              <div className="min-w-0 overflow-x-auto">
-                <AiPlansPricingTable fallback={pricingTableFallback} />
-              </div>
+      <section
+        id="plans"
+        aria-labelledby="ai-plans-heading"
+        className="mt-4 scroll-mt-32 md:scroll-mt-20"
+      >
+        <div className="bg-surface/70 overflow-hidden rounded-2xl border border-line">
+          <div className="border-b border-line px-5 py-5 sm:px-6">
+            <h2 id="ai-plans-heading" className="text-base font-medium">
+              {usage.subscribed ? "Change plan" : "Plans"}
+            </h2>
+            <p className="text-mist mt-1 max-w-3xl text-sm leading-6">
+              {usage.subscribed
+                ? `You are on ${currentPlan.name}. `
+                : `The free plan includes ${allowanceLabel(usage.planLimits.free)} managed AI tokens a month. `}
+              Paid plans include{" "}
+              {listOr(
+                paidPlanTiers.map(
+                  (tier, index) =>
+                    `${allowanceLabel(usage.planLimits[tier])}${index === 0 ? " tokens a month" : ""} on ${planDetails[tier].name} ($${planDetails[tier].monthlyPrice})`,
+                ),
+              )}
+              , priced in USD. You can change or cancel at any time.
+            </p>
+          </div>
+          <div className="p-5 sm:p-6">
+            <div className="min-w-0 overflow-x-auto">
+              <AiPlansPricingTable fallback={pricingTableFallback} />
             </div>
           </div>
-        </section>
-      )}
+        </div>
+      </section>
     </PageContainer>
   );
 }
