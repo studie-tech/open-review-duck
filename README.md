@@ -278,6 +278,31 @@ make start DEV_DATABASE_MANAGED=0 \
 Run `pnpm db:migrate` to apply committed migrations and `pnpm db:generate` to
 create a migration. Do not use schema push against a shared database.
 
+## Backend monitoring
+
+Configure a keyword monitor to GET `https://www.reviewduck.ai/api/health`
+every five minutes. Start an incident when `"healthy":true` is missing. This
+also catches an unexpected sign-in or error page that returns HTTP 200.
+The endpoint returns HTTP 503 when any required check fails. Open the URL
+to see which checks are false.
+
+- `postgres` tests the application connection. `migrations` checks every
+  committed Drizzle journal timestamp, and `schema` checks the tables and
+  columns declared by the running application. If a check fails after a
+  release, inspect the production migration logs and confirm the runtime and
+  migration connections target the same database. The probe never applies SQL
+  migrations. The Vercel production build runs them before building the app.
+- On hosted deployments, `clerk`, `storage` and `workflow` check access to the
+  Clerk instance, UploadThing usage and workflow store. `catalog` checks the
+  configured model in the application database, `openrouter` verifies access
+  and a positive credit balance, and `model` requires an available endpoint
+  with tool support. These checks do not run inference, test individual
+  workspace keys or dispatch a workflow.
+- Hosted service checks share results for up to 30 seconds per instance.
+  Database checks run on every request. Local installations keep using the
+  local objects directory and PostgreSQL workflow checks without contacting
+  hosted services.
+
 ## Releases and support
 
 Releases follow semantic versioning. Tagged builds publish signed amd64 and
