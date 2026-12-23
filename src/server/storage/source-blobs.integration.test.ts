@@ -302,6 +302,38 @@ describe("orphan source blob pruning", () => {
     expect(kept?.state).toBe("failed");
   });
 
+  it("pauses when the store refuses a whole batch", async () => {
+    const orphans = await oldOrphans(4);
+    const store = await sourceObjectStore();
+    const deleteMany = vi
+      .spyOn(store as BatchDeletingStore, "deleteMany")
+      .mockRejectedValue(new Error("simulated outage"));
+    const deleteOne = vi
+      .spyOn(store, "delete")
+      .mockRejectedValue(new Error("simulated outage"));
+
+    try {
+      const sweep = await pruneAllOrphanSourceBlobs(db, 3);
+      expect(sweep).toEqual({ deleted: 0, more: true });
+      expect(deleteMany).toHaveBeenCalledOnce();
+    } finally {
+      deleteMany.mockRestore();
+      deleteOne.mockRestore();
+    }
+    expect(await surviving(orphans)).toHaveLength(4);
+    await db
+      .update(sourceBlobs)
+      .set({ updatedAt: new Date(0) })
+      .where(
+        inArray(
+          sourceBlobs.id,
+          orphans.map(({ id }) => id),
+        ),
+      );
+    await pruneAllOrphanSourceBlobs(db, 10);
+    expect(await surviving(orphans)).toEqual([]);
+  });
+
   it("reports orphans left behind once its time runs out", async () => {
     await oldOrphans(2);
 

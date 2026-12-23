@@ -388,6 +388,7 @@ export async function pruneOrphanSourceBlobs(
   maximum = ORPHAN_BATCH_SIZE,
   deadline = Number.POSITIVE_INFINITY,
 ) {
+  if (Date.now() >= deadline) return 0;
   return (await pruneOrphanBatch(db, maximum, deadline)).deleted;
 }
 
@@ -407,7 +408,6 @@ async function pruneOrphanBatch(
   maximum: number,
   deadline: number,
 ): Promise<OrphanBatch> {
-  if (Date.now() >= deadline) return { claimed: 0, deleted: 0, released: 0 };
   await db.delete(syncArtifacts).where(sql`
     ${syncArtifacts.expiresAt} <= now() or exists (
       select 1 from open_review_duck_repository repository
@@ -494,12 +494,20 @@ async function pruneOrphanBatch(
    * upload. The row keeps the `updatedAt` it had, so the next sweep can claim
    * it again at once.
    */
-  const release = async (blob: (typeof claimed)[number]) => {
+  const release = async (
+    blob: (typeof claimed)[number],
+    { objectMayBeGone = false } = {},
+  ) => {
     released += 1;
     await db
       .update(sourceBlobs)
       .set({
-        state: blob.previousState === "ready" ? "ready" : ("failed" as const),
+        // A row whose object a failed batch request may have deleted must not
+        // be reused as ready without a store check.
+        state:
+          blob.previousState === "ready" && !objectMayBeGone
+            ? "ready"
+            : ("failed" as const),
         deletionLeaseToken: null,
         deletionLeaseExpiresAt: null,
         updatedAt: blob.previousUpdatedAt,
@@ -594,25 +602,41 @@ async function pruneOrphanBatch(
       let removed = 0;
       for (const blob of batch) {
         if (!ownedIds.has(blob.id)) continue;
-        if (Date.now() >= deadline) await release(blob);
-        else if (await remove(blob)) removed += 1;
+        if (Date.now() >= deadline) {
+          await release(blob, { objectMayBeGone: true });
+        } else if (await remove(blob)) removed += 1;
       }
       return removed;
     }
-    const removed = await db
-      .delete(sourceBlobs)
-      .where(
-        and(
-          inArray(
-            sourceBlobs.id,
-            owned.map(({ id }) => id),
-          ),
-          eq(sourceBlobs.state, "deleting"),
-          eq(sourceBlobs.deletionLeaseToken, deletionLeaseToken),
-        ),
-      )
-      .returning({ id: sourceBlobs.id });
-    return removed.length;
+    const stillOwned = and(
+      inArray(
+        sourceBlobs.id,
+        owned.map(({ id }) => id),
+      ),
+      eq(sourceBlobs.state, "deleting"),
+      eq(sourceBlobs.deletionLeaseToken, deletionLeaseToken),
+    );
+    try {
+      const removed = await db
+        .delete(sourceBlobs)
+        .where(stillOwned)
+        .returning({ id: sourceBlobs.id });
+      return removed.length;
+    } catch (cause) {
+      // The objects are gone; failed rows let a later upload restore them
+      // and the next sweep delete the rows.
+      await db
+        .update(sourceBlobs)
+        .set({
+          state: "failed",
+          error:
+            cause instanceof Error ? cause.message : "Source deletion failed",
+          deletionLeaseToken: null,
+          deletionLeaseExpiresAt: null,
+        })
+        .where(stillOwned);
+      return 0;
+    }
   };
   const store = claimed.length > 0 ? await sourceObjectStore() : undefined;
   const deleteMany = store?.deleteMany?.bind(store);
@@ -681,6 +705,9 @@ export async function pruneAllOrphanSourceBlobs(
     if (batch.claimed < batchSize) {
       return { deleted, more: batch.released > 0 };
     }
+    // A full batch that deleted nothing points at a store outage; the drain
+    // tries again after its pause rather than failing the whole backlog now.
+    if (batch.deleted === 0) return { deleted, more: true };
   }
   return { deleted, more: true };
 }
