@@ -669,7 +669,10 @@ async function pruneOrphanBatch(
       } else if (task.kind === "one") {
         if (await remove(task.blob)) deleted += 1;
       } else if (deleteMany) {
-        deleted += await removeBatch(task.blobs, deleteMany);
+        // Read the result before adding: `deleted +=` would read the count
+        // before the await and lose what other workers added meanwhile.
+        const removed = await removeBatch(task.blobs, deleteMany);
+        deleted += removed;
       }
     }
   };

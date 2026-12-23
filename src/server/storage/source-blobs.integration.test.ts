@@ -240,6 +240,13 @@ describe("orphan source blob pruning", () => {
     }
   });
 
+  it("counts every batch the workers delete at once", async () => {
+    const orphans = await oldOrphans(101);
+
+    expect(await pruneOrphanSourceBlobs(db, 101)).toBe(101);
+    expect(await surviving(orphans)).toEqual([]);
+  });
+
   it("deletes each object on its own when the batch request fails", async () => {
     const orphans = await oldOrphans(3);
     const store = await sourceObjectStore();
