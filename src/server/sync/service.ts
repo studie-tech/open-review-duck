@@ -1,4 +1,4 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import {
   providerConnections,
   pullRequests,
@@ -44,6 +44,10 @@ import {
   reviewSnapshotCanBeReused,
   revisionAfterAnalysis,
 } from "./revision";
+import {
+  latestPublishedSnapshot,
+  nextSnapshotVersion,
+} from "./snapshot-versions";
 
 type Database = typeof database;
 
@@ -111,10 +115,7 @@ export async function syncPullRequest(
   if (!connection) throw new Error("Provider connection not found");
   const provider = await providerForConnection(db, connection);
   const preexistingSnapshotQuery = observedPullRequest
-    ? db.query.reviewSnapshots.findFirst({
-        where: eq(reviewSnapshots.pullRequestId, observedPullRequest.id),
-        orderBy: [desc(reviewSnapshots.version)],
-      })
+    ? latestPublishedSnapshot(db, observedPullRequest.id)
     : Promise.resolve(undefined);
   let preexistingSourcesAvailable: boolean | undefined;
   await options?.onProgress?.(SYNC_PROGRESS.fetching);
@@ -383,10 +384,7 @@ export async function syncPullRequest(
       })
       .returning();
     if (!pullRequest) throw new Error("Could not save pull request");
-    const currentSnapshot = await tx.query.reviewSnapshots.findFirst({
-      where: eq(reviewSnapshots.pullRequestId, pullRequest.id),
-      orderBy: [desc(reviewSnapshots.version)],
-    });
+    const currentSnapshot = await latestPublishedSnapshot(tx, pullRequest.id);
     if (
       currentSnapshot?.headSha === confirmedRemote.headSha &&
       currentSnapshot.baseSha === confirmedRemote.baseSha &&
@@ -436,7 +434,7 @@ export async function syncPullRequest(
         pullRequestId: pullRequest.id,
         headSha: confirmedRemote.headSha,
         baseSha: confirmedRemote.baseSha,
-        version: (currentSnapshot?.version ?? 0) + 1,
+        version: await nextSnapshotVersion(tx, pullRequest.id),
         analysisVersion: CURRENT_ANALYSIS_VERSION,
         ...versions.counts,
       })
