@@ -210,6 +210,13 @@ export class UploadThingSourceObjectStore implements SourceObjectStore {
     await this.api.deleteFiles(objectKey);
   }
 
+  /** Deletes several objects with one provider request. */
+  async deleteMany(objectKeys: string[]) {
+    if (objectKeys.length === 0) return;
+    const { success } = await this.api.deleteFiles(objectKeys);
+    if (!success) throw new Error("UploadThing source deletion failed");
+  }
+
   /** Deletes a crashed upload whose provider key was never persisted. */
   async deleteByCustomId(customId: string) {
     await this.api.deleteFiles(customId, { keyType: "customId" });
