@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@workflow/world-postgres": "5.5.3",
+    "@workflow/world-postgres": "5.8.1",
     "drizzle-orm": "0.45.4",
     "pg": "8.23.1"
   }
