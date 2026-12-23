@@ -388,7 +388,26 @@ export async function pruneOrphanSourceBlobs(
   maximum = ORPHAN_BATCH_SIZE,
   deadline = Number.POSITIVE_INFINITY,
 ) {
-  if (Date.now() >= deadline) return 0;
+  return (await pruneOrphanBatch(db, maximum, deadline)).deleted;
+}
+
+/** What one orphan batch claimed, deleted and handed back at its deadline. */
+interface OrphanBatch {
+  claimed: number;
+  deleted: number;
+  released: number;
+}
+
+/**
+ * Claims up to `maximum` orphans and deletes them until the deadline,
+ * releasing the claims it had no time for.
+ */
+async function pruneOrphanBatch(
+  db: Database,
+  maximum: number,
+  deadline: number,
+): Promise<OrphanBatch> {
+  if (Date.now() >= deadline) return { claimed: 0, deleted: 0, released: 0 };
   await db.delete(syncArtifacts).where(sql`
     ${syncArtifacts.expiresAt} <= now() or exists (
       select 1 from open_review_duck_repository repository
@@ -401,8 +420,9 @@ export async function pruneOrphanSourceBlobs(
     const candidates = await tx.execute<{
       id: string;
       state: typeof sourceBlobs.$inferSelect.state;
+      updated_at: Date;
     }>(sql`
-      select blob.id, blob.state
+      select blob.id, blob.state, blob."updatedAt" as updated_at
       from open_review_duck_source_blob blob
       where blob."updatedAt" < now() - interval '1 hour'
         and (
@@ -442,8 +462,11 @@ export async function pruneOrphanSourceBlobs(
     `);
     if (candidates.rows.length === 0) return [];
     const ids = candidates.rows.map(({ id }) => id);
-    const previousStates = new Map(
-      candidates.rows.map(({ id, state }) => [id, state]),
+    const previous = new Map(
+      candidates.rows.map(({ id, state, updated_at }) => [
+        id,
+        { state, updatedAt: new Date(updated_at) },
+      ]),
     );
     const rows = await tx
       .update(sourceBlobs)
@@ -461,17 +484,25 @@ export async function pruneOrphanSourceBlobs(
       .returning();
     return rows.map((blob) => ({
       ...blob,
-      previousState: previousStates.get(blob.id) ?? "failed",
+      previousState: previous.get(blob.id)?.state ?? "failed",
+      previousUpdatedAt: previous.get(blob.id)?.updatedAt ?? blob.updatedAt,
     }));
   });
-  /** Releases one unprocessed deletion claim without reviving an expired upload. */
+  let released = 0;
+  /**
+   * Releases one unprocessed deletion claim without reviving an expired
+   * upload. The row keeps the `updatedAt` it had, so the next sweep can claim
+   * it again at once.
+   */
   const release = async (blob: (typeof claimed)[number]) => {
+    released += 1;
     await db
       .update(sourceBlobs)
       .set({
         state: blob.previousState === "ready" ? "ready" : ("failed" as const),
         deletionLeaseToken: null,
         deletionLeaseExpiresAt: null,
+        updatedAt: blob.previousUpdatedAt,
       })
       .where(
         and(
@@ -562,7 +593,9 @@ export async function pruneOrphanSourceBlobs(
       const ownedIds = new Set(owned.map(({ id }) => id));
       let removed = 0;
       for (const blob of batch) {
-        if (ownedIds.has(blob.id) && (await remove(blob))) removed += 1;
+        if (!ownedIds.has(blob.id)) continue;
+        if (Date.now() >= deadline) await release(blob);
+        else if (await remove(blob)) removed += 1;
       }
       return removed;
     }
@@ -622,7 +655,7 @@ export async function pruneOrphanSourceBlobs(
       worker,
     ),
   );
-  return deleted;
+  return { claimed: claimed.length, deleted, released };
 }
 
 /** Whether a bounded orphan sweep left orphans behind. */
@@ -640,9 +673,14 @@ export async function pruneAllOrphanSourceBlobs(
   const deadline = Date.now() + wallClockMilliseconds;
   let deleted = 0;
   while (Date.now() < deadline) {
-    const batchDeleted = await pruneOrphanSourceBlobs(db, batchSize, deadline);
-    deleted += batchDeleted;
-    if (batchDeleted < batchSize) return { deleted, more: false };
+    // A batch that claimed fewer than it asked for found every orphan there
+    // is; one the store refused, or one released at the deadline, does not
+    // mean the backlog ran out.
+    const batch = await pruneOrphanBatch(db, batchSize, deadline);
+    deleted += batch.deleted;
+    if (batch.claimed < batchSize) {
+      return { deleted, more: batch.released > 0 };
+    }
   }
   return { deleted, more: true };
 }
