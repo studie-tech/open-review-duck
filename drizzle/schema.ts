@@ -568,6 +568,12 @@ export const pullRequests = createTable(
       .notNull()
       .default(sql`'[]'::jsonb`),
     lastSyncedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+    /**
+     * When retention last deleted this ended pull request's review analysis.
+     * While it has no published snapshot, opening it rebuilds the analysis;
+     * null when that never happened.
+     */
+    archivedAt: timestamp({ withTimezone: true }),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp({ withTimezone: true })
       .notNull()

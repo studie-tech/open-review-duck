@@ -68,6 +68,7 @@ export function useReviewSynchronizationController({
   const [activeSyncId, setActiveSyncId] = useState<string>();
   const [loadingChanges, startLoadingChanges] = useTransition();
   const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [syncFailure, setSyncFailure] = useState<string>();
   const autoSyncedHeadSha = useRef<string | undefined>(undefined);
   const retryAfter = useRef(0);
   const failedAttempts = useRef(0);
@@ -179,6 +180,12 @@ export function useReviewSynchronizationController({
           );
       }
       setActiveSyncId(undefined);
+      setSyncFailure(
+        syncStatus.data?.error ??
+          (status === "cancelled"
+            ? "The synchronization was cancelled."
+            : "The synchronization failed."),
+      );
       void utils.review.activeSyncs.invalidate();
       sendReviewSession({ type: "SYNC_FINISHED" });
       toast.error(
@@ -229,6 +236,7 @@ export function useReviewSynchronizationController({
     }
     if (syncing || activeSyncId || queueInFlight.current) return false;
     queueInFlight.current = true;
+    setSyncFailure(undefined);
     if (!options?.silent) {
       failedAttempts.current = 0;
       retryAfter.current = 0;
@@ -248,6 +256,9 @@ export function useReviewSynchronizationController({
       return true;
     } catch (cause) {
       sendReviewSession({ type: "SYNC_FINISHED" });
+      setSyncFailure(
+        cause instanceof Error ? cause.message : "The synchronization failed.",
+      );
       toast.error(
         `Could not queue ${providerLabel(pullRequest.provider)} synchronization`,
         {
@@ -374,6 +385,8 @@ export function useReviewSynchronizationController({
     markUpdateAvailable: () => setUpdateAvailable(true),
     resetReview,
     syncExternalData,
+    /** Why the last synchronization this page started did not finish. */
+    syncFailure,
     syncDetail:
       syncStatus.isError && activeSyncId
         ? "Could not read synchronization progress. Click to reconnect to the running job."

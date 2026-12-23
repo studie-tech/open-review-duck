@@ -11,6 +11,7 @@ import {
   like,
   lt,
   or,
+  type SQL,
   sql,
 } from "drizzle-orm";
 import {
@@ -18,9 +19,11 @@ import {
   pullRequests,
   rateLimits,
   repositories,
+  repositoryBranchMonitors,
   reviewSnapshots,
   reviewUnitVersions,
 } from "@/drizzle/schema";
+import { ARCHIVE_AFTER_DAYS } from "~/lib/review-archive";
 import type { db as database } from "~/server/db";
 import {
   adaptiveBatchSizes,
@@ -64,6 +67,12 @@ interface RetentionLimits {
   retentionDays: number;
   retentionSnapshots: number;
   now?: Date;
+  /**
+   * Set when the pull request has ended and its review may be archived: once
+   * its newest snapshot was created before this, every snapshot goes, the
+   * newest last. See {@link archiveCutoff}.
+   */
+  archiveBefore?: Date;
 }
 
 /** A snapshot a sweep has started deleting carries its version negated. */
@@ -151,6 +160,45 @@ function wantedSnapshots(
 }
 
 /**
+ * Reports whether retention archives this pull request's review: it has
+ * ended, and its newest snapshot is older than the archive limit.
+ */
+function archives(order: RetentionOrder, limits: RetentionLimits) {
+  return (
+    limits.archiveBefore !== undefined &&
+    order.newest.createdAt < limits.archiveBefore
+  );
+}
+
+/**
+ * The archive limit of one pull request, when retention may archive it: it
+ * was merged or closed, nothing changed on it for {@link ARCHIVE_AFTER_DAYS},
+ * no AI job ever ran on it, whose history archiving would delete, and it is
+ * not a monitored repository branch.
+ */
+async function archiveCutoff(tx: Transaction, pullRequestId: string) {
+  const cutoff = new Date(Date.now() - ARCHIVE_AFTER_DAYS * 86_400_000);
+  const [archivable] = await tx
+    .select({ id: pullRequests.id })
+    .from(pullRequests)
+    .where(
+      and(eq(pullRequests.id, pullRequestId), archivablePullRequest(cutoff)),
+    )
+    .limit(1);
+  return archivable ? cutoff : undefined;
+}
+
+/** Narrows pull requests to those {@link archiveCutoff} lets retention archive. */
+function archivablePullRequest(cutoff: Date | SQL) {
+  return and(
+    inArray(pullRequests.state, ["merged", "closed"]),
+    lt(pullRequests.updatedAt, cutoff),
+    sql`not exists (select 1 from ${aiJobs} where ${aiJobs.pullRequestId} = ${pullRequests.id})`,
+    sql`not exists (select 1 from ${repositoryBranchMonitors} where ${repositoryBranchMonitors.pullRequestId} = ${pullRequests.id})`,
+  );
+}
+
+/**
  * Decides whether retention deletes one published snapshot of a pull
  * request.
  *
@@ -173,6 +221,12 @@ export async function isSnapshotPrunable(
   snapshotId: string,
 ) {
   const order = retentionOrder(snapshots, limits);
+  if (order && archives(order, limits)) {
+    return (
+      order.newest.id === snapshotId ||
+      order.older.some(({ id }) => id === snapshotId)
+    );
+  }
   const index = order?.older.findIndex(({ id }) => id === snapshotId) ?? -1;
   if (!order || index < 0) return false;
   const wanted = wantedSnapshots(order, holdsHistory);
@@ -199,6 +253,9 @@ export async function nextPrunableSnapshot(
   holdsHistory: ReviewHistoryCheck,
 ) {
   const order = retentionOrder(snapshots, limits);
+  if (order && archives(order, limits)) {
+    return (order.older.at(-1) ?? order.newest).id;
+  }
   const oldest = order?.older.at(-1);
   if (!order || !oldest) return undefined;
   const expired = order.older.findLast(
@@ -326,6 +383,11 @@ interface RetentionScope {
   pullRequestExternalId: string;
   retentionDays: number;
   retentionSnapshots: number;
+  /**
+   * Whether the sweep found the review archivable; planning and retirement
+   * check again with {@link archiveCutoff}.
+   */
+  archivable: boolean;
 }
 
 /** The publication lock of a retention scope's pull request. */
@@ -360,7 +422,12 @@ async function planNextDeletion(
   if (retired) return { snapshotId: retired.id, retired: true };
   const snapshotId = await nextPrunableSnapshot(
     snapshots,
-    scope,
+    {
+      ...scope,
+      archiveBefore: scope.archivable
+        ? await archiveCutoff(tx, scope.pullRequestId)
+        : undefined,
+    },
     reviewHistoryCheck(tx, scope.pullRequestId),
   );
   return snapshotId === undefined ? undefined : { snapshotId, retired: false };
@@ -387,6 +454,12 @@ async function sweepScopes(
   const aged = sql<number>`count(*) filter (where ${reviewSnapshots.version} > 0 and ${reviewSnapshots.createdAt} < ${cutoff})`;
   const newestCreatedAt = sql`max(${reviewSnapshots.createdAt}) filter (where ${reviewSnapshots.version} > 0)`;
   const pastLimits = sql<number>`greatest(${published} - ${repositories.sourceRetentionSnapshots}, ${aged} - case when ${newestCreatedAt} < ${cutoff} then 1 else 0 end, 0)`;
+  const archiveBefore = sql`now() - ${`${ARCHIVE_AFTER_DAYS} days`}::interval`;
+  const archivable = and(
+    gt(published, 0),
+    sql`${newestCreatedAt} < ${archiveBefore}`,
+    archivablePullRequest(archiveBefore),
+  );
   return db
     .select({
       repositoryId: repositories.id,
@@ -395,6 +468,7 @@ async function sweepScopes(
       pullRequestExternalId: pullRequests.externalId,
       retentionDays: repositories.sourceRetentionDays,
       retentionSnapshots: repositories.sourceRetentionSnapshots,
+      archivable: sql<boolean>`coalesce(${archivable}, false)`.mapWith(Boolean),
     })
     .from(reviewSnapshots)
     .innerJoin(pullRequests, eq(pullRequests.id, reviewSnapshots.pullRequestId))
@@ -405,6 +479,7 @@ async function sweepScopes(
       or(
         gt(retired, 0),
         gt(pastLimits, 0),
+        archivable,
         and(
           gt(published, 2),
           sql`${newestCreatedAt} > now() - ${`${RECENT_PUBLICATION_HOURS} hours`}::interval`,
@@ -514,13 +589,38 @@ export async function pruneExpiredReviewSnapshots(
                 .from(reviewSnapshots)
                 .where(eq(reviewSnapshots.id, plan.snapshotId))
                 .for("update");
+              const snapshots = await pullRequestSnapshots(
+                tx,
+                current.pullRequestId,
+              );
+              const archiveBefore = current.archivable
+                ? await archiveCutoff(tx, current.pullRequestId)
+                : undefined;
               const prunable = await isSnapshotPrunable(
-                await pullRequestSnapshots(tx, current.pullRequestId),
-                current,
+                snapshots,
+                { ...current, archiveBefore },
                 reviewHistoryCheck(tx, current.pullRequestId),
                 plan.snapshotId,
               );
               if (!prunable) return false;
+              // The newest snapshot goes only when the review is archived.
+              // Archiving is not activity, so the pull request keeps the
+              // `updatedAt` its history is ordered by.
+              if (
+                archiveBefore &&
+                !snapshots.some(
+                  (snapshot) =>
+                    !isRetired(snapshot) && snapshot.id !== plan.snapshotId,
+                )
+              ) {
+                await tx
+                  .update(pullRequests)
+                  .set({
+                    archivedAt: new Date(),
+                    updatedAt: sql`${pullRequests.updatedAt}`,
+                  })
+                  .where(eq(pullRequests.id, current.pullRequestId));
+              }
               await retireSnapshot(tx, plan.snapshotId);
               return true;
             },
