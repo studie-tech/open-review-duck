@@ -293,17 +293,21 @@ describe("review achievement updates", () => {
       });
       // Database defaults retain microseconds; JavaScript Dates retain only
       // milliseconds. Use a fixed sub-millisecond value to expose the mismatch.
+      // It is read once, as text, so both rows get the same instant even when
+      // the two updates fall in different seconds.
+      const {
+        rows: [instant],
+      } = await db.execute<{ at: string }>(
+        sql`select (date_trunc('second', now()) + interval '123456 microseconds')::text as at`,
+      );
+      const signedOffAt = sql`${instant?.at}::timestamptz`;
       await db
         .update(signOffs)
-        .set({
-          signedOffAt: sql`date_trunc('second', now()) + interval '123456 microseconds'`,
-        })
+        .set({ signedOffAt })
         .where(eq(signOffs.userId, userId));
       await db
         .update(reviewEvents)
-        .set({
-          signedOffAt: sql`date_trunc('second', now()) + interval '123456 microseconds'`,
-        })
+        .set({ signedOffAt })
         .where(eq(reviewEvents.userId, userId));
       expect(
         await caller.unreviewBatch({
