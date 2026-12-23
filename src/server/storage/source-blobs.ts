@@ -12,6 +12,10 @@ type Database = typeof database;
 const UPLOAD_LEASE_MILLISECONDS = 4 * 60_000;
 const DELETION_LEASE_MILLISECONDS = 15 * 60_000;
 const DELETION_CONCURRENCY = 8;
+/** How many objects one provider delete request names. */
+const DELETION_BATCH_SIZE = 100;
+/** How many orphans one claiming transaction takes. */
+const ORPHAN_BATCH_SIZE = 500;
 const CONCURRENT_UPLOAD_POLL_MILLISECONDS = 250;
 const CONCURRENT_UPLOAD_WAIT_MILLISECONDS = 30_000;
 const READY_BLOB_REVALIDATE_MILLISECONDS = 24 * 60 * 60_000;
@@ -381,7 +385,7 @@ export async function readSourceText(blob: ReadableSourceBlob) {
 /** Deletes only objects proven unreferenced in the same claiming transaction. */
 export async function pruneOrphanSourceBlobs(
   db: Database,
-  maximum = 100,
+  maximum = ORPHAN_BATCH_SIZE,
   deadline = Number.POSITIVE_INFINITY,
 ) {
   if (Date.now() >= deadline) return 0;
@@ -526,41 +530,119 @@ export async function pruneOrphanSourceBlobs(
       return false;
     }
   };
+  /**
+   * Deletes one batch of claimed objects with a single provider request and
+   * then their rows. A failed request falls back to deleting each object on
+   * its own, so one object the store refuses does not hold the others back.
+   */
+  const removeBatch = async (
+    batch: (typeof claimed)[number][],
+    deleteMany: (objectKeys: string[]) => Promise<void>,
+  ) => {
+    const owned = await db
+      .select({ id: sourceBlobs.id, objectKey: sourceBlobs.objectKey })
+      .from(sourceBlobs)
+      .where(
+        and(
+          inArray(
+            sourceBlobs.id,
+            batch.map(({ id }) => id),
+          ),
+          eq(sourceBlobs.state, "deleting"),
+          eq(sourceBlobs.deletionLeaseToken, deletionLeaseToken),
+        ),
+      );
+    const keys = owned.flatMap(({ objectKey }) =>
+      objectKey ? [objectKey] : [],
+    );
+    if (keys.length === 0) return 0;
+    try {
+      await deleteMany(keys);
+    } catch {
+      const ownedIds = new Set(owned.map(({ id }) => id));
+      let removed = 0;
+      for (const blob of batch) {
+        if (ownedIds.has(blob.id) && (await remove(blob))) removed += 1;
+      }
+      return removed;
+    }
+    const removed = await db
+      .delete(sourceBlobs)
+      .where(
+        and(
+          inArray(
+            sourceBlobs.id,
+            owned.map(({ id }) => id),
+          ),
+          eq(sourceBlobs.state, "deleting"),
+          eq(sourceBlobs.deletionLeaseToken, deletionLeaseToken),
+        ),
+      )
+      .returning({ id: sourceBlobs.id });
+    return removed.length;
+  };
+  const store = claimed.length > 0 ? await sourceObjectStore() : undefined;
+  const deleteMany = store?.deleteMany?.bind(store);
+  // Objects with a key go to the store in batches; a crashed upload known
+  // only by its custom ID, or a store without batch deletes, goes one by one.
+  const tasks: Array<
+    | { kind: "batch"; blobs: (typeof claimed)[number][] }
+    | { kind: "one"; blob: (typeof claimed)[number] }
+  > = [];
+  const keyed = deleteMany ? claimed.filter((blob) => blob.objectKey) : [];
+  for (let start = 0; start < keyed.length; start += DELETION_BATCH_SIZE) {
+    tasks.push({
+      kind: "batch",
+      blobs: keyed.slice(start, start + DELETION_BATCH_SIZE),
+    });
+  }
+  for (const blob of claimed) {
+    if (!deleteMany || !blob.objectKey) tasks.push({ kind: "one", blob });
+  }
   // Object-store deletes are network round trips, so a few run at once to
   // drain a backlog within one maintenance invocation.
   let deleted = 0;
   let next = 0;
-  /** Takes claimed blobs in order until the batch or the deadline runs out. */
+  /** Takes tasks in order until they or the deadline run out. */
   const worker = async () => {
-    for (let blob = claimed[next++]; blob; blob = claimed[next++]) {
+    for (let task = tasks[next++]; task; task = tasks[next++]) {
+      const blobs = task.kind === "batch" ? task.blobs : [task.blob];
       if (Date.now() >= deadline) {
-        await release(blob);
-      } else if (await remove(blob)) {
-        deleted += 1;
+        for (const blob of blobs) await release(blob);
+      } else if (task.kind === "one") {
+        if (await remove(task.blob)) deleted += 1;
+      } else if (deleteMany) {
+        deleted += await removeBatch(task.blobs, deleteMany);
       }
     }
   };
   await Promise.all(
     Array.from(
-      { length: Math.min(DELETION_CONCURRENCY, claimed.length) },
+      { length: Math.min(DELETION_CONCURRENCY, tasks.length) },
       worker,
     ),
   );
   return deleted;
 }
 
+/** Whether a bounded orphan sweep left orphans behind. */
+export interface OrphanSourceSweep {
+  deleted: number;
+  more: boolean;
+}
+
 /** Drains orphan batches without letting one maintenance invocation run indefinitely. */
 export async function pruneAllOrphanSourceBlobs(
   db: Database,
-  batchSize = 100,
+  batchSize = ORPHAN_BATCH_SIZE,
   wallClockMilliseconds = 45_000,
-) {
+): Promise<OrphanSourceSweep> {
   const deadline = Date.now() + wallClockMilliseconds;
   let deleted = 0;
   while (Date.now() < deadline) {
     const batchDeleted = await pruneOrphanSourceBlobs(db, batchSize, deadline);
     deleted += batchDeleted;
-    if (batchDeleted < batchSize) break;
+    if (batchDeleted < batchSize) return { deleted, more: false };
   }
-  return deleted;
+  return { deleted, more: true };
 }

@@ -19,6 +19,8 @@ export interface SourceObjectStore {
   read(objectKey: string): Promise<Uint8Array>;
   exists?(objectKey: string): Promise<boolean>;
   delete(objectKey: string): Promise<void>;
+  /** Deletes several objects at once; objects already gone are not an error. */
+  deleteMany?(objectKeys: string[]): Promise<void>;
   deleteByCustomId?(customId: string): Promise<void>;
   createReadAccess(
     objectKey: string,

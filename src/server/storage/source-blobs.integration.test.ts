@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { sourceBlobs, users, workspaces } from "@/drizzle/schema";
 import { db } from "~/server/db";
 import { sourceObjectStore } from "./index";
 import {
   persistSourceBlob,
+  pruneAllOrphanSourceBlobs,
   pruneOrphanSourceBlobs,
   readSourceBlob,
   sourceDigest,
@@ -176,5 +177,101 @@ describe("orphan source blob pruning", () => {
       expect(await store.exists?.(orphan.objectKey ?? "")).toBe(false);
     }
     expect(await readSourceBlob(recent)).toBeTruthy();
+  });
+
+  /** The object store as one that deletes in batches, as both stores do. */
+  type BatchDeletingStore = {
+    deleteMany(objectKeys: string[]): Promise<void>;
+  };
+
+  /** Stores distinct orphans whose age puts them at the head of collection. */
+  async function oldOrphans(count: number) {
+    const orphans = await Promise.all(
+      Array.from({ length: count }, (_, index) =>
+        persistSourceBlob(db, {
+          workspaceId: fixture.workspaceId,
+          bytes: new TextEncoder().encode(
+            `old-orphan-${index}-${randomUUID()}`,
+          ),
+        }),
+      ),
+    );
+    await db
+      .update(sourceBlobs)
+      .set({ updatedAt: new Date(0) })
+      .where(
+        inArray(
+          sourceBlobs.id,
+          orphans.map(({ id }) => id),
+        ),
+      );
+    return orphans;
+  }
+
+  /** Reads which of these blobs still have a row. */
+  async function surviving(blobs: { id: string }[]) {
+    const rows = await db.query.sourceBlobs.findMany({
+      columns: { id: true },
+      where: inArray(
+        sourceBlobs.id,
+        blobs.map(({ id }) => id),
+      ),
+    });
+    return rows.map(({ id }) => id);
+  }
+
+  it("deletes a claimed batch with one store request", async () => {
+    const orphans = await oldOrphans(5);
+    const store = await sourceObjectStore();
+    const deleteMany = vi.spyOn(store as BatchDeletingStore, "deleteMany");
+
+    try {
+      expect(await pruneOrphanSourceBlobs(db, 5)).toBe(5);
+      expect(deleteMany).toHaveBeenCalledOnce();
+      expect(new Set(deleteMany.mock.calls[0]?.[0])).toEqual(
+        new Set(orphans.map(({ objectKey }) => objectKey)),
+      );
+    } finally {
+      deleteMany.mockRestore();
+    }
+    expect(await surviving(orphans)).toEqual([]);
+    for (const orphan of orphans) {
+      expect(await store.exists?.(orphan.objectKey ?? "")).toBe(false);
+    }
+  });
+
+  it("deletes each object on its own when the batch request fails", async () => {
+    const orphans = await oldOrphans(3);
+    const store = await sourceObjectStore();
+    const deleteMany = vi
+      .spyOn(store as BatchDeletingStore, "deleteMany")
+      .mockRejectedValue(new Error("simulated batch failure"));
+
+    try {
+      expect(await pruneOrphanSourceBlobs(db, 3)).toBe(3);
+    } finally {
+      deleteMany.mockRestore();
+    }
+    expect(await surviving(orphans)).toEqual([]);
+  });
+
+  it("keeps sweeping batches until none is full", async () => {
+    const orphans = await oldOrphans(7);
+
+    const sweep = await pruneAllOrphanSourceBlobs(db, 3);
+
+    expect(sweep.deleted).toBeGreaterThanOrEqual(7);
+    expect(sweep.more).toBe(false);
+    expect(await surviving(orphans)).toEqual([]);
+  });
+
+  it("reports orphans left behind once its time runs out", async () => {
+    await oldOrphans(2);
+
+    await expect(pruneAllOrphanSourceBlobs(db, 1, 0)).resolves.toEqual({
+      deleted: 0,
+      more: true,
+    });
+    await pruneAllOrphanSourceBlobs(db, 10);
   });
 });

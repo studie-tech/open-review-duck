@@ -89,6 +89,11 @@ export class LocalSourceObjectStore implements SourceObjectStore {
     await rm(this.resolve(objectKey), { force: true });
   }
 
+  /** Deletes several objects; a missing file is already deleted. */
+  async deleteMany(objectKeys: string[]) {
+    await Promise.all(objectKeys.map((objectKey) => this.delete(objectKey)));
+  }
+
   /** Deletes a crashed write by the key persisted before storage began. */
   async deleteByCustomId(customId: string) {
     await this.delete(customId);

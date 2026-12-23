@@ -19,9 +19,6 @@ vi.mock("~/server/review/experience", () => ({
 vi.mock("~/server/security/rate-limit", () => ({
   pruneExpiredRateLimits: mocks.task,
 }));
-vi.mock("~/server/storage/source-blobs", () => ({
-  pruneAllOrphanSourceBlobs: mocks.task,
-}));
 vi.mock("~/server/sync/retention", () => ({
   pruneUnlistedUnitVersions: mocks.task,
 }));
@@ -29,6 +26,9 @@ vi.mock("~/server/workflows/recovery", () => ({
   closeOrphanedWorkflowMirrors: mocks.task,
   recoverAbandonedAiJobs: mocks.task,
   recoverAbandonedPullRequestSyncs: mocks.task,
+}));
+vi.mock("~/server/workflows/orphan-drain-start", () => ({
+  pruneOrphanSourceBlobsAndDrain: mocks.task,
 }));
 vi.mock("~/server/workflows/retention-drain-start", () => ({
   pruneReviewSnapshotsAndDrain: mocks.snapshots,

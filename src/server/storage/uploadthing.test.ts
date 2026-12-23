@@ -213,4 +213,26 @@ describe("UploadThing source storage", () => {
     expect((failure as Error).message).not.toContain("signed.example.test");
     expect((failure as Error).message).not.toContain("token=secret");
   });
+
+  it("deletes several objects with one provider request", async () => {
+    const store = new UploadThingSourceObjectStore("token", "identity-key");
+
+    await store.deleteMany(["first", "second"]);
+    await store.deleteMany([]);
+
+    expect(mocks.deleteFiles).toHaveBeenCalledOnce();
+    expect(mocks.deleteFiles).toHaveBeenCalledWith(["first", "second"]);
+  });
+
+  it("fails a batch delete the provider reports as unsuccessful", async () => {
+    mocks.deleteFiles.mockResolvedValueOnce({
+      success: false,
+      deletedCount: 0,
+    });
+    const store = new UploadThingSourceObjectStore("token", "identity-key");
+
+    await expect(store.deleteMany(["first"])).rejects.toThrow(
+      "UploadThing source deletion failed",
+    );
+  });
 });
