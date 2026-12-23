@@ -265,6 +265,43 @@ describe("orphan source blob pruning", () => {
     expect(await surviving(orphans)).toEqual([]);
   });
 
+  it("keeps sweeping past an object the store refuses", async () => {
+    const orphans = await oldOrphans(7);
+    const [refused, ...others] = orphans;
+    // The refused orphan is the oldest, so the first batch claims it.
+    await db
+      .update(sourceBlobs)
+      .set({ updatedAt: new Date(-60_000) })
+      .where(eq(sourceBlobs.id, refused?.id ?? ""));
+    const store = await sourceObjectStore();
+    const deleteMany = vi
+      .spyOn(store as BatchDeletingStore, "deleteMany")
+      .mockRejectedValue(new Error("simulated batch failure"));
+    const remove = store.delete.bind(store);
+    const deleteOne = vi
+      .spyOn(store, "delete")
+      .mockImplementation(async (objectKey) => {
+        if (objectKey === refused?.objectKey) {
+          throw new Error("simulated refusal");
+        }
+        await remove(objectKey);
+      });
+
+    try {
+      const sweep = await pruneAllOrphanSourceBlobs(db, 3);
+      expect(sweep.more).toBe(false);
+    } finally {
+      deleteMany.mockRestore();
+      deleteOne.mockRestore();
+    }
+    expect(await surviving(others)).toEqual([]);
+    const [kept] = await db
+      .select({ state: sourceBlobs.state })
+      .from(sourceBlobs)
+      .where(eq(sourceBlobs.id, refused?.id ?? ""));
+    expect(kept?.state).toBe("failed");
+  });
+
   it("reports orphans left behind once its time runs out", async () => {
     await oldOrphans(2);
 
