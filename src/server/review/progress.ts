@@ -1,4 +1,4 @@
-import { desc, inArray, sql } from "drizzle-orm";
+import { and, desc, gt, inArray, sql } from "drizzle-orm";
 import { reviewSnapshots, snapshotFiles } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import { snapshotReviewCounts } from "~/server/review/snapshot-units";
@@ -19,7 +19,7 @@ export interface SnapshotReviewProgress {
   reviewableFiles: number;
 }
 
-/** Finds the newest snapshot of each pull request that has one. */
+/** Finds the newest published snapshot of each pull request that has one. */
 export async function latestReviewSnapshots(
   db: Pick<typeof database, "selectDistinctOn">,
   pullRequestIds: readonly string[],
@@ -31,7 +31,12 @@ export async function latestReviewSnapshots(
       pullRequestId: reviewSnapshots.pullRequestId,
     })
     .from(reviewSnapshots)
-    .where(inArray(reviewSnapshots.pullRequestId, [...pullRequestIds]))
+    .where(
+      and(
+        inArray(reviewSnapshots.pullRequestId, [...pullRequestIds]),
+        gt(reviewSnapshots.version, 0),
+      ),
+    )
     .orderBy(reviewSnapshots.pullRequestId, desc(reviewSnapshots.version));
 }
 

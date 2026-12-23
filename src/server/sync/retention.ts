@@ -20,6 +20,7 @@ import {
   rateLimits,
   repositories,
   repositoryBranchMonitors,
+  reviewComments,
   reviewSnapshots,
   reviewUnitVersions,
 } from "@/drizzle/schema";
@@ -173,8 +174,9 @@ function archives(order: RetentionOrder, limits: RetentionLimits) {
 /**
  * The archive limit of one pull request, when retention may archive it: it
  * was merged or closed, nothing changed on it for {@link ARCHIVE_AFTER_DAYS},
- * no AI job ever ran on it, whose history archiving would delete, and it is
- * not a monitored repository branch.
+ * no AI job ever ran on it, whose history archiving would delete, no review
+ * comment is attached to its code, which links to a unit version alone, and
+ * it is not a monitored repository branch.
  */
 async function archiveCutoff(tx: Transaction, pullRequestId: string) {
   const cutoff = new Date(Date.now() - ARCHIVE_AFTER_DAYS * 86_400_000);
@@ -195,6 +197,7 @@ function archivablePullRequest(cutoff: Date | SQL) {
     lt(pullRequests.updatedAt, cutoff),
     sql`not exists (select 1 from ${aiJobs} where ${aiJobs.pullRequestId} = ${pullRequests.id})`,
     sql`not exists (select 1 from ${repositoryBranchMonitors} where ${repositoryBranchMonitors.pullRequestId} = ${pullRequests.id})`,
+    sql`not exists (select 1 from ${reviewComments} where ${reviewComments.pullRequestId} = ${pullRequests.id} and ${reviewComments.unitVersionId} is not null)`,
   );
 }
 

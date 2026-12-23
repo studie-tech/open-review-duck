@@ -7,6 +7,7 @@ import {
   pullRequests,
   repositories,
   repositoryBranchMonitors,
+  reviewComments,
   reviewSnapshots,
   reviewUnitVersions,
   signOffs,
@@ -21,6 +22,10 @@ import {
   pruneExpiredReviewSnapshots,
   pruneUnlistedUnitVersions,
 } from "./retention";
+import {
+  latestPublishedSnapshot,
+  nextSnapshotVersion,
+} from "./snapshot-versions";
 
 const fixture = {
   userId: `archive-${randomUUID()}`,
@@ -104,7 +109,7 @@ async function seedPullRequest(spec: PullRequestSpec) {
     .update(pullRequests)
     .set({ updatedAt: daysAgo(spec.idleDays) })
     .where(eq(pullRequests.id, pullRequestId));
-  return { pullRequestId, snapshotIds };
+  return { pullRequestId, snapshotIds, unitIds };
 }
 
 /** Sweeps retention for the fixture repository until it has nothing left. */
@@ -296,5 +301,55 @@ describe("archiving ended pull requests", () => {
     await sweep();
 
     expect(await published(pullRequestId)).toEqual(snapshotIds);
+  });
+
+  it("keeps the review of a pull request with a comment on its code", async () => {
+    const { pullRequestId, snapshotIds, unitIds } = await seedPullRequest({
+      state: "merged",
+      idleDays: 30,
+      snapshotDays: [30],
+    });
+    await db.insert(reviewComments).values({
+      pullRequestId,
+      unitVersionId: unitIds[0],
+      userId: fixture.userId,
+      source: "user",
+      body: "Why does this retry forever?",
+      line: 2,
+    });
+
+    await sweep();
+
+    expect(await published(pullRequestId)).toEqual(snapshotIds);
+  });
+});
+
+describe("snapshot versions after archiving", () => {
+  it("rebuilds above a snapshot retention is still deleting", async () => {
+    const { pullRequestId, snapshotIds } = await seedPullRequest({
+      state: "merged",
+      idleDays: 30,
+      snapshotDays: [31, 30],
+    });
+    // The newest snapshot retired and not yet deleted: version 2 is now -2.
+    await db
+      .update(reviewSnapshots)
+      .set({ version: -2 })
+      .where(eq(reviewSnapshots.id, snapshotIds[1] as string));
+
+    expect(await latestPublishedSnapshot(db, pullRequestId)).toMatchObject({
+      id: snapshotIds[0],
+      version: 1,
+    });
+    await db
+      .update(reviewSnapshots)
+      .set({ version: -1 })
+      .where(eq(reviewSnapshots.id, snapshotIds[0] as string));
+    expect(await latestPublishedSnapshot(db, pullRequestId)).toBeUndefined();
+    expect(await nextSnapshotVersion(db, pullRequestId)).toBe(3);
+  });
+
+  it("numbers the first snapshot one", async () => {
+    expect(await nextSnapshotVersion(db, randomUUID())).toBe(1);
   });
 });
