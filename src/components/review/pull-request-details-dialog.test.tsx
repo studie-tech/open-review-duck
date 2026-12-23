@@ -35,6 +35,7 @@ const pullRequest: ComponentProps<
   headSha: "abc1234",
   baseSha: "def5678",
   webUrl: "https://github.com/acme/review/pull/12",
+  archived: false,
   repositoryId: "repo-1",
   repositoryOwner: "acme",
   repositoryName: "review",

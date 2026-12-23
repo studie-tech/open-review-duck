@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  Archive,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -95,6 +96,7 @@ import {
   PROVIDER_STATUS_REFRESH_MS,
   pullRequestEnded,
 } from "~/lib/provider-lifecycle";
+import { ARCHIVE_AFTER_DAYS } from "~/lib/review-archive";
 import {
   FILES_VIEWER_PAGE_SIZE,
   FILES_VIEWER_PREFETCH_RADIUS,
@@ -130,8 +132,8 @@ import {
   reviewPathSearchMatches,
   reviewPathSections,
 } from "~/lib/review-navigation";
-import { reviewFoundationPriority } from "~/lib/review-priority";
 import { unreviewedPrerequisites } from "~/lib/review-prerequisites";
+import { reviewFoundationPriority } from "~/lib/review-priority";
 import {
   acknowledgedReviewRevision,
   acknowledgeReviewRevision,
@@ -3464,6 +3466,7 @@ export function ReviewWorkspace({
     syncExternalData,
     syncStatus,
     syncDetail,
+    syncFailure,
     updateAvailable,
   } = useReviewSynchronizationController({
     manualSyncPending,
@@ -3538,6 +3541,17 @@ export function ReviewWorkspace({
     pullRequest: initialData.pullRequest,
     sendReviewSession,
     snapshot: initialData.snapshot,
+  });
+  // An archived review has no snapshot to show. Opening it rebuilds the
+  // analysis from the provider once per visit, and the page loads it when
+  // the synchronization finishes.
+  const archivedReview =
+    !initialData.snapshot && initialData.pullRequest.archived;
+  const [rebuildRequested, setRebuildRequested] = useState(false);
+  useEffect(() => {
+    if (!archivedReview || rebuildRequested) return;
+    setRebuildRequested(true);
+    void syncExternalData({ silent: true });
   });
 
   const {
@@ -6184,6 +6198,77 @@ export function ReviewWorkspace({
     primaryReviewRanges,
     primaryReviewStart,
   ]);
+
+  if (archivedReview) {
+    const { pullRequest } = initialData;
+    const provider = providerLabel(pullRequest.provider);
+    const rebuilding =
+      !rebuildRequested || externalSyncPending || loadingChanges;
+    return (
+      <main className="bg-ink grid min-h-screen place-items-center p-6">
+        <div className="w-full max-w-xl text-center">
+          <p className="text-fog font-mono text-xs">
+            {pullRequest.repositoryOwner}/{pullRequest.repositoryName} #
+            {pullRequest.number}
+          </p>
+          <p className="mt-1 text-sm font-medium text-pretty">
+            {pullRequest.title}
+          </p>
+          <div className="border-line mt-6 rounded-lg border px-5 py-7 sm:px-8">
+            {rebuilding ? (
+              <LoaderCircle className="text-lime mx-auto size-8 animate-spin" />
+            ) : (
+              <Archive className="text-lime mx-auto size-8" />
+            )}
+            <h1 className="mt-4 text-xl font-medium">
+              {rebuilding
+                ? "Rebuilding this review"
+                : "This review was archived"}
+            </h1>
+            <p className="text-mist mx-auto mt-2 max-w-md text-sm text-pretty">
+              ReviewDuck keeps the full analysis of a merged or closed pull
+              request for {ARCHIVE_AFTER_DAYS} days after its last activity,
+              then rebuilds it from {provider} when it is opened. Your sign-offs
+              and comments come back with it.
+            </p>
+            {rebuilding && syncDetail ? (
+              <p className="text-fog mt-4 font-mono text-xs" aria-live="polite">
+                {syncDetail}
+              </p>
+            ) : null}
+            {!rebuilding && syncFailure ? (
+              <p
+                className="mx-auto mt-4 max-w-md rounded-md border border-red-500/20 bg-red-400/10 px-3 py-2 text-sm text-pretty text-red-700 dark:border-red-300/15 dark:text-red-200"
+                role="alert"
+              >
+                The rebuild did not finish: {syncFailure}
+              </p>
+            ) : null}
+            <div className="mt-6 grid gap-3 sm:flex sm:flex-wrap sm:justify-center">
+              {rebuilding ? null : (
+                <Button onClick={() => void syncExternalData()}>
+                  <RefreshCw className="size-3.5" />
+                  {syncFailure ? "Try again" : "Rebuild review"}
+                </Button>
+              )}
+              <Button asChild variant="secondary">
+                <Link href="/pullrequests">
+                  <LinkPendingSpinner />
+                  Back to pull requests
+                </Link>
+              </Button>
+              <Button asChild variant="secondary">
+                <a href={pullRequest.webUrl} target="_blank" rel="noreferrer">
+                  Open on {provider}
+                  <ExternalLink className="size-3.5" />
+                </a>
+              </Button>
+            </div>
+          </div>
+        </div>
+      </main>
+    );
+  }
 
   if (!initialData.snapshot || !activeUnit) {
     return (

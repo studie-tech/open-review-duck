@@ -430,6 +430,7 @@ export const reviewRouter = createTRPCRouter({
             headSha: pullRequests.headSha,
             baseSha: pullRequests.baseSha,
             webUrl: pullRequests.webUrl,
+            archived: sql<boolean>`${pullRequests.archivedAt} is not null`,
             repositoryId: repositories.id,
             repositoryOwner: repositories.owner,
             repositoryName: repositories.name,
