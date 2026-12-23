@@ -10,7 +10,18 @@ import {
   sourceDigest,
 } from "~/server/storage/source-blobs";
 
-const CACHE_LIFETIME_MS = 7 * 86_400_000;
+const DAY_MS = 86_400_000;
+/**
+ * How long a checkpoint no synchronization reads is kept. Every read extends
+ * it again, so the files a branch keeps reading stay cached while files it
+ * moved past expire, all within the repository's source retention.
+ */
+const IDLE_LIFETIME_MS = 4 * DAY_MS;
+/**
+ * How old a checkpoint's extension must be before a read renews it, so a busy
+ * branch does not rewrite its checkpoints on every synchronization.
+ */
+const RENEW_AFTER_MS = DAY_MS;
 /** Keeps one key lookup well under PostgreSQL's bind-parameter ceiling. */
 const LOOKUP_CHUNK_SIZE = 5_000;
 const CHECKPOINT_BYTE_BUDGET = {
@@ -43,10 +54,8 @@ export async function createSyncArtifactCache(
   workspaceId: string,
   retentionDays: number,
 ) {
-  const lifetime = Math.min(
-    CACHE_LIFETIME_MS,
-    Math.max(0, retentionDays) * 86_400_000,
-  );
+  const retention = Math.max(0, retentionDays) * DAY_MS;
+  const lifetime = Math.min(IDLE_LIFETIME_MS, retention);
   // Each key resolves once per run: to its checkpoint, or to null once it is
   // known to have none or its object proved unreadable.
   const known = new Map<string, Checkpoint | null>();
@@ -65,7 +74,11 @@ export async function createSyncArtifactCache(
     for (let start = 0; start < keys.length; start += LOOKUP_CHUNK_SIZE) {
       const chunk = keys.slice(start, start + LOOKUP_CHUNK_SIZE);
       const rows = await db
-        .select({ key: syncArtifacts.cacheKey, blob: checkpointColumns })
+        .select({
+          key: syncArtifacts.cacheKey,
+          expiresAt: syncArtifacts.expiresAt,
+          blob: checkpointColumns,
+        })
         .from(syncArtifacts)
         .innerJoin(sourceBlobs, eq(syncArtifacts.sourceBlobId, sourceBlobs.id))
         .where(
@@ -74,14 +87,35 @@ export async function createSyncArtifactCache(
             inArray(syncArtifacts.cacheKey, chunk),
             eq(sourceBlobs.workspaceId, workspaceId),
             gt(syncArtifacts.expiresAt, new Date()),
-            gt(syncArtifacts.createdAt, new Date(Date.now() - lifetime)),
+            gt(syncArtifacts.createdAt, new Date(Date.now() - retention)),
           ),
         );
       const found = new Map(rows.map(({ key, blob }) => [key, blob]));
+      await renew(
+        rows.flatMap(({ key, expiresAt }) =>
+          expiresAt.getTime() < Date.now() + lifetime - RENEW_AFTER_MS
+            ? [key]
+            : [],
+        ),
+      );
       for (const key of chunk) {
         if (!known.has(key)) known.set(key, found.get(key) ?? null);
       }
     }
+  }
+
+  /** Extends the checkpoints a run is about to read by another idle lifetime. */
+  async function renew(keys: string[]) {
+    if (keys.length === 0) return;
+    await db
+      .update(syncArtifacts)
+      .set({ expiresAt: new Date(Date.now() + lifetime) })
+      .where(
+        and(
+          eq(syncArtifacts.repositoryId, repositoryId),
+          inArray(syncArtifacts.cacheKey, keys),
+        ),
+      );
   }
 
   /**

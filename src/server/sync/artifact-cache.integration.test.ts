@@ -181,6 +181,91 @@ describe("durable synchronization checkpoints", () => {
   });
 });
 
+describe("checkpoint expiry", () => {
+  /** Reads when one source checkpoint expires. */
+  async function expiry(identity: string) {
+    const entry = await db.query.syncArtifacts.findFirst({
+      columns: { expiresAt: true },
+      where: eq(
+        syncArtifacts.cacheKey,
+        syncArtifactKey("provider-source-v1", identity),
+      ),
+    });
+    return entry?.expiresAt.getTime() ?? 0;
+  }
+
+  /** Moves one source checkpoint's expiry to this many days from now. */
+  async function expireIn(identity: string, days: number) {
+    await db
+      .update(syncArtifacts)
+      .set({ expiresAt: new Date(Date.now() + days * 86_400_000) })
+      .where(
+        eq(
+          syncArtifacts.cacheKey,
+          syncArtifactKey("provider-source-v1", identity),
+        ),
+      );
+  }
+
+  it("keeps a checkpoint nobody reads for four days", async () => {
+    await (await openCache()).loadSource("idle", async () => "idle");
+
+    const days = ((await expiry("idle")) - Date.now()) / 86_400_000;
+    expect(days).toBeGreaterThan(3.9);
+    expect(days).toBeLessThanOrEqual(4);
+  });
+
+  it("extends a checkpoint each synchronization reads", async () => {
+    await (await openCache()).loadSource("busy", async () => "busy");
+    await expireIn("busy", 1);
+
+    const load = vi.fn(async () => "fresh");
+    await expect((await openCache()).loadSource("busy", load)).resolves.toBe(
+      "busy",
+    );
+
+    expect(load).not.toHaveBeenCalled();
+    expect((await expiry("busy")) - Date.now()).toBeGreaterThan(
+      3.9 * 86_400_000,
+    );
+  });
+
+  it("leaves a checkpoint renewed within the last day as it is", async () => {
+    await (await openCache()).loadSource("recent", async () => "recent");
+    await expireIn("recent", 3.5);
+    const before = await expiry("recent");
+    const update = vi.spyOn(db, "update");
+
+    try {
+      await (await openCache()).loadSource("recent", async () => "fresh");
+      expect(update).not.toHaveBeenCalled();
+    } finally {
+      update.mockRestore();
+    }
+    expect(await expiry("recent")).toBe(before);
+  });
+
+  it("stops reusing a checkpoint once the repository's retention has passed", async () => {
+    await (await openCache()).loadSource("retained", async () => "old");
+    await db
+      .update(syncArtifacts)
+      .set({ createdAt: new Date(Date.now() - 8 * 86_400_000) })
+      .where(
+        eq(
+          syncArtifacts.cacheKey,
+          syncArtifactKey("provider-source-v1", "retained"),
+        ),
+      );
+
+    const load = vi.fn(async () => "new");
+    // A week of retention: the checkpoint was written eight days ago.
+    await expect(
+      (await openCache()).loadSource("retained", load),
+    ).resolves.toBe("new");
+    expect(load).toHaveBeenCalledOnce();
+  });
+});
+
 describe("durable incremental analysis", () => {
   it("reuses 116 file extractions and produces the same graph as full analysis after one update", async () => {
     const files: SourceFile[] = Array.from({ length: 117 }, (_, index) => ({
