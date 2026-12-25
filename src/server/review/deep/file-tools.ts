@@ -98,7 +98,13 @@ export const deepReviewReportFindingSchema = z.object({
           .describe(
             "One of: bug, security, performance, maintainability, test, style, documentation, other.",
           ),
-        suggestion_code: z.string().max(MAX_SNIPPET_LENGTH).optional(),
+        suggestion_code: z
+          .string()
+          .max(MAX_SNIPPET_LENGTH)
+          .optional()
+          .describe(
+            "The complete replacement for the lines in existing_code, with the same indentation, ready to commit as is. Omit it when the fix also needs changes elsewhere or you are not certain of it.",
+          ),
       }),
     )
     .min(1)

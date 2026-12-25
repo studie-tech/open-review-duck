@@ -1080,10 +1080,12 @@ export class GitHubProvider implements PullRequestProvider {
     headSha: string;
     path: string;
     line: number;
+    endLine?: number;
     side: "left" | "right";
     body: string;
     idempotencyKey: string;
   }) {
+    const side = input.side.toUpperCase();
     const comment = await providerFetch<GitHubReviewComment>(
       this.name,
       `${this.apiUrl}/repositories/${input.repositoryExternalId}/pulls/${input.pullRequestNumber}/comments`,
@@ -1098,8 +1100,13 @@ export class GitHubProvider implements PullRequestProvider {
           body: input.body,
           commit_id: input.headSha,
           path: input.path,
-          line: input.line,
-          side: input.side.toUpperCase(),
+          line: input.endLine ?? input.line,
+          side,
+          // GitHub names a range by its last line, and refuses a start that
+          // is the same line.
+          ...(input.endLine !== undefined && input.endLine > input.line
+            ? { start_line: input.line, start_side: side }
+            : {}),
         }),
       },
     );

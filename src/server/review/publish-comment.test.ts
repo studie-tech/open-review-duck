@@ -5,6 +5,16 @@ const mocks = vi.hoisted(() => ({
   holdPublishedSnapshots: vi.fn(),
   providerScopeForUnit: vi.fn(),
   reviewUnitContainsLine: vi.fn(() => true),
+  deepReviewFindingForPublication: vi.fn(),
+  snapshotFileSources: vi.fn(),
+}));
+
+vi.mock("~/server/review/deep/payload", () => ({
+  deepReviewFindingForPublication: mocks.deepReviewFindingForPublication,
+}));
+
+vi.mock("~/server/storage/snapshot-file-sources", () => ({
+  snapshotFileSources: mocks.snapshotFileSources,
 }));
 
 vi.mock("~/server/providers/user-credentials", () => ({
@@ -164,5 +174,91 @@ describe("publishReviewComment", () => {
     expect(mocks.holdPublishedSnapshots).toHaveBeenCalledWith(db, [
       scope.snapshotId,
     ]);
+  });
+
+  describe("with a suggestion", () => {
+    const publishInlineComment = vi.fn();
+
+    /** Publishes the finding and returns what the provider was asked to post. */
+    async function publishFinding(provider: "github" | "azure_devops") {
+      const comment = {
+        id: "00000000-0000-4000-8000-0000000000cc",
+        status: "publishing",
+        publicationLeaseToken: "lease",
+        publishedAs: "workspace",
+      };
+      const db = {
+        query: {
+          aiJobs: { findFirst: vi.fn().mockResolvedValue(completedJob) },
+          reviewComments: { findFirst: vi.fn().mockResolvedValue(undefined) },
+        },
+        insert: () => ({
+          values: () => ({
+            onConflictDoNothing: () => ({ returning: async () => [comment] }),
+          }),
+        }),
+        update: () => ({
+          set: () => ({ where: () => ({ returning: async () => [comment] }) }),
+        }),
+        transaction: (work: (tx: unknown) => unknown) => work(db),
+      };
+      mocks.providerScopeForUnit.mockResolvedValue({
+        ...scope,
+        connection: { ...scope.connection, provider },
+      });
+      mocks.providerForReviewerWrite.mockResolvedValue({
+        publishedAs: "workspace",
+        provider: { publishInlineComment },
+      });
+      await publishReviewComment(db as never, userId, {
+        unitId: scope.unitId,
+        line: 2,
+        aiJobId: jobId,
+        aiFindingId: "finding-1",
+      });
+      return publishInlineComment.mock.lastCall?.[0];
+    }
+
+    beforeEach(() => {
+      publishInlineComment.mockResolvedValue({ externalId: "901" });
+      mocks.snapshotFileSources.mockResolvedValue({
+        previousSource: "one\ntwo\n",
+        currentSource: "one\nlet a;\nlet b;\ntwo\n",
+      });
+      mocks.deepReviewFindingForPublication.mockResolvedValue({
+        body: "**Title**\n\nBody",
+        orderIndex: 0,
+        suggestion: {
+          code: "let ab;",
+          existingCode: "let a;\nlet b;",
+          startLine: 2,
+          endLine: 3,
+          matchesAnchor: true,
+        },
+      });
+    });
+
+    it("lets the reviewer commit it from GitHub", async () => {
+      expect(await publishFinding("github")).toMatchObject({
+        line: 2,
+        endLine: 3,
+        body: expect.stringContaining(
+          "Body\n\n```suggestion\nlet ab;\n```\n\n<!-- reviewduck-comment:",
+        ),
+      });
+    });
+
+    it("quotes it where the provider cannot commit it", async () => {
+      const request = await publishFinding("azure_devops");
+      expect(request.endLine).toBeUndefined();
+      expect(request.body).toContain("Suggested change:\n\n```\nlet ab;\n```");
+    });
+
+    it("quotes it when the source cannot be read", async () => {
+      mocks.snapshotFileSources.mockRejectedValue(new Error("storage down"));
+      const request = await publishFinding("github");
+      expect(request.endLine).toBeUndefined();
+      expect(request.body).toContain("Suggested change:");
+    });
   });
 });

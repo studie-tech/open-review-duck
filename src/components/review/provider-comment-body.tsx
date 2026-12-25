@@ -411,6 +411,7 @@ function MarkdownPre({
   children?: ReactNode;
   node?: Parameters<typeof markdownChangeAttributes>[0];
 }) {
+  let suggestion = false;
   const code = Children.toArray(children).find((child) =>
     isValidElement<{ className?: string; children?: ReactNode }>(child),
   );
@@ -425,15 +426,28 @@ function MarkdownPre({
         </div>
       );
     }
+    // GitLab appends the replaced line range to the language, as in
+    // `suggestion:-0+2`.
+    suggestion = /^suggestion(?::|$)/.test(language ?? "");
   }
   return (
     <>
       <MarkdownSourceAction node={node} />
+      {suggestion && (
+        <p className="text-fog mt-3 text-[10px] font-medium">
+          Suggested change
+        </p>
+      )}
       <pre
         {...markdownChangeAttributes(node)}
-        className="border-line bg-code my-3 overflow-x-auto rounded-lg border p-3 text-[11px] leading-5 text-cloud [&>code]:bg-transparent [&>code]:p-0"
+        className={cn(
+          "border-line bg-code my-3 overflow-x-auto rounded-lg border p-3 text-[11px] leading-5 text-cloud [&>code]:bg-transparent [&>code]:p-0",
+          suggestion && "border-l-lime/45 mt-1 border-l-2",
+        )}
       >
-        {children}
+        {suggestion && markdownText(children).trim() === ""
+          ? "Delete these lines"
+          : children}
       </pre>
     </>
   );

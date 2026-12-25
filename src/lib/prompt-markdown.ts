@@ -1,11 +1,11 @@
 /** Selects a Markdown fence longer than any tick run in source. */
-export function codeFence(source: string) {
+export function codeFence(source: string, language = "") {
   const longest = Math.max(
     2,
     ...[...source.matchAll(/`+/g)].map(([ticks]) => ticks.length),
   );
   const fence = "`".repeat(longest + 1);
-  return `${fence}\n${source}\n${fence}`;
+  return `${fence}${language}\n${source}\n${fence}`;
 }
 
 /**

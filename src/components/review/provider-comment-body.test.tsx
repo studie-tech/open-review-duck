@@ -45,6 +45,24 @@ describe("ProviderCommentBody", () => {
     expect(screen.getByText("Inspect the shared key")).toBeInTheDocument();
   });
 
+  it.each([
+    ["GitHub", "suggestion"],
+    ["GitLab", "suggestion:-0+2"],
+  ])("labels a %s suggested change", (_provider, language) => {
+    render(
+      <ProviderCommentBody
+        body={`\`\`\`${language}\nreturn row?.value;\n\`\`\``}
+      />,
+    );
+    expect(screen.getByText("Suggested change")).toBeInTheDocument();
+    expect(screen.getByText("return row?.value;")).toBeInTheDocument();
+  });
+
+  it("says that an empty suggestion deletes its lines", () => {
+    render(<ProviderCommentBody body={"```suggestion\n```"} />);
+    expect(screen.getByText("Delete these lines")).toBeInTheDocument();
+  });
+
   it("removes executable HTML, event handlers, and unsafe URLs", () => {
     const { container } = render(
       <ProviderCommentBody
