@@ -16,7 +16,10 @@ import ReactMarkdown, { type Options } from "react-markdown";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
-import { canAutomaticallyPreviewCommentImage } from "~/lib/comment-images";
+import {
+  canAutomaticallyPreviewCommentImage,
+  isDecorativeCommentImage,
+} from "~/lib/comment-images";
 import {
   MARKDOWN_SOURCE_DETAILS_TAG,
   markdownChangeAttributes,
@@ -499,7 +502,9 @@ function containsMarkdownImage(children: ReactNode): boolean {
 function ProviderImagePlaceholder({
   alt,
   title,
+  width,
 }: ComponentPropsWithoutRef<"img">) {
+  if (isDecorativeCommentImage({ alt, title, width })) return null;
   const label = alt?.trim() || title?.trim() || "Attached image";
   const priority = /^P[0-4]$/iu.test(label);
   return (
@@ -523,6 +528,7 @@ function ProviderImagePreview({
   src,
   alt,
   title,
+  width,
   onOpen,
   baseUrl,
 }: ComponentPropsWithoutRef<"img"> & {
@@ -534,8 +540,12 @@ function ProviderImagePreview({
   const label = alt?.trim() || title?.trim() || "Attached image";
   const imageUrl =
     typeof src === "string" ? providerImageUrl(src, baseUrl) : undefined;
-  if (/^P[0-4]$/iu.test(label) || !imageUrl) {
-    return <ProviderImagePlaceholder alt={alt} title={title} />;
+  if (
+    /^P[0-4]$/iu.test(label) ||
+    !imageUrl ||
+    isDecorativeCommentImage({ alt, title, width })
+  ) {
+    return <ProviderImagePlaceholder alt={alt} title={title} width={width} />;
   }
   if (failedUrl === imageUrl) {
     return (

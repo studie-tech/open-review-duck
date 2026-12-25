@@ -238,6 +238,34 @@ describe("ReviewOverview", () => {
     expect(props.onOpenThread).toHaveBeenCalledWith(thread);
   });
 
+  it("ranks what review bots report among its own findings", () => {
+    /** Builds a conversation a review bot started. */
+    const botThread = (externalId: string, body: string) =>
+      ({
+        ...thread,
+        externalId,
+        comments: [{ author: "coderabbitai[bot]", authorIsBot: true, body }],
+      }) as unknown as typeof thread;
+    renderOverview({
+      findings: [finding],
+      threads: [
+        thread,
+        botThread("minor", "_🟡 Minor_\n\n**Close the handle.**"),
+        botThread("critical", "_🔴 Critical_\n\n**Check the owner.**"),
+      ],
+    });
+    expect(
+      attention()
+        .getAllByRole("button")
+        .map((row) => row.textContent),
+    ).toEqual([
+      expect.stringMatching(/^criticalCheck the owner.*CodeRabbit/),
+      expect.stringMatching(/^highRefund ignores the currency/),
+      expect.stringMatching(/^mediumClose the handle.*CodeRabbit/),
+      expect.stringMatching(/Should this retry\?.*Noor/),
+    ]);
+  });
+
   it("sends a conversation outside this revision to the provider", () => {
     renderOverview({
       threads: [{ ...thread, unitId: null } as unknown as typeof thread],

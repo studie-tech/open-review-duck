@@ -7,6 +7,7 @@ import { buildProviderLifecycle } from "~/lib/provider-lifecycle";
 import { gitlabMergeGate } from "~/lib/provider-merge-gate";
 import { providerAccountIds } from "~/lib/pull-request-involvement";
 import { normalizePullRequestLabels } from "~/lib/pull-request-labels";
+import { reviewBotName } from "~/lib/review-bots";
 import {
   optionalProviderFetch,
   providerBytes,
@@ -134,6 +135,8 @@ interface GitLabDiscussion {
   id: string;
   notes: GitLabDiscussionNote[];
 }
+/** GitLab names the account behind a project or group access token this way. */
+const ACCESS_TOKEN_USERNAME = /^(?:project|group)_\d+_bot(?:_|\d|$)/;
 interface GitLabDiscussionNote {
   id: number;
   body: string;
@@ -824,6 +827,11 @@ export class GitLabProvider implements PullRequestProvider {
             body: note.body,
             author: note.author.name || note.author.username,
             authorAvatarUrl: note.author.avatar_url ?? undefined,
+            ...((ACCESS_TOKEN_USERNAME.test(note.author.username) ||
+              // The display name does not have to be the one bots are known by.
+              reviewBotName({ author: note.author.username })) && {
+              authorIsBot: true,
+            }),
             createdAt: note.created_at,
           })),
         },

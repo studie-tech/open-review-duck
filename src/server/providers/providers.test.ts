@@ -1206,7 +1206,11 @@ describe("provider normalization", () => {
             side: "RIGHT",
             created_at: "2026-07-20T10:00:00Z",
             html_url: "https://github.com/acme/review/pull/8#discussion_r901",
-            user: { login: "reviewer", avatar_url: "https://avatars/1" },
+            user: {
+              login: "reviewer",
+              avatar_url: "https://avatars/1",
+              type: "Bot",
+            },
           },
           {
             id: 902,
@@ -1231,8 +1235,12 @@ describe("provider normalization", () => {
         path: "src/format.ts",
         line: 17,
         comments: [
-          expect.objectContaining({ externalId: "901", author: "reviewer" }),
-          expect.objectContaining({ externalId: "902", author: "author" }),
+          expect.objectContaining({
+            externalId: "901",
+            author: "reviewer",
+            authorIsBot: true,
+          }),
+          expect.not.objectContaining({ authorIsBot: true }),
         ],
       }),
     ]);
@@ -1556,7 +1564,7 @@ describe("provider normalization", () => {
                 id: 1,
                 body: "This condition looks inverted.",
                 created_at: "2026-07-20T10:00:00Z",
-                author: { name: "Reviewer", username: "reviewer" },
+                author: { name: "Reviewer", username: "project_9_bot_a1b2" },
                 resolvable: true,
                 resolved: false,
                 position: {
@@ -1569,6 +1577,15 @@ describe("provider normalization", () => {
                 body: "Fixed in the latest push.",
                 created_at: "2026-07-20T10:05:00Z",
                 author: { name: "Author", username: "author" },
+              },
+              {
+                id: 3,
+                body: "**High Severity**",
+                created_at: "2026-07-20T10:10:00Z",
+                author: {
+                  name: "Gemini Code Assist",
+                  username: "gemini-code-assist",
+                },
               },
             ],
           },
@@ -1588,8 +1605,12 @@ describe("provider normalization", () => {
         line: 21,
         status: "open",
         comments: [
-          expect.objectContaining({ author: "Reviewer" }),
-          expect.objectContaining({ author: "Author" }),
+          expect.objectContaining({ author: "Reviewer", authorIsBot: true }),
+          expect.not.objectContaining({ authorIsBot: true }),
+          expect.objectContaining({
+            author: "Gemini Code Assist",
+            authorIsBot: true,
+          }),
         ],
       }),
     ]);

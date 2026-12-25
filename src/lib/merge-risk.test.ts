@@ -52,6 +52,24 @@ describe("assessMergeRisk", () => {
     ]);
   });
 
+  it("names the bot whose findings are still open", () => {
+    const { level, reasons } = assessMergeRisk({
+      files: [],
+      changedLines: 10,
+      findings: [],
+      botFindings: [
+        { bot: "CodeRabbit", severity: "high" },
+        { bot: "CodeRabbit", severity: "low" },
+        { bot: "CodeRabbit", severity: "high" },
+        { bot: "GitHub Copilot" },
+      ],
+    });
+    expect(level).toBe("high");
+    expect(reasons.map(({ title }) => title)).toEqual([
+      "2 high findings from CodeRabbit",
+    ]);
+  });
+
   it("is high when several moderate reasons meet", () => {
     const two = [file("drizzle/0001_a.sql"), file("src/a.test.ts")];
     expect(

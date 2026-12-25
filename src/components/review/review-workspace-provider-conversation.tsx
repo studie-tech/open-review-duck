@@ -29,6 +29,7 @@ import {
   writeCommentDraft,
 } from "~/lib/comment-drafts";
 import { providerLabel } from "~/lib/provider-labels";
+import { botFindingLabel, threadBotFinding } from "~/lib/review-bots";
 import { reviewShortcuts } from "~/lib/review-shortcuts";
 import { cn } from "~/lib/utils";
 import type { RouterOutputs } from "~/trpc/react";
@@ -37,6 +38,7 @@ import {
   type UploadCommentImage,
 } from "./comment-image-textarea";
 import { CopyAiFixPromptButton } from "./copy-ai-fix-prompt-button";
+import { FindingSeverityBadge } from "./finding-severity-badge";
 import { INLINE_CODE_CARD_INSET } from "./review-workspace-constants";
 import { ProviderCommentBody } from "./review-workspace-markdown";
 
@@ -206,6 +208,7 @@ export function ProviderConversation({
   const inFlight = useRef(false);
   const [resolving, setResolving] = useState(false);
   const resolved = thread.status === "resolved";
+  const finding = threadBotFinding(thread);
   // Deleting a conversation takes every comment in it, so one belonging to
   // someone else puts the whole conversation out of this reviewer's reach.
   const holdsAnotherReviewersComment = thread.comments.some(
@@ -327,7 +330,7 @@ export function ProviderConversation({
         <button
           type="button"
           aria-expanded={expanded}
-          aria-label={`${expanded ? "Collapse" : "Expand"} ${providerLabel(provider)} conversation`}
+          aria-label={`${expanded ? "Collapse" : "Expand"} ${providerLabel(provider)} conversation${finding ? `, ${botFindingLabel(finding)}` : ""}`}
           onClick={() => setExpanded((value) => !value)}
           className="flex min-h-8 min-w-0 flex-[1_1_12rem] items-center gap-2 text-left"
         >
@@ -339,8 +342,11 @@ export function ProviderConversation({
           />
           <MessageSquareText className="text-cyan size-3.5 shrink-0" />
           <span className="text-cloud truncate text-[10px] font-medium">
-            {providerLabel(provider)} conversation
+            {finding?.bot ?? `${providerLabel(provider)} conversation`}
           </span>
+          {finding?.severity && (
+            <FindingSeverityBadge severity={finding.severity} />
+          )}
           {publishedByReviewDuck && (
             <Badge className="border-cyan/20 bg-cyan/8 text-cyan">
               Posted here

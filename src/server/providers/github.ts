@@ -107,14 +107,19 @@ interface GitHubReview {
     | "DISMISSED"
     | "PENDING";
   submitted_at?: string;
-  user: { id: number; login: string; avatar_url?: string };
+  user: GitHubCommentAuthor & { id: number };
+}
+interface GitHubCommentAuthor {
+  login: string;
+  avatar_url?: string;
+  type?: string;
 }
 interface GitHubIssueComment {
   id: number;
   body: string | null;
   created_at: string;
   html_url: string;
-  user: { login: string; avatar_url?: string } | null;
+  user: GitHubCommentAuthor | null;
 }
 interface GitHubFile {
   filename: string;
@@ -170,7 +175,11 @@ interface GitHubReviewComment {
   in_reply_to_id?: number;
   created_at: string;
   html_url: string;
-  user: { login: string; avatar_url?: string };
+  user: GitHubCommentAuthor;
+}
+/** Marks what an app wrote; a person's comment carries no marker. */
+function botAuthor(user: GitHubCommentAuthor | null) {
+  return user?.type === "Bot" ? { authorIsBot: true } : {};
 }
 interface GitHubReviewThreadsConnection {
   nodes: {
@@ -1192,6 +1201,7 @@ export class GitHubProvider implements PullRequestProvider {
         body: comment.body ?? "",
         author: comment.user?.login ?? "Deleted user",
         authorAvatarUrl: comment.user?.avatar_url,
+        ...botAuthor(comment.user),
         createdAt: comment.created_at,
         webUrl: comment.html_url,
       })),
@@ -1204,6 +1214,7 @@ export class GitHubProvider implements PullRequestProvider {
                 body: review.body,
                 author: review.user?.login ?? "Deleted user",
                 authorAvatarUrl: review.user?.avatar_url,
+                ...botAuthor(review.user),
                 createdAt: review.submitted_at ?? "",
                 webUrl: review.html_url,
               },
@@ -1258,6 +1269,7 @@ export class GitHubProvider implements PullRequestProvider {
             body: comment.body,
             author: comment.user.login,
             authorAvatarUrl: comment.user.avatar_url,
+            ...botAuthor(comment.user),
             createdAt: comment.created_at,
             webUrl: comment.html_url,
           })),

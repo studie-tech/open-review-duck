@@ -56,7 +56,7 @@ describe("GitHub PR conversation comments", () => {
               submitted_at: "2026-10-13T20:00:00Z",
               html_url:
                 "https://github.com/acme/app/pull/1873#pullrequestreview-10",
-              user: { login: "reviewer" },
+              user: { login: "copilot", type: "Bot" },
             },
             {
               id: 12,
@@ -102,10 +102,13 @@ describe("GitHub PR conversation comments", () => {
       author: "reviewer",
       webUrl: comment(10).html_url,
     });
+    expect(comments[0]?.authorIsBot).toBeUndefined();
     expect(comments[1]?.author).toBe("Deleted user");
     expect(comments[2]).toMatchObject({
       kind: "review",
       body: "**Review summary**",
+      author: "copilot",
+      authorIsBot: true,
     });
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });

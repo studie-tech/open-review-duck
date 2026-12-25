@@ -14,9 +14,11 @@ import {
   discussionFixPrompt,
 } from "~/lib/ai-fix-prompt";
 import { providerLabel } from "~/lib/provider-labels";
+import { threadBotFinding } from "~/lib/review-bots";
 import { cn } from "~/lib/utils";
 import { CopyAiFixPromptButton } from "./copy-ai-fix-prompt-button";
 import { DiscussionImageViewer } from "./discussion-image-viewer";
+import { FindingSeverityBadge } from "./finding-severity-badge";
 import type {
   ProviderDiscussionConversation,
   ProviderDiscussionThread,
@@ -59,6 +61,7 @@ export function ReviewDiscussionDetail({
     thread.kind === "pull_request" && thread.comments[0]?.kind === "review"
       ? "Review summary"
       : "PR comment";
+  const finding = threadBotFinding(thread);
   const authors = new Set(thread.comments.map(({ author }) => author));
 
   useEffect(() => {
@@ -102,6 +105,9 @@ export function ReviewDiscussionDetail({
                   ? "Status unavailable"
                   : "Open"}
           </span>
+          {finding?.severity && (
+            <FindingSeverityBadge severity={finding.severity} />
+          )}
           <span className="text-fog">
             {thread.comments.length}{" "}
             {thread.comments.length === 1 ? "comment" : "comments"}
