@@ -20,6 +20,7 @@ import {
   uuid,
   varchar,
 } from "drizzle-orm/pg-core";
+import type { ReportedMergeCheck } from "../src/lib/merge-check";
 import type { PullRequestLabel } from "../src/lib/pull-request-labels";
 
 export const createTable = pgTableCreator((name) => `open_review_duck_${name}`);
@@ -182,6 +183,11 @@ export const deepReviewFindingStateEnum = pgEnum("deep_review_finding_state", [
 ]);
 /** What a later review made of a finding an earlier one reported. */
 /** Why a reviewer dismissed a finding. */
+/** Open findings of this severity or above keep the merge check from passing. */
+export const mergeCheckSeverityEnum = pgEnum("merge_check_severity", [
+  "critical",
+  "high",
+]);
 export const findingDismissalEnum = pgEnum("finding_dismissal", [
   // The finding is mistaken about what the code does.
   "incorrect",
@@ -542,6 +548,11 @@ export const repositories = createTable(
     }),
     automaticReviewEnabledAt: timestamp({ withTimezone: true }),
     automaticReviewLastError: text(),
+    // The conditions of the status ReviewDuck reports on each pull request.
+    // Without any, no status is reported.
+    mergeCheckSeverity: mergeCheckSeverityEnum(),
+    mergeCheckSignOffs: boolean().notNull().default(false),
+    mergeCheckLastError: text(),
     pullRequestStateLastCheckedAt: timestamp({ withTimezone: true }),
     pullRequestStateLastError: text(),
     // Set when a synchronization ended outside its workflow while the
@@ -634,6 +645,8 @@ export const pullRequests = createTable(
     summaryCommentExternalId: text(),
     /** The identity that posted it, which alone may edit it. */
     summaryCommentPublishedAs: varchar({ length: 24 }),
+    /** The merge check status last reported to the provider. */
+    mergeCheckReported: jsonb().$type<ReportedMergeCheck>(),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp({ withTimezone: true })
       .notNull()

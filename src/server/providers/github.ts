@@ -33,6 +33,7 @@ import {
   type ProviderPullRequestLifecycle,
   type ProviderPullRequestReviewState,
   type ProviderReviewAction,
+  type ProviderStatusReport,
   type PullRequestListOptions,
   type PullRequestProvider,
   type PullRequestSummary,
@@ -1161,6 +1162,24 @@ export class GitHubProvider implements PullRequestProvider {
       },
     );
     return { externalId: String(comment.id) };
+  }
+
+  /** Reports a commit status, which branch protection can require by name. */
+  async reportStatus(input: ProviderStatusReport) {
+    await providerVoid(
+      this.name,
+      `${this.apiUrl}/repositories/${input.repositoryExternalId}/statuses/${encodeURIComponent(input.headSha)}`,
+      {
+        method: "POST",
+        headers: { ...this.headers, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          state: input.state,
+          context: input.name,
+          description: input.description,
+          target_url: input.targetUrl,
+        }),
+      },
+    );
   }
 
   /** Rewrites one GitHub conversation comment. */

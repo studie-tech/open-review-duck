@@ -108,6 +108,7 @@ import {
 } from "~/server/review/experience";
 import { reviewFileSizes } from "~/server/review/file-sizes";
 import { importLinkDestination } from "~/server/review/import-target";
+import { queueMergeCheck } from "~/server/review/merge-check";
 import { snapshotMovedCode } from "~/server/review/moved-code";
 import { projectImportMaps } from "~/server/review/project-import-maps";
 import {
@@ -2699,6 +2700,8 @@ export const reviewRouter = createTRPCRouter({
         .orderBy(desc(reviewSnapshots.version))
         .limit(1);
       if (!accessible) throw new TRPCError({ code: "NOT_FOUND" });
+      // A status the provider did not take the last time gets another chance.
+      queueMergeCheck(ctx.db, input.pullRequestId);
       return ctx.db.transaction(async (tx) => {
         await tx.execute(
           sql`select pg_advisory_xact_lock(hashtext(${`${accessible.snapshotId}:${ctx.auth.userId}:session`}))`,

@@ -25,6 +25,7 @@ import { followActiveReviewJobs } from "~/lib/sync-progress";
 import { cn } from "~/lib/utils";
 import { api } from "~/trpc/react";
 import { AutomaticReviews } from "./automatic-reviews";
+import { MergeCheckSettings } from "./merge-check-settings";
 import {
   type ImportedRepository,
   type IntakeMode,
@@ -357,6 +358,10 @@ export function RepositoryDetail({
         <AutomaticReviews
           key={`automatic-reviews-${repository.id}`}
           onChanged={onAutomaticReviewsChanged}
+          repository={repository}
+        />
+        <MergeCheckSettings
+          key={`merge-check-${repository.id}`}
           repository={repository}
         />
       </fieldset>

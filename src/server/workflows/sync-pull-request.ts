@@ -1,6 +1,11 @@
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { getWorkflowMetadata } from "workflow";
-import { syncQueueRequests, syncRuns, workflowRuns } from "@/drizzle/schema";
+import {
+  pullRequests,
+  syncQueueRequests,
+  syncRuns,
+  workflowRuns,
+} from "@/drizzle/schema";
 import { SYNC_PROGRESS } from "~/lib/sync-progress";
 import { db } from "~/server/db";
 import { ProviderError } from "~/server/providers/types";
@@ -43,6 +48,7 @@ export async function syncPullRequestWorkflow(
     );
     if (!("superseded" in result)) {
       await startReviewOfNewRevision(syncId);
+      await reportOnNewRevision(syncId);
       await finishSynchronizationMaintenance(syncId);
     }
     return result;
@@ -82,6 +88,40 @@ async function startAutomaticReviewAfterSync(syncId: string) {
     "~/server/review/automatic-review"
   );
   await startAutomaticReview(db, sync);
+}
+
+/**
+ * Reports the merge check on a published revision, which has none yet.
+ *
+ * Like the review above, it never fails the synchronization: the check is
+ * brought up to date again when the pull request is reviewed or opened.
+ */
+async function reportOnNewRevision(syncId: string) {
+  try {
+    await updateMergeCheckAfterSync(syncId);
+  } catch {
+    // The failed step was logged by the workflow.
+  }
+}
+
+/** Runs the merge check of a published revision as its own retryable step. */
+async function updateMergeCheckAfterSync(syncId: string) {
+  "use step";
+  const [synced] = await db
+    .select({ pullRequestId: pullRequests.id })
+    .from(syncRuns)
+    .innerJoin(
+      pullRequests,
+      and(
+        eq(pullRequests.repositoryId, syncRuns.repositoryId),
+        eq(pullRequests.number, syncRuns.pullRequestNumber),
+      ),
+    )
+    .where(eq(syncRuns.id, syncId))
+    .limit(1);
+  if (!synced) return;
+  const { updateMergeCheck } = await import("~/server/review/merge-check");
+  await updateMergeCheck(db, synced.pullRequestId);
 }
 
 /** Records a workflow-level failure when a step exhausts retries without re-entering application code. */

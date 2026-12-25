@@ -1469,3 +1469,12 @@ export async function snapshotReviewCounts(
   if (snapshotIds.length === 0) return [];
   return versionedReviewCounts(db, userId, [...new Set(snapshotIds)]);
 }
+
+/** Counts a snapshot's reviewable members and those anyone has signed off. */
+export async function snapshotSignOffCounts(
+  db: Pick<Reader, "execute">,
+  snapshotId: string,
+) {
+  const [counts] = await versionedReviewCounts(db, null, [snapshotId]);
+  return { signed: counts?.signed ?? 0, total: counts?.total ?? 0 };
+}

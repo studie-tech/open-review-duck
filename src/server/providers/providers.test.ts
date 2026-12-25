@@ -3826,3 +3826,103 @@ describe("pull request comments", () => {
     ]);
   });
 });
+
+describe("reporting a status", () => {
+  const report = {
+    repositoryExternalId: "42",
+    pullRequestNumber: 7,
+    headSha: "a".repeat(40),
+    name: "ReviewDuck",
+    state: "failure",
+    description: "1 open finding: 1 critical",
+    targetUrl: "https://reviewduck.example/import",
+  } as const;
+
+  /** Answers every request alike and hands back what was sent. */
+  function answerWith(answer: () => Response) {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => {
+      return answer();
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return () =>
+      fetchMock.mock.calls.map(([url, init]) => ({
+        url: String(url),
+        body: init?.body ? (JSON.parse(String(init.body)) as unknown) : null,
+      }));
+  }
+
+  it("names the commit on GitHub", async () => {
+    const requests = answerWith(() => Response.json({ id: 1 }));
+    await new GitHubProvider("token").reportStatus(report);
+    expect(requests()).toEqual([
+      {
+        url: `https://api.github.com/repositories/42/statuses/${report.headSha}`,
+        body: {
+          state: "failure",
+          context: "ReviewDuck",
+          description: report.description,
+          target_url: report.targetUrl,
+        },
+      },
+    ]);
+  });
+
+  it("uses GitLab's states and accepts one that did not change", async () => {
+    const requests = answerWith(() =>
+      Response.json(
+        { message: { state: ["Cannot transition status via :drop"] } },
+        { status: 400 },
+      ),
+    );
+    await new GitLabProvider("token").reportStatus(report);
+    expect(requests()).toEqual([
+      {
+        url: `https://gitlab.com/api/v4/projects/42/statuses/${report.headSha}`,
+        body: {
+          state: "failed",
+          name: "ReviewDuck",
+          description: report.description,
+          target_url: report.targetUrl,
+        },
+      },
+    ]);
+
+    answerWith(() => Response.json({ message: "bad name" }, { status: 400 }));
+    await expect(
+      new GitLabProvider("token").reportStatus(report),
+    ).rejects.toThrow("400");
+  });
+
+  it("ties Azure DevOps's to the iteration of the revision", async () => {
+    const requests = answerWith(() =>
+      Response.json({
+        value: [
+          { id: 1, sourceRefCommit: { commitId: report.headSha } },
+          { id: 2, sourceRefCommit: { commitId: "b".repeat(40) } },
+        ],
+      }),
+    );
+    const provider = new AzureDevOpsProvider(
+      "token",
+      "https://dev.azure.com/acme",
+    );
+    await provider.reportStatus(report);
+    const pullRequest =
+      "https://dev.azure.com/acme/_apis/git/repositories/42/pullRequests/7";
+    expect(requests()).toEqual([
+      { url: `${pullRequest}/iterations?api-version=7.1`, body: null },
+      {
+        url: `${pullRequest}/iterations/1/statuses?api-version=7.1`,
+        body: {
+          state: "failed",
+          description: report.description,
+          targetUrl: report.targetUrl,
+          context: { genre: "reviewduck", name: "ReviewDuck" },
+        },
+      },
+    ]);
+
+    await provider.reportStatus({ ...report, headSha: "c".repeat(40) });
+    expect(requests()).toHaveLength(3);
+  });
+});

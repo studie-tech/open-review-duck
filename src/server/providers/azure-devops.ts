@@ -31,6 +31,7 @@ import {
   type ProviderPullRequestLifecycle,
   type ProviderPullRequestReviewState,
   type ProviderReviewAction,
+  type ProviderStatusReport,
   type PullRequestListOptions,
   type PullRequestProvider,
   type PullRequestSummary,
@@ -823,6 +824,42 @@ export class AzureDevOpsProvider implements PullRequestProvider {
       },
     );
     return { externalId: String(thread.id) };
+  }
+
+  /**
+   * Reports a pull request status on the iteration that has the revision, so
+   * a branch policy never takes it for a later push. A revision without one
+   * is no longer part of the pull request.
+   */
+  async reportStatus(input: ProviderStatusReport) {
+    const pullRequest = `${this.organizationUrl}/_apis/git/repositories/${input.repositoryExternalId}/pullRequests/${input.pullRequestNumber}`;
+    const iterations = await providerFetch<{
+      value: { id: number; sourceRefCommit?: { commitId: string } }[];
+    }>(this.name, `${pullRequest}/iterations?api-version=7.1`, {
+      headers: this.headers,
+    });
+    const iteration = iterations.value.findLast(
+      ({ sourceRefCommit }) => sourceRefCommit?.commitId === input.headSha,
+    );
+    if (!iteration) return;
+    await providerVoid(
+      this.name,
+      `${pullRequest}/iterations/${iteration.id}/statuses?api-version=7.1`,
+      {
+        method: "POST",
+        headers: { ...this.headers, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          state: {
+            pending: "pending",
+            success: "succeeded",
+            failure: "failed",
+          }[input.state],
+          description: input.description,
+          targetUrl: input.targetUrl,
+          context: { genre: "reviewduck", name: input.name },
+        }),
+      },
+    );
   }
 
   /** Rewrites the comment that opened one of those threads. */

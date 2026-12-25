@@ -163,8 +163,8 @@ the installation account alone.
 
 - GitHub needs a fine-grained token with read/write access to repository
   contents and pull requests, and read-only access to commit statuses so CI
-  results appear in reviews. Contents write is required to merge from
-  ReviewDuck.
+  results appear in reviews. The merge check needs write access to them.
+  Contents write is required to merge from ReviewDuck.
 - GitLab needs an `api`-scoped personal, project, or group token. The token's
   identity must be allowed to approve merge requests if you want to approve
   them from ReviewDuck.
@@ -248,6 +248,12 @@ Two more settings decide what a finished review posts to the pull request:
 findings can be published as inline comments, and a summary comment can list
 them in one place. Each later review updates that same comment. Both are off
 until you turn them on.
+
+A merge check in the same settings reports a **ReviewDuck** status on each pull
+request. It can wait until no critical (or high) finding is open, until every
+unit is signed off by someone, or both. Require that status in your provider's
+branch rules to hold back merges until it passes. On GitHub this takes write
+access to commit statuses.
 
 Local installations can use Ollama, a local OpenAI-compatible server, OpenAI,
 OpenRouter, OpenCode Zen, Amazon Bedrock, or Azure AI Foundry with your own key.

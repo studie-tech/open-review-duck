@@ -3,19 +3,16 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   aiJobs,
-  aiReviewFindings,
-  aiReviewItems,
   pullRequests,
   repositoryLearnings,
   users,
   workspaceMembers,
   workspaces,
 } from "@/drizzle/schema";
-import { CURRENT_AI_AGENT_VERSION } from "~/server/ai/service";
 import { findingRouter } from "~/server/api/routers/finding";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
-import { sealVaultSecret } from "~/server/security/vault";
+import { createAiReviewFixture } from "~/test/ai-review-fixture";
 import {
   createMovedCodeFixture,
   publishFixtureRevision,
@@ -71,57 +68,14 @@ beforeEach(async () => {
   await db
     .delete(repositoryLearnings)
     .where(eq(repositoryLearnings.workspaceId, workspaceId));
-  const parentJobId = randomUUID();
-  const childJobId = randomUUID();
-  const job = {
+  const { findingIds } = await createAiReviewFixture({
     workspaceId,
     pullRequestId,
     snapshotId,
     userId: ownerId,
-    agentVersion: CURRENT_AI_AGENT_VERSION,
-    provider: "openrouter",
-    model: "test",
-  };
-  await db.insert(aiJobs).values({
-    ...job,
-    id: parentJobId,
-    kind: "review",
-    status: "completed",
-    deepReviewTerminalState: "complete",
+    findings: [{ severity: "critical", title: "Off by one" }],
   });
-  await db
-    .insert(aiJobs)
-    .values({ ...job, id: childJobId, kind: "review_file", parentJobId });
-  const [item] = await db
-    .insert(aiReviewItems)
-    .values({
-      workspaceId,
-      parentJobId,
-      childJobId,
-      path: "src/a.ts",
-      changeType: "added",
-      fingerprint: "f".repeat(64),
-      state: "completed",
-    })
-    .returning({ id: aiReviewItems.id });
-  if (!item) throw new Error("Review item missing");
-  findingId = randomUUID();
-  await db.insert(aiReviewFindings).values({
-    id: findingId,
-    itemId: item.id,
-    jobId: childJobId,
-    workspaceId,
-    path: "src/a.ts",
-    severity: "critical",
-    category: "bug",
-    state: "anchored",
-    startLine: 1,
-    endLine: 1,
-    encryptedContent: await sealVaultSecret(
-      { workspaceId, recordId: findingId, provider: "ai-review-finding" },
-      JSON.stringify({ title: "Off by one", body: "Why", existingCode: "1" }),
-    ),
-  });
+  findingId = findingIds[0] ?? "";
 });
 
 afterAll(async () => {

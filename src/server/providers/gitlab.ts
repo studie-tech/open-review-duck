@@ -15,6 +15,7 @@ import {
   providerResponse,
   providerText,
   providerVoid,
+  STATUS_UNCHANGED_FAILURE,
 } from "./http";
 import { collectProviderSourceFiles, loadChangedSource } from "./source-budget";
 import type {
@@ -25,6 +26,7 @@ import type {
   ProviderPullRequestLifecycle,
   ProviderPullRequestReviewState,
   ProviderReviewAction,
+  ProviderStatusReport,
   PullRequestListOptions,
   PullRequestProvider,
   PullRequestSummary,
@@ -717,6 +719,39 @@ export class GitLabProvider implements PullRequestProvider {
       },
     );
     return { externalId: String(note.id) };
+  }
+
+  /**
+   * Reports a commit status, which GitLab adds to the revision's pipeline.
+   *
+   * GitLab refuses a report that keeps the state, even with another
+   * description; the state is what decides about merging.
+   */
+  async reportStatus(input: ProviderStatusReport) {
+    try {
+      await providerVoid(
+        this.name,
+        `${this.apiUrl}/projects/${encodeURIComponent(input.repositoryExternalId)}/statuses/${encodeURIComponent(input.headSha)}`,
+        {
+          method: "POST",
+          headers: { ...this.headers, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            state: input.state === "failure" ? "failed" : input.state,
+            name: input.name,
+            description: input.description,
+            target_url: input.targetUrl,
+          }),
+        },
+      );
+    } catch (cause) {
+      if (
+        cause instanceof ProviderError &&
+        cause.message.endsWith(STATUS_UNCHANGED_FAILURE)
+      ) {
+        return;
+      }
+      throw cause;
+    }
   }
 
   /** Rewrites one GitLab merge-request note. */
