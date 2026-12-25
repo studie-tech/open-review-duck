@@ -1724,26 +1724,109 @@ function nestedEcmascriptCandidate(
   return undefined;
 }
 
-/** Computes lightweight cyclomatic complexity across the parts of a unit. */
-function complexity(...parts: Array<SyntaxNode | undefined>) {
-  const branching = new Set([
-    "if_statement",
-    "for_statement",
-    "for_in_statement",
-    "while_statement",
-    "case_statement",
-    "switch_expression",
-    "match_expression",
-    "catch_clause",
-    "conditional_expression",
-  ]);
-  return Math.max(
-    1,
-    1 +
-      parts
-        .flatMap((part) => (part ? syntaxDescendants(part) : []))
-        .filter((descendant) => branching.has(descendant.type)).length,
+/**
+ * Syntax that adds a path through a unit, by the names the grammars give it.
+ *
+ * A switch counts once per case rather than for itself, and boolean operators
+ * are left out: they join conditions that are read together.
+ */
+const BRANCHING_SYNTAX = new Set([
+  // Conditions
+  "if_statement",
+  "if_expression",
+  "if_modifier",
+  "if",
+  "elsif",
+  "elif_clause",
+  "elseif_clause",
+  "elseif_statement",
+  "else_if_clause",
+  "unless",
+  "unless_modifier",
+  "guard_statement",
+  "conditional",
+  "conditional_expression",
+  "ternary_expression",
+  "if_clause",
+  // Loops
+  "for",
+  "for_statement",
+  "for_expression",
+  "for_expr",
+  "for_in_statement",
+  "for_in_clause",
+  "for_range_loop",
+  "for_each_statement",
+  "foreach_statement",
+  "enhanced_for_statement",
+  "c_style_for_statement",
+  "while",
+  "while_statement",
+  "while_expression",
+  "while_modifier",
+  "until",
+  "until_modifier",
+  "do_statement",
+  "do_while_statement",
+  "loop_expression",
+  "repeat_statement",
+  "repeat_while_statement",
+  // Cases
+  "case_clause",
+  "case_item",
+  "case_statement",
+  "communication_case",
+  "expression_case",
+  "match_arm",
+  "match_conditional_expression",
+  "switch_block_statement_group",
+  "switch_case",
+  "switch_entry",
+  "switch_expression_arm",
+  "switch_rule",
+  "switch_section",
+  "type_case",
+  "when",
+  "when_entry",
+  // Failures
+  "catch_block",
+  "catch_clause",
+  "except_clause",
+  "rescue",
+]);
+
+/**
+ * Reports whether a node adds a path of its own.
+ *
+ * C calls one case a `case_statement` and Bash the whole switch, whose cases
+ * are items inside it.
+ */
+function addsPath(node: SyntaxNode) {
+  return (
+    BRANCHING_SYNTAX.has(node.type) &&
+    !(
+      node.type === "case_statement" &&
+      node.namedChildren.some((child) => child?.type === "case_item")
+    )
   );
+}
+
+/** Counts the paths through a unit, reading no further than its own end. */
+function complexityWithin(
+  end: number,
+  ...parts: Array<SyntaxNode | undefined>
+) {
+  return (
+    1 +
+    parts
+      .flatMap((part) => (part ? syntaxDescendants(part) : []))
+      .filter((node) => node.startIndex < end && addsPath(node)).length
+  );
+}
+
+/** Counts the paths through complete declarations. */
+function complexity(...parts: Array<SyntaxNode | undefined>) {
+  return complexityWithin(Number.POSITIVE_INFINITY, ...parts);
 }
 
 /**
@@ -1833,7 +1916,7 @@ function makeRawUnit(
     contentHash: sha256(source),
     semanticHash: "",
     changeType,
-    complexity: complexity(node, trailingBody),
+    complexity: complexityWithin(end, node, trailingBody),
     dependencies: [],
   } satisfies RawUnit;
 }
@@ -2093,6 +2176,7 @@ function retainWholeChildlessDeclarations<
     // revision that adds the whole declaration has no separate members to
     // sign off, and needs to know how far it reaches to say so.
     unit.bodyEndLine = lineAt(file.content, extentEnd);
+    unit.bodyComplexity = complexity(node);
     const reviewedByMember = candidates.some(
       (other) =>
         other !== candidate &&
@@ -2103,6 +2187,7 @@ function retainWholeChildlessDeclarations<
     const source = file.content.slice(start, extentEnd);
     unit.source = source;
     unit.endLine = lineAt(file.content, extentEnd);
+    unit.complexity = unit.bodyComplexity;
     unit.contentHash = sha256(source);
   }
   return candidates;

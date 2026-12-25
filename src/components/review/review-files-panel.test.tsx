@@ -417,7 +417,7 @@ describe("ReviewFilesPanel", () => {
     expect(
       screen.getByRole("listitem", {
         name: "src/review/constants.ts, 0 of 1 review units reviewed",
-      }),
+      }).firstElementChild,
     ).toHaveClass("items-center", "py-1.5");
   });
 

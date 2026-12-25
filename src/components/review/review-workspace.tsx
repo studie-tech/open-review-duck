@@ -188,6 +188,7 @@ import {
   findImportedDeclarationLine,
   useImportReferences,
 } from "~/lib/tree-sitter-import-navigation";
+import { isSimpleUnit } from "~/lib/unit-complexity";
 import { useSettledValue } from "~/lib/use-settled-value";
 import { cn } from "~/lib/utils";
 import { api, type RouterInputs, type RouterOutputs } from "~/trpc/react";
@@ -367,6 +368,7 @@ import {
 import { useAiQuestionStreamController } from "./use-ai-question-stream-controller";
 import { useDeepReviewFindingController } from "./use-deep-review-finding-controller";
 import { useDimMovedCode } from "./use-dim-moved-code";
+import { useFoldSimpleUnits } from "./use-fold-simple-units";
 import {
   closestReviewLine,
   useInlineAiQuestionController,
@@ -633,6 +635,7 @@ export function ReviewWorkspace({
   const [showDiff, setShowDiff] = useState(true);
   const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
   const { dimMovedCode, changeDimMovedCode } = useDimMovedCode();
+  const { foldSimpleUnits, changeFoldSimpleUnits } = useFoldSimpleUnits();
   const fileSizes = api.review.fileSizes.useQuery(
     { pullRequestId: initialData.pullRequest.id, snapshotId: snapshotId ?? "" },
     {
@@ -2098,6 +2101,23 @@ export function ReviewWorkspace({
     (file: ReviewFileEntry) => selectReviewFile(file, { inspect: true }),
     [selectReviewFile],
   );
+  /** Opens one unit of the open file, unfolded, from the file's outline. */
+  const openOutlineUnit = useCallback(
+    (unitId: string) => {
+      const index = unitsRef.current.findIndex(({ id }) => id === unitId);
+      if (index < 0) return;
+      setCompletedBrowsing(false);
+      setUnitFoldOverrides((current) => new Map(current).set(unitId, false));
+      selectUnit(index);
+    },
+    [selectUnit, setUnitFoldOverrides],
+  );
+  const activeOutline = useMemo(() => {
+    const members = units.filter(({ path }) => path === activeUnit?.path);
+    return members.length > 1
+      ? { activeUnitId, onSelect: openOutlineUnit, units: members }
+      : undefined;
+  }, [activeUnit?.path, activeUnitId, openOutlineUnit, units]);
   const requestReviewFileAdvance = useReviewFileAdvance(
     reviewFiles,
     selectReviewFile,
@@ -3782,6 +3802,38 @@ export function ReviewWorkspace({
     () => new Set(visibleProviderThreads.map(({ unitId }) => unitId)),
     [visibleProviderThreads],
   );
+  const startPullRequestReview = useStartPullRequestAiReview({
+    onSuccess: () => {
+      void pullRequestReview.refetch();
+    },
+  });
+  const reviewRunning =
+    startPullRequestReview.isPending ||
+    aiJobActive(pullRequestReview.data?.status);
+  // Coverage and findings are their own query rather than fields on
+  // `ai.reviewStatus`: that one polls every two seconds while a run is active,
+  // and carrying the whole finding tree on it would refetch every finding
+  // twice a second.
+  const deepReview = api.review.deepReviewFindings.useQuery(
+    { pullRequestId: initialData.pullRequest.id },
+    { refetchInterval: reviewRunning ? 4_000 : false },
+  );
+  const deepReviewFindings = deepReview.data?.findings;
+  const unitsWithFindings = useMemo(
+    () => new Set(deepReviewFindings?.map(({ unitId }) => unitId)),
+    [deepReviewFindings],
+  );
+  const simpleUnitIds = useMemo(
+    () =>
+      new Set(
+        activeFileCardMembers
+          .filter(
+            (unit) => isSimpleUnit(unit) && !unitsWithFindings.has(unit.id),
+          )
+          .map(({ id }) => id),
+      ),
+    [activeFileCardMembers, unitsWithFindings],
+  );
   const fileUnitMarkerLines = useMemo(
     () => reviewCardUnitMarkers(activeFileCardMembers, changedCurrentLines),
     [activeFileCardMembers, changedCurrentLines],
@@ -3805,6 +3857,7 @@ export function ReviewWorkspace({
               ),
               inspected: inspectedFilePath === owner.path,
               override: unitFoldOverrides.get(owner.id),
+              simpleFolded: foldSimpleUnits && simpleUnitIds.has(owner.id),
               startsCollapsed: reviewUnitStartsCollapsed(owner),
               signOffOrigin: owner.signOffOrigin,
             })
@@ -3815,8 +3868,10 @@ export function ReviewWorkspace({
     [
       activeFileCardMembers,
       fileUnitMarkerLines,
+      foldSimpleUnits,
       inspectedFilePath,
       lines,
+      simpleUnitIds,
       unitFoldOverrides,
       unitsWithVisibleConversations,
       visibleStartLine,
@@ -3829,6 +3884,7 @@ export function ReviewWorkspace({
       hasVisibleConversation: unitsWithVisibleConversations.has(member.id),
       inspected: inspectedFilePath === member.path,
       override: unitFoldOverrides.get(member.id),
+      simpleFolded: foldSimpleUnits && simpleUnitIds.has(member.id),
       startsCollapsed: reviewUnitStartsCollapsed(member),
       signOffOrigin: member.signOffOrigin,
     });
@@ -3844,6 +3900,7 @@ export function ReviewWorkspace({
           hasVisibleConversation: unitsWithVisibleConversations.has(member.id),
           inspected: inspectedFilePath === member.path,
           override: current.get(member.id),
+          simpleFolded: foldSimpleUnits && simpleUnitIds.has(member.id),
           startsCollapsed: reviewUnitStartsCollapsed(member),
           signOffOrigin: member.signOffOrigin,
         }),
@@ -4351,14 +4408,6 @@ export function ReviewWorkspace({
       </>
     );
   }
-  const startPullRequestReview = useStartPullRequestAiReview({
-    onSuccess: () => {
-      void pullRequestReview.refetch();
-    },
-  });
-  const reviewRunning =
-    startPullRequestReview.isPending ||
-    aiJobActive(pullRequestReview.data?.status);
   const aiUsage = api.ai.usage.useQuery(
     { pullRequestId: initialData.pullRequest.id },
     {
@@ -4368,15 +4417,6 @@ export function ReviewWorkspace({
           : false,
     },
   );
-  // Coverage and findings are their own query rather than fields on
-  // `ai.reviewStatus`: that one polls every two seconds while a run is active,
-  // and carrying the whole finding tree on it would refetch every finding
-  // twice a second.
-  const deepReview = api.review.deepReviewFindings.useQuery(
-    { pullRequestId: initialData.pullRequest.id },
-    { refetchInterval: reviewRunning ? 4_000 : false },
-  );
-  const deepReviewFindings = deepReview.data?.findings;
   const {
     activeFinding,
     activeFindingId,
@@ -7193,6 +7233,7 @@ export function ReviewWorkspace({
               search={pathSearch}
               selectedPath={completedBrowsing ? undefined : activeUnit.path}
               pendingFileIds={pendingReviewFileIds}
+              outline={completedBrowsing ? undefined : activeOutline}
               onSelect={openReviewFileFromTree}
               onToggle={toggleReviewFile}
               onToggleFolder={toggleReviewFolder}
@@ -7929,6 +7970,11 @@ export function ReviewWorkspace({
                             fullFileVisible={fullFileVisible}
                             importsDisabled={!activeModule}
                             fullFileDisabled={!contextAvailable}
+                            simpleUnitCount={simpleUnitIds.size}
+                            simpleUnitsFolded={foldSimpleUnits}
+                            onToggleSimpleUnits={() =>
+                              changeFoldSimpleUnits(!foldSimpleUnits)
+                            }
                             onToggleImports={() =>
                               setImportContextUnitIds((current) => {
                                 const next = new Set(current);

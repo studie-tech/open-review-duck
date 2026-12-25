@@ -48,6 +48,7 @@ const READER_UNIT_COLUMNS = {
   startLine: true,
   endLine: true,
   changeType: true,
+  complexity: true,
   changedLineCount: true,
   relatedRanges: true,
   currentBlobId: true,
