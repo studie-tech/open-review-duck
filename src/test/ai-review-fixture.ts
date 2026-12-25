@@ -10,6 +10,7 @@ export async function createAiReviewFixture(input: {
   pullRequestId: string;
   snapshotId: string;
   userId: string;
+  automatic?: boolean;
   terminalState?: "complete" | "partial";
   findings?: { severity: "critical" | "high" | "low"; title: string }[];
 }) {
@@ -30,6 +31,7 @@ export async function createAiReviewFixture(input: {
     ...job,
     id: jobId,
     kind: "review",
+    automatic: input.automatic ?? false,
     status: "completed",
     deepReviewTerminalState: input.terminalState ?? "complete",
   });

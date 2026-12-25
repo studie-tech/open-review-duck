@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import {
   afterAll,
   beforeAll,
@@ -15,9 +15,11 @@ import {
   aiReviewFindings,
   aiReviewItems,
   pullRequests,
+  repositoryLearnings,
   reviewComments,
   reviewSnapshots,
   users,
+  workspaceMembers,
   workspaces,
 } from "@/drizzle/schema";
 import { CURRENT_AI_AGENT_VERSION } from "~/server/ai/service";
@@ -42,6 +44,7 @@ import { deepReviewRunPayload } from "./payload";
 
 const model = vi.hoisted(() => ({ generateText: vi.fn() }));
 const provider = vi.hoisted(() => ({
+  actingAs: vi.fn(),
   listInlineCommentThreads: vi.fn(),
   setInlineThreadResolution: vi.fn(),
 }));
@@ -62,7 +65,14 @@ vi.mock("~/server/providers/credentials", async (importOriginal) => ({
   }),
 }));
 vi.mock("~/server/providers/user-credentials", () => ({
-  providerForReviewerWrite: async () => ({ provider, publishedAs: "reviewer" }),
+  providerForReviewerWrite: async (
+    _db: unknown,
+    _connection: unknown,
+    author: string,
+  ) => {
+    provider.actingAs(author);
+    return { provider, publishedAs: "reviewer" };
+  },
 }));
 
 const path = "src/refund.ts";
@@ -176,12 +186,16 @@ async function reportFinding(
 }
 
 /** Records the comment a finding was published in. */
-async function publishFinding(aiJobId: string, aiFindingIndex: number) {
+async function publishFinding(
+  aiJobId: string,
+  aiFindingIndex: number,
+  author = userId,
+) {
   const id = randomUUID();
   await db.insert(reviewComments).values({
     id,
     pullRequestId,
-    userId,
+    userId: author,
     aiJobId,
     aiFindingIndex,
     source: "ai",
@@ -532,6 +546,319 @@ describe("latestDeepReview", () => {
       jobId: second.id,
       findings: [],
     });
+  });
+});
+
+describe("reviews of several people", () => {
+  const teammateId = `integration-${randomUUID()}`;
+
+  beforeAll(async () => {
+    await db.insert(users).values({ id: teammateId });
+    await db
+      .insert(workspaceMembers)
+      .values({ workspaceId, userId: teammateId, role: "member" });
+  });
+
+  afterAll(async () => {
+    await db.delete(users).where(eq(users.id, teammateId));
+  });
+
+  /** Reviews a revision automatically and reports two findings. */
+  async function automaticReview() {
+    const first = await startReview(await publishRevision([stock, price]), {
+      automatic: true,
+    });
+    await reportFinding(first, {
+      unit: "stock",
+      code: "  return count - 1;",
+      title: "Stock can go negative",
+      orderIndex: 0,
+    });
+    await reportFinding(first, {
+      unit: "price",
+      code: "  return amount * 1.25;",
+      title: "The tax rate is fixed",
+      orderIndex: 1,
+    });
+    return first;
+  }
+
+  it("leaves shared findings to the next automatic review", async () => {
+    const first = await automaticReview();
+    await publishFinding(first.id, 0);
+    const snapshotId = await publishRevision([stock, price]);
+    refuting();
+    const personal = await startReview(snapshotId, { userId: teammateId });
+    await expect(
+      followUpEarlierFindings(db, personal.id, { judge: true }),
+    ).resolves.toEqual({ open: 2, addressed: 0, outdated: 0 });
+    // It knows which finding has a comment, so it does not post it again.
+    const seen = await latestDeepReview(db, {
+      pullRequestId,
+      userId: teammateId,
+    });
+    expect(seen).toMatchObject({ jobId: personal.id });
+    expect(seen?.publishedFindingIds).toHaveLength(1);
+
+    // Whoever automatic reviews run as, each continues from the one before.
+    for (const runner of [userId, teammateId]) {
+      const next = await startReview(snapshotId, {
+        automatic: true,
+        userId: runner,
+      });
+      await expect(
+        followUpEarlierFindings(db, next.id, { judge: true }),
+      ).resolves.toEqual({ open: 2, addressed: 0, outdated: 0 });
+    }
+  });
+
+  it("takes only published findings from a personal review", async () => {
+    await automaticReview();
+    const snapshotId = await publishRevision([stock, price, refund]);
+    const personal = await startReview(snapshotId);
+    await reportFinding(personal, {
+      unit: "refund",
+      code: "  charge(-amount);",
+      title: "A refund has no limit",
+      orderIndex: 0,
+    });
+    await reportFinding(personal, {
+      unit: "refund",
+      code: "  return amount;",
+      title: "The refund is not recorded",
+      orderIndex: 1,
+    });
+    await publishFinding(personal.id, 0);
+    refuting();
+
+    const next = await startReview(snapshotId, { automatic: true });
+    await followUpEarlierFindings(db, next.id, { judge: true });
+    const shared = await latestDeepReview(db, {
+      pullRequestId,
+      userId: teammateId,
+    });
+    expect(shared?.jobId).toBe(next.id);
+    expect(shared?.findings.map(({ title }) => title).sort()).toEqual([
+      "A refund has no limit",
+      "Stock can go negative",
+      "The tax rate is fixed",
+    ]);
+    expect(shared?.publishedFindingIds).toHaveLength(1);
+  });
+
+  it("keeps a published finding that passed through two personal reviews", async () => {
+    await automaticReview();
+    const snapshotId = await publishRevision([stock, price, refund]);
+    const personal = await startReview(snapshotId);
+    await reportFinding(personal, {
+      unit: "refund",
+      code: "  charge(-amount);",
+      title: "A refund has no limit",
+      orderIndex: 0,
+    });
+    const commentId = await publishFinding(personal.id, 0);
+    for (const overrides of [{}, { automatic: true, userId: teammateId }]) {
+      const next = await startReview(snapshotId, overrides);
+      await expect(
+        followUpEarlierFindings(db, next.id, { judge: true }),
+      ).resolves.toEqual({ open: 3, addressed: 0, outdated: 0 });
+      const carried = await db.query.aiReviewFindings.findMany({
+        where: and(
+          eq(aiReviewFindings.jobId, next.childJobId),
+          eq(aiReviewFindings.commentId, commentId),
+        ),
+      });
+      expect(carried).toHaveLength(1);
+    }
+  });
+
+  it("remembers a shared finding dismissed in somebody's own review", async () => {
+    await automaticReview();
+    const snapshotId = await publishRevision([stock, price]);
+    const personal = await startReview(snapshotId, { userId: teammateId });
+    await followUpEarlierFindings(db, personal.id, { judge: true });
+    const [copy] = await db.query.aiReviewFindings.findMany({
+      where: eq(aiReviewFindings.jobId, personal.childJobId),
+    });
+    if (!copy) throw new Error("Carried finding missing");
+    await dismissFinding(db, {
+      dismissal: "incorrect",
+      findingId: copy.id,
+      note: null,
+      userId: teammateId,
+    });
+
+    const next = await startReview(snapshotId, { automatic: true });
+    await expect(
+      followUpEarlierFindings(db, next.id, { judge: true }),
+    ).resolves.toEqual({ open: 1, addressed: 0, outdated: 0 });
+    const [dismissed] = await db.query.aiReviewFindings.findMany({
+      where: and(
+        eq(aiReviewFindings.jobId, next.childJobId),
+        eq(aiReviewFindings.dismissal, "incorrect"),
+      ),
+    });
+    if (!dismissed) throw new Error("The dismissal was lost");
+
+    // Restoring it takes back what the repository learned, too.
+    await restoreFinding(db, { findingId: dismissed.id, userId });
+    await expect(
+      db.query.repositoryLearnings.findMany({
+        where: and(
+          eq(repositoryLearnings.workspaceId, workspaceId),
+          eq(repositoryLearnings.dismissal, "incorrect"),
+        ),
+      }),
+    ).resolves.toEqual([]);
+  });
+
+  it("counts a comment posted from any review of the finding", async () => {
+    const first = await automaticReview();
+    const snapshotId = await publishRevision([stock, price]);
+    const personal = await startReview(snapshotId, { userId: teammateId });
+    await followUpEarlierFindings(db, personal.id, { judge: true });
+    // The step may run again after it was recorded.
+    await followUpEarlierFindings(db, personal.id, { judge: true });
+    await publishFinding(first.id, 0);
+    const seen = await latestDeepReview(db, {
+      pullRequestId,
+      userId: teammateId,
+    });
+    expect(seen?.findings).toHaveLength(2);
+    expect(seen?.publishedFindingIds).toEqual([
+      seen?.findings.find(({ title }) => title === "Stock can go negative")?.id,
+    ]);
+  });
+
+  it("does not repeat a dismissal that was taken back", async () => {
+    const first = await automaticReview();
+    const finding = await db.query.aiReviewFindings.findFirst({
+      where: eq(aiReviewFindings.jobId, first.childJobId),
+    });
+    if (!finding) throw new Error("Finding missing");
+    await dismissFinding(db, {
+      dismissal: "incorrect",
+      findingId: finding.id,
+      note: null,
+      userId,
+    });
+    const snapshotId = await publishRevision([stock, price]);
+    const personal = await startReview(snapshotId, { userId: teammateId });
+    await followUpEarlierFindings(db, personal.id, { judge: true });
+    await restoreFinding(db, { findingId: finding.id, userId });
+    const next = await startReview(snapshotId, { automatic: true });
+    await expect(
+      followUpEarlierFindings(db, next.id, { judge: true }),
+    ).resolves.toEqual({ open: 2, addressed: 0, outdated: 0 });
+  });
+
+  it("lists a defect once that two reviews reported apart", async () => {
+    const snapshotId = await publishRevision([stock]);
+    for (const automatic of [false, true]) {
+      await reportFinding(await startReview(snapshotId, { automatic }), {
+        unit: "stock",
+        code: "  return count - 1;",
+        title: automatic ? "Stock can go negative" : "Nothing stops at zero",
+        orderIndex: 0,
+      });
+    }
+    const next = await startReview(snapshotId);
+    await followUpEarlierFindings(db, next.id, { judge: true });
+    const seen = await latestDeepReview(db, { pullRequestId, userId });
+    expect(seen?.findings.map(({ title }) => title)).toEqual([
+      "Stock can go negative",
+    ]);
+  });
+
+  it("takes findings back from a review that was cancelled", async () => {
+    await automaticReview();
+    const snapshotId = await publishRevision([stock, price]);
+    const cancelled = await startReview(snapshotId, { automatic: true });
+    await followUpEarlierFindings(db, cancelled.id, { judge: true });
+    await db
+      .update(aiJobs)
+      .set({ status: "cancelled", deepReviewTerminalState: null })
+      .where(eq(aiJobs.id, cancelled.id));
+    const next = await startReview(snapshotId, { automatic: true });
+    await expect(
+      followUpEarlierFindings(db, next.id, { judge: true }),
+    ).resolves.toEqual({ open: 2, addressed: 0, outdated: 0 });
+  });
+
+  it("records in a personal review that a shared finding is addressed", async () => {
+    await automaticReview();
+    const snapshotId = await publishRevision([
+      stock.replace("count - 1", "Math.max(0, count - 1)"),
+      price,
+    ]);
+    refuting("Stock can go negative");
+    const personal = await startReview(snapshotId, { userId: teammateId });
+    await expect(
+      followUpEarlierFindings(db, personal.id, { judge: true }),
+    ).resolves.toEqual({ open: 1, addressed: 1, outdated: 0 });
+    const next = await startReview(snapshotId, { automatic: true });
+    await expect(
+      followUpEarlierFindings(db, next.id, { judge: true }),
+    ).resolves.toEqual({ open: 1, addressed: 0, outdated: 0 });
+  });
+
+  it("takes everything while its author is alone in the workspace", async () => {
+    await db
+      .delete(workspaceMembers)
+      .where(eq(workspaceMembers.userId, teammateId));
+    const snapshotId = await publishRevision([refund]);
+    const personal = await startReview(snapshotId);
+    await reportFinding(personal, {
+      unit: "refund",
+      code: "  charge(-amount);",
+      title: "A refund has no limit",
+      orderIndex: 0,
+    });
+    const next = await startReview(snapshotId, { automatic: true });
+    await expect(
+      followUpEarlierFindings(db, next.id, { judge: true }),
+    ).resolves.toEqual({ open: 1, addressed: 0, outdated: 0 });
+    await db
+      .insert(workspaceMembers)
+      .values({ workspaceId, userId: teammateId, role: "member" });
+  });
+
+  it("resolves each comment as the person who posted it", async () => {
+    await db
+      .insert(aiPreferences)
+      .values({ workspaceId, autoPublishFindings: true });
+    const first = await automaticReview();
+    const comments = [
+      await publishFinding(first.id, 0),
+      await publishFinding(first.id, 1, teammateId),
+    ];
+    provider.listInlineCommentThreads.mockResolvedValue(
+      comments.map((id) => ({
+        externalId: id,
+        path,
+        line: 2,
+        side: "right",
+        status: "open",
+        comments: [{ body: providerCommentBody("Finding", id) }],
+      })),
+    );
+    const second = await startReview(
+      await publishRevision([
+        stock.replace("count - 1", "Math.max(0, count - 1)"),
+        price.replace("1.25", "taxRate()"),
+      ]),
+      { automatic: true },
+    );
+    refuting("Stock can go negative", "The tax rate is fixed");
+    await followUpEarlierFindings(db, second.id, { judge: true });
+
+    provider.actingAs.mockClear();
+    await expect(resolveAddressedThreads(db, second.id)).resolves.toEqual({
+      resolved: 2,
+    });
+    expect(provider.actingAs.mock.calls.flat().sort()).toEqual(
+      [teammateId, userId].sort(),
+    );
   });
 });
 

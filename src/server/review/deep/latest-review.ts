@@ -8,6 +8,7 @@ import {
   aiJobsAboutNoUnit,
   loadSnapshotUnits,
 } from "~/server/review/snapshot-units";
+import { visibleReviews } from "~/server/review/visible-reviews";
 import {
   lastFinishedReview,
   reportedUnits,
@@ -66,9 +67,10 @@ async function findingsOnLatestRevision(
 }
 
 /**
- * Reads a reviewer's own AI review of a pull request.
+ * Reads the AI review of a pull request a person sees.
  *
- * That is the latest review of its latest revision. Until that revision has a
+ * That is the latest review of its latest revision, whether they started it or
+ * it was automatic. Until that revision has a
  * finished review, the standing findings of the last one are listed too, so
  * pushing a commit does not take them off the page.
  */
@@ -82,12 +84,13 @@ export async function latestDeepReview(
     orderBy: [desc(reviewSnapshots.version)],
   });
   if (!snapshot) return null;
+  const reviews = visibleReviews(scope.userId);
   const [current, finished] = await Promise.all([
     db.query.aiJobs.findFirst({
       where: and(
         eq(aiJobs.pullRequestId, scope.pullRequestId),
         eq(aiJobs.snapshotId, snapshot.id),
-        eq(aiJobs.userId, scope.userId),
+        reviews,
         eq(aiJobs.agentVersion, CURRENT_AI_AGENT_VERSION),
         eq(aiJobs.kind, "review"),
         aiJobsAboutNoUnit(aiJobs),
@@ -95,7 +98,7 @@ export async function latestDeepReview(
       ),
       orderBy: [desc(aiJobs.createdAt)],
     }),
-    lastFinishedReview(db, scope),
+    lastFinishedReview(db, { pullRequestId: scope.pullRequestId, reviews }),
   ]);
   const earlier =
     finished && finished.id !== current?.id && current?.status !== "completed"

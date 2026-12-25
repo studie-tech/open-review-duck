@@ -36,6 +36,7 @@ import {
   loadSnapshotUnits,
   snapshotListsUnit,
 } from "~/server/review/snapshot-units";
+import { visibleReviews } from "~/server/review/visible-reviews";
 import { hydrateReviewUnits } from "~/server/storage/review-units";
 import { jobTokenReservation } from "./turn-guards";
 import { nonReducingAiUsage, type TokenUsage } from "./usage";
@@ -348,18 +349,19 @@ export async function createAiJob(
   }
   return db.transaction(async (tx) => {
     // A PR-wide lock survives snapshot refreshes and agent upgrades. Check
-    // before reserving quota so simultaneous starts reuse the same run.
+    // before reserving quota so simultaneous starts reuse the same run, which
+    // may be an automatic one that everybody sees.
     if (
       input.kind === "review" &&
       !input.unitId &&
       (input.reviewScope ?? "pull_request") === "pull_request"
     ) {
-      const key = `active-pr-review:${input.userId}:${input.pullRequestId}`;
+      const key = `active-pr-review:${input.pullRequestId}`;
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${key}))`);
       const active = await tx.query.aiJobs.findFirst({
         where: and(
           eq(aiJobs.pullRequestId, input.pullRequestId),
-          eq(aiJobs.userId, input.userId),
+          visibleReviews(input.userId),
           eq(aiJobs.kind, "review"),
           eq(aiJobs.reviewScope, "pull_request"),
           isNull(aiJobs.parentJobId),

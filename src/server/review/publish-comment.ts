@@ -20,6 +20,7 @@ import {
   publishedThreadForComment,
 } from "~/server/review/comments";
 import { deepReviewFindingForPublication } from "~/server/review/deep/payload";
+import { publishedComments } from "~/server/review/deep/review-lineage";
 import {
   providerScopeForUnit,
   reviewUnitContainsLine,
@@ -30,6 +31,7 @@ import {
   committableSuggestion,
   suggestionBlock,
 } from "~/server/review/suggested-change";
+import { visibleReviews } from "~/server/review/visible-reviews";
 import { snapshotFileSources } from "~/server/storage/snapshot-file-sources";
 import { providerSyncErrorMessage } from "~/server/sync/error";
 import type { publishReviewCommentSchema } from "~/validators/review";
@@ -116,7 +118,7 @@ export async function publishReviewComment(
     const job = await db.query.aiJobs.findFirst({
       where: and(
         eq(aiJobs.id, input.aiJobId),
-        eq(aiJobs.userId, userId),
+        visibleReviews(userId),
         eq(aiJobs.pullRequestId, scope.pullRequestId),
         eq(aiJobs.snapshotId, scope.snapshotId),
         eq(aiJobs.status, "completed"),
@@ -138,6 +140,16 @@ export async function publishReviewComment(
         path: scope.path,
         line: input.line,
       });
+      // Somebody may have posted it from another review that reports it.
+      const published = (await publishedComments(db, [input.aiFindingId])).get(
+        input.aiFindingId,
+      );
+      if (published) {
+        const existing = await db.query.reviewComments.findFirst({
+          where: eq(reviewComments.id, published),
+        });
+        if (existing) return existing;
+      }
       aiResultIndex = finding.orderIndex;
       ({ body, endLine } = await findingCommentWithSuggestion(
         db,
@@ -212,7 +224,7 @@ export async function publishReviewComment(
     db,
     scope.connection,
     userId,
-    comment?.publishedAs,
+    comment?.userId === userId ? comment.publishedAs : undefined,
   );
   if (!comment && !existingCommentFound) {
     const publicationLeaseToken = randomUUID();
@@ -269,8 +281,8 @@ export async function publishReviewComment(
     });
   }
   const publicationLeaseToken = comment.publicationLeaseToken;
-  if (comment.publishedAs !== publishedAs) {
-    ({ provider } = await providerForReviewerWrite(
+  if (comment.userId === userId && comment.publishedAs !== publishedAs) {
+    ({ provider, publishedAs } = await providerForReviewerWrite(
       db,
       scope.connection,
       userId,
@@ -288,12 +300,16 @@ export async function publishReviewComment(
           comment.id,
         )
       : undefined;
-    if (!existingThread && comment.body !== body) {
-      // A retry can format a suggestion differently from the first attempt, and
-      // the record has to match what the provider receives.
+    if (
+      !existingThread &&
+      (comment.body !== body || comment.userId !== userId)
+    ) {
+      // A retry can format a suggestion differently from the first attempt, or
+      // come from somebody else who sees the review, and the record has to
+      // match what the provider receives.
       await db
         .update(reviewComments)
-        .set({ body })
+        .set({ body, userId, publishedAs })
         .where(
           and(
             eq(reviewComments.id, comment.id),

@@ -22,7 +22,7 @@ import {
   workspaces,
 } from "@/drizzle/schema";
 import { AUTOMATIC_REVIEW_PAUSE_AFTER } from "~/lib/automatic-reviews";
-import { AI_ASSISTANCE_OFF_MESSAGE } from "~/server/ai/service";
+import { AI_ASSISTANCE_OFF_MESSAGE, createAiJob } from "~/server/ai/service";
 import { createCaller } from "~/server/api/root";
 import { db } from "~/server/db";
 import { insertUnits } from "~/test/unit-storage";
@@ -275,6 +275,49 @@ describe("startAutomaticReview", () => {
       .where(eq(aiJobs.id, running?.id ?? ""));
     await expect(startAutomaticReview(db, target)).resolves.toBe("started");
     expect((await reviews())[0]?.snapshotId).toBe(next);
+  });
+
+  it("is joined by a teammate who asks for a review while it runs", async () => {
+    const teammateId = `automatic-review-teammate-${randomUUID()}`;
+    await db.insert(users).values({ id: teammateId });
+    await db
+      .insert(workspaceMembers)
+      .values({ workspaceId, userId: teammateId, role: "member" });
+    const request = {
+      pullRequestId,
+      kind: "review" as const,
+      userId: teammateId,
+      subscribed: true,
+      planTier: "pro" as const,
+    };
+    await publishRevision();
+    await startAutomaticReview(db, target);
+    const [running] = await reviews();
+    const joined = await createCaller({
+      auth: { userId: teammateId, has: () => true },
+      db,
+      headers: new Headers(),
+    }).ai.start({ pullRequestId, kind: "review" });
+    expect(joined.id).toBe(running?.id);
+    for (const hidden of [
+      "actualMicroUsd",
+      "reservedInputTokens",
+      "reservedMicroUsd",
+      "reservedOutputTokens",
+      "workflowStartToken",
+    ]) {
+      expect(joined).not.toHaveProperty(hidden);
+    }
+
+    await db
+      .update(aiJobs)
+      .set({ status: "completed" })
+      .where(eq(aiJobs.pullRequestId, pullRequestId));
+    await expect(createAiJob(db, request)).resolves.toMatchObject({
+      automatic: false,
+      userId: teammateId,
+    });
+    await db.delete(users).where(eq(users.id, teammateId));
   });
 
   it("pauses after several in a row until a person starts a review", async () => {

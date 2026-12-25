@@ -70,9 +70,13 @@ export async function resolveAddressedThreads(
   parentJobId: string,
 ) {
   const comments = await addressedComments(db, parentJobId);
-  const byIdentity = Map.groupBy(comments, ({ publishedAs }) => publishedAs);
+  // Each reviewer's own comments are theirs to resolve, while those of the
+  // workspace connection are resolved together.
+  const byIdentity = Map.groupBy(comments, ({ publishedAs, userId }) =>
+    publishedAs === "reviewer" ? userId : null,
+  );
   let resolved = 0;
-  for (const [publishedAs, group] of byIdentity) {
+  for (const group of byIdentity.values()) {
     const [scope] = group;
     if (!scope) continue;
     try {
@@ -80,7 +84,7 @@ export async function resolveAddressedThreads(
         db,
         scope.connection,
         scope.userId,
-        publishedAs,
+        scope.publishedAs,
       );
       const threads = await provider.listInlineCommentThreads(
         scope.repositoryExternalId,

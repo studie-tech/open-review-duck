@@ -7,12 +7,12 @@ import {
   aiReviewFindingLocations,
   aiReviewFindings,
   aiReviewItems,
-  reviewComments,
 } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import { reviewCheckResultsOf } from "~/server/review/review-checks";
 import { openVaultSecret } from "~/server/security/vault";
 import { deepReviewCoverage } from "./finalize";
+import { publishedComments } from "./review-lineage";
 import { DEEP_REVIEW_SURVEY_ITEM_PATH } from "./survey";
 
 /**
@@ -162,7 +162,7 @@ export async function deepReviewRunPayload(
   // findings list tell the truth about every file at once; the per-unit
   // discussion read can only answer for the unit that happens to be open. It
   // keys off the job alone, so it rides along with the item read.
-  const [items, checks, publishedComments, followedUp] = await Promise.all([
+  const [items, checks, followedUp] = await Promise.all([
     db.query.aiReviewItems.findMany({
       columns: {
         id: true,
@@ -176,13 +176,6 @@ export async function deepReviewRunPayload(
       where: eq(aiReviewItems.parentJobId, job.id),
     }),
     reviewCheckResultsOf(db, job.id),
-    db.query.reviewComments.findMany({
-      columns: { aiFindingIndex: true },
-      where: and(
-        eq(reviewComments.aiJobId, job.id),
-        eq(reviewComments.status, "published"),
-      ),
-    }),
     db.query.aiReviewFindings.findMany({
       columns: {
         id: true,
@@ -214,17 +207,10 @@ export async function deepReviewRunPayload(
             ]),
           ),
         });
-  const commentIds = findingRows.flatMap(({ commentId }) => commentId ?? []);
-  const earlierComments =
-    commentIds.length === 0
-      ? []
-      : await db.query.reviewComments.findMany({
-          columns: { id: true },
-          where: and(
-            inArray(reviewComments.id, commentIds),
-            eq(reviewComments.status, "published"),
-          ),
-        });
+  const published = await publishedComments(
+    db,
+    findingRows.map(({ id }) => id),
+  );
   const locationRows =
     findingRows.length === 0
       ? []
@@ -296,18 +282,8 @@ export async function deepReviewRunPayload(
     }),
   );
 
-  const publishedRanks = new Set(
-    publishedComments.flatMap((comment) =>
-      comment.aiFindingIndex === null ? [] : [comment.aiFindingIndex],
-    ),
-  );
-  const publishedCommentIds = new Set(earlierComments.map(({ id }) => id));
   const publishedFindingIds = findingRows
-    .filter(
-      ({ commentId, orderIndex }) =>
-        (orderIndex !== null && publishedRanks.has(orderIndex)) ||
-        (commentId !== null && publishedCommentIds.has(commentId)),
-    )
+    .filter(({ id }) => published.has(id))
     .map(({ id }) => id);
   /** Findings of the review before this one that no longer stand. */
   const settledFindings = await Promise.all(

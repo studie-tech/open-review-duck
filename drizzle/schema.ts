@@ -1850,6 +1850,8 @@ export const aiReviewFindings = createTable(
     orderIndex: integer(),
     /** An earlier review of the pull request already reported it. */
     reportedBefore: boolean().notNull().default(false),
+    /** The earlier review's finding that this one continues. */
+    earlierFindingId: varchar({ length: 64 }),
     /** The comment an earlier review's report of it was published in. */
     commentId: uuid(),
     /** Why the reviewer dismissed it; null while it stands. */
@@ -1893,6 +1895,15 @@ export const aiReviewFindings = createTable(
       columns: [t.unitVersionId],
       foreignColumns: [reviewUnitVersions.id],
       name: "ai_review_finding_unit_version_fk",
+    }).onDelete("set null"),
+    // Deleting a finding detaches the ones that continue it.
+    index("ai_review_finding_earlier_idx")
+      .on(t.earlierFindingId)
+      .where(sql`${t.earlierFindingId} is not null`),
+    foreignKey({
+      columns: [t.earlierFindingId],
+      foreignColumns: [t.id],
+      name: "ai_review_finding_earlier_fk",
     }).onDelete("set null"),
     // A review lists what it followed up, and deleting one releases it.
     index("ai_review_finding_follow_up_idx")

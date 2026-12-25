@@ -2,7 +2,7 @@ import "server-only";
 
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray, or } from "drizzle-orm";
 import {
   aiJobs,
   aiReviewFindings,
@@ -14,6 +14,8 @@ import {
 import type { FindingDismissal } from "~/lib/finding-dismissal";
 import type { db as database } from "~/server/db";
 import { openDeepReviewFindingContent } from "~/server/review/deep/payload";
+import { unclaimedFinding } from "~/server/review/deep/review-lineage";
+import { visibleReviews } from "~/server/review/visible-reviews";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
 import { requireWorkspaceMembership } from "~/server/workspaces/access";
 import type { ReviewLearning } from "./deep/learnings";
@@ -35,8 +37,8 @@ function learningSecret(workspaceId: string, recordId: string) {
   return { workspaceId, recordId, provider: "repository-learning" };
 }
 
-/** Loads a finding of one of the reviewer's own pull-request reviews. */
-async function ownFinding(db: Database, findingId: string, userId: string) {
+/** Loads a finding of a pull-request review the person sees. */
+async function visibleFinding(db: Database, findingId: string, userId: string) {
   const [row] = await db
     .select({
       finding: aiReviewFindings,
@@ -50,7 +52,7 @@ async function ownFinding(db: Database, findingId: string, userId: string) {
     .where(
       and(
         eq(aiReviewFindings.id, findingId),
-        eq(aiJobs.userId, userId),
+        visibleReviews(userId),
         eq(aiJobs.reviewScope, "pull_request"),
       ),
     )
@@ -76,7 +78,7 @@ export async function dismissFinding(
     userId: string;
   },
 ) {
-  const { finding, pullRequestId, repositoryId } = await ownFinding(
+  const { finding, pullRequestId, repositoryId } = await visibleFinding(
     db,
     input.findingId,
     input.userId,
@@ -116,24 +118,43 @@ export async function dismissFinding(
   queueMergeCheck(db, pullRequestId);
 }
 
-/** Takes a dismissal back, along with what was learned from it. */
+/**
+ * Takes a dismissal back, along with what was learned from it.
+ *
+ * Copies in people's own reviews repeat the dismissal, and the next automatic
+ * review reads them, so it is taken back there too.
+ */
 export async function restoreFinding(
   db: Database,
   input: { findingId: string; userId: string },
 ) {
-  const { finding, pullRequestId } = await ownFinding(
+  const { finding, pullRequestId } = await visibleFinding(
     db,
     input.findingId,
     input.userId,
   );
   await db.transaction(async (tx) => {
-    await tx
+    const [current] = await tx
+      .select({ id: aiReviewFindings.id })
+      .from(aiReviewFindings)
+      .where(and(eq(aiReviewFindings.id, finding.id), unclaimedFinding()));
+    const restored = await tx
       .update(aiReviewFindings)
       .set({ dismissal: null })
-      .where(eq(aiReviewFindings.id, finding.id));
-    await tx
-      .delete(repositoryLearnings)
-      .where(eq(repositoryLearnings.findingId, finding.id));
+      .where(
+        or(
+          eq(aiReviewFindings.id, finding.id),
+          // Once a later review follows it up, that review's record counts.
+          current && eq(aiReviewFindings.earlierFindingId, finding.id),
+        ),
+      )
+      .returning({ id: aiReviewFindings.id });
+    await tx.delete(repositoryLearnings).where(
+      inArray(
+        repositoryLearnings.findingId,
+        restored.map(({ id }) => id),
+      ),
+    );
   });
   queueMergeCheck(db, pullRequestId);
 }
