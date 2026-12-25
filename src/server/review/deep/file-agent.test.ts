@@ -356,6 +356,7 @@ function fakeRepository(): DeepReviewContext {
     changedFile: () => undefined,
     changedFiles: () => [],
     sourceDecision: async () => ({ allowed: true }),
+    guidelines: async () => [],
     dispose: () => undefined,
   } as unknown as DeepReviewContext;
 }
@@ -721,11 +722,11 @@ describe("executeReviewFileTurn", () => {
 
   it("hands a throttled turn back to the gate once siblings spend the reservation", async () => {
     const state = createState();
-    Object.assign(state.parent, { reservedInputTokens: 10_000 });
+    Object.assign(state.parent, { reservedInputTokens: 20_000 });
     const { db, updates } = createFakeDb(state);
     mocks.generateText.mockImplementation(async () => {
       // Sibling lanes spend the rest of the reservation while this one waits.
-      state.consumedTokens = 10_000;
+      state.consumedTokens = 20_000;
       throw Object.assign(new Error("Provider returned status 429"), {
         statusCode: 429,
         responseHeaders: { "retry-after": "20" },

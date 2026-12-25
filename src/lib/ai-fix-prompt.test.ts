@@ -163,7 +163,9 @@ describe("ai fix prompts", () => {
       endLine: null,
       existingCode: null,
       suggestionCode: "rename()",
+      guidelinePath: "AGENTS.md",
     });
+    expect(survey).toContain("- Guideline: AGENTS.md");
     expect(survey).toContain("- Location: Across this pull request");
     expect(survey).toContain("Suggested direction:\n\n```\nrename()\n```");
   });

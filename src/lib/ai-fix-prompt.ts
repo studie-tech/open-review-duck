@@ -37,6 +37,8 @@ export interface AiFixPromptFinding {
   endLine: number | null;
   existingCode: string | null;
   suggestionCode: string | null;
+  /** The repository guideline the finding enforces, when it names one. */
+  guidelinePath?: string | null;
 }
 
 export interface AiFixPromptDiscussion {
@@ -251,6 +253,9 @@ export function findingFixPrompt(
           `- Severity: ${escapeMarkdownText(finding.severity)}`,
           `- Category: ${escapeMarkdownText(finding.category)}`,
           `- Location: ${escapeMarkdownText(location(finding))}`,
+          ...(finding.guidelinePath
+            ? [`- Guideline: ${escapeMarkdownText(finding.guidelinePath)}`]
+            : []),
           "",
           escapeMarkdownText(finding.body),
           ...(finding.existingCode

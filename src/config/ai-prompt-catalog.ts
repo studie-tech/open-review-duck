@@ -177,6 +177,10 @@ export const AI_PROMPT_CATALOG: Record<AiPromptKey, AiPromptDefinition> = {
     group: "Deep review",
     placeholders: [
       ...fileSlots,
+      {
+        name: "repository_guidelines",
+        description: "The repository's own guidelines for this file",
+      },
       { name: "review_plan", description: "Optional pre-scan checkpoints" },
     ],
   },

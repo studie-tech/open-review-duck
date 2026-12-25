@@ -105,6 +105,13 @@ export const deepReviewReportFindingSchema = z.object({
           .describe(
             "The complete replacement for the lines in existing_code, with the same indentation, ready to commit as is. Omit it when the fix also needs changes elsewhere or you are not certain of it.",
           ),
+        guideline: z
+          .string()
+          .max(1_000)
+          .optional()
+          .describe(
+            "When the finding enforces a repository guideline, the path of that guideline exactly as repository-guidelines gives it.",
+          ),
       }),
     )
     .min(1)
@@ -561,6 +568,13 @@ export function deepReviewFileTools(context: DeepReviewFileToolContext) {
               // re-running this handler. Findings buffered for a post-turn flush
               // would silently vanish on every replay.
               const accepted = input.findings.slice(0, count);
+              const guidelinePaths = new Set(
+                accepted.some((finding) => finding.guideline)
+                  ? (await repository.guidelines(item.path)).map(
+                      ({ path }) => path,
+                    )
+                  : [],
+              );
               const rows = await Promise.all(
                 accepted.map(async (finding, index) => {
                   const id = deepReviewFindingId({
@@ -586,6 +600,13 @@ export function deepReviewFileTools(context: DeepReviewFileToolContext) {
                         body: finding.body,
                         existingCode: finding.existing_code,
                         suggestionCode: finding.suggestion_code,
+                        // A name the reviewer was not given is a guess, and
+                        // the finding stands without it.
+                        guidelinePath: guidelinePaths.has(
+                          finding.guideline ?? "",
+                        )
+                          ? finding.guideline
+                          : undefined,
                       }),
                     ),
                   };

@@ -72,6 +72,7 @@ function finding(
     body: "The handler reads the whole body into memory.",
     existingCode: "read(body)",
     suggestionCode: null,
+    guidelinePath: null,
     locations: [],
     ...overrides,
   };
@@ -916,6 +917,11 @@ describe("DeepReviewInlineFinding", () => {
     expect(
       screen.queryByRole("link", { name: "Save to evals" }),
     ).not.toBeInTheDocument();
+  });
+  it("names the guideline a finding enforces", () => {
+    renderCard({ finding: finding({ guidelinePath: "src/AGENTS.md" }) });
+
+    expect(screen.getByText("src/AGENTS.md")).toBeVisible();
   });
   it("offers publication for an anchored finding that was not refuted", async () => {
     const user = userEvent.setup();

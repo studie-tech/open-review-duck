@@ -155,6 +155,7 @@ function fakeRepository(overrides: Partial<DeepReviewContext> = {}) {
       path.includes("secrets")
         ? { allowed: false, reason: "protected_path" }
         : { allowed: true },
+    guidelines: async () => [{ path: "AGENTS.md", text: "Validate input." }],
     dispose: () => undefined,
     ...overrides,
   } as unknown as DeepReviewContext;
@@ -281,6 +282,38 @@ describe("report_finding persistence", () => {
       existingCode: "two changed",
       suggestionCode: "validate(body)",
     });
+  });
+
+  it("records only a guideline the reviewer was given", async () => {
+    const { context, db } = fakeToolContext();
+    const result = await callTool(
+      deepReviewFileTools(context),
+      "report_finding",
+      {
+        findings: [
+          { ...finding, guideline: "AGENTS.md" },
+          { ...finding, guideline: "docs/style.md" },
+          finding,
+        ],
+      },
+      "call-guideline",
+    );
+
+    const recorded = await Promise.all(
+      (result.findingIds as string[]).map(async (id) =>
+        JSON.parse(
+          await openVaultSecret(
+            { workspaceId, recordId: id, provider: "ai-review-finding" },
+            String(db.findings.get(id)?.encryptedContent),
+          ),
+        ),
+      ),
+    );
+    expect(recorded.map(({ guidelinePath }) => guidelinePath)).toEqual([
+      "AGENTS.md",
+      undefined,
+      undefined,
+    ]);
   });
 
   it("degrades an unknown severity and category rather than rejecting", async () => {

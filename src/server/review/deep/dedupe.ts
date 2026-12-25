@@ -134,6 +134,7 @@ const findingContentSchema = z.object({
   body: z.string().default(""),
   existingCode: z.string().optional(),
   suggestionCode: z.string().optional(),
+  guidelinePath: z.string().optional(),
 });
 
 const tokenUsageSchema = z.object({

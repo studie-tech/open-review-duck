@@ -2,6 +2,7 @@
 
 import {
   Ban,
+  BookOpenCheck,
   Check,
   FileCode2,
   LoaderCircle,
@@ -493,6 +494,20 @@ export function DeepReviewInlineFinding({
             </Link>
           )}
           <p className="text-mist mt-1.5 text-xs leading-5">{finding.body}</p>
+          {finding.guidelinePath && (
+            <p className="text-fog mt-1.5 flex items-start gap-1.5 text-[10px] leading-4">
+              <BookOpenCheck
+                className="mt-0.5 size-3 shrink-0"
+                aria-hidden="true"
+              />
+              <span className="min-w-0">
+                Breaks a guideline in{" "}
+                <span className="text-mist font-mono break-all">
+                  {finding.guidelinePath}
+                </span>
+              </span>
+            </p>
+          )}
         </>
       ) : (
         <p className="text-mist mt-1 text-sm font-medium italic">

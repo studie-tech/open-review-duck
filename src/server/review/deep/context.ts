@@ -29,6 +29,14 @@ import {
   readSourceText,
 } from "~/server/storage/source-blobs";
 
+import {
+  boundedGuidelines,
+  guidelineCandidates,
+  MAX_GUIDELINE_BYTES,
+  type ReviewGuideline,
+  readGuideline,
+} from "./guidelines";
+
 type Database = typeof database;
 
 /** The revision tree is bounded exactly as the single-agent context bounds it. */
@@ -122,6 +130,8 @@ export interface DeepReviewContext {
     path: string,
     source: string,
   ): Promise<DeepReviewSourceDecision>;
+  /** The repository's own review guidelines for one file. */
+  guidelines(path: string): Promise<ReviewGuideline[]>;
   dispose(): void;
 }
 
@@ -281,6 +291,10 @@ async function buildDeepReviewContext(
   let ignored: Promise<(path: string) => boolean> | undefined;
   const fileCache = new Map<string, DeepReviewSourceFile>();
   const previousCache = new Map<string, string>();
+  const guidelineFiles = new Map<
+    string,
+    Promise<{ path: string; source: string } | undefined>
+  >();
   let cachedBytes = 0;
 
   /** Authenticates against the provider once for every child of the run. */
@@ -374,6 +388,26 @@ async function buildDeepReviewContext(
     return hydratedUnits;
   };
 
+  /**
+   * Reads a file that configures the review, as it was before this change.
+   *
+   * A pull request must not be able to rewrite the rules it is reviewed under,
+   * so a configuration file it changes is read from the previous revision.
+   */
+  const readReviewConfiguration = async (
+    path: string,
+    maximumBytes: number,
+  ) => {
+    const changed = changedByPath.has(path);
+    const [current, previous] = changed
+      ? [undefined, await readPreviousSource(path)]
+      : [(await readFile(path, maximumBytes))?.source, undefined];
+    const source = reviewIgnoreFileSource({ changed, current, previous });
+    return source !== undefined && Buffer.byteLength(source) <= maximumBytes
+      ? { path, source }
+      : undefined;
+  };
+
   /** Loads the repository's ignore rules once for the source policy. */
   const ignoreMatcher = () => {
     ignored ??= (async () => {
@@ -382,28 +416,43 @@ async function buildDeepReviewContext(
         .slice(0, IGNORE_FILE_LIMIT);
       const files = (
         await Promise.all(
-          candidates.map(async (path) => {
-            const changed = changedByPath.get(path);
-            if (changed) {
-              const previous = await readPreviousSource(path);
-              const source = reviewIgnoreFileSource({
-                changed: true,
-                previous:
-                  previous !== undefined &&
-                  Buffer.byteLength(previous) <= IGNORE_FILE_BYTES
-                    ? previous
-                    : undefined,
-              });
-              return source !== undefined ? { path, source } : undefined;
-            }
-            const file = await readFile(path, IGNORE_FILE_BYTES);
-            return file ? { path, source: file.source } : undefined;
-          }),
+          candidates.map((path) =>
+            readReviewConfiguration(path, IGNORE_FILE_BYTES),
+          ),
         )
       ).filter((file) => file !== undefined);
       return aiIgnoreMatcher(files);
     })();
     return ignored;
+  };
+
+  /** Applies the ignore rules and the source policy to one file's text. */
+  const sourceDecision = async (
+    path: string,
+    source: string,
+  ): Promise<DeepReviewSourceDecision> => {
+    if ((await ignoreMatcher())(path)) {
+      return { allowed: false, reason: "ignored" };
+    }
+    const decision = sourcePolicyDecision(path, source);
+    return decision.allowed
+      ? { allowed: true }
+      : { allowed: false, reason: decision.reason };
+  };
+
+  /** Reads one guideline file once, forgetting a read that failed. */
+  const guidelineFile = (path: string) => {
+    const cached = guidelineFiles.get(path);
+    if (cached) return cached;
+    const file = readReviewConfiguration(path, MAX_GUIDELINE_BYTES).then(
+      async (read) =>
+        read && (await sourceDecision(path, read.source)).allowed
+          ? read
+          : undefined,
+    );
+    guidelineFiles.set(path, file);
+    file.catch(() => guidelineFiles.delete(path));
+    return file;
   };
 
   return {
@@ -435,14 +484,17 @@ async function buildDeepReviewContext(
           source: unit.source,
         }));
     },
-    async sourceDecision(path, source) {
-      if ((await ignoreMatcher())(path)) {
-        return { allowed: false, reason: "ignored" };
-      }
-      const decision = sourcePolicyDecision(path, source);
-      return decision.allowed
-        ? { allowed: true }
-        : { allowed: false, reason: decision.reason };
+    sourceDecision,
+    async guidelines(path) {
+      const files = await Promise.all(
+        guidelineCandidates(await listFiles(), path).map(guidelineFile),
+      );
+      return boundedGuidelines(
+        files
+          .filter((file) => file !== undefined)
+          .map((file) => readGuideline(file, path))
+          .filter((guideline) => guideline !== null),
+      );
     },
     dispose: evict,
   };
