@@ -25,6 +25,8 @@ export const AI_PROMPT_KEYS = [
   "deep_review.survey.user",
   "deep_review.dedupe.system",
   "deep_review.dedupe.user",
+  "deep_review.checks.system",
+  "deep_review.checks.user",
   "deep_review.change.pr_deleted",
   "deep_review.change.pr_added",
   "deep_review.change.pr_renamed",
@@ -305,6 +307,26 @@ export const AI_PROMPT_CATALOG: Record<AiPromptKey, AiPromptDefinition> = {
       "User prompt that lists surviving findings. Shared by every review.",
     group: "Deep review",
     placeholders: [{ name: "findings", description: "Untrusted finding list" }],
+  },
+  "deep_review.checks.system": {
+    key: "deep_review.checks.system",
+    title: "Checks system",
+    description:
+      "System prompt for holding a pull request against its repository's checks.",
+    group: "Deep review",
+    placeholders: [],
+  },
+  "deep_review.checks.user": {
+    key: "deep_review.checks.user",
+    title: "Checks request",
+    description:
+      "User prompt that hands over the checks and the change they are about.",
+    group: "Deep review",
+    placeholders: [
+      ...contextSlots,
+      { name: "changes", description: "Changed files with their diffs" },
+      { name: "checks", description: "The repository's checks" },
+    ],
   },
   "deep_review.change.pr_deleted": {
     key: "deep_review.change.pr_deleted",

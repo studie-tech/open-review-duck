@@ -222,6 +222,7 @@ import {
 } from "./merged-review-notice";
 import { ProviderLifecycle } from "./provider-lifecycle";
 import { ProviderReviewDecision } from "./provider-review-decision";
+import { ReviewCheckResults } from "./review-check-results";
 import { ReviewCompletion } from "./review-completion";
 import {
   isOpenProviderDiscussion,
@@ -6033,6 +6034,7 @@ export function ReviewWorkspace({
             ))}
           </ul>
         )}
+        <ReviewCheckResults results={run.checks} />
         {findings.length === 0 ? (
           !running && (
             <p className="text-mist mt-3 text-[11px] leading-5">

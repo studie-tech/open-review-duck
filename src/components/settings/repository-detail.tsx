@@ -33,6 +33,7 @@ import {
 } from "./provider-common";
 import { RepositoryData, type RetentionLimits } from "./repository-data";
 import { RepositoryLearnings } from "./repository-learnings";
+import { ReviewCheckSettings } from "./review-check-settings";
 
 const intakeOptions: Array<{
   mode: IntakeMode;
@@ -360,6 +361,14 @@ export function RepositoryDetail({
           onChanged={onAutomaticReviewsChanged}
           repository={repository}
         />
+      </fieldset>
+
+      <ReviewCheckSettings
+        key={`checks-${repository.id}`}
+        repositoryId={repository.id}
+      />
+
+      <fieldset disabled={!administrator} className="contents">
         <MergeCheckSettings
           key={`merge-check-${repository.id}`}
           repository={repository}

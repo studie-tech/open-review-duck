@@ -24,6 +24,7 @@ describe("reviewSummaryComment", () => {
     const comment = reviewSummaryComment({
       headSha,
       files,
+      checks: [],
       addressed: 0,
       findings: [
         finding(),
@@ -59,6 +60,7 @@ describe("reviewSummaryComment", () => {
     const comment = reviewSummaryComment({
       headSha,
       files: { reviewed: 1, skipped: 4, failed: 1 },
+      checks: [],
       addressed: 2,
       findings: [],
     });
@@ -73,6 +75,7 @@ describe("reviewSummaryComment", () => {
     const comment = reviewSummaryComment({
       headSha,
       files,
+      checks: [],
       addressed: 0,
       findings: Array.from({ length: 23 }, () => finding()),
     });
@@ -84,6 +87,7 @@ describe("reviewSummaryComment", () => {
     const comment = reviewSummaryComment({
       headSha,
       files,
+      checks: [],
       addressed: 0,
       findings: [
         finding({
@@ -104,6 +108,7 @@ describe("reviewSummaryComment", () => {
       reviewSummaryComment({
         headSha,
         files,
+        checks: [],
         addressed: 0,
         findings: [finding({ path: "src/a`b.ts" })],
       }),
@@ -114,10 +119,39 @@ describe("reviewSummaryComment", () => {
     const comment = reviewSummaryComment({
       headSha,
       files,
+      checks: [],
       addressed: 0,
       findings: [],
     });
     expect(isReviewSummaryComment(`${comment}\n\nThanks!`)).toBe(false);
     expect(isReviewSummaryComment("Looks good")).toBe(false);
+  });
+
+  it("names the checks that are not met", () => {
+    const check = { explanation: "", accepted: false };
+    const comment = reviewSummaryComment({
+      headSha,
+      files,
+      checks: [
+        { ...check, name: "Tests", outcome: "passed" },
+        { ...check, name: "Docs", outcome: "failed", accepted: true },
+        {
+          ...check,
+          name: "Changelog",
+          outcome: "failed",
+          explanation: "Ask @octocat for an entry.",
+        },
+        { ...check, name: "Rollback", outcome: "inconclusive" },
+      ],
+      addressed: 0,
+      findings: [],
+    });
+    expect(comment).toContain(
+      [
+        "**Checks:** 2 of 4 checks met",
+        "- **failed** Changelog: Ask @\u200boctocat for an entry.",
+        "- **undecided** Rollback",
+      ].join("\n"),
+    );
   });
 });

@@ -290,6 +290,24 @@ export const AI_PROMPT_FLOWS: readonly AiPromptFlow[] = [
           },
         ],
       },
+      {
+        id: "checks",
+        title: "Checks",
+        summary: "Holds the pull request against the repository's own checks.",
+        keys: ["deep_review.checks.system", "deep_review.checks.user"],
+        parts: [
+          {
+            key: "deep_review.checks.system",
+            label: "System",
+            note: "Pull requests only",
+          },
+          {
+            key: "deep_review.checks.user",
+            label: "Request",
+            note: "Pull requests only",
+          },
+        ],
+      },
     ],
   },
   {

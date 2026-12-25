@@ -27,6 +27,10 @@ vi.mock("./merge-check-settings", () => ({
   MergeCheckSettings: () => null,
 }));
 
+vi.mock("./review-check-settings", () => ({
+  ReviewCheckSettings: () => null,
+}));
+
 vi.mock("./repository-learnings", () => ({
   RepositoryLearnings: () => null,
 }));

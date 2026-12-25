@@ -15,6 +15,8 @@ import {
   providerConnections,
   pullRequests,
   repositories,
+  reviewCheckResults,
+  reviewChecks,
   signOffs,
 } from "@/drizzle/schema";
 import { env } from "~/env";
@@ -54,6 +56,7 @@ const CONCURRENT_REPORTS = 4;
 /** Repositories whose pull requests carry the status, or still have one. */
 const usesMergeCheck = or(
   isNotNull(repositories.mergeCheckSeverity),
+  eq(repositories.mergeCheckReviewChecks, true),
   eq(repositories.mergeCheckSignOffs, true),
   isNotNull(pullRequests.mergeCheckReported),
 );
@@ -68,6 +71,7 @@ async function mergeCheckScope(db: Database, pullRequestId: string) {
       repositoryExternalId: repositories.externalId,
       repositoryId: repositories.id,
       severity: repositories.mergeCheckSeverity,
+      checks: repositories.mergeCheckReviewChecks,
       signOffs: repositories.mergeCheckSignOffs,
       webUrl: pullRequests.webUrl,
     })
@@ -88,11 +92,43 @@ async function mergeCheckScope(db: Database, pullRequestId: string) {
   return scope;
 }
 
+/** Counts the checks of a repository that one review leaves open. */
+async function openReviewChecks(
+  db: Database,
+  repositoryId: string,
+  reviewId: string,
+) {
+  const rows = await db
+    .select({ outcome: reviewCheckResults.outcome })
+    .from(reviewChecks)
+    .leftJoin(
+      reviewCheckResults,
+      and(
+        eq(reviewCheckResults.checkId, reviewChecks.id),
+        eq(reviewCheckResults.jobId, reviewId),
+      ),
+    )
+    .where(
+      and(
+        eq(reviewChecks.repositoryId, repositoryId),
+        isNull(reviewCheckResults.acceptedAt),
+      ),
+    );
+  /** Counts the checks with one outcome; null means the review has none. */
+  const having = (outcome: (typeof rows)[number]["outcome"]) =>
+    rows.filter((row) => row.outcome === outcome).length;
+  return {
+    failed: having("failed"),
+    undecided: having("inconclusive"),
+    missing: having(null),
+  };
+}
+
 /** Judges the newest revision of a pull request, whoever reviewed it. */
 async function judgeSnapshot(
   db: Database,
   snapshotId: string,
-  conditions: MergeCheckConditions,
+  conditions: MergeCheckConditions & { repositoryId: string },
 ): Promise<MergeCheckVerdict> {
   if (!hasMergeCheck(conditions)) {
     // A provider may still require the status, so it must not stay blocked.
@@ -102,7 +138,7 @@ async function judgeSnapshot(
     };
   }
   const [review] =
-    conditions.severity === null
+    conditions.severity === null && !conditions.checks
       ? []
       : await db
           .select({
@@ -122,8 +158,11 @@ async function judgeSnapshot(
           )
           .orderBy(desc(aiJobs.createdAt), desc(aiJobs.id))
           .limit(1);
-  const [findings, units] = await Promise.all([
+  const [findings, checks, units] = await Promise.all([
     review ? pressingFindingsOfReviews(db, [review.id]) : undefined,
+    review && conditions.checks
+      ? openReviewChecks(db, conditions.repositoryId, review.id)
+      : { failed: 0, undecided: 0, missing: 0 },
     conditions.signOffs
       ? snapshotSignOffCounts(db, snapshotId)
       : { signed: 0, total: 0 },
@@ -133,6 +172,7 @@ async function judgeSnapshot(
       finished:
         review.terminalState === "complete" ||
         review.terminalState === "skipped",
+      checks,
       ...(findings?.get(review.id) ?? { critical: 0, high: 0 }),
     },
     units,

@@ -12,6 +12,7 @@ const repositoryId = z.string().uuid();
 
 const settings = {
   severity: repositories.mergeCheckSeverity,
+  checks: repositories.mergeCheckReviewChecks,
   signOffs: repositories.mergeCheckSignOffs,
   lastError: repositories.mergeCheckLastError,
 };
@@ -41,6 +42,7 @@ export const mergeCheckRouter = createTRPCRouter({
       z.object({
         repositoryId,
         severity: z.enum(MERGE_CHECK_SEVERITIES).nullable(),
+        checks: z.boolean(),
         signOffs: z.boolean(),
       }),
     )
@@ -53,6 +55,7 @@ export const mergeCheckRouter = createTRPCRouter({
         .update(repositories)
         .set({
           mergeCheckSeverity: input.severity,
+          mergeCheckReviewChecks: input.checks,
           mergeCheckSignOffs: input.signOffs,
           mergeCheckLastError: null,
         })
