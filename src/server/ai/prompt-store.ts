@@ -1,6 +1,6 @@
 import "server-only";
 
-import { eq, isNotNull, ne, or } from "drizzle-orm";
+import { eq, isNotNull, ne, or, sql } from "drizzle-orm";
 import { aiPrompts } from "@/drizzle/schema";
 import {
   AI_PROMPT_CATALOG,
@@ -52,15 +52,25 @@ export async function saveAiPrompt(
     await restoreAiPrompt(db, input.key);
     return;
   }
-  const edit = {
-    body: input.body,
-    updatedByUserId: input.userId,
-    updatedAt: new Date(),
-  };
+  // Both timestamps come from the database clock, so an edit is always dated
+  // after the row it changes.
+  const createdAt = sql`now()`;
+  const edit = { body: input.body, updatedByUserId: input.userId };
   await db
     .insert(aiPrompts)
-    .values({ key: input.key, ...edit })
-    .onConflictDoUpdate({ target: aiPrompts.key, set: edit });
+    .values({
+      key: input.key,
+      ...edit,
+      createdAt,
+      updatedAt: sql`${createdAt} + interval '1 microsecond'`,
+    })
+    .onConflictDoUpdate({
+      target: aiPrompts.key,
+      set: {
+        ...edit,
+        updatedAt: sql`greatest(now(), ${aiPrompts.createdAt} + interval '1 microsecond')`,
+      },
+    });
 }
 
 /** Projects stored bodies into the explanation assembler. */
