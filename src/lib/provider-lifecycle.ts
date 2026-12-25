@@ -10,7 +10,8 @@ import type {
 /**
  * Reports whether ReviewDuck can bring a branch that is behind its target up
  * to date. Only GitHub's merge gate reports such a branch; GitLab asks for a
- * rebase instead, and Azure DevOps merges a stale source without complaint.
+ * rebase instead, and Azure DevOps and Bitbucket merge a stale source without
+ * complaint.
  */
 export function providerSupportsBranchUpdate(provider: ProviderName) {
   return provider === "github";
@@ -28,7 +29,7 @@ export function providerCheckSummary(
   return "passing";
 }
 
-/** Builds the provider lifecycle payload shared by GitHub, GitLab, and Azure. */
+/** Builds the provider lifecycle payload shared by every provider. */
 export function buildProviderLifecycle(input: {
   checks: ProviderPullRequestCheck[];
   checksUnavailable?: boolean;

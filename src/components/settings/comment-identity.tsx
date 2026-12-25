@@ -13,7 +13,10 @@ import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "~/components/ui/button";
 import { modalSurfaceClassName } from "~/components/ui/modal-surface";
-import { startHostedProviderAuthorization } from "~/lib/hosted-provider-authorization";
+import {
+  hasHostedAuthorization,
+  startHostedProviderAuthorization,
+} from "~/lib/hosted-provider-authorization";
 import { supportsManagedReauthorization } from "~/lib/provider-credential-recovery";
 import { providerLabel } from "~/lib/provider-labels";
 import { cn } from "~/lib/utils";
@@ -86,10 +89,9 @@ export function CommentIdentity({
     connection.credentialKind,
     connection.provider,
   );
-  const hostedProvider =
-    connection.provider === "github" || connection.provider === "gitlab"
-      ? connection.provider
-      : undefined;
+  const hostedProvider = hasHostedAuthorization(connection.provider)
+    ? connection.provider
+    : undefined;
   const connected = connection.identity;
   const needsAccount = publishAsSelf && !connected;
 
@@ -320,7 +322,7 @@ export function PersonalTokenDialog({
   connection:
     | {
         connectionId: string;
-        provider: "github" | "gitlab" | "azure_devops";
+        provider: "github" | "gitlab" | "azure_devops" | "bitbucket";
         displayName: string;
         baseUrl?: string | null;
       }

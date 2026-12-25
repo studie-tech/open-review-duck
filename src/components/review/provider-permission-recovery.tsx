@@ -5,7 +5,10 @@ import Link from "next/link";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "~/components/ui/button";
-import { startHostedProviderAuthorization } from "~/lib/hosted-provider-authorization";
+import {
+  hasHostedAuthorization,
+  startHostedProviderAuthorization,
+} from "~/lib/hosted-provider-authorization";
 import { providerLabel } from "~/lib/provider-labels";
 import {
   type ProviderConnectionRecovery,
@@ -44,14 +47,14 @@ export function ProviderPermissionRecovery({
           ? providerSettingsHref(connection.connectionId)
           : "/settings/providers",
         reconnect: Boolean(
-          connection?.canReconnect && provider !== "azure_devops",
+          connection?.canReconnect && hasHostedAuthorization(provider),
         ),
       }
     : baseRecovery;
 
   /** Restarts hosted authorization and returns the reviewer to this pull request. */
   async function reconnect() {
-    if (!recovery.reconnect || provider === "azure_devops") return;
+    if (!recovery.reconnect || !hasHostedAuthorization(provider)) return;
     setReconnectPending(true);
     try {
       if (personalAccount && connection) {

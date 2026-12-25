@@ -14,6 +14,7 @@ const headCommit = {
   github: "${{ github.event.pull_request.head.sha }}",
   gitlab: "$CI_COMMIT_SHA",
   azure_devops: "$(System.PullRequest.SourceCommitId)",
+  bitbucket: "$BITBUCKET_COMMIT",
 } as const;
 
 /** Manages the tokens a repository's CI uploads its scan results with. */

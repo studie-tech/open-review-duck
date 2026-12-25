@@ -7,16 +7,34 @@ function safeEqual(left: string, right: string) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+/** Compares a signature header with the HMAC of the raw body. */
+function hasBodySignature(
+  secret: string,
+  signature: string | null,
+  body: Uint8Array,
+) {
+  const expected = `sha256=${createHmac("sha256", secret)
+    .update(body)
+    .digest("hex")}`;
+  return safeEqual(signature ?? "", expected);
+}
+
 /** Verifies a GitHub App raw-body HMAC signature. */
 export function verifyGitHubWebhook(
   secret: string,
   headers: Headers,
   body: Uint8Array,
 ) {
-  const expected = `sha256=${createHmac("sha256", secret)
-    .update(body)
-    .digest("hex")}`;
-  return safeEqual(headers.get("x-hub-signature-256") ?? "", expected);
+  return hasBodySignature(secret, headers.get("x-hub-signature-256"), body);
+}
+
+/** Verifies the raw-body HMAC signature of a Bitbucket repository hook. */
+export function verifyBitbucketWebhook(
+  secret: string,
+  headers: Headers,
+  body: Uint8Array,
+) {
+  return hasBodySignature(secret, headers.get("x-hub-signature"), body);
 }
 
 /** Verifies GitLab's Standard Webhooks signature and freshness window. */

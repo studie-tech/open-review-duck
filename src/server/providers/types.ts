@@ -3,7 +3,7 @@ import type { PullRequestLabel } from "~/lib/pull-request-labels";
 import type { ScanReport } from "~/lib/scan-result";
 import type { SourceFile } from "~/server/analysis/types";
 
-export type ProviderName = "github" | "gitlab" | "azure_devops";
+export type ProviderName = "github" | "gitlab" | "azure_devops" | "bitbucket";
 
 export interface RepositoryIdentity {
   externalId: string;

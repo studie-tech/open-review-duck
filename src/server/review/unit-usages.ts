@@ -269,7 +269,7 @@ async function readFiles(
 }
 
 /** Providers whose code search can name the files that use a unit. */
-const PROVIDERS_WITH_CODE_SEARCH = new Set(["github", "gitlab"]);
+const PROVIDERS_WITH_CODE_SEARCH = new Set(["bitbucket", "github", "gitlab"]);
 
 /**
  * Says what can answer who uses the code of a revision: the semantic index

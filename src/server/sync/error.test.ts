@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { FORK_UNSUPPORTED_FAILURE } from "~/server/providers/status-class";
 import { ProviderError } from "~/server/providers/types";
 import {
   connectionUpdateResolvesSyncFailure,
@@ -169,6 +170,17 @@ describe("persisted sync errors", () => {
       persistedSyncErrorMessage("github", "ProviderError: 401 Unauthorized"),
     ).toBe(
       "GitHub rejected the connected token. Reconnect the provider with a valid token.",
+    );
+  });
+});
+
+describe("pull requests from Bitbucket forks", () => {
+  it("says what to do, right away and after the failure was saved", () => {
+    const failure = new ProviderError("bitbucket", FORK_UNSUPPORTED_FAILURE);
+    const message = providerSyncErrorMessage("bitbucket", failure);
+    expect(message).toContain("from a branch of the repository instead");
+    expect(persistedSyncErrorMessage("bitbucket", failure.message)).toBe(
+      message,
     );
   });
 });

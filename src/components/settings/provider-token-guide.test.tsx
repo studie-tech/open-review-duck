@@ -37,6 +37,22 @@ describe("ProviderTokenGuide", () => {
     );
   });
 
+  it("lists the scopes Bitbucket needs and links to Atlassian", () => {
+    render(<ProviderTokenGuide provider="bitbucket" />);
+
+    expect(
+      screen.getByText(
+        "read:pullrequest:bitbucket · write:pullrequest:bitbucket",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: "your Atlassian API tokens" }),
+    ).toHaveAttribute(
+      "href",
+      "https://id.atlassian.com/manage-profile/security/api-tokens",
+    );
+  });
+
   it("makes the GitLab API scope and project token option explicit", () => {
     render(
       <ProviderTokenGuide

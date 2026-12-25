@@ -24,6 +24,7 @@ import { providerWebhookTarget } from "~/server/providers/webhook-registration";
 import {
   boundedWebhookBody,
   verifyAzureWebhook,
+  verifyBitbucketWebhook,
   verifyGitHubWebhook,
   verifyGitLabWebhook,
 } from "~/server/providers/webhook-security";
@@ -49,6 +50,12 @@ function verify(
         verifyGitLabWebhook(registeredSecret, request.headers, body),
     );
   }
+  if (provider === "bitbucket") {
+    return Boolean(
+      registeredSecret &&
+        verifyBitbucketWebhook(registeredSecret, request.headers, body),
+    );
+  }
   return Boolean(
     registeredSecret && verifyAzureWebhook(registeredSecret, request.headers),
   );
@@ -62,6 +69,7 @@ function deliveryIdentity(
 ) {
   if (provider === "github") return request.headers.get("x-github-delivery");
   if (provider === "gitlab") return request.headers.get("webhook-id");
+  if (provider === "bitbucket") return request.headers.get("x-request-uuid");
   return azurePayload.parse(payload).id;
 }
 
@@ -73,6 +81,7 @@ function eventName(
 ) {
   if (provider === "github") return request.headers.get("x-github-event");
   if (provider === "gitlab") return request.headers.get("x-gitlab-event");
+  if (provider === "bitbucket") return request.headers.get("x-event-key");
   return azurePayload.parse(payload).eventType;
 }
 
@@ -109,11 +118,27 @@ const azurePayload = z.object({
     repository: z.object({ id: z.string() }),
   }),
 });
+const bitbucketPayload = z.object({
+  repository: z.object({ uuid: z.string().min(1).max(64) }),
+  pullrequest: z.object({
+    id: z.number(),
+    updated_on: z.string().datetime({ offset: true }),
+  }),
+});
 
 /** Restricts synchronization to pull-request event families. */
 function supportedEvent(provider: HostedProvider, event: string) {
   if (provider === "github") return event === "pull_request";
   if (provider === "gitlab") return event === "Merge Request Hook";
+  if (provider === "bitbucket") {
+    return [
+      "pullrequest:created",
+      "pullrequest:updated",
+      "pullrequest:push",
+      "pullrequest:fulfilled",
+      "pullrequest:rejected",
+    ].includes(event);
+  }
   return [
     "git.pullrequest.created",
     "git.pullrequest.updated",
@@ -169,11 +194,22 @@ function eventTime(provider: HostedProvider, payload: unknown) {
   if (provider === "gitlab") {
     return gitlabPayload.parse(payload).object_attributes.updated_at;
   }
+  if (provider === "bitbucket") {
+    return bitbucketPayload.parse(payload).pullrequest.updated_on;
+  }
   return azurePayload.parse(payload).createdDate;
 }
 
-/** Parses a verified payload into its repository and pull-request identity. */
-function synchronizationTarget(provider: HostedProvider, payload: unknown) {
+/**
+ * Parses a verified payload into its repository and pull-request identity.
+ * Bitbucket names only half of a repository's identity, so the repository the
+ * hook was registered for completes it.
+ */
+function synchronizationTarget(
+  provider: HostedProvider,
+  payload: unknown,
+  registeredExternalId?: string,
+) {
   if (provider === "github") {
     const value = githubPayload.parse(payload);
     return {
@@ -186,6 +222,17 @@ function synchronizationTarget(provider: HostedProvider, payload: unknown) {
     return {
       repositoryExternalId: String(value.project?.id ?? ""),
       pullRequestNumber: Number(value.object_attributes?.iid),
+    };
+  }
+  if (provider === "bitbucket") {
+    const { pullrequest, repository } = bitbucketPayload.parse(payload);
+    return {
+      repositoryExternalId: registeredExternalId?.endsWith(
+        `/${repository.uuid}`,
+      )
+        ? registeredExternalId
+        : repository.uuid,
+      pullRequestNumber: pullrequest.id,
     };
   }
   const value = azurePayload.parse(payload);
@@ -220,6 +267,9 @@ function terminalState(
       state: value.object_attributes.state,
     });
   }
+  if (provider === "bitbucket") {
+    return terminalPullRequestState({ provider, event });
+  }
   return terminalPullRequestState({
     provider,
     event,
@@ -233,7 +283,9 @@ export async function POST(
   { params }: { params: Promise<{ provider: string }> },
 ) {
   const { provider: rawProvider } = await params;
-  if (!["github", "gitlab", "azure_devops"].includes(rawProvider)) {
+  if (
+    !["github", "gitlab", "azure_devops", "bitbucket"].includes(rawProvider)
+  ) {
     return new NextResponse(null, { status: 404 });
   }
   const provider = rawProvider as HostedProvider;
@@ -324,7 +376,9 @@ export async function POST(
       ? githubPayload.safeParse(payload)
       : provider === "gitlab"
         ? gitlabPayload.safeParse(payload)
-        : azurePayload.safeParse(payload);
+        : provider === "bitbucket"
+          ? bitbucketPayload.safeParse(payload)
+          : azurePayload.safeParse(payload);
   if (!parsedPayload.success) {
     await db
       .update(webhookDeliveries)
@@ -355,7 +409,11 @@ export async function POST(
         .where(eq(webhookDeliveries.id, delivery.id));
       return NextResponse.json({ error: "Stale delivery" }, { status: 400 });
     }
-    const target = synchronizationTarget(provider, payload);
+    const target = synchronizationTarget(
+      provider,
+      payload,
+      registeredTarget?.repository.externalId,
+    );
     if (
       !target.repositoryExternalId ||
       !Number.isSafeInteger(target.pullRequestNumber) ||

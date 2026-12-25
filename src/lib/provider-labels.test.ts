@@ -9,10 +9,15 @@ describe("providerLabel", () => {
   });
 
   it("returns an unknown id instead of guessing GitHub", () => {
-    expect(providerLabel("bitbucket")).toBe("bitbucket");
+    expect(providerLabel("gitea")).toBe("gitea");
   });
 
   it("lists every known provider id", () => {
-    expect([...PROVIDER_NAMES]).toEqual(["github", "gitlab", "azure_devops"]);
+    expect([...PROVIDER_NAMES]).toEqual([
+      "github",
+      "gitlab",
+      "azure_devops",
+      "bitbucket",
+    ]);
   });
 });

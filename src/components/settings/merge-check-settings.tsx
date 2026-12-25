@@ -26,6 +26,8 @@ const requirement = {
     "To block merging, turn on “Pipelines must succeed” in the project's merge request settings on GitLab.",
   azure_devops:
     "To block merging, add a status check policy for reviewduck/ReviewDuck to the branch in Azure DevOps.",
+  bitbucket:
+    "To block merging, require successful builds in the branch restrictions of the repository on Bitbucket.",
 } as const;
 
 /** Sets the conditions of the status reported on a repository's pull requests. */

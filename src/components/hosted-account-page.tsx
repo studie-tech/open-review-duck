@@ -17,7 +17,7 @@ const highlights = [
   ],
   [
     "Stay in sync with your provider",
-    "Comments, approvals, and merges reach GitHub, GitLab, or Azure DevOps.",
+    "Comments, approvals, and merges reach GitHub, GitLab, Azure DevOps, or Bitbucket.",
   ],
 ] as const;
 

@@ -47,15 +47,16 @@ describe("hosted provider PAT credential", () => {
     ).rejects.toThrow();
   });
 
-  it("supports hosted GitHub and GitLab plus one exact Azure organization", () => {
+  it("supports the hosted providers plus one exact Azure organization", () => {
     expect(hostedPatBaseUrl("github", undefined)).toBeUndefined();
     expect(hostedPatBaseUrl("gitlab", undefined)).toBeUndefined();
+    expect(hostedPatBaseUrl("bitbucket", undefined)).toBeUndefined();
     expect(
       hostedPatBaseUrl("azure_devops", "https://dev.azure.com/acme/"),
     ).toBe("https://dev.azure.com/acme");
     expect(() =>
       hostedPatBaseUrl("github", "https://github.example.com/api/v3"),
-    ).toThrow("support GitHub.com and GitLab.com only");
+    ).toThrow("support GitHub.com, GitLab.com and Bitbucket Cloud only");
     expect(() => hostedPatBaseUrl("azure_devops", undefined)).toThrow(
       "Azure DevOps requires an organization URL",
     );

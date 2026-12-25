@@ -28,7 +28,8 @@ export function sidebarGuidance(
       // Only local installations have a second, AI setup step.
       eyebrow: state.localMode ? "Get started · 1 of 2" : "Get started",
       title: "Connect your code",
-      description: "Add GitHub, GitLab, or Azure DevOps to start reviewing.",
+      description:
+        "Add GitHub, GitLab, Azure DevOps, or Bitbucket to start reviewing.",
       action: "Connect provider",
       href: "/settings/providers",
     };

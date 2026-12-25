@@ -1,4 +1,4 @@
-export type HostedProvider = "github" | "gitlab" | "azure_devops";
+export type HostedProvider = "github" | "gitlab" | "azure_devops" | "bitbucket";
 
 export type TerminalPullRequestState = "merged" | "closed";
 
@@ -31,6 +31,10 @@ export function terminalPullRequestState(
     if (action === "merge" || state === "merged") return "merged";
     if (action === "close" || state === "closed") return "closed";
     return undefined;
+  }
+  if (webhook.provider === "bitbucket") {
+    if (webhook.event === "pullrequest:fulfilled") return "merged";
+    return webhook.event === "pullrequest:rejected" ? "closed" : undefined;
   }
   if (webhook.event === "git.pullrequest.merged" || state === "completed") {
     return "merged";

@@ -362,7 +362,7 @@ export function DashboardOverview({
                   hasPullRequests
                     ? "Finished work remains available in the pull request history."
                     : needsProvider
-                      ? "Connect GitHub, GitLab, or Azure DevOps to bring proposed changes into your inbox."
+                      ? "Connect GitHub, GitLab, Azure DevOps, or Bitbucket to bring proposed changes into your inbox."
                       : "Pull requests from your connected repositories will appear here."
                 }
               />

@@ -960,14 +960,17 @@ export const reviewRouter = createTRPCRouter({
             scope.pullRequestNumber,
           );
         } catch {
+          // Bitbucket also accepts a merge that it queues or finishes later.
+          const maybeUnfinished = scope.connection.provider === "bitbucket";
           updatedLifecycle = buildProviderLifecycle({
             checks: currentLifecycle.checks,
-            pullRequestState: "merged",
+            pullRequestState: maybeUnfinished ? "open" : "merged",
             headSha: scope.headSha,
             mergeable: true,
             canMerge: false,
-            mergeBlockedReason:
-              scope.connection.provider === "azure_devops"
+            mergeBlockedReason: maybeUnfinished
+              ? "Bitbucket accepted the merge and may still be finishing it"
+              : scope.connection.provider === "azure_devops"
                 ? "Already completed"
                 : "Already merged",
             mergeActionLabel: currentLifecycle.mergeActionLabel,

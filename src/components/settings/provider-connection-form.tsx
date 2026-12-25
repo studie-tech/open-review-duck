@@ -17,6 +17,7 @@ import {
 import { ProviderTokenGuide } from "~/components/settings/provider-token-guide";
 import { Button } from "~/components/ui/button";
 import { modalSurfaceClassName } from "~/components/ui/modal-surface";
+import { hasHostedAuthorization } from "~/lib/hosted-provider-authorization";
 import { parseProviderBaseUrl } from "~/lib/provider-base-url";
 import { userFacingErrorMessage } from "~/lib/user-facing-error";
 import { cn } from "~/lib/utils";
@@ -100,7 +101,7 @@ export function ConnectionFormDialog({
   );
   const [connectionMethod, setConnectionMethod] =
     useState<ProviderConnectionMethod>(
-      editingConnection || localMode || provider === "azure_devops"
+      editingConnection || localMode || !hasHostedAuthorization(provider)
         ? "pat"
         : "managed",
     );
@@ -181,9 +182,10 @@ export function ConnectionFormDialog({
   const usesTokenForm =
     Boolean(editingConnection) ||
     localMode ||
-    provider === "azure_devops" ||
+    !hasHostedAuthorization(provider) ||
     connectionMethod === "pat";
-  const showsUrlField = localMode || provider === "azure_devops";
+  const showsUrlField =
+    provider === "azure_devops" || (localMode && provider !== "bitbucket");
   const urlRequired = provider === "azure_devops";
   const parsedBaseUrl = parseProviderBaseUrl(baseUrl);
   const urlProblem =
@@ -214,7 +216,7 @@ export function ConnectionFormDialog({
     setBaseUrl("");
     setBaseUrlTouched(false);
     setConnectionMethod(
-      localMode || nextProvider === "azure_devops" ? "pat" : "managed",
+      localMode || !hasHostedAuthorization(nextProvider) ? "pat" : "managed",
     );
     connect.reset();
   }
@@ -291,9 +293,9 @@ export function ConnectionFormDialog({
   const form = (
     <div className="grid gap-5">
       {!editingConnection && (
-        <fieldset disabled={pending}>
+        <fieldset disabled={pending} className="@container/providers">
           <legend className="text-cloud text-xs font-medium">Provider</legend>
-          <div className="mt-2 grid grid-cols-3 gap-2">
+          <div className="mt-2 grid grid-cols-2 gap-2 @sm/providers:grid-cols-4">
             {providers.map((item) => {
               const selected = provider === item.id;
               return (
@@ -327,7 +329,7 @@ export function ConnectionFormDialog({
           </div>
         </fieldset>
       )}
-      {!editingConnection && !localMode && provider !== "azure_devops" && (
+      {!editingConnection && !localMode && hasHostedAuthorization(provider) && (
         <ProviderConnectionMethodPicker
           disabled={pending}
           provider={provider}
@@ -350,7 +352,9 @@ export function ConnectionFormDialog({
                 ? "Fine-grained personal access token"
                 : provider === "azure_devops"
                   ? "Personal access token"
-                  : "Access token"}
+                  : provider === "bitbucket"
+                    ? "API token"
+                    : "Access token"}
             </FieldLabel>
             <input
               id={`${fieldId}-token`}
@@ -478,7 +482,7 @@ export function ConnectionFormDialog({
         {usesTokenForm ? (
           <div className="min-h-0 flex-1 overflow-y-auto @4xl:grid @4xl:grid-cols-[minmax(0,25rem)_minmax(0,1fr)] @4xl:overflow-hidden">
             <div className="px-5 py-5 sm:px-6 @4xl:overflow-y-auto">{form}</div>
-            <div className="bg-surface-subtle/60 grid content-start gap-4 border-t border-line px-5 py-5 sm:px-6 @4xl:overflow-y-auto @4xl:border-t-0 @4xl:border-l">
+            <div className="bg-surface-subtle/60 grid auto-rows-max content-start gap-4 border-t border-line px-5 py-5 sm:px-6 @4xl:overflow-y-auto @4xl:border-t-0 @4xl:border-l">
               <ProviderTokenGuide
                 key={provider}
                 provider={provider}

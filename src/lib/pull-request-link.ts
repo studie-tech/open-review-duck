@@ -1,5 +1,5 @@
 export type PullRequestLink = {
-  provider: "github" | "gitlab" | "azure_devops";
+  provider: "github" | "gitlab" | "azure_devops" | "bitbucket";
   repositoryUrl: string;
   number: number;
 };
@@ -15,9 +15,12 @@ export function parsePullRequestLink(value: string): PullRequestLink | null {
     )
       return null;
     const match = url.pathname.match(
-      /^(.*)\/(pull|-\/merge_requests|pullrequest)\/([1-9]\d*)(?:\/.*)?$/,
+      /^(.*)\/(pull|-\/merge_requests|pullrequest|pull-requests)\/([1-9]\d*)(?:\/.*)?$/,
     );
     if (!match?.[1]) return null;
+    // Bitbucket Data Center has the same word in its links and another API.
+    if (match[2] === "pull-requests" && url.hostname !== "bitbucket.org")
+      return null;
     const number = Number(match[3]);
     if (!Number.isSafeInteger(number) || number > 2_147_483_647) return null;
     const provider =
@@ -25,7 +28,9 @@ export function parsePullRequestLink(value: string): PullRequestLink | null {
         ? "github"
         : match[2] === "-/merge_requests"
           ? "gitlab"
-          : "azure_devops";
+          : match[2] === "pull-requests"
+            ? "bitbucket"
+            : "azure_devops";
     url.pathname = match[1];
     url.search = "";
     url.hash = "";
@@ -59,7 +64,7 @@ export function matchesPullRequestRepository(
 }
 
 const UNSUPPORTED_HOSTS: readonly [RegExp, string][] = [
-  [/(^|\.)bitbucket\.(org|com)$|^bitbucket\./, "Bitbucket"],
+  [/^(?!bitbucket\.org$)bitbucket\./, "Bitbucket Data Center"],
   [/(^|\.)gitea\.(com|io)$|^gitea\./, "Gitea"],
   [/(^|\.)codeberg\.org$/, "Codeberg"],
   [/(^|\.)sourcehut\.org$|(^|\.)sr\.ht$/, "SourceHut"],

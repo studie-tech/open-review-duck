@@ -1,12 +1,11 @@
 "use client";
 
 import { KeyRound, ShieldCheck } from "lucide-react";
-import type { CodeProvider } from "./provider-token-guide";
+import type { HostedAuthorizationProvider } from "~/lib/hosted-provider-authorization";
 
 export type ProviderConnectionMethod = "managed" | "pat";
-type ManagedCodeProvider = Exclude<CodeProvider, "azure_devops">;
 
-const managedLabels: Record<ManagedCodeProvider, string> = {
+const managedLabels: Record<HostedAuthorizationProvider, string> = {
   github: "GitHub App",
   gitlab: "GitLab OAuth",
 };
@@ -21,7 +20,7 @@ export function ProviderConnectionMethodPicker({
   disabled?: boolean;
   method: ProviderConnectionMethod;
   onChange: (method: ProviderConnectionMethod) => void;
-  provider: ManagedCodeProvider;
+  provider: HostedAuthorizationProvider;
 }) {
   return (
     <fieldset disabled={disabled}>

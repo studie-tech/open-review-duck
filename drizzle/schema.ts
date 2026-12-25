@@ -36,6 +36,7 @@ export const providerEnum = pgEnum("provider", [
   "github",
   "gitlab",
   "azure_devops",
+  "bitbucket",
 ]);
 export const sourceBlobStateEnum = pgEnum("source_blob_state", [
   "uploading",

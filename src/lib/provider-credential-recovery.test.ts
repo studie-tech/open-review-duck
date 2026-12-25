@@ -32,6 +32,9 @@ describe("provider credential recovery", () => {
     expect(supportsManagedReauthorization(false, "oauth", "azure_devops")).toBe(
       false,
     );
+    expect(supportsManagedReauthorization(false, "oauth", "bitbucket")).toBe(
+      false,
+    );
     expect(supportsTokenReplacement(false, "pat")).toBe(true);
   });
 });

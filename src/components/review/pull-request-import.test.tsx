@@ -200,9 +200,11 @@ describe("linked pull request import", () => {
   it("names unsupported hosts and lets an empty link be filled in", () => {
     state.target = undefined;
     const { unmount } = render(
-      <PullRequestImport url="https://bitbucket.org/foo/bar/pull-requests/3" />,
+      <PullRequestImport url="https://bitbucket.example.com/projects/FOO/repos/bar/pull-requests/3" />,
     );
-    expect(screen.getByText("Bitbucket isn’t supported")).toBeTruthy();
+    expect(
+      screen.getByText("Bitbucket Data Center isn’t supported"),
+    ).toBeTruthy();
     expect(screen.getByLabelText("Pull request link")).toBeTruthy();
     unmount();
     render(<PullRequestImport url="" />);

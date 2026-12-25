@@ -262,7 +262,9 @@ export const editReviewThreadCommentSchema = reviewThreadCommentSchema.extend({
 });
 
 export const closedHistorySchema = z.object({
-  provider: z.enum(["all", "github", "gitlab", "azure_devops"]).default("all"),
+  provider: z
+    .enum(["all", "github", "gitlab", "azure_devops", "bitbucket"])
+    .default("all"),
   repositories: z.array(z.string().min(1).max(1_024)).max(200).default([]),
   search: z.string().max(200).default(""),
   involvement: z.enum(["all", "assigned", "created", "both"]).default("all"),

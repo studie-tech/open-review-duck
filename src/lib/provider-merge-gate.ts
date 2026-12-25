@@ -280,6 +280,117 @@ export function gitlabMergeGate(input: {
   };
 }
 
+/** One reason for or against merging, as Bitbucket's own merge weighs it. */
+export interface BitbucketMergeabilityCheck {
+  type: string;
+  status: string;
+  blocking: boolean;
+  /** How the branches fit together; only on the check about them. */
+  reason?: string;
+  /** What this asks for; only on checks a team set up. */
+  check?: { kind?: string };
+}
+
+/**
+ * What a check a team set up asks for, told by the words in its name. Bitbucket
+ * documents only some of the names, such as `minimum_approvals`.
+ */
+const BITBUCKET_REQUIREMENTS: ReadonlyArray<{
+  name: RegExp;
+  reason: string;
+  fix?: ProviderMergeBlockedFix;
+}> = [
+  {
+    name: /commits_behind/,
+    reason: "Branch is too far behind the target and must be updated",
+    fix: "rebase",
+  },
+  {
+    name: /changes_requested|requested_changes/,
+    reason: "Requested changes must be addressed",
+    fix: "address_review",
+  },
+  {
+    name: /build/,
+    reason: "Required builds have not passed",
+    fix: "fix_checks",
+  },
+  { name: /task/, reason: "Open tasks must be completed" },
+  {
+    name: /comment/,
+    reason: "Unresolved comments must be resolved",
+    fix: "resolve_discussions",
+  },
+  {
+    name: /default_reviewer/,
+    reason: "Approvals from default reviewers are missing",
+  },
+  { name: /approval/, reason: "Required approvals are missing" },
+];
+
+/** Interprets the checks Bitbucket makes before it merges a pull request. */
+export function bitbucketMergeGate(input: {
+  state: string;
+  draft?: boolean;
+  queued?: boolean;
+  /** Absent while Bitbucket cannot evaluate them. */
+  checks?: readonly BitbucketMergeabilityCheck[];
+}): ProviderMergeGate & { hasMergePermission: boolean } {
+  const checks = input.checks ?? [];
+  const branches = checks.find(({ type }) => type === "git_mergeability_check");
+  const mergeable =
+    branches?.status === "PASSED"
+      ? true
+      : branches?.status === "FAILED"
+        ? false
+        : null;
+  const hasMergePermission = !checks.some(
+    ({ status, type }) =>
+      type === "current_user_permission_check" && status === "FAILED",
+  );
+  /** Describes a pull request that cannot be merged now. */
+  const blocked = (
+    mergeBlockedReason: string,
+    mergeBlockedFix?: ProviderMergeBlockedFix,
+  ) => ({
+    mergeable,
+    canMerge: false,
+    mergeBlockedReason,
+    mergeBlockedFix,
+    hasMergePermission,
+  });
+  if (input.state === "MERGED") {
+    return { ...blocked("Already merged"), mergeable: true };
+  }
+  if (input.state !== "OPEN") {
+    return { ...blocked("This pull request is closed"), mergeable: false };
+  }
+  if (input.draft) return blocked("Draft pull requests cannot be merged");
+  if (input.queued) return blocked("Waiting in the merge queue");
+  if (!input.checks) {
+    return blocked("Bitbucket could not evaluate the merge checks");
+  }
+  if (branches?.reason === "conflicts") {
+    return blocked("Has merge conflicts", "resolve_conflicts");
+  }
+  if (!hasMergePermission) {
+    return blocked("This account may not merge into the target branch");
+  }
+  const blocking = checks.filter((check) => check.blocking);
+  if (blocking.length === 0) {
+    return { mergeable, canMerge: true, hasMergePermission };
+  }
+  const known = blocking
+    .map(({ check }) =>
+      BITBUCKET_REQUIREMENTS.find(({ name }) => name.test(check?.kind ?? "")),
+    )
+    .find((requirement) => requirement !== undefined);
+  return blocked(
+    known?.reason ?? "A merge check of this repository is not met",
+    known?.fix,
+  );
+}
+
 /** Interprets Azure mergeStatus plus blocking branch policies. */
 export function azureMergeGate(input: {
   status?: string;

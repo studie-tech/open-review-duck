@@ -4,7 +4,7 @@ import { ChevronDown, ExternalLink, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import { Badge } from "~/components/ui/badge";
 
-export type CodeProvider = "github" | "gitlab" | "azure_devops";
+export type CodeProvider = "github" | "gitlab" | "azure_devops" | "bitbucket";
 
 type ProviderGuide = {
   label: string;
@@ -150,6 +150,51 @@ const providerGuides: Record<CodeProvider, ProviderGuide> = {
       "https://learn.microsoft.com/en-us/azure/devops/organizations/accounts/use-personal-access-tokens-to-authenticate?view=azure-devops",
     docsLabel: "Azure DevOps PAT documentation",
   },
+  bitbucket: {
+    label: "Bitbucket",
+    tokenKind: "Atlassian API token with scopes",
+    summary:
+      "An API token reaches the Bitbucket Cloud workspaces your Atlassian account belongs to. Pull requests from forks are not available, because Bitbucket keeps their code in the fork.",
+    steps: [
+      {
+        before: "Open ",
+        linkLabel: "your Atlassian API tokens",
+        after: " and choose Create API token with scopes.",
+      },
+      "Name it “ReviewDuck”, set a practical expiration date, and select Bitbucket as the app.",
+      "Select the scopes listed below. A token without scopes cannot reach Bitbucket.",
+      "Create the token, copy it immediately, and paste it into ReviewDuck. Atlassian only shows it once.",
+    ],
+    permissions: [
+      {
+        name: "Account",
+        access: "read:user:bitbucket · read:workspace:bitbucket",
+        reason: "Identifies you and finds the workspaces you belong to.",
+      },
+      {
+        name: "Repositories",
+        access: "read:repository:bitbucket",
+        reason:
+          "Lists repositories, reads source files at the pull request revision, and reports the merge check.",
+      },
+      {
+        name: "Pull requests",
+        access: "read:pullrequest:bitbucket · write:pullrequest:bitbucket",
+        reason:
+          "Reads review state, publishes comments, submits approvals or change requests, and merges finished pull requests.",
+      },
+      {
+        name: "Webhooks",
+        access:
+          "read:webhook:bitbucket · write:webhook:bitbucket · delete:webhook:bitbucket",
+        reason:
+          "Optional. Lets ReviewDuck hear about new commits as they are pushed.",
+      },
+    ],
+    docsUrl:
+      "https://support.atlassian.com/bitbucket-cloud/docs/create-an-api-token/",
+    docsLabel: "Bitbucket API token documentation",
+  },
 };
 
 /** Returns the token-management URL for a code provider connection. */
@@ -163,6 +208,10 @@ function providerTokenUrl(provider: CodeProvider, baseUrl?: string) {
       }
     }
     return "https://dev.azure.com/";
+  }
+
+  if (provider === "bitbucket") {
+    return "https://id.atlassian.com/manage-profile/security/api-tokens";
   }
 
   let origin: string | undefined;
@@ -198,6 +247,18 @@ const personalTokenRequirements: Record<
   azure_devops: [
     { name: "Organization", access: "This connection’s organization" },
     { name: "Code", access: "Read & write" },
+  ],
+  bitbucket: [
+    { name: "Token type", access: "Atlassian API token with scopes" },
+    {
+      name: "Account",
+      access: "read:user:bitbucket · read:workspace:bitbucket",
+    },
+    { name: "Repositories", access: "read:repository:bitbucket" },
+    {
+      name: "Pull requests",
+      access: "read:pullrequest:bitbucket · write:pullrequest:bitbucket",
+    },
   ],
 };
 

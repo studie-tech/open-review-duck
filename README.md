@@ -14,17 +14,17 @@ related edits into review units and starts with the code that other changes
 depend on. Sign-offs survive new commits when the code you reviewed has not
 changed, so an updated pull request does not send you back to the beginning.
 
-It works with GitHub, GitLab, and Azure DevOps. You can comment, approve, make
-the other review decisions supported by your provider, and keep its review
-state in sync from the same screen.
+It works with GitHub, GitLab, Azure DevOps, and Bitbucket Cloud. You can comment,
+approve, make the other review decisions supported by your provider, and keep its
+review state in sync from the same screen.
 
 After completing a review, you can merge from the completion page. For GitHub
 and Azure DevOps, ReviewDuck offers an explicit option to bypass unmet merge
 requirements when the connected credential has verified bypass permission.
 The option is unchecked by default and requires confirmation; Azure DevOps also
-requires a reason saved with the completion. GitLab's merge API does not offer
-an equivalent general bypass. Conflicts, drafts, stale revisions, and incomplete
-ReviewDuck reviews remain blocked.
+requires a reason saved with the completion. The merge APIs of GitLab and
+Bitbucket do not offer an equivalent general bypass. Conflicts, drafts, stale
+revisions, and incomplete ReviewDuck reviews remain blocked.
 
 GitHub App connections use your connected personal GitHub account for merge
 checks and merges when available, so GitHub evaluates your own bypass rights.
@@ -90,8 +90,9 @@ https://reviewduck.ai/review/import?url=https%3A%2F%2Fgithub.com%2Fteam%2Frepo%2
 The signed-in reviewer must have access to a workspace where the repository is
 already imported. ReviewDuck prepares the latest PR changes, shows import
 progress, and redirects to the review when ready. GitHub, GitLab (including
-nested groups), and Azure DevOps PR URLs are supported. Existing active import
-jobs are reused; failed imports can be retried on the loading screen.
+nested groups), Azure DevOps, and Bitbucket Cloud PR URLs are supported.
+Existing active import jobs are reused; failed imports can be retried on the
+loading screen.
 
 ## Run ReviewDuck locally
 
@@ -154,7 +155,7 @@ volume.
 On the hosted service, GitHub App and GitLab OAuth connections are the easiest
 option. If your organization does not allow application authorization, you can
 instead use an encrypted personal access token with GitHub or GitLab. Azure
-DevOps connections always use an encrypted personal access token.
+DevOps and Bitbucket connections always use an encrypted access token.
 
 The hosted GitHub App must be configured with read access to organization
 members. ReviewDuck uses that permission to verify organization membership
@@ -169,6 +170,11 @@ the installation account alone.
   identity must be allowed to approve merge requests if you want to approve
   them from ReviewDuck.
 - Azure DevOps needs a token for one organization with Code read/write access.
+- Bitbucket Cloud needs an Atlassian API token with the read scopes for user,
+  workspace, repository, and pull request, and the write scope for pull requests.
+  The hosted service also uses the webhook scopes to hear about new commits.
+  Pull requests from forks are not supported, and neither is Bitbucket Data
+  Center.
 
 After connecting a provider:
 

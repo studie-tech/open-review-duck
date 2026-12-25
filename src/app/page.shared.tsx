@@ -69,7 +69,7 @@ const REPOSITORY_URL = "https://github.com/studie-tech/open-review-duck";
 const reviewSteps = [
   [
     "Connect your code host",
-    "Connect GitHub, GitLab, or Azure DevOps with the permissions your provider asks for, then import the repositories your team reviews.",
+    "Connect GitHub, GitLab, Azure DevOps, or Bitbucket with the permissions your provider asks for, then import the repositories your team reviews.",
   ],
   [
     "Open a pull request",
@@ -88,7 +88,7 @@ const reviewSteps = [
 const questions = [
   [
     "Which code hosts does ReviewDuck support?",
-    "GitHub, GitLab (including nested groups), and Azure DevOps. Comments, approvals, and the other review decisions your provider supports are published back to the pull request, and its review state stays in sync from the same screen.",
+    "GitHub, GitLab (including nested groups), Azure DevOps, and Bitbucket Cloud. Comments, approvals, and the other review decisions your provider supports are published back to the pull request, and its review state stays in sync from the same screen.",
   ],
   [
     "Do I have to use AI?",

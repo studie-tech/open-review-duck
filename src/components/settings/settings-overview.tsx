@@ -138,7 +138,7 @@ function ProviderSection({
       }
       summary={
         connections.length === 0
-          ? "Connect GitHub, GitLab, or Azure DevOps to bring pull requests and repositories into ReviewDuck."
+          ? "Connect GitHub, GitLab, Azure DevOps, or Bitbucket to bring pull requests and repositories into ReviewDuck."
           : `${countLabel(connections.length, "connection", "connections")} · ${countLabel(repositories.length, "repository", "repositories")}`
       }
       href="/settings/providers"

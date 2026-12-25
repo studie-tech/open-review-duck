@@ -1,5 +1,9 @@
 import { ProviderError } from "./types";
 
+/** Names a pull request whose code lives in another Bitbucket repository. */
+export const FORK_UNSUPPORTED_FAILURE =
+  "Bitbucket keeps the code of a fork's pull request in the fork";
+
 export type ProviderStatusClass =
   | "unauthorized"
   | "sso"

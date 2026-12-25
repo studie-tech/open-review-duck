@@ -1,3 +1,5 @@
+import { hasHostedAuthorization } from "~/lib/hosted-provider-authorization";
+
 const tokenCredentialKinds = new Set(["pat", "local_pat"]);
 const managedCredentialKinds = new Set(["github_app", "oauth"]);
 
@@ -10,15 +12,11 @@ export function supportsTokenReplacement(
 }
 
 /**
- * Providers with no hosted authorization flow to send a reviewer through.
+ * Returns whether a connection can be repaired through hosted authorization.
  *
- * Azure DevOps is reached with a personal access token and nothing else, so a
- * connection of its can only be repaired by replacing that token. Provider and
- * credential kind jointly determine whether a reconnect action is valid.
+ * A provider without it is reached with a token and nothing else, so its
+ * connections can only be repaired by replacing that token.
  */
-const providersWithoutHostedAuthorization = new Set(["azure_devops"]);
-
-/** Returns whether a connection can be repaired through hosted authorization. */
 export function supportsManagedReauthorization(
   localMode: boolean,
   credentialKind: string,
@@ -27,6 +25,6 @@ export function supportsManagedReauthorization(
   return (
     !localMode &&
     managedCredentialKinds.has(credentialKind) &&
-    !providersWithoutHostedAuthorization.has(provider)
+    hasHostedAuthorization(provider)
   );
 }

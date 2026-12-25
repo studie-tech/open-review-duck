@@ -6,7 +6,11 @@ import { providerLabel } from "~/lib/provider-labels";
 
 export type ProviderPermissionKind = "merge" | "review" | "sync" | "ready";
 
-export type ProviderPermissionName = "github" | "gitlab" | "azure_devops";
+export type ProviderPermissionName =
+  | "github"
+  | "gitlab"
+  | "azure_devops"
+  | "bitbucket";
 
 export interface ProviderConnectionRecovery {
   connectionId: string;
@@ -19,18 +23,21 @@ const mergeAccess: Record<ProviderPermissionName, string> = {
   github: "Contents: Read and write",
   gitlab: "api scope and Developer or higher",
   azure_devops: "Code: Read & write",
+  bitbucket: "read and write:pullrequest:bitbucket",
 };
 
 const reviewAccess: Record<ProviderPermissionName, string> = {
   github: "Pull requests: Read and write",
   gitlab: "api scope and Developer or higher",
   azure_devops: "Code: Read & write",
+  bitbucket: "read and write:pullrequest:bitbucket",
 };
 
 const syncAccess: Record<ProviderPermissionName, string> = {
   github: "Contents: Read-only and Pull requests: Read-only",
   gitlab: "api or read_api scope",
   azure_devops: "Code: Read",
+  bitbucket: "read:repository:bitbucket and read:pullrequest:bitbucket",
 };
 
 /** Builds the provider-settings URL that focuses one connection. */

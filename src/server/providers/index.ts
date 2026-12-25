@@ -1,4 +1,5 @@
 import { AzureDevOpsProvider } from "./azure-devops";
+import { BitbucketProvider } from "./bitbucket";
 import { GitHubProvider } from "./github";
 import { GitLabProvider } from "./gitlab";
 import type { ProviderName, PullRequestProvider } from "./types";
@@ -20,6 +21,7 @@ export function createProvider(
       githubInstallationContents,
     );
   if (name === "gitlab") return new GitLabProvider(token, normalizedBaseUrl);
+  if (name === "bitbucket") return new BitbucketProvider(token);
   if (credentialKind !== "pat" && credentialKind !== "local_pat") {
     throw new Error("Azure DevOps connections require a personal access token");
   }
