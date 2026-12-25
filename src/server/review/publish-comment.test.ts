@@ -4,7 +4,6 @@ const mocks = vi.hoisted(() => ({
   providerForReviewerWrite: vi.fn(),
   holdPublishedSnapshots: vi.fn(),
   providerScopeForUnit: vi.fn(),
-  reviewUnitContainsLine: vi.fn(() => true),
   deepReviewFindingForPublication: vi.fn(),
   snapshotFileSources: vi.fn(),
 }));
@@ -25,9 +24,9 @@ vi.mock("~/server/review/published-snapshots", () => ({
   holdPublishedSnapshots: mocks.holdPublishedSnapshots,
 }));
 
-vi.mock("~/server/review/provider-thread", () => ({
+vi.mock("~/server/review/provider-thread", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   providerScopeForUnit: mocks.providerScopeForUnit,
-  reviewUnitContainsLine: mocks.reviewUnitContainsLine,
 }));
 
 import { LINE_OUTSIDE_DIFF_FAILURE } from "~/server/providers/http";
@@ -92,7 +91,6 @@ const completedJob = {
 describe("publishReviewComment", () => {
   beforeEach(() => {
     mocks.providerScopeForUnit.mockResolvedValue(scope);
-    mocks.reviewUnitContainsLine.mockReturnValue(true);
     mocks.providerForReviewerWrite.mockRejectedValue(
       new Error("missing personal credential"),
     );
@@ -178,41 +176,67 @@ describe("publishReviewComment", () => {
 
   describe("with a suggestion", () => {
     const publishInlineComment = vi.fn();
+    const recordedChanges = vi.fn();
 
     /** Publishes the finding and returns what the provider was asked to post. */
-    async function publishFinding(provider: "github" | "azure_devops") {
+    async function publishFinding(
+      provider: "github" | "azure_devops",
+      options: {
+        failedAttemptBody?: string;
+        line?: number;
+        relatedRanges?: Array<{ startLine: number; endLine: number }>;
+      } = {},
+    ) {
       const comment = {
         id: "00000000-0000-4000-8000-0000000000cc",
         status: "publishing",
         publicationLeaseToken: "lease",
         publishedAs: "workspace",
+        body: options.failedAttemptBody,
       };
       const db = {
         query: {
           aiJobs: { findFirst: vi.fn().mockResolvedValue(completedJob) },
-          reviewComments: { findFirst: vi.fn().mockResolvedValue(undefined) },
+          reviewComments: {
+            findFirst: vi
+              .fn()
+              .mockResolvedValue(
+                options.failedAttemptBody
+                  ? { ...comment, status: "failed" }
+                  : undefined,
+              ),
+          },
         },
         insert: () => ({
-          values: () => ({
-            onConflictDoNothing: () => ({ returning: async () => [comment] }),
+          values: ({ body }: { body: string }) => ({
+            onConflictDoNothing: () => ({
+              returning: async () => [{ ...comment, body }],
+            }),
           }),
         }),
         update: () => ({
-          set: () => ({ where: () => ({ returning: async () => [comment] }) }),
+          set: (changes: unknown) => {
+            recordedChanges(changes);
+            return { where: () => ({ returning: async () => [comment] }) };
+          },
         }),
         transaction: (work: (tx: unknown) => unknown) => work(db),
       };
       mocks.providerScopeForUnit.mockResolvedValue({
         ...scope,
+        relatedRanges: options.relatedRanges ?? null,
         connection: { ...scope.connection, provider },
       });
       mocks.providerForReviewerWrite.mockResolvedValue({
         publishedAs: "workspace",
-        provider: { publishInlineComment },
+        provider: {
+          listInlineCommentThreads: vi.fn().mockResolvedValue([]),
+          publishInlineComment,
+        },
       });
       await publishReviewComment(db as never, userId, {
         unitId: scope.unitId,
-        line: 2,
+        line: options.line ?? 2,
         aiJobId: jobId,
         aiFindingId: "finding-1",
       });
@@ -220,6 +244,7 @@ describe("publishReviewComment", () => {
     }
 
     beforeEach(() => {
+      recordedChanges.mockClear();
       publishInlineComment.mockResolvedValue({ externalId: "901" });
       mocks.snapshotFileSources.mockResolvedValue({
         previousSource: "one\ntwo\n",
@@ -259,6 +284,44 @@ describe("publishReviewComment", () => {
       const request = await publishFinding("github");
       expect(request.endLine).toBeUndefined();
       expect(request.body).toContain("Suggested change:");
+    });
+
+    it("quotes it when it replaces lines between the unit's ranges", async () => {
+      mocks.deepReviewFindingForPublication.mockResolvedValue({
+        body: "**Title**\n\nBody",
+        orderIndex: 0,
+        suggestion: {
+          code: "let ab;",
+          existingCode: "one\nlet a;\nlet b;",
+          startLine: 1,
+          endLine: 3,
+          matchesAnchor: true,
+        },
+      });
+      const request = await publishFinding("github", {
+        line: 1,
+        relatedRanges: [
+          { startLine: 1, endLine: 1 },
+          { startLine: 3, endLine: 3 },
+        ],
+      });
+      expect(request.endLine).toBeUndefined();
+      expect(request.body).toContain("Suggested change:");
+    });
+
+    it("records the text a retry posts", async () => {
+      await publishFinding("github", { failedAttemptBody: "First attempt" });
+      expect(recordedChanges).toHaveBeenCalledWith({
+        body: "**Title**\n\nBody\n\n```suggestion\nlet ab;\n```",
+      });
+    });
+
+    it("leaves the stored text alone when the first attempt posts", async () => {
+      await publishFinding("github");
+      expect(recordedChanges).toHaveBeenCalledTimes(1);
+      expect(recordedChanges).toHaveBeenCalledWith(
+        expect.objectContaining({ status: "published" }),
+      );
     });
   });
 });

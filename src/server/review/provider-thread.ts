@@ -129,6 +129,18 @@ export function reviewUnitContainsLine(
     : line >= unit.startLine && line <= unit.endLine;
 }
 
+/** Reports whether a review unit covers every line of an inclusive range. */
+export function reviewUnitContainsRange(
+  unit: Parameters<typeof reviewUnitContainsLine>[0],
+  startLine: number,
+  endLine: number,
+) {
+  for (let line = startLine; line <= endLine; line += 1) {
+    if (!reviewUnitContainsLine(unit, line)) return false;
+  }
+  return true;
+}
+
 /** Resolves and authorizes the provider context for one review unit. */
 export async function providerScopeForUnit(
   db: typeof database,
