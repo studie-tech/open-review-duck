@@ -201,6 +201,23 @@ files and source ranges used for its answer. Long investigations may use up to
 64 model steps, with additional limits on time, source volume, tool calls, and
 cost.
 
+Pull request reviews follow the guidelines your repository already has.
+ReviewDuck reads `AGENTS.md`, `CLAUDE.md` and `REVIEW.md` from the repository
+root and from the directories above each changed file. For rules that cover only
+some files, add Markdown files under `.reviewduck/rules/`:
+
+```text
+---
+paths:
+  - "src/server/**/*.ts"
+---
+
+Every tRPC procedure checks workspace membership before it reads data.
+```
+
+A finding that enforces a guideline names the file it came from. A pull request
+that edits a guideline is reviewed under the version it started from.
+
 Local installations can use Ollama, a local OpenAI-compatible server, OpenAI,
 OpenRouter, OpenCode Zen, Amazon Bedrock, or Azure AI Foundry with your own key.
 Those settings and credentials remain encrypted on the local volume.

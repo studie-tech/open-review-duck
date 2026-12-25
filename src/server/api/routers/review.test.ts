@@ -37,6 +37,7 @@ interface ItemSeed {
 }
 
 interface FindingSeed {
+  guidelinePath?: string;
   id: string;
   itemId?: string;
   path?: string | null;
@@ -87,6 +88,7 @@ async function finding(seed: FindingSeed) {
           body: seed.body ?? "A body",
           existingCode: "const value = compute();",
           suggestionCode: "const value = await compute();",
+          guidelinePath: seed.guidelinePath,
         }),
       )),
     state: seed.state ?? "anchored",
@@ -512,6 +514,20 @@ describe("deep review publication", () => {
         matchesAnchor: true,
       },
     });
+  });
+
+  it("names the guideline a finding enforces", async () => {
+    const db = createPublishDb({
+      finding: await finding({
+        id: "f-publishable",
+        guidelinePath: "src/AGENTS.md",
+      }),
+      item: { parentJobId },
+    });
+
+    expect((await deepReviewFindingForPublication(db, request)).body).toBe(
+      "**A title**\n\nA body\n\nGuideline: `src/AGENTS.md`",
+    );
   });
 
   it("does not match a suggestion to a relocated quote", async () => {

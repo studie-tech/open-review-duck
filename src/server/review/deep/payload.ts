@@ -36,6 +36,8 @@ interface DeepReviewFindingContent {
   body: string;
   existingCode: string;
   suggestionCode?: string;
+  /** The repository guideline the finding enforces, when it names one. */
+  guidelinePath?: string;
 }
 
 /** Reads a sealed finding payload, tolerating anything that is not our shape. */
@@ -54,6 +56,10 @@ function parseDeepReviewFindingContent(
       suggestionCode:
         typeof record.suggestionCode === "string"
           ? record.suggestionCode
+          : undefined,
+      guidelinePath:
+        typeof record.guidelinePath === "string"
+          ? record.guidelinePath
           : undefined,
     };
   } catch {
@@ -236,6 +242,7 @@ export async function deepReviewRunPayload(
         body: content?.body ?? "",
         existingCode: content?.existingCode ?? "",
         suggestionCode: content?.suggestionCode ?? null,
+        guidelinePath: content?.guidelinePath ?? null,
         locations: locationRows
           .filter((location) => location.findingId === finding.id)
           .map(({ findingId: _findingId, ...location }) => location),
@@ -341,8 +348,11 @@ export async function deepReviewFindingForPublication(
       message: "This AI finding could not be read back for publication",
     });
   }
+  const guideline = content.guidelinePath
+    ? `\n\nGuideline: \`${content.guidelinePath.replaceAll("`", "")}\``
+    : "";
   return {
-    body: `**${content.title}**\n\n${content.body}`,
+    body: `**${content.title}**\n\n${content.body}${guideline}`,
     orderIndex,
     suggestion: content.suggestionCode?.trim()
       ? {
