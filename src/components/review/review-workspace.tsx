@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ClipboardList,
   Clock3,
   CornerDownRight,
   CornerUpLeft,
@@ -89,6 +90,7 @@ import {
   findImportTargetUnit,
   type ImportReference,
 } from "~/lib/import-navigation";
+import { assessMergeRisk } from "~/lib/merge-risk";
 import { takeOptimisticActionBatch } from "~/lib/optimistic-action-queue";
 import { providerLabel } from "~/lib/provider-labels";
 import {
@@ -249,6 +251,7 @@ import { ReviewDiffWithLineHistory } from "./review-line-history";
 import { ReviewMarkdownViewSwitch } from "./review-markdown-view-switch";
 import { ReviewModeSwitch } from "./review-mode-switch";
 import { ReviewMovedCodeToggle } from "./review-moved-code-toggle";
+import { overviewAiReviewState, ReviewOverview } from "./review-overview";
 import {
   REVIEW_INSIGHTS_PANEL_WIDTHS,
   REVIEW_PATH_PANEL_WIDTHS,
@@ -288,6 +291,7 @@ import {
 import {
   buildReviewUnitCommands,
   buildReviewWorkspaceCommands,
+  commandsAboveOverview,
 } from "./review-workspace-commands";
 import {
   CONTEXT_PAGE_LINES,
@@ -300,7 +304,6 @@ import {
   ConceptMoveDialog,
   ExplanationLoader,
   knownLanguage,
-  PullRequestDetailsDialog,
   ReviewHierarchyDialog,
   ReviewOverlayDialog,
   supportedLanguage,
@@ -755,13 +758,11 @@ export function ReviewWorkspace({
     conceptGroupingDialogOpen,
     hierarchyOpen,
     moveMemberDialogOpen,
-    pullRequestDetailsOpen,
     resetDialogOpen,
     setAiReviewDialogOpen,
     setConceptGroupingDialogOpen,
     setHierarchyOpen,
     setMoveMemberDialogOpen,
-    setPullRequestDetailsOpen,
     setResetDialogOpen,
     setSplitConceptDialogOpen,
     splitConceptDialogOpen,
@@ -1290,6 +1291,9 @@ export function ReviewWorkspace({
   const hasNextActionableUnit = availability === "active";
   const reviewComplete = availability === "complete";
   const reviewCaughtUp = availability === "caught_up";
+  const [overviewOpen, setOverviewOpen] = useState(false);
+  const openOverview = useCallback(() => setOverviewOpen(true), []);
+  const closeOverview = useCallback(() => setOverviewOpen(false), []);
   const [completionOpen, setCompletionOpen] = useState(reviewComplete);
   const [waitingCompletionOpen, setWaitingCompletionOpen] =
     useState(reviewCaughtUp);
@@ -1365,12 +1369,13 @@ export function ReviewWorkspace({
     initialData.pullRequest.id,
     initialData.pullRequest.provider,
   );
-  // Checks and merge readiness only appear on the completion page. Mid-review,
-  // the revision probe reports a merge or close with a single provider read.
+  // Checks and merge readiness only appear on the overview and the completion
+  // page. Mid-review, the revision probe reports a merge or close with a
+  // single provider read.
   const providerLifecycle = api.review.providerLifecycle.useQuery(
     { pullRequestId: initialData.pullRequest.id },
     {
-      enabled: reviewComplete,
+      enabled: reviewComplete || overviewOpen,
       retry: false,
       refetchOnMount: "always",
       refetchOnWindowFocus: true,
@@ -4398,6 +4403,23 @@ export function ReviewWorkspace({
     units,
   });
   clearFindingLineRef.current = () => setFindingLine(undefined);
+  const mergeRisk = useMemo(
+    () =>
+      assessMergeRisk({
+        files: initialData.files,
+        changedLines: units.reduce(
+          (sum, { changedLineCount }) => sum + changedLineCount,
+          0,
+        ),
+        findings: deepReviewFindings ?? [],
+      }),
+    [deepReviewFindings, initialData.files, units],
+  );
+  const overviewAiReview = overviewAiReviewState({
+    available: deepReviewAvailable,
+    running: reviewRunning,
+    terminalState: deepReview.data?.terminalState,
+  });
   useLayoutEffect(() => {
     if (transientSnapshotId.current === snapshotId) return;
     transientSnapshotId.current = snapshotId;
@@ -4741,19 +4763,22 @@ export function ReviewWorkspace({
   // to "Merged" and the next review stays one action away.
   const mergedHere = mergePullRequest.data?.pullRequestState === "merged";
   const completionVisible =
+    !overviewOpen &&
     (!isMerged || mergedHere) &&
     reviewComplete &&
     completionOpen &&
     footerSaveState === "idle";
   const waitingCompletionVisible =
+    !overviewOpen &&
     !isMerged &&
     reviewCaughtUp &&
     waitingCompletionOpen &&
     footerSaveState === "idle";
-  const completionChromeHidden = completionVisible || waitingCompletionVisible;
+  const reviewPaneHidden =
+    overviewOpen || completionVisible || waitingCompletionVisible;
   useEffect(() => {
-    if (completionChromeHidden) setDiscussionsOpen(false);
-  }, [completionChromeHidden]);
+    if (reviewPaneHidden) setDiscussionsOpen(false);
+  }, [reviewPaneHidden]);
   const openPullRequests = useCallback(
     () => navigate("/pullrequests"),
     [navigate],
@@ -4766,6 +4791,32 @@ export function ReviewWorkspace({
     setReviewMode(mode);
     rememberReviewMode(window.localStorage, mode);
     if (mode === "path") setCompletedBrowsing(false);
+  }
+
+  /** Leaves the overview, and any end state beneath it, for the code. */
+  function leaveOverviewForCode() {
+    closeOverview();
+    setCompletionOpen(false);
+    setWaitingCompletionOpen(false);
+    if (reviewComplete) setCompletedBrowsing(true);
+  }
+
+  /** Opens one concept of the guided path from the overview. */
+  function openOverviewConcept(conceptId: string) {
+    changeReviewMode("path");
+    leaveOverviewForCode();
+    selectConceptPath(
+      conceptPathEntries.findIndex(({ concept }) => concept.id === conceptId),
+    );
+  }
+
+  /** Opens the first unit whose code moved on after it was signed off. */
+  function openChangedSignOff() {
+    leaveOverviewForCode();
+    const index = units.findIndex(
+      ({ changedSinceSignOff }) => changedSinceSignOff,
+    );
+    if (index >= 0) selectUnit(index);
   }
 
   /** Leaves the completion page so the reviewer can inspect signed-off files. */
@@ -5680,7 +5731,7 @@ export function ReviewWorkspace({
    * "AI assistance" heading reads as an explanation of that heading rather
    * than of the pull request.
    */
-  function renderPullRequestDetailsButton({
+  function renderOverviewButton({
     className,
     label,
   }: {
@@ -5690,9 +5741,9 @@ export function ReviewWorkspace({
     return (
       <button
         type="button"
-        aria-label="About this pull request"
-        title="About this pull request"
-        onClick={() => setPullRequestDetailsOpen(true)}
+        aria-label="Pull request overview"
+        title="Pull request overview"
+        onClick={openOverview}
         className={cn(
           "text-mist hover:text-cloud flex shrink-0 items-center justify-center gap-1.5 rounded-lg transition hover:bg-surface-hover",
           className,
@@ -6106,11 +6157,18 @@ export function ReviewWorkspace({
   }
   reviewCommands.push(
     {
+      id: "toggle-overview",
+      label: "Toggle pull request overview",
+      group: "Review actions",
+      shortcut: reviewShortcuts.overview,
+      onSelect: overviewOpen ? closeOverview : openOverview,
+    },
+    {
       id: "toggle-discussions",
       label: "Toggle discussions",
       group: "Review actions",
       shortcut: reviewShortcuts.discussions,
-      disabled: completionChromeHidden,
+      disabled: reviewPaneHidden,
       onSelect: toggleDiscussions,
     },
     {
@@ -6141,8 +6199,11 @@ export function ReviewWorkspace({
       onSelect: toggleColorTheme,
     },
   );
+  const availableCommands = overviewOpen
+    ? commandsAboveOverview(reviewCommands)
+    : reviewCommands;
   const pendingShortcut = useCommandCenterBindings({
-    commands: reviewCommands,
+    commands: availableCommands,
     onOpen: openCommands,
     onOpenShortcuts: openShortcuts,
     suspended: commandBindingsSuspended,
@@ -6496,7 +6557,24 @@ export function ReviewWorkspace({
           />
         )}
         <ReviewToolbar>
-          {!completionChromeHidden && (
+          <ReviewToolbarTooltip
+            shortcut={reviewShortcuts.overview}
+            label={`Overview · ${mergeRisk.level} merge risk`}
+          >
+            <button
+              type="button"
+              aria-label="Pull request overview"
+              aria-pressed={overviewOpen}
+              onClick={overviewOpen ? closeOverview : openOverview}
+              className={cn(
+                REVIEW_TOOLBAR_BUTTON_CLASS,
+                overviewOpen && "border-cyan/30 bg-cyan/[.08] text-cyan",
+              )}
+            >
+              <ClipboardList className="size-4" />
+            </button>
+          </ReviewToolbarTooltip>
+          {!reviewPaneHidden && (
             <ReviewToolbarTooltip
               shortcut={reviewShortcuts.discussions}
               label={`${openProviderDiscussionCount} open code ${openProviderDiscussionCount === 1 ? "thread" : "threads"} · ${pullRequestCommentCount} PR ${pullRequestCommentCount === 1 ? "comment" : "comments"}`}
@@ -6509,7 +6587,7 @@ export function ReviewWorkspace({
                 onClick={toggleDiscussions}
                 className={cn(
                   REVIEW_TOOLBAR_BUTTON_CLASS,
-                  completionChromeHidden && "hidden",
+                  reviewPaneHidden && "hidden",
                   discussionsOpen
                     ? "border-cyan/30 bg-cyan/[.08] text-cyan"
                     : "",
@@ -6700,11 +6778,11 @@ export function ReviewWorkspace({
         }
         className={cn(
           "relative grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] overflow-hidden",
-          !completionChromeHidden &&
+          !reviewPaneHidden &&
             (pathPanelCollapsed
               ? "xl:grid-cols-[minmax(0,1fr)]"
               : "xl:grid-cols-[var(--review-path-panel-width)_minmax(0,1fr)]"),
-          !completionChromeHidden &&
+          !reviewPaneHidden &&
             (pathPanelCollapsed && insightsPanelCollapsed
               ? "2xl:grid-cols-[minmax(0,1fr)]"
               : pathPanelCollapsed
@@ -6714,7 +6792,7 @@ export function ReviewWorkspace({
                   : "2xl:grid-cols-[var(--review-path-panel-width)_minmax(0,1fr)_var(--review-insights-panel-width)]"),
         )}
       >
-        {pathPanelOpen && !completionChromeHidden && (
+        {pathPanelOpen && !reviewPaneHidden && (
           <button
             type="button"
             aria-label={`Close ${reviewMode === "path" ? "review path" : "changed files"}`}
@@ -6722,7 +6800,7 @@ export function ReviewWorkspace({
             className="absolute inset-0 z-30 bg-black/55 backdrop-blur-[2px] xl:hidden"
           />
         )}
-        {insightsPanelOpen && !completionChromeHidden && (
+        {insightsPanelOpen && !reviewPaneHidden && (
           <button
             type="button"
             aria-label="Close AI assistance"
@@ -6735,12 +6813,12 @@ export function ReviewWorkspace({
           aria-label={reviewMode === "path" ? "Review path" : "Changed files"}
           className={cn(
             "min-h-0 flex-col overflow-hidden border-r border-line bg-panel",
-            completionChromeHidden
+            reviewPaneHidden
               ? "hidden"
               : pathPanelOpen
                 ? "absolute inset-y-0 left-0 z-40 flex w-[min(320px,calc(100vw-3rem))] shadow-2xl"
                 : "hidden",
-            !completionChromeHidden &&
+            !reviewPaneHidden &&
               (pathPanelCollapsed
                 ? "xl:hidden"
                 : "xl:relative xl:flex xl:w-auto xl:shadow-none"),
@@ -7109,6 +7187,47 @@ export function ReviewWorkspace({
               }}
             />
           )}
+          {overviewOpen && (
+            <ReviewOverview
+              aiReview={overviewAiReview}
+              changedSinceSignOff={
+                units.filter(({ changedSinceSignOff }) => changedSinceSignOff)
+                  .length
+              }
+              concepts={conceptProgress.filter(
+                ({ members }) => members.length > 0,
+              )}
+              conversationsError={providerConversations.error?.message}
+              conversationsLoaded={providerConversations.data !== undefined}
+              dialogOpen={
+                commandBindingsSuspended || commandCenterMode !== undefined
+              }
+              files={reviewFiles}
+              findings={deepReviewFindings ?? []}
+              lifecycle={providerLifecycle.data}
+              lifecycleError={providerLifecycle.error?.message}
+              lifecycleLoading={providerLifecycle.isLoading}
+              onClose={closeOverview}
+              onContinue={leaveOverviewForCode}
+              onOpenAiReview={() => setAiReviewDialogOpen(true)}
+              onOpenConcept={openOverviewConcept}
+              onOpenFinding={(finding) => {
+                leaveOverviewForCode();
+                openFinding(finding);
+              }}
+              onOpenThread={(thread) => {
+                closeOverview();
+                openProviderDiscussion(thread);
+              }}
+              onReviewChanged={openChangedSignOff}
+              pullRequest={initialData.pullRequest}
+              risk={mergeRisk}
+              started={signedCount > 0}
+              threads={providerDiscussionThreads.filter(
+                isOpenProviderDiscussion,
+              )}
+            />
+          )}
           {waitingCompletionVisible && (
             <ReviewWaitingCompletion
               dashboardShortcut={reviewShortcuts.dashboard}
@@ -7234,7 +7353,7 @@ export function ReviewWorkspace({
           <div
             className={cn(
               "@container/review-pane flex min-h-0 flex-1 flex-col overflow-hidden",
-              completionChromeHidden && "hidden",
+              reviewPaneHidden && "hidden",
             )}
           >
             <div
@@ -8373,7 +8492,7 @@ export function ReviewWorkspace({
               )}
             >
               {renderAiActionButtons("row")}
-              {renderPullRequestDetailsButton({
+              {renderOverviewButton({
                 className: "size-9 border border-line",
               })}
             </div>
@@ -8400,7 +8519,7 @@ export function ReviewWorkspace({
                 )}
               >
                 {renderAiActionButtons("inline")}
-                {renderPullRequestDetailsButton({
+                {renderOverviewButton({
                   className: "size-9 border border-line",
                 })}
               </div>
@@ -8793,12 +8912,12 @@ export function ReviewWorkspace({
           aria-label="AI assistance"
           className={cn(
             "bg-panel min-h-0 flex-col overflow-hidden border-l border-line",
-            completionChromeHidden
+            reviewPaneHidden
               ? "hidden"
               : insightsPanelOpen
                 ? "absolute inset-y-0 right-0 z-40 flex w-[min(360px,calc(100vw-3rem))] shadow-2xl"
                 : "hidden",
-            !completionChromeHidden &&
+            !reviewPaneHidden &&
               (insightsPanelCollapsed
                 ? "2xl:hidden"
                 : "2xl:relative 2xl:flex 2xl:w-auto 2xl:bg-panel/30 2xl:shadow-none"),
@@ -8823,7 +8942,7 @@ export function ReviewWorkspace({
               <p className="text-fog text-[9px] font-semibold tracking-[.14em] uppercase">
                 AI assistance
               </p>
-              {renderPullRequestDetailsButton({
+              {renderOverviewButton({
                 className: "h-7 px-1.5 text-[10px]",
                 label: "About this PR",
               })}
@@ -9081,7 +9200,7 @@ export function ReviewWorkspace({
         )}
 
         <CommandCenter
-          commands={reviewCommands}
+          commands={availableCommands}
           mode={commandCenterMode}
           onClose={() => setCommandCenterMode(undefined)}
         />
@@ -9167,13 +9286,6 @@ export function ReviewWorkspace({
             iconClassName="bg-cyan/10"
             onCancel={() => setSplitConceptDialogOpen(false)}
             onConfirm={splitActiveConcept}
-          />
-        )}
-
-        {pullRequestDetailsOpen && (
-          <PullRequestDetailsDialog
-            pullRequest={initialData.pullRequest}
-            onClose={() => setPullRequestDetailsOpen(false)}
           />
         )}
 

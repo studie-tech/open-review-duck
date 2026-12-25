@@ -30,6 +30,7 @@ export const reviewShortcuts = {
   lineActionComment: [{ key: "1", mod: true }],
   lineActionAskAi: [{ key: "2", mod: true }],
   undoSignOff: [{ key: "u", mod: true }],
+  overview: [{ key: "o" }],
   discussions: [{ key: "d", mod: true }],
   commands: [{ key: "k", mod: true }],
   openProvider: [{ key: "o", mod: true, shift: true }],

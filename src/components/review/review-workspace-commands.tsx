@@ -717,3 +717,31 @@ export function buildReviewWorkspaceCommands(
   ];
   return reviewCommands;
 }
+
+/** Commands that act on the pull request rather than on the visible code. */
+const PULL_REQUEST_COMMAND_IDS: ReadonlySet<string> = new Set([
+  "toggle-overview",
+  "review-pull-request-with-ai",
+  "sync-provider-data",
+  "next-pull-request",
+  "return-pull-requests",
+  "configure-ai",
+  "open-review-commands",
+  "open-review-provider",
+  "toggle-review-theme",
+]);
+
+/**
+ * Leaves only the commands that make sense while the overview covers the code.
+ *
+ * A stroke must not sign off, navigate or comment on what the reviewer cannot
+ * see. The others lose their shortcut too, which leaves keys such as the arrows
+ * to the overview itself.
+ */
+export function commandsAboveOverview(commands: readonly CommandCenterItem[]) {
+  return commands.map((command) =>
+    PULL_REQUEST_COMMAND_IDS.has(command.id)
+      ? command
+      : { ...command, disabled: true, shortcut: undefined },
+  );
+}

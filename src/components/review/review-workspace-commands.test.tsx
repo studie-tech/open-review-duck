@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { reviewShortcuts } from "~/lib/review-shortcuts";
-import { buildReviewStepCommands } from "./review-workspace-commands";
+import {
+  buildReviewStepCommands,
+  commandsAboveOverview,
+} from "./review-workspace-commands";
 
 /** Builds mode-specific navigation commands with observable actions. */
 function navigationCommands(reviewMode: "files" | "path") {
@@ -68,5 +71,30 @@ describe("buildReviewStepCommands", () => {
     commands[3]?.onSelect();
     expect(navigateConcept).toHaveBeenNthCalledWith(1, 1);
     expect(navigateConcept).toHaveBeenNthCalledWith(2, -1);
+  });
+});
+
+describe("commandsAboveOverview", () => {
+  it("disables what would act on the hidden code and frees its keys", () => {
+    const command = { label: "Command", group: "Review", onSelect: vi.fn() };
+    const commands = commandsAboveOverview([
+      {
+        ...command,
+        id: "scroll-code-down",
+        shortcut: reviewShortcuts.scrollDown,
+      },
+      { ...command, id: "toggle-overview", shortcut: reviewShortcuts.overview },
+      { ...command, id: "next-pull-request", disabled: true },
+    ]);
+    expect(commands.map(({ disabled }) => Boolean(disabled))).toEqual([
+      true,
+      false,
+      true,
+    ]);
+    expect(commands.map(({ shortcut }) => shortcut)).toEqual([
+      undefined,
+      reviewShortcuts.overview,
+      undefined,
+    ]);
   });
 });
