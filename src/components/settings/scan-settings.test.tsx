@@ -37,8 +37,13 @@ vi.mock("~/trpc/react", () => ({
           onSuccess: (created: { token: string }) => void;
         }) => ({
           isPending: false,
-          mutate: ({ label }: { label: string }) =>
-            options.onSuccess({ token: `secret for ${label}` }),
+          mutate: (
+            { label }: { label: string },
+            { onSuccess }: { onSuccess: () => void },
+          ) => {
+            options.onSuccess({ token: `secret for ${label}` });
+            onSuccess();
+          },
         }),
       },
       revokeToken: {

@@ -335,6 +335,22 @@ export const localSessions = createTable(
   (t) => [index("local_session_user_idx").on(t.userId, t.expiresAt)],
 );
 
+/** What a person's coding agents read their reviews with. */
+export const agentTokens = createTable(
+  "agent_token",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    userId: text()
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    label: varchar({ length: 160 }).notNull(),
+    tokenHash: varchar({ length: 64 }).notNull().unique(),
+    lastUsedAt: timestamp({ withTimezone: true }),
+    createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("agent_token_user_idx").on(t.userId, t.createdAt)],
+);
+
 export const localBootstrapTokens = createTable("local_bootstrap_token", {
   id: uuid().primaryKey().defaultRandom(),
   tokenHash: varchar({ length: 64 }).notNull().unique(),

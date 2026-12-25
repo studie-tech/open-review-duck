@@ -1,4 +1,11 @@
-import { ArrowRight, BellRing, Bot, PlugZap, UsersRound } from "lucide-react";
+import {
+  ArrowRight,
+  BellRing,
+  Bot,
+  PlugZap,
+  SquareTerminal,
+  UsersRound,
+} from "lucide-react";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { PageContainer } from "~/components/page-container";
@@ -20,6 +27,7 @@ import type { RouterOutputs } from "~/trpc/react";
 type Connection = RouterOutputs["provider"]["listConnections"][number];
 type Repository = RouterOutputs["provider"]["listImportedRepositories"][number];
 type AiConfiguration = RouterOutputs["ai"]["configuration"];
+type AgentTokens = RouterOutputs["agent"]["tokens"];
 type Digest = RouterOutputs["digest"]["current"];
 type Team = RouterOutputs["team"]["current"];
 type AiPlanUsage = NonNullable<RouterOutputs["ai"]["planUsage"]>;
@@ -50,6 +58,7 @@ function connectionHost(baseUrl: string | null) {
 /** Renders the settings hub with the live state of each integration. */
 export function SettingsOverview({
   localMode,
+  agentTokens,
   connections,
   repositories,
   digest,
@@ -58,6 +67,7 @@ export function SettingsOverview({
   team,
 }: {
   localMode: boolean;
+  agentTokens: AgentTokens;
   connections: Connection[];
   repositories: Repository[];
   digest: Digest;
@@ -90,6 +100,7 @@ export function SettingsOverview({
         )}
         {team && <TeamSection team={team} />}
         <DigestSection digest={digest} />
+        <AgentSection tokens={agentTokens} />
       </div>
     </PageContainer>
   );
@@ -333,6 +344,28 @@ function DigestSection({ digest }: { digest: Digest }) {
       }
       href="/settings/digest"
       action={digest ? "Manage the digest" : "Set up the digest"}
+    />
+  );
+}
+
+/** Summarizes which coding agents can read the reviewer's reviews. */
+function AgentSection({ tokens }: { tokens: AgentTokens }) {
+  return (
+    <SettingsSection
+      icon={<SquareTerminal className="size-5" aria-hidden="true" />}
+      title="Coding agents"
+      status={
+        tokens.length === 0
+          ? { label: "Off", tone: "muted" }
+          : { label: "On", tone: "ok" }
+      }
+      summary={
+        tokens.length === 0
+          ? "Let the agent you code with read your reviews, so it can fix what was found."
+          : `Access with ${countLabel(tokens.length, "token", "tokens")}: ${tokens.map(({ label }) => label).join(", ")}`
+      }
+      href="/settings/agents"
+      action={tokens.length === 0 ? "Connect an agent" : "Manage access"}
     />
   );
 }

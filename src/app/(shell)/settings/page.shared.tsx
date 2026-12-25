@@ -17,6 +17,7 @@ export default async function SettingsPage() {
     aiConfiguration,
     aiPlanUsage,
     team,
+    agentTokens,
   ] = await Promise.all([
     api.provider.listConnections(),
     api.provider.listImportedRepositories(),
@@ -24,10 +25,12 @@ export default async function SettingsPage() {
     localMode ? api.ai.configuration() : Promise.resolve(undefined),
     localMode ? Promise.resolve(null) : api.ai.planUsage(),
     localMode ? Promise.resolve(undefined) : api.team.current(),
+    api.agent.tokens(),
   ]);
   return (
     <SettingsOverview
       localMode={localMode}
+      agentTokens={agentTokens}
       connections={connections}
       repositories={repositories}
       digest={digest}

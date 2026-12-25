@@ -3,6 +3,7 @@ import {
   createTRPCRouter,
   publicProcedure,
 } from "~/server/api/trpc";
+import { agentRouter } from "./routers/agent";
 import { aiRouter } from "./routers/ai";
 import { checkRouter } from "./routers/check";
 import { digestRouter } from "./routers/digest";
@@ -16,9 +17,10 @@ import { scanRouter } from "./routers/scan";
 import { teamRouter } from "./routers/team";
 import { workspaceRouter } from "./routers/workspace";
 
-/** Primary tRPC router: health, ai, digest, evaluations, provider, repoReviews, review, team, and workspace. */
+/** The whole API of the application, one router per area. */
 export const appRouter = createTRPCRouter({
   health: publicProcedure.query(() => ({ status: "ok" as const })),
+  agent: agentRouter,
   ai: aiRouter,
   digest: digestRouter,
   evaluations: evaluationsRouter,
