@@ -98,9 +98,9 @@ shutdown() {
     kill -KILL "$web_pid" 2>/dev/null || true
     wait "$web_pid" 2>/dev/null || true
   fi
-  if [ -n "${maintenance_pid:-}" ]; then
-    kill "$maintenance_pid" 2>/dev/null || true
-    wait "$maintenance_pid" 2>/dev/null || true
+  if [ -n "${schedule_pid:-}" ]; then
+    kill "$schedule_pid" 2>/dev/null || true
+    wait "$schedule_pid" 2>/dev/null || true
   fi
   if [ "$postgres_started" = "1" ]; then
     "$postgres_bin/pg_ctl" -D "$postgres_data" -m fast -w stop >/dev/null 2>&1 || true
@@ -148,22 +148,31 @@ node ./scripts/migrate.mjs
 node ./scripts/setup-workflow.mjs
 node ./scripts/local-bootstrap.mjs
 
-maintenance_loop() {
+call_internal() {
+  curl --fail --silent --show-error \
+    --request POST \
+    --header "Authorization: Bearer $CRON_SECRET" \
+    "http://127.0.0.1:${PORT:-3000}/api/internal/$1" >/dev/null || true
+}
+
+schedule_loop() {
   attempts=0
   until curl --fail --silent "http://127.0.0.1:${PORT:-3000}/api/health" >/dev/null; do
     attempts=$((attempts + 1))
     if [ "$attempts" -ge 60 ]; then
-      echo "Maintenance could not confirm application health" >&2
+      echo "Scheduled work could not confirm application health" >&2
       return
     fi
     sleep 1
   done
+  hours=0
   while :; do
-    curl --fail --silent --show-error \
-      --request POST \
-      --header "Authorization: Bearer $CRON_SECRET" \
-      "http://127.0.0.1:${PORT:-3000}/api/internal/maintenance" >/dev/null || true
-    sleep 86400
+    if [ "$((hours % 24))" -eq 0 ]; then
+      call_internal maintenance
+    fi
+    call_internal digests
+    hours=$((hours + 1))
+    sleep 3600
   done
 }
 
@@ -181,6 +190,6 @@ fi
 echo "Starting ReviewDuck ${REVIEWDUCK_VERSION:-development} at http://localhost:${PORT:-3000}. Publish the port as 127.0.0.1:${PORT:-3000}:3000."
 node ./server.js &
 web_pid=$!
-maintenance_loop &
-maintenance_pid=$!
+schedule_loop &
+schedule_pid=$!
 wait "$web_pid"

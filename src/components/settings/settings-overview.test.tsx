@@ -47,6 +47,7 @@ describe("SettingsOverview", () => {
     render(
       <SettingsOverview
         localMode
+        digest={null}
         connections={[]}
         repositories={[]}
         aiConfiguration={
@@ -72,6 +73,7 @@ describe("SettingsOverview", () => {
     render(
       <SettingsOverview
         localMode
+        digest={null}
         connections={[
           connection,
           {
@@ -106,6 +108,7 @@ describe("SettingsOverview", () => {
     render(
       <SettingsOverview
         localMode
+        digest={null}
         connections={[connection]}
         repositories={[repository()]}
         aiConfiguration={
@@ -133,6 +136,7 @@ describe("SettingsOverview", () => {
     render(
       <SettingsOverview
         localMode={false}
+        digest={null}
         connections={[connection]}
         repositories={[repository()]}
         aiPlanUsage={{

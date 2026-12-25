@@ -1,4 +1,4 @@
-import { ArrowRight, Bot, PlugZap } from "lucide-react";
+import { ArrowRight, BellRing, Bot, PlugZap } from "lucide-react";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { PageContainer } from "~/components/page-container";
@@ -20,6 +20,7 @@ import type { RouterOutputs } from "~/trpc/react";
 type Connection = RouterOutputs["provider"]["listConnections"][number];
 type Repository = RouterOutputs["provider"]["listImportedRepositories"][number];
 type AiConfiguration = RouterOutputs["ai"]["configuration"];
+type Digest = RouterOutputs["digest"]["current"];
 type AiPlanUsage = NonNullable<RouterOutputs["ai"]["planUsage"]>;
 
 type Tone = "ok" | "attention" | "muted";
@@ -50,12 +51,14 @@ export function SettingsOverview({
   localMode,
   connections,
   repositories,
+  digest,
   aiConfiguration,
   aiPlanUsage,
 }: {
   localMode: boolean;
   connections: Connection[];
   repositories: Repository[];
+  digest: Digest;
   aiConfiguration?: AiConfiguration;
   aiPlanUsage?: AiPlanUsage | null;
 }) {
@@ -82,6 +85,7 @@ export function SettingsOverview({
         ) : (
           <SaasAiSection usage={aiPlanUsage ?? null} />
         )}
+        <DigestSection digest={digest} />
       </div>
     </PageContainer>
   );
@@ -277,6 +281,32 @@ function SaasAiSection({ usage }: { usage: AiPlanUsage | null }) {
         </div>
       )}
     </SettingsSection>
+  );
+}
+
+/** Summarizes where and when the daily digest is posted. */
+function DigestSection({ digest }: { digest: Digest }) {
+  return (
+    <SettingsSection
+      icon={<BellRing className="size-5" aria-hidden="true" />}
+      title="Daily digest"
+      status={
+        !digest
+          ? { label: "Off", tone: "muted" }
+          : digest.lastError
+            ? { label: "Not delivered", tone: "attention" }
+            : digest.enabled
+              ? { label: "On", tone: "ok" }
+              : { label: "Paused", tone: "muted" }
+      }
+      summary={
+        digest
+          ? `Weekdays at ${String(digest.hour).padStart(2, "0")}:00, posted to ${digest.webhookHost}.`
+          : "Get the pull requests that wait for you in Slack or another team chat every weekday."
+      }
+      href="/settings/digest"
+      action={digest ? "Manage the digest" : "Set up the digest"}
+    />
   );
 }
 

@@ -4,6 +4,7 @@ import {
   boolean,
   check,
   customType,
+  date,
   foreignKey,
   index,
   integer,
@@ -2156,6 +2157,42 @@ export const reviewSessions = createTable(
     ),
     // Deleting a snapshot cascades to its sessions by snapshot alone.
     index("review_session_snapshot_idx").on(t.snapshotId),
+  ],
+);
+
+/** Where and when a reviewer receives the summary of their inbox. */
+export const reviewDigests = createTable(
+  "review_digest",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    workspaceId: uuid()
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    userId: text()
+      .notNull()
+      .unique()
+      .references(() => users.id, { onDelete: "cascade" }),
+    // The address itself lets anyone who knows it post, so it is sealed and
+    // only its host is kept readable.
+    encryptedWebhookUrl: text().notNull(),
+    webhookHost: varchar({ length: 255 }).notNull(),
+    enabled: boolean().notNull().default(true),
+    // The hour of the day in the reviewer's own time zone.
+    hour: integer().notNull(),
+    timeZone: varchar({ length: 64 }).notNull(),
+    // The reviewer's local date of the last scheduled run, sent or not.
+    lastRunOn: date({ mode: "string" }),
+    lastSentAt: timestamp({ withTimezone: true }),
+    lastError: varchar({ length: 300 }),
+    createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp({ withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdate(() => new Date()),
+  },
+  (t) => [
+    index("review_digest_workspace_idx").on(t.workspaceId),
+    check("review_digest_hour_check", sql`${t.hour} between 0 and 23`),
   ],
 );
 

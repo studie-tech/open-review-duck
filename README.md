@@ -65,6 +65,10 @@ the provider link when its code is no longer in the current revision.
 **View & zoom** to inspect an image with the same viewer and loading controls
 as Discussions. Closing the image returns to the description.
 
+The inbox puts pull requests that wait for you first. Under **Settings → Daily
+digest** you can have that list posted to Slack, Mattermost, or another chat
+with a Slack-compatible incoming webhook, every weekday at an hour you choose.
+
 Use the hosted app at [reviewduck.ai](https://reviewduck.ai), or run the local
 appliance below.
 

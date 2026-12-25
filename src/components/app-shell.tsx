@@ -141,7 +141,11 @@ function isNavigationActive(pathname: string, href: string) {
     return pathname === href;
   }
   if (href === "/settings") {
-    return pathname === href || pathname.startsWith("/settings/providers");
+    // The AI assistant has its own navigation item.
+    return (
+      pathname === href ||
+      (pathname.startsWith(`${href}/`) && !pathname.startsWith("/settings/ai"))
+    );
   }
   return pathname === href || pathname.startsWith(`${href}/`);
 }
