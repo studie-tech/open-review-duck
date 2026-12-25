@@ -186,6 +186,12 @@ export const symbolDefinitionSchema = z.object({
   kind: z.enum(["default", "module", "named", "namespace"]).optional(),
 });
 
+export const unitUsagesSchema = z.object({
+  pullRequestId: z.string().uuid(),
+  snapshotId: z.string().uuid(),
+  unitId: z.string().uuid(),
+});
+
 /**
  * The mutually exclusive ways one publish request may name AI-authored text.
  *

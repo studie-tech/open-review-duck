@@ -237,3 +237,38 @@ export function searchScipIndex(index: ScipIndex, query: string) {
       role: (occurrence.roles & 1) === 1 ? "definition" : "reference",
     }));
 }
+
+/** Matches the last name of a SCIP symbol, such as `run` in `Task#run().`. */
+const SYMBOL_NAME = /`?([^`/#.():[\]!]+)`?(?:\([^)]*\))?[.#:!/\])]*$/;
+
+/**
+ * Finds every reference to the declaration that stands in a line range.
+ *
+ * The declaration is the first definition in the range with the given name.
+ * Returns undefined when the index has none there, so that a caller can tell
+ * an unused declaration from one the index does not know.
+ */
+export function scipReferencesTo(
+  index: ScipIndex,
+  declaration: {
+    endLine: number;
+    name: string;
+    path: string;
+    startLine: number;
+  },
+) {
+  const definition = index.occurrences.find(
+    (occurrence) =>
+      (occurrence.roles & 1) === 1 &&
+      occurrence.path === declaration.path &&
+      occurrence.startLine + 1 >= declaration.startLine &&
+      occurrence.startLine + 1 <= declaration.endLine &&
+      SYMBOL_NAME.exec(occurrence.symbol)?.[1] === declaration.name,
+  );
+  if (!definition) return undefined;
+  return index.occurrences
+    .filter(
+      ({ roles, symbol }) => symbol === definition.symbol && (roles & 1) === 0,
+    )
+    .map(({ path, startLine }) => ({ path, line: startLine + 1 }));
+}

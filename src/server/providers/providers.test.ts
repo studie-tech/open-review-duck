@@ -3612,6 +3612,51 @@ describe("native comment attachments", () => {
   });
 });
 
+describe("code search", () => {
+  it("asks GitHub for files with every name in one repository", async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request) =>
+      requestUrl(input).includes("/search/code")
+        ? jsonResponse({
+            incomplete_results: false,
+            items: [{ path: "src/a.ts" }],
+            total_count: 101,
+          })
+        : jsonResponse({ full_name: "acme/shop" }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(
+      await new GitHubProvider("token").searchCode({
+        repositoryExternalId: "42",
+        names: ["Cart", "total"],
+        ref: "abc",
+      }),
+    ).toEqual({ complete: false, paths: ["src/a.ts"] });
+    const [url] = fetchMock.mock.calls.at(-1) ?? [];
+    expect(new URL(requestUrl(url ?? "")).searchParams.get("q")).toBe(
+      '"Cart" "total" in:file repo:acme/shop',
+    );
+  });
+
+  it("asks GitLab for the lines of one revision", async () => {
+    const fetchMock = vi.fn(async (_input: string | URL | Request) =>
+      jsonResponse([{ path: "src/a.ts" }, { path: "src/a.ts" }]),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(
+      await new GitLabProvider("token").searchCode({
+        repositoryExternalId: "9",
+        names: ["Cart", "total"],
+        ref: "abc",
+      }),
+    ).toEqual({ complete: true, paths: ["src/a.ts"] });
+    expect(requestUrl(fetchMock.mock.calls[0]?.[0] ?? "")).toContain(
+      "/projects/9/search?scope=blobs&per_page=100&ref=abc&search=Cart",
+    );
+  });
+});
+
 describe("pull request file commits", () => {
   it("keeps GitHub patches for commits that belong to the pull request", async () => {
     const listedCommit = {

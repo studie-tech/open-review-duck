@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseScipIndex, searchScipIndex } from "./scip";
+import { parseScipIndex, scipReferencesTo, searchScipIndex } from "./scip";
 
 /** Encodes one non-negative protobuf varint for compact fixtures. */
 function varint(value: number) {
@@ -73,5 +73,15 @@ describe("SCIP protobuf ingestion", () => {
     expect(() => parseScipIndex(Uint8Array.from([18, 20, 1]))).toThrow(
       "Truncated",
     );
+  });
+
+  it("finds the references to the declaration in a range", () => {
+    const parsed = parseScipIndex(index());
+    const run = { endLine: 6, name: "run", path: "src/task.ts", startLine: 3 };
+    expect(scipReferencesTo(parsed, run)).toEqual([
+      { path: "src/task.ts", line: 8 },
+    ]);
+    expect(scipReferencesTo(parsed, { ...run, name: "Task" })).toBeUndefined();
+    expect(scipReferencesTo(parsed, { ...run, startLine: 5 })).toBeUndefined();
   });
 });

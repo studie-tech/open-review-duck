@@ -43,7 +43,7 @@ type ImportedDefinitionResult =
  * handful of languages warm. A hover that analyzes without loading first
  * throws, and the reviewer sees a failed lookup for a name declared nearby.
  */
-function treeSitterLanguagesFor(
+export function treeSitterLanguagesFor(
   ...languages: Array<string | undefined>
 ): TreeSitterLanguage[] {
   const prepared: TreeSitterLanguage[] = [];
