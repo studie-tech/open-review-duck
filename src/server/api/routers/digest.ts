@@ -13,7 +13,7 @@ import {
   sendReviewDigest,
 } from "~/server/digests/service";
 import { enforceRateLimit } from "~/server/security/rate-limit";
-import { ensurePersonalWorkspace } from "~/server/workspaces/service";
+import { ensureCurrentWorkspace } from "~/server/workspaces/service";
 import { createTRPCRouter, protectedProcedure } from "../trpc";
 
 type ReviewDigest = typeof reviewDigests.$inferSelect;
@@ -117,7 +117,7 @@ export const digestRouter = createTRPCRouter({
         input.webhookUrl,
         "ReviewDuck is connected. Pull requests that wait for you will be listed here on weekdays.",
       ).catch(deliveryFailure);
-      const workspace = await ensurePersonalWorkspace(ctx.db, userId);
+      const workspace = await ensureCurrentWorkspace(ctx.db, userId);
       const id = existing?.id ?? randomUUID();
       const destination = {
         workspaceId: workspace.id,

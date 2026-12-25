@@ -37,6 +37,7 @@ import {
 import { RepositoryDetail } from "~/components/settings/repository-detail";
 import { Button } from "~/components/ui/button";
 import { ConfirmationDialog } from "~/components/ui/confirmation-dialog";
+import { useWorkspaceAdministrator } from "~/components/workspace-access";
 import { startHostedProviderAuthorization } from "~/lib/hosted-provider-authorization";
 import {
   supportsManagedReauthorization,
@@ -104,6 +105,7 @@ export function ProviderSettings({
   localMode: boolean;
   retentionLimits: RetentionLimits;
 }) {
+  const administrator = useWorkspaceAdministrator();
   const router = useRouter();
   const utils = api.useUtils();
   const [connections, setConnections] = useState(initialConnections);
@@ -489,9 +491,11 @@ export function ProviderSettings({
           )}
         </div>
         <p className="text-mist mt-1 text-sm">
-          {localMode
-            ? "Access tokens are encrypted before they are stored in your local data volume."
-            : "Use the provider's authorization flow, or connect with an encrypted access token when organization policy requires it."}
+          {!administrator
+            ? "Only this workspace's administrators can change connections and repositories. You can connect your own account under Provider identity."
+            : localMode
+              ? "Access tokens are encrypted before they are stored in your local data volume."
+              : "Use the provider's authorization flow, or connect with an encrypted access token when organization policy requires it."}
         </p>
       </div>
       {/* Outside the header, which phones hide while a connection is open. */}
@@ -510,7 +514,12 @@ export function ProviderSettings({
         </div>
       )}
 
-      {connections.length === 0 ? (
+      {connections.length === 0 && !administrator ? (
+        <p className="text-mist rounded-3xl border border-line bg-surface/70 p-5 text-sm sm:p-8">
+          No code provider is connected yet. Ask an administrator of this
+          workspace to connect one.
+        </p>
+      ) : connections.length === 0 ? (
         <section
           aria-labelledby="connect-first-provider"
           className="@container rounded-3xl border border-line bg-surface/70 p-5 sm:p-8"
@@ -574,7 +583,9 @@ export function ProviderSettings({
             search={railSearch}
             onSearchChange={setRailSearch}
             onSelect={handleSelect}
-            onAddConnection={() => setFormMode({ kind: "create" })}
+            onAddConnection={
+              administrator ? () => setFormMode({ kind: "create" }) : undefined
+            }
           />
           <div
             className={cn(

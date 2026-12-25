@@ -14,6 +14,7 @@ export const LOCAL_SETUP_PATH = "/local/setup";
 const APPLICATION_ROUTE_ROOTS = [
   "/dashboard",
   "/evaluations",
+  "/join",
   "/pullrequests",
   "/repo-reviews",
   "/review",

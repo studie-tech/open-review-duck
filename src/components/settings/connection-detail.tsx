@@ -13,6 +13,7 @@ import {
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "~/components/ui/button";
+import { useWorkspaceAdministrator } from "~/components/workspace-access";
 import { cn } from "~/lib/utils";
 import { api } from "~/trpc/react";
 import { CommentIdentity } from "./comment-identity";
@@ -51,6 +52,7 @@ export function ConnectionDetail({
   onReplaceToken: () => void;
   onSelectRepository: (repositoryId: string) => void;
 }) {
+  const administrator = useWorkspaceAdministrator();
   const [repositorySearch, setRepositorySearch] = useState("");
   const isGitHubApp =
     connection.provider === "github" &&
@@ -58,7 +60,7 @@ export function ConnectionDetail({
   const githubSettings = api.provider.githubInstallationSettings.useQuery(
     { connectionId: connection.id },
     {
-      enabled: isGitHubApp,
+      enabled: isGitHubApp && administrator,
       staleTime: 300_000,
       retry: false,
       refetchOnWindowFocus: false,
@@ -171,36 +173,38 @@ export function ConnectionDetail({
                 } in this workspace.`}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 @xl:shrink-0">
-          {canReauthorize && (
+        {administrator && (
+          <div className="flex flex-wrap items-center gap-2 @xl:shrink-0">
+            {canReauthorize && (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={authorizationPending}
+                onClick={onReauthorize}
+              >
+                {authorizationPending ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="size-3.5" />
+                )}
+                Reconnect
+              </Button>
+            )}
+            {canReplaceToken && (
+              <Button size="sm" variant="secondary" onClick={onReplaceToken}>
+                <Pencil className="size-3.5" /> Replace token
+              </Button>
+            )}
             <Button
               size="sm"
-              variant="secondary"
-              disabled={authorizationPending}
-              onClick={onReauthorize}
+              variant="ghost"
+              onClick={onDisconnect}
+              className="hover:bg-red-400/10 hover:text-red-700 dark:hover:text-red-200"
             >
-              {authorizationPending ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="size-3.5" />
-              )}
-              Reconnect
+              <Trash2 className="size-3.5" /> Disconnect
             </Button>
-          )}
-          {canReplaceToken && (
-            <Button size="sm" variant="secondary" onClick={onReplaceToken}>
-              <Pencil className="size-3.5" /> Replace token
-            </Button>
-          )}
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={onDisconnect}
-            className="hover:bg-red-400/10 hover:text-red-700 dark:hover:text-red-200"
-          >
-            <Trash2 className="size-3.5" /> Disconnect
-          </Button>
-        </div>
+          </div>
+        )}{" "}
       </div>
 
       <CommentIdentity connectionId={connection.id} localMode={localMode} />
@@ -241,9 +245,13 @@ export function ConnectionDetail({
       <section className="bg-surface/70 rounded-2xl border border-line">
         <div className="flex flex-col gap-3 border-b border-line px-5 py-4 @2xl:flex-row @2xl:items-center @2xl:justify-between">
           <div className="min-w-0">
-            <h3 className="text-sm font-medium">Add repositories</h3>
+            <h3 className="text-sm font-medium">
+              {administrator ? "Add repositories" : "Repositories"}
+            </h3>
             <p className="text-mist mt-0.5 text-xs">
-              Add only repositories that should be available in this workspace.
+              {administrator
+                ? "Add only repositories that should be available in this workspace."
+                : "An administrator adds the repositories this workspace reviews."}
               {availableRepositories.data &&
                 ` ${availableRepositories.data.length} available from this connection.`}
             </p>
@@ -274,7 +282,7 @@ export function ConnectionDetail({
             />
           </div>
         </div>
-        {isGitHubApp && (
+        {isGitHubApp && administrator && (
           <div className="flex flex-col items-start gap-3 border-b border-line px-5 py-4 @xl:flex-row @xl:items-center @xl:justify-between">
             <div>
               <p className="text-sm font-medium">Missing a repository?</p>
@@ -361,7 +369,7 @@ export function ConnectionDetail({
                     >
                       <Check className="size-3.5" /> Added
                     </button>
-                  ) : (
+                  ) : administrator ? (
                     <Button
                       size="sm"
                       variant="secondary"
@@ -382,6 +390,8 @@ export function ConnectionDetail({
                         )}
                       Add
                     </Button>
+                  ) : (
+                    <span className="text-fog text-xs">Not added</span>
                   )}
                 </div>
               );

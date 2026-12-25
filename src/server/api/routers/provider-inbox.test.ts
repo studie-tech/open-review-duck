@@ -13,7 +13,7 @@ vi.mock("~/server/providers/credentials", () => ({
 }));
 vi.mock("~/server/security/rate-limit", () => ({ enforceRateLimit: vi.fn() }));
 vi.mock("~/server/workspaces/service", () => ({
-  ensurePersonalWorkspace: vi.fn(async () => ({ id: "workspace" })),
+  ensureCurrentWorkspace: vi.fn(async () => ({ id: "workspace" })),
 }));
 
 /** Supplies a provider PR independently of the user's prepared review queue. */

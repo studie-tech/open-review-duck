@@ -267,6 +267,13 @@
       "when": 1798208574100,
       "tag": "0037_review_digest",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1798209005174,
+      "tag": "0038_team_workspaces",
+      "breakpoints": true
     }
   ]
 }

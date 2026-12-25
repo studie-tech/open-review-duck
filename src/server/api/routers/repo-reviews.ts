@@ -39,7 +39,7 @@ import {
 import { enforceRateLimit } from "~/server/security/rate-limit";
 import { repositoryBranchExternalId } from "~/server/sync/publication-lock";
 import { startRepositoryBranchSync } from "~/server/workflows/service";
-import { ensurePersonalWorkspace } from "~/server/workspaces/service";
+import { ensureCurrentWorkspace } from "~/server/workspaces/service";
 import {
   addMonitorSchema,
   addRuleSchema,
@@ -57,7 +57,7 @@ type Database = typeof database;
 
 /** Authorizes a repository monitor and loads its provider scope. */
 async function monitorScope(db: Database, userId: string, monitorId: string) {
-  const workspace = await ensurePersonalWorkspace(db, userId);
+  const workspace = await ensureCurrentWorkspace(db, userId);
   const [scope] = await db
     .select({
       monitor: repositoryBranchMonitors,
@@ -250,7 +250,7 @@ function runsByPullRequestAndPurpose(
 /** Repository-monitor cockpit, rule management, and repository-scoped runs. */
 export const repoReviewsRouter = createTRPCRouter({
   list: protectedProcedure.query(async ({ ctx }) => {
-    const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+    const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
     const rows = await ctx.db
       .select({
         id: repositoryBranchMonitors.id,
@@ -341,7 +341,7 @@ export const repoReviewsRouter = createTRPCRouter({
   }),
 
   runProgress: protectedProcedure.query(async ({ ctx }) => {
-    const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+    const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
     const monitors = await ctx.db
       .select({
         id: repositoryBranchMonitors.id,
@@ -390,7 +390,7 @@ export const repoReviewsRouter = createTRPCRouter({
   get: protectedProcedure
     .input(monitorIdSchema)
     .query(async ({ ctx, input }) => {
-      const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+      const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
       const [monitor] = await ctx.db
         .select({
           id: repositoryBranchMonitors.id,
@@ -418,7 +418,7 @@ export const repoReviewsRouter = createTRPCRouter({
   listBranches: protectedProcedure
     .input(listBranchesSchema)
     .query(async ({ ctx, input }) => {
-      const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+      const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
       const [scope] = await ctx.db
         .select({ repository: repositories, connection: providerConnections })
         .from(repositories)
@@ -457,7 +457,7 @@ export const repoReviewsRouter = createTRPCRouter({
   add: protectedProcedure
     .input(addMonitorSchema)
     .mutation(async ({ ctx, input }) => {
-      const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+      const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
       await enforceRateLimit(
         ctx.db,
         `repository-monitor-add:${workspace.id}:${ctx.auth.userId}`,
@@ -587,7 +587,7 @@ export const repoReviewsRouter = createTRPCRouter({
     }),
 
   reconcile: protectedProcedure.mutation(async ({ ctx }) => {
-    const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+    const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
     await enforceRateLimit(
       ctx.db,
       `repository-monitor-reconcile:${workspace.id}:${ctx.auth.userId}`,

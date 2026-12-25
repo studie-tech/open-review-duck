@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { users, workspaceMembers, workspaces } from "@/drizzle/schema";
 import { db } from "~/server/db";
-import { ensurePersonalWorkspace } from "./service";
+import { ensureCurrentWorkspace } from "./service";
 
 const fixture = {
   userId: `workspace-promotion-${randomUUID()}`,
@@ -32,7 +32,7 @@ afterAll(async () => {
 describe("local owner promotion", () => {
   it("promotes an existing local owner on the users row", async () => {
     await expect(
-      ensurePersonalWorkspace(db, fixture.userId),
+      ensureCurrentWorkspace(db, fixture.userId),
     ).resolves.toMatchObject({ id: fixture.workspaceId });
     await expect(
       db.query.users.findFirst({ where: eq(users.id, fixture.userId) }),

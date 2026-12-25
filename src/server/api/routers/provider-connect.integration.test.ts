@@ -9,7 +9,7 @@ import {
 } from "@/drizzle/schema";
 import { createCaller } from "~/server/api/root";
 import { db } from "~/server/db";
-import { ensurePersonalWorkspace } from "~/server/workspaces/service";
+import { ensureCurrentWorkspace } from "~/server/workspaces/service";
 
 const verifiedTokens = vi.hoisted(() => new Set<string>());
 
@@ -33,7 +33,7 @@ const reviewerIds: string[] = [];
 async function localReviewer() {
   const userId = `provider-connect-${randomUUID()}`;
   reviewerIds.push(userId);
-  const workspace = await ensurePersonalWorkspace(db, userId);
+  const workspace = await ensureCurrentWorkspace(db, userId);
   return {
     workspaceId: workspace.id,
     userId,

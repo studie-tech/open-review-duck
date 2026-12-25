@@ -10,14 +10,21 @@ export const metadata: Metadata = { title: "Settings" };
 export default async function SettingsPage() {
   await protectApplicationRoute();
   const localMode = isLocalDeployment();
-  const [connections, repositories, digest, aiConfiguration, aiPlanUsage] =
-    await Promise.all([
-      api.provider.listConnections(),
-      api.provider.listImportedRepositories(),
-      api.digest.current(),
-      localMode ? api.ai.configuration() : Promise.resolve(undefined),
-      localMode ? Promise.resolve(null) : api.ai.planUsage(),
-    ]);
+  const [
+    connections,
+    repositories,
+    digest,
+    aiConfiguration,
+    aiPlanUsage,
+    team,
+  ] = await Promise.all([
+    api.provider.listConnections(),
+    api.provider.listImportedRepositories(),
+    api.digest.current(),
+    localMode ? api.ai.configuration() : Promise.resolve(undefined),
+    localMode ? Promise.resolve(null) : api.ai.planUsage(),
+    localMode ? Promise.resolve(undefined) : api.team.current(),
+  ]);
   return (
     <SettingsOverview
       localMode={localMode}
@@ -26,6 +33,7 @@ export default async function SettingsPage() {
       digest={digest}
       aiConfiguration={aiConfiguration}
       aiPlanUsage={aiPlanUsage}
+      team={team}
     />
   );
 }

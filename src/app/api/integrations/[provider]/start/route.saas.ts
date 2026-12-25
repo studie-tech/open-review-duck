@@ -19,10 +19,10 @@ import {
 import { enforceRateLimit } from "~/server/security/rate-limit";
 import { sealVaultSecret } from "~/server/security/vault";
 import {
-  requirePersonalWorkspaceAdministrator,
+  requireCurrentWorkspaceAdministrator,
   requireWorkspaceMembership,
 } from "~/server/workspaces/access";
-import { ensurePersonalWorkspace } from "~/server/workspaces/service";
+import { ensureCurrentWorkspace } from "~/server/workspaces/service";
 
 /** Starts one App/OAuth connection with signed, one-time, PKCE-bound state. */
 export async function POST(
@@ -59,11 +59,11 @@ export async function POST(
       { status: 400 },
     );
   }
-  const workspace = await ensurePersonalWorkspace(db, authentication.userId);
+  const workspace = await ensureCurrentWorkspace(db, authentication.userId);
   let workspaceId = workspace.id;
   try {
     if (purpose === "workspace") {
-      await requirePersonalWorkspaceAdministrator(db, authentication.userId);
+      await requireCurrentWorkspaceAdministrator(db, authentication.userId);
     } else if (connectionId) {
       const connection = await db.query.providerConnections.findFirst({
         where: and(

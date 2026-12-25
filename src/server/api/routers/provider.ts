@@ -74,10 +74,10 @@ import { sealVaultSecret } from "~/server/security/vault";
 import { recoverAbandonedPullRequestSyncs } from "~/server/workflows/recovery";
 import { pruneReviewSnapshotsAndDrain } from "~/server/workflows/retention-drain-start";
 import {
-  requirePersonalWorkspaceAdministrator,
+  requireCurrentWorkspaceAdministrator,
   requireWorkspaceMembership,
 } from "~/server/workspaces/access";
-import { ensurePersonalWorkspace } from "~/server/workspaces/service";
+import { ensureCurrentWorkspace } from "~/server/workspaces/service";
 import {
   connectionIdSchema,
   connectPersonalProviderSchema,
@@ -217,7 +217,7 @@ async function releaseLocalCredentialFingerprint(
 
 export const providerRouter = createTRPCRouter({
   listConnections: protectedProcedure.query(async ({ ctx }) => {
-    const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+    const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
     return ctx.db
       .select({
         id: providerConnections.id,
@@ -234,7 +234,7 @@ export const providerRouter = createTRPCRouter({
   }),
 
   commentIdentity: protectedProcedure.query(async ({ ctx }) => {
-    const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+    const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
     const [membership, connections, credentials] = await Promise.all([
       ctx.db.query.workspaceMembers.findFirst({
         columns: { publishAsSelf: true },
@@ -278,7 +278,7 @@ export const providerRouter = createTRPCRouter({
   saveCommentIdentity: protectedProcedure
     .input(saveCommentIdentitySchema)
     .mutation(async ({ ctx, input }) => {
-      const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+      const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
       const [membership] = await ctx.db
         .update(workspaceMembers)
         .set({ publishAsSelf: input.publishAsSelf })
@@ -332,7 +332,7 @@ export const providerRouter = createTRPCRouter({
   disconnectPersonalCredential: protectedProcedure
     .input(connectionIdSchema)
     .mutation(async ({ ctx, input }) => {
-      const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+      const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
       const connection = await ctx.db.query.providerConnections.findFirst({
         where: and(
           eq(providerConnections.id, input.connectionId),
@@ -355,7 +355,7 @@ export const providerRouter = createTRPCRouter({
     .input(connectProviderSchema)
     .mutation(async ({ ctx, input, signal }) => {
       const localMode = isLocalDeployment();
-      const workspace = await requirePersonalWorkspaceAdministrator(
+      const workspace = await requireCurrentWorkspaceAdministrator(
         ctx.db,
         ctx.auth.userId,
       );
@@ -723,7 +723,7 @@ export const providerRouter = createTRPCRouter({
   disconnect: protectedProcedure
     .input(connectionIdSchema)
     .mutation(async ({ ctx, input }) => {
-      const workspace = await requirePersonalWorkspaceAdministrator(
+      const workspace = await requireCurrentWorkspaceAdministrator(
         ctx.db,
         ctx.auth.userId,
       );
@@ -871,7 +871,7 @@ export const providerRouter = createTRPCRouter({
   githubInstallationSettings: protectedProcedure
     .input(connectionIdSchema)
     .query(async ({ ctx, input }) => {
-      const workspace = await requirePersonalWorkspaceAdministrator(
+      const workspace = await requireCurrentWorkspaceAdministrator(
         ctx.db,
         ctx.auth.userId,
       );
@@ -914,7 +914,7 @@ export const providerRouter = createTRPCRouter({
   listAvailableRepositories: protectedProcedure
     .input(importRepositorySchema.pick({ connectionId: true }))
     .query(async ({ ctx, input }) => {
-      const workspace = await requirePersonalWorkspaceAdministrator(
+      const workspace = await requireCurrentWorkspaceAdministrator(
         ctx.db,
         ctx.auth.userId,
       );
@@ -947,7 +947,7 @@ export const providerRouter = createTRPCRouter({
   importRepository: protectedProcedure
     .input(importRepositorySchema)
     .mutation(async ({ ctx, input }) => {
-      const workspace = await requirePersonalWorkspaceAdministrator(
+      const workspace = await requireCurrentWorkspaceAdministrator(
         ctx.db,
         ctx.auth.userId,
       );
@@ -1031,7 +1031,7 @@ export const providerRouter = createTRPCRouter({
     }),
 
   listImportedRepositories: protectedProcedure.query(async ({ ctx }) => {
-    const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+    const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
     const rows = await ctx.db
       .select({
         id: repositories.id,
@@ -1069,7 +1069,7 @@ export const providerRouter = createTRPCRouter({
   listOpenPullRequests: protectedProcedure
     .input(repositoryIdSchema)
     .query(async ({ ctx, input }) => {
-      const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+      const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
       const repository = await ctx.db.query.repositories.findFirst({
         where: and(
           eq(repositories.id, input.repositoryId),
@@ -1102,7 +1102,7 @@ export const providerRouter = createTRPCRouter({
     }),
 
   listUnimportedPullRequests: protectedProcedure.query(async ({ ctx }) => {
-    const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+    const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
     return cachedInboxDiscovery(
       ctx.db,
       workspace.id,
@@ -1354,7 +1354,7 @@ export const providerRouter = createTRPCRouter({
   previewRepositoryIntake: protectedProcedure
     .input(repositoryIntakeSchema)
     .query(async ({ ctx, input }) => {
-      const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+      const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
       const repository = await ctx.db.query.repositories.findFirst({
         where: and(
           eq(repositories.id, input.repositoryId),
@@ -1491,7 +1491,7 @@ export const providerRouter = createTRPCRouter({
   updateRepositoryIntake: protectedProcedure
     .input(repositoryIntakeSchema)
     .mutation(async ({ ctx, input }) => {
-      const workspace = await requirePersonalWorkspaceAdministrator(
+      const workspace = await requireCurrentWorkspaceAdministrator(
         ctx.db,
         ctx.auth.userId,
       );
@@ -1545,7 +1545,7 @@ export const providerRouter = createTRPCRouter({
   updateRepositoryAutomaticReviews: protectedProcedure
     .input(repositoryAutomaticReviewsSchema)
     .mutation(async ({ ctx, input }) => {
-      const workspace = await requirePersonalWorkspaceAdministrator(
+      const workspace = await requireCurrentWorkspaceAdministrator(
         ctx.db,
         ctx.auth.userId,
       );
@@ -1581,7 +1581,7 @@ export const providerRouter = createTRPCRouter({
   reconcileRepositoryIntake: protectedProcedure
     .input(repositoryIdSchema)
     .mutation(async ({ ctx, input }) => {
-      const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+      const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
       await enforceRateLimit(
         ctx.db,
         `repository-intake:${workspace.id}:${input.repositoryId}`,
@@ -1617,7 +1617,7 @@ export const providerRouter = createTRPCRouter({
     }),
 
   reconcileWorkspaceIntake: protectedProcedure.mutation(async ({ ctx }) => {
-    const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+    const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
     const recovered = await recoverAbandonedPullRequestSyncs(ctx.db, {
       workspaceId: workspace.id,
     });
@@ -1632,7 +1632,10 @@ export const providerRouter = createTRPCRouter({
   exportRepositoryData: protectedProcedure
     .input(repositoryIdSchema)
     .query(async ({ ctx, input }) => {
-      const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+      const workspace = await requireCurrentWorkspaceAdministrator(
+        ctx.db,
+        ctx.auth.userId,
+      );
       const repository = await ctx.db.query.repositories.findFirst({
         where: and(
           eq(repositories.id, input.repositoryId),
@@ -1648,7 +1651,7 @@ export const providerRouter = createTRPCRouter({
   deleteRepositoryData: protectedProcedure
     .input(repositoryIdSchema)
     .mutation(async ({ ctx, input }) => {
-      const workspace = await requirePersonalWorkspaceAdministrator(
+      const workspace = await requireCurrentWorkspaceAdministrator(
         ctx.db,
         ctx.auth.userId,
       );
@@ -1691,7 +1694,7 @@ export const providerRouter = createTRPCRouter({
   updateRepositoryRetention: protectedProcedure
     .input(repositoryRetentionSchema)
     .mutation(async ({ ctx, input }) => {
-      const workspace = await requirePersonalWorkspaceAdministrator(
+      const workspace = await requireCurrentWorkspaceAdministrator(
         ctx.db,
         ctx.auth.userId,
       );

@@ -1,4 +1,6 @@
 export interface SidebarGuidanceState {
+  /** Whether the viewer may set up the workspace; members can only review. */
+  administrator: boolean;
   hasProviderConnection: boolean;
   hasAiConfiguration: boolean;
   reviewedToday: boolean;
@@ -20,6 +22,7 @@ export function sidebarGuidance(
   state: SidebarGuidanceState,
 ): SidebarGuidanceCard | null {
   if (!state.hasProviderConnection) {
+    if (!state.administrator) return null;
     return {
       kind: "provider",
       // Only local installations have a second, AI setup step.
@@ -31,7 +34,7 @@ export function sidebarGuidance(
     };
   }
 
-  if (!state.hasAiConfiguration) {
+  if (!state.hasAiConfiguration && state.administrator) {
     return {
       kind: "ai",
       eyebrow: "Get started · 2 of 2",

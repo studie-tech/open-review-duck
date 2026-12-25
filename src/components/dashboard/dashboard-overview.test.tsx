@@ -9,6 +9,7 @@ import { DashboardOverview } from "./dashboard-overview";
 
 const guidanceState = vi.hoisted(() => ({
   data: {
+    administrator: true,
     hasProviderConnection: true,
     hasAiConfiguration: true,
     reviewedToday: true,
@@ -50,6 +51,7 @@ vi.mock("~/trpc/react", () => ({
 afterEach(() => {
   cleanup();
   guidanceState.data = {
+    administrator: true,
     hasProviderConnection: true,
     hasAiConfiguration: true,
     reviewedToday: true,
@@ -200,6 +202,7 @@ describe("DashboardOverview", () => {
   it("leads an unconnected workspace to a provider instead of calling it caught up", () => {
     guidanceState.data = {
       ...guidanceState.data,
+      administrator: true,
       hasProviderConnection: false,
       hasAiConfiguration: false,
     };

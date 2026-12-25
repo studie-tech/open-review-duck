@@ -5,6 +5,7 @@ describe("sidebar guidance", () => {
   it("starts by guiding a new user to code providers", () => {
     expect(
       sidebarGuidance({
+        administrator: true,
         hasProviderConnection: false,
         hasAiConfiguration: true,
         reviewedToday: false,
@@ -21,6 +22,7 @@ describe("sidebar guidance", () => {
   it("counts the AI setup step only in a local installation", () => {
     expect(
       sidebarGuidance({
+        administrator: true,
         hasProviderConnection: false,
         hasAiConfiguration: false,
         reviewedToday: false,
@@ -33,6 +35,7 @@ describe("sidebar guidance", () => {
   it("guides connected users to AI configuration next", () => {
     expect(
       sidebarGuidance({
+        administrator: true,
         hasProviderConnection: true,
         hasAiConfiguration: false,
         reviewedToday: false,
@@ -45,6 +48,7 @@ describe("sidebar guidance", () => {
   it("does not advertise account-free AI in a local workspace", () => {
     expect(
       sidebarGuidance({
+        administrator: true,
         hasProviderConnection: true,
         hasAiConfiguration: false,
         reviewedToday: false,
@@ -59,6 +63,7 @@ describe("sidebar guidance", () => {
   it("guides local users to a provider connection", () => {
     expect(
       sidebarGuidance({
+        administrator: true,
         hasProviderConnection: false,
         hasAiConfiguration: false,
         reviewedToday: false,
@@ -71,9 +76,25 @@ describe("sidebar guidance", () => {
     });
   });
 
+  it("asks no setup of a member who cannot do it", () => {
+    const member = {
+      administrator: false,
+      hasProviderConnection: false,
+      hasAiConfiguration: false,
+      reviewedToday: false,
+      currentStreak: 0,
+      localMode: false,
+    };
+    expect(sidebarGuidance(member)).toBeNull();
+    expect(
+      sidebarGuidance({ ...member, hasProviderConnection: true }),
+    ).toMatchObject({ kind: "streak" });
+  });
+
   it("shows streak guidance after onboarding", () => {
     expect(
       sidebarGuidance({
+        administrator: true,
         hasProviderConnection: true,
         hasAiConfiguration: true,
         reviewedToday: false,
@@ -89,6 +110,7 @@ describe("sidebar guidance", () => {
   it("hides after a review unit is signed off today", () => {
     expect(
       sidebarGuidance({
+        administrator: true,
         hasProviderConnection: true,
         hasAiConfiguration: true,
         reviewedToday: true,

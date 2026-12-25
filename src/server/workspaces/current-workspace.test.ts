@@ -1,8 +1,8 @@
 import type { TRPCError } from "@trpc/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { db as database } from "~/server/db";
-import { requirePersonalWorkspaceAdministrator } from "./access";
-import { ensurePersonalWorkspace } from "./service";
+import { requireCurrentWorkspaceAdministrator } from "./access";
+import { ensureCurrentWorkspace } from "./service";
 
 const mocks = vi.hoisted(() => ({
   isLocalDeployment: vi.fn(() => true),
@@ -26,11 +26,14 @@ function createFakeDb({ role, isAdmin }: FakeMembership) {
   const db = {
     query: {
       workspaceMembers: {
-        findFirst: async () => ({
-          role,
-          user: { isAdmin },
-          workspace: { id: "workspace-1" },
-        }),
+        findMany: async () => [
+          {
+            role,
+            user: { activeWorkspaceId: null, isAdmin },
+            workspace: { id: "workspace-1" },
+            workspaceId: "workspace-1",
+          },
+        ],
       },
     },
     update: () => ({
@@ -49,10 +52,10 @@ beforeEach(() => {
   mocks.isLocalDeployment.mockReturnValue(true);
 });
 
-describe("ensurePersonalWorkspace", () => {
+describe("ensureCurrentWorkspace", () => {
   it("promotes a local owner who is not an admin yet", async () => {
     const { db, updates } = createFakeDb({ role: "owner", isAdmin: false });
-    await expect(ensurePersonalWorkspace(db, "reviewer-1")).resolves.toEqual({
+    await expect(ensureCurrentWorkspace(db, "reviewer-1")).resolves.toEqual({
       id: "workspace-1",
     });
     expect(updates).toEqual([{ isAdmin: true }]);
@@ -60,30 +63,30 @@ describe("ensurePersonalWorkspace", () => {
 
   it("writes nothing when the local owner is already an admin", async () => {
     const { db, updates } = createFakeDb({ role: "owner", isAdmin: true });
-    await ensurePersonalWorkspace(db, "reviewer-1");
+    await ensureCurrentWorkspace(db, "reviewer-1");
     expect(updates).toEqual([]);
   });
 
   it("leaves hosted owners alone", async () => {
     mocks.isLocalDeployment.mockReturnValue(false);
     const { db, updates } = createFakeDb({ role: "owner", isAdmin: false });
-    await ensurePersonalWorkspace(db, "reviewer-1");
+    await ensureCurrentWorkspace(db, "reviewer-1");
     expect(updates).toEqual([]);
   });
 });
 
-describe("requirePersonalWorkspaceAdministrator", () => {
+describe("requireCurrentWorkspaceAdministrator", () => {
   it("returns the workspace to an owner without a second lookup", async () => {
     const { db } = createFakeDb({ role: "owner", isAdmin: true });
     await expect(
-      requirePersonalWorkspaceAdministrator(db, "reviewer-1"),
+      requireCurrentWorkspaceAdministrator(db, "reviewer-1"),
     ).resolves.toEqual({ id: "workspace-1" });
   });
 
   it("rejects a plain member", async () => {
     const { db } = createFakeDb({ role: "member", isAdmin: false });
     await expect(
-      requirePersonalWorkspaceAdministrator(db, "reviewer-1"),
+      requireCurrentWorkspaceAdministrator(db, "reviewer-1"),
     ).rejects.toMatchObject({
       code: "FORBIDDEN",
       message: "Workspace administrator access required",

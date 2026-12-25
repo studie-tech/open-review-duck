@@ -1,14 +1,15 @@
 import { TRPCError } from "@trpc/server";
 import { and, eq } from "drizzle-orm";
 import { workspaceMembers } from "@/drizzle/schema";
+import { canAdministerWorkspace } from "~/lib/workspace-roles";
 import type { db as database } from "~/server/db";
-import { personalWorkspace } from "./service";
+import { currentWorkspace } from "./service";
 
 type Database = typeof database;
 
 /** Rejects roles that may not change credentials or shared workspace state. */
 function assertAdministrativeRole(role: string) {
-  if (role !== "owner" && role !== "admin") {
+  if (!canAdministerWorkspace(role)) {
     throw new TRPCError({
       code: "FORBIDDEN",
       message: "Workspace administrator access required",
@@ -48,12 +49,12 @@ export async function requireWorkspaceAdministrator(
   return membership;
 }
 
-/** Requires administrator rights in the caller's own personal workspace. */
-export async function requirePersonalWorkspaceAdministrator(
+/** Requires administrator rights in the workspace the caller works in. */
+export async function requireCurrentWorkspaceAdministrator(
   db: Database,
   userId: string,
 ) {
-  const { role, workspace } = await personalWorkspace(db, userId);
+  const { role, workspace } = await currentWorkspace(db, userId);
   assertAdministrativeRole(role);
   return workspace;
 }

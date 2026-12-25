@@ -28,11 +28,11 @@ vi.mock("~/server/db", () => ({
   },
 }));
 vi.mock("~/server/workspaces/service", () => ({
-  ensurePersonalWorkspace: async () => ({ id: "personal-workspace" }),
+  ensureCurrentWorkspace: async () => ({ id: "personal-workspace" }),
 }));
 vi.mock("~/server/workspaces/access", () => ({
   requireWorkspaceMembership: mocks.membership,
-  requirePersonalWorkspaceAdministrator: mocks.administrator,
+  requireCurrentWorkspaceAdministrator: mocks.administrator,
 }));
 vi.mock("~/server/security/rate-limit", () => ({ enforceRateLimit: vi.fn() }));
 vi.mock("~/server/security/vault", () => ({ sealVaultSecret: mocks.seal }));

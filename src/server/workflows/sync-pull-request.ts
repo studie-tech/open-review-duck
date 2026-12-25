@@ -5,6 +5,7 @@ import { SYNC_PROGRESS } from "~/lib/sync-progress";
 import { db } from "~/server/db";
 import { ProviderError } from "~/server/providers/types";
 import { assignPullRequestToQueue } from "~/server/review/queue";
+import { queueForTeam } from "~/server/review/shared-queue";
 import { reviewSyncFailureDetails } from "~/server/sync/error";
 import { PullRequestEndedError, syncPullRequest } from "~/server/sync/service";
 import { ensureWorkflowRunLink } from "./run-link";
@@ -258,6 +259,10 @@ async function analyzeLatestRevision(
       explicit: request.explicit,
     });
   }
+  await queueForTeam(db, {
+    pullRequestId: result.pullRequest.id,
+    headSha: result.pullRequest.headSha,
+  });
   const completed = await db
     .update(syncRuns)
     .set({

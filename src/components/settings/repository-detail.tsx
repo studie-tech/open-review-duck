@@ -20,6 +20,7 @@ import { DashboardSyncPanel } from "~/components/dashboard/dashboard-panels";
 import { SyncProgressMeter } from "~/components/review/sync-progress-meter";
 import { Button } from "~/components/ui/button";
 import { LinkPendingSpinner } from "~/components/ui/link-status";
+import { useWorkspaceAdministrator } from "~/components/workspace-access";
 import { followActiveReviewJobs } from "~/lib/sync-progress";
 import { cn } from "~/lib/utils";
 import { api } from "~/trpc/react";
@@ -80,6 +81,7 @@ export function RepositoryDetail({
   repository: ImportedRepository;
   retentionLimits: RetentionLimits;
 }) {
+  const administrator = useWorkspaceAdministrator();
   const manual = repository.reviewIntakeMode === "manual";
   const openPullRequests = api.provider.listOpenPullRequests.useQuery(
     { repositoryId: repository.id },
@@ -208,14 +210,16 @@ export function RepositoryDetail({
               <ExternalLink className="size-3.5" />
             </a>
           </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={onRemove}
-            className="hover:bg-red-400/10 hover:text-red-700 dark:hover:text-red-200"
-          >
-            <Trash2 className="size-3.5" /> Remove
-          </Button>
+          {administrator && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={onRemove}
+              className="hover:bg-red-400/10 hover:text-red-700 dark:hover:text-red-200"
+            >
+              <Trash2 className="size-3.5" /> Remove
+            </Button>
+          )}
         </div>
       </div>
 
@@ -236,12 +240,13 @@ export function RepositoryDetail({
               <button
                 type="button"
                 key={option.mode}
-                disabled={unsupported || intakeUpdatePending}
+                disabled={unsupported || intakeUpdatePending || !administrator}
                 onClick={() => {
                   if (!active) onRequestIntakeChange(option.mode);
                 }}
                 className={cn(
-                  "rounded-2xl border p-4 text-left transition disabled:cursor-not-allowed disabled:opacity-45",
+                  "rounded-2xl border p-4 text-left transition disabled:cursor-not-allowed",
+                  (unsupported || intakeUpdatePending) && "opacity-45",
                   active
                     ? "border-cyan/35 bg-cyan/[.055]"
                     : "border-line bg-surface-subtle hover:border-line-strong",
@@ -347,11 +352,13 @@ export function RepositoryDetail({
         )}
       </section>
 
-      <AutomaticReviews
-        key={`automatic-reviews-${repository.id}`}
-        onChanged={onAutomaticReviewsChanged}
-        repository={repository}
-      />
+      <fieldset disabled={!administrator} className="contents">
+        <AutomaticReviews
+          key={`automatic-reviews-${repository.id}`}
+          onChanged={onAutomaticReviewsChanged}
+          repository={repository}
+        />
+      </fieldset>
 
       {!manual && <DashboardSyncPanel synchronizing={synchronizing} />}
 
@@ -461,12 +468,14 @@ export function RepositoryDetail({
         </div>
       )}
 
-      <RepositoryData
-        key={repository.id}
-        limits={retentionLimits}
-        onRetentionSaved={onRetentionSaved}
-        repository={repository}
-      />
+      <fieldset disabled={!administrator} className="contents">
+        <RepositoryData
+          key={repository.id}
+          limits={retentionLimits}
+          onRetentionSaved={onRetentionSaved}
+          repository={repository}
+        />
+      </fieldset>
     </div>
   );
 }
