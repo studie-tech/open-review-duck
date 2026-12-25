@@ -13,6 +13,7 @@ import {
   priorityInboxRepositoryKey,
 } from "~/lib/priority-inbox";
 import type { db as database } from "~/server/db";
+import { pressingFindings } from "~/server/review/pressing-findings";
 import {
   latestReviewSnapshots,
   snapshotReviewProgress,
@@ -56,6 +57,7 @@ const inboxRowColumns = {
   repositoryName: repositories.name,
   provider: providerConnections.provider,
   queueState: reviewQueueItems.state,
+  queuedAt: reviewQueueItems.createdAt,
 };
 
 /** Joins a pull request to the reviewer's own queue item for it. */
@@ -112,6 +114,7 @@ async function withReviewProgress<T extends { id: string }>(
       ...row,
       totalUnits: counts?.total ?? 0,
       signedUnits: counts?.signed ?? 0,
+      changedUnits: counts?.changed ?? 0,
     };
   });
 }
@@ -149,7 +152,20 @@ export async function openQueuedPullRequests(db: Database, userId: string) {
     .where(inViewerQueue(userId, OPEN_STATES))
     .orderBy(desc(pullRequests.updatedAt), desc(pullRequests.id));
   if (rows.length === 0) return [];
-  return withReviewProgress(db, userId, await inboxRows(db, userId, rows));
+  const [progressed, findings] = await Promise.all([
+    inboxRows(db, userId, rows).then((inbox) =>
+      withReviewProgress(db, userId, inbox),
+    ),
+    pressingFindings(
+      db,
+      userId,
+      rows.map(({ id }) => id),
+    ),
+  ]);
+  return progressed.map((row) => ({
+    ...row,
+    openFindings: findings.get(row.id) ?? { critical: 0, high: 0 },
+  }));
 }
 
 /** The newest queued pull requests of any state, for an activity feed. */

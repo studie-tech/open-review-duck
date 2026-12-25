@@ -26,6 +26,7 @@ import {
 } from "~/components/ui/link-status";
 import { hydratedQueryOptions } from "~/lib/hydration-clock";
 import { inboxViewHref } from "~/lib/inbox-view";
+import { nextReviewAction } from "~/lib/next-review-action";
 import { countLabel } from "~/lib/plural";
 import { prioritizeInbox } from "~/lib/priority-inbox";
 import { formatRelativeTime, useRelativeClock } from "~/lib/relative-time";
@@ -342,8 +343,9 @@ export function DashboardOverview({
                   <span className="mt-1 block text-xs text-mist break-words">
                     {nextPullRequest.repositoryOwner}/
                     {nextPullRequest.repositoryName} #{nextPullRequest.number} ·{" "}
-                    {nextPullRequest.signedUnits}/{nextPullRequest.totalUnits}{" "}
-                    read
+                    <span className="text-cloud">
+                      {nextReviewAction(nextPullRequest).label}
+                    </span>
                   </span>
                 </span>
                 <ArrowRight className="size-4 shrink-0 text-mist transition group-hover:translate-x-0.5 group-hover:text-cloud" />

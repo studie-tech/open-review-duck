@@ -44,7 +44,7 @@ describe("priority inbox", () => {
     const first = ordered.at(0);
     expect(first).toBeDefined();
     if (first) {
-      expect(priorityInboxGroup(first)).toMatchObject({ id: "continue" });
+      expect(priorityInboxGroup(first)).toMatchObject({ id: "your-move" });
     }
   });
 
