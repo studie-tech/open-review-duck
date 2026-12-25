@@ -12,6 +12,7 @@ import {
 import {
   providerConnections,
   pullRequests,
+  rateLimits,
   repositories,
   reviewSnapshots,
   signOffs,
@@ -141,6 +142,13 @@ beforeAll(async () => {
 beforeEach(async () => {
   vi.clearAllMocks();
   await db
+    .delete(rateLimits)
+    .where(eq(rateLimits.key, `provider-merge:${fixture.userId}`));
+  await db
+    .update(providerConnections)
+    .set({ provider: "github" })
+    .where(eq(providerConnections.id, fixture.connectionId));
+  await db
     .update(pullRequests)
     .set({ state: "open" })
     .where(eq(pullRequests.id, fixture.pullRequestId));
@@ -199,6 +207,31 @@ describe("merge bypass authorization and review invariants", () => {
       bypassReason: undefined,
     });
   });
+
+  it.each([
+    ["github", "merged"],
+    ["bitbucket", "open"],
+  ] as const)(
+    "takes an accepted merge on %s it cannot read back for %s",
+    async (provider, state) => {
+      await db
+        .update(providerConnections)
+        .set({ provider })
+        .where(eq(providerConnections.id, fixture.connectionId));
+      remote.lifecycle.mockRejectedValueOnce(new Error("offline"));
+      await expect(
+        caller.mergePullRequest({
+          pullRequestId: fixture.pullRequestId,
+          bypassRequirements: true,
+        }),
+      ).resolves.toMatchObject({ pullRequestState: state });
+      const stored = await db.query.pullRequests.findFirst({
+        columns: { state: true },
+        where: eq(pullRequests.id, fixture.pullRequestId),
+      });
+      expect(stored?.state).toBe(state);
+    },
+  );
 
   it.each(["denied", "unknown", "unsupported"] as const)(
     "rejects forged bypass when live permission is %s",

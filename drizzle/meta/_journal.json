@@ -309,6 +309,13 @@
       "when": 1798212911545,
       "tag": "0043_agent_tokens",
       "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1798213749990,
+      "tag": "0044_bitbucket",
+      "breakpoints": true
     }
   ]
 }

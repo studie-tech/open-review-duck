@@ -1017,7 +1017,7 @@ export function PullRequestsContent({
                       ? "You can stay on this page. The pull request will appear as soon as its dependency path is ready."
                       : hasAnyPullRequest
                         ? "There is nothing waiting for review. Closed and finished work stays in My work."
-                        : "Add GitHub, GitLab, or Azure DevOps and choose the pull requests you want to review with full context."}
+                        : "Add GitHub, GitLab, Azure DevOps, or Bitbucket and choose the pull requests you want to review with full context."}
                   </p>
                   {synchronizing.length === 0 && !hasAnyPullRequest && (
                     <Button asChild className="mt-6">

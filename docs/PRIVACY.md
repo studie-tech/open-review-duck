@@ -5,7 +5,7 @@ comments, and optional AI prompts/results to deliver a review. AI is optional.
 
 In SaaS, source-provider authorization uses a GitHub App, GitLab.com OAuth, or a
 provider personal access token supplied by a workspace administrator. Azure
-DevOps supports personal access tokens only. ReviewDuck does not accept user
+DevOps and Bitbucket support access tokens only. ReviewDuck does not accept user
 model keys. OAuth credentials, provider PATs, service subkeys, and AI
 transcripts are encrypted with workspace-derived keys rooted in a Vercel
 Sensitive Environment Variable.

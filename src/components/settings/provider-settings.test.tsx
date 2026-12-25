@@ -35,7 +35,8 @@ vi.mock("~/components/settings/repository-data", () => ({
   useRepositoryExport: () => ({ pending: false, exportData: mocks.exportData }),
 }));
 
-vi.mock("~/lib/hosted-provider-authorization", () => ({
+vi.mock("~/lib/hosted-provider-authorization", async (original) => ({
+  ...(await original<object>()),
   startHostedProviderAuthorization: vi.fn(),
 }));
 

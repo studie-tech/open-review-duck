@@ -58,8 +58,7 @@ export function GET() {
           <span style={{ color: colors.accent }}>working it out together.</span>
         </div>
         <span style={{ fontSize: 30, color: colors.muted }}>
-          Human-centric pull request review for GitHub, GitLab, and Azure
-          DevOps.
+          Human-centric review for GitHub, GitLab, Azure DevOps, and Bitbucket.
         </span>
       </div>
     </div>,

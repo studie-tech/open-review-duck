@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   applyCheckRequiredFlags,
   azureMergeGate,
+  type BitbucketMergeabilityCheck,
+  bitbucketMergeGate,
   githubMergeGate,
   gitlabMergeGate,
 } from "./provider-merge-gate";
@@ -494,5 +496,107 @@ describe("applyCheckRequiredFlags", () => {
         required: true,
       },
     ]);
+  });
+});
+
+describe("bitbucketMergeGate", () => {
+  const clean = {
+    type: "git_mergeability_check",
+    status: "PASSED",
+    blocking: false,
+    reason: "clean",
+  };
+
+  /** Builds a check a team set up that stands in the way. */
+  const restriction = (kind: string): BitbucketMergeabilityCheck => ({
+    type: "standard_merge_check",
+    status: "FAILED",
+    blocking: true,
+    check: { kind },
+  });
+
+  it("allows a merge nothing blocks, whatever merely warns", () => {
+    expect(
+      bitbucketMergeGate({
+        state: "OPEN",
+        checks: [
+          clean,
+          { ...restriction("minimum_approvals"), blocking: false },
+        ],
+      }),
+    ).toEqual({ mergeable: true, canMerge: true, hasMergePermission: true });
+  });
+
+  it.each([
+    ["minimum_approvals", "Required approvals are missing", undefined],
+    [
+      "no_changes_requested",
+      "Requested changes must be addressed",
+      "address_review",
+    ],
+    [
+      "minimum_successful_builds",
+      "Required builds have not passed",
+      "fix_checks",
+    ],
+    ["resolved_tasks", "Open tasks must be completed", undefined],
+    [
+      "maximum_commits_behind",
+      "Branch is too far behind the target and must be updated",
+      "rebase",
+    ],
+    [
+      "resolved_comments",
+      "Unresolved comments must be resolved",
+      "resolve_discussions",
+    ],
+    ["something_new", "A merge check of this repository is not met", undefined],
+  ])("explains %s", (kind, mergeBlockedReason, mergeBlockedFix) => {
+    expect(
+      bitbucketMergeGate({ state: "OPEN", checks: [clean, restriction(kind)] }),
+    ).toMatchObject({ canMerge: false, mergeBlockedReason, mergeBlockedFix });
+  });
+
+  it("puts conflicts and missing permission before restrictions", () => {
+    const conflicts = {
+      ...clean,
+      status: "FAILED",
+      blocking: true,
+      reason: "conflicts",
+    };
+    const permission = {
+      type: "current_user_permission_check",
+      status: "FAILED",
+      blocking: true,
+    };
+    const approvals = restriction("require_approvals_to_merge");
+    expect(
+      bitbucketMergeGate({ state: "OPEN", checks: [approvals, conflicts] }),
+    ).toMatchObject({
+      mergeable: false,
+      mergeBlockedFix: "resolve_conflicts",
+    });
+    expect(
+      bitbucketMergeGate({
+        state: "OPEN",
+        checks: [clean, approvals, permission],
+      }),
+    ).toMatchObject({
+      hasMergePermission: false,
+      mergeBlockedReason: "This account may not merge into the target branch",
+    });
+  });
+
+  it.each([
+    [{ state: "MERGED" }, "Already merged"],
+    [{ state: "DECLINED" }, "This pull request is closed"],
+    [{ state: "OPEN", draft: true }, "Draft pull requests cannot be merged"],
+    [{ state: "OPEN", queued: true }, "Waiting in the merge queue"],
+    [{ state: "OPEN" }, "Bitbucket could not evaluate the merge checks"],
+  ])("does not offer to merge %o", (input, mergeBlockedReason) => {
+    expect(bitbucketMergeGate(input)).toMatchObject({
+      canMerge: false,
+      mergeBlockedReason,
+    });
   });
 });

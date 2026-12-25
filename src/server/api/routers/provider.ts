@@ -112,6 +112,7 @@ function duplicateConnectionError(displayName: string) {
 const PUBLIC_PROVIDER_API_URLS: Partial<Record<ProviderName, string>> = {
   github: "https://api.github.com",
   gitlab: "https://gitlab.com/api/v4",
+  bitbucket: "https://api.bitbucket.org/2.0",
 };
 
 /**

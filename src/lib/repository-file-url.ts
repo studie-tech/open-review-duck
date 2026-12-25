@@ -6,7 +6,7 @@ export function repositoryFileUrl(input: {
   commitSha: string;
   line: number;
   path: string;
-  provider: "azure_devops" | "github" | "gitlab";
+  provider: "azure_devops" | "bitbucket" | "github" | "gitlab";
   repositoryUrl: string;
 }) {
   const repositoryUrl = input.repositoryUrl.replace(/\/+$/, "");
@@ -23,6 +23,9 @@ export function repositoryFileUrl(input: {
     return `${repositoryUrl}?${query}`;
   }
   const path = input.path.split("/").map(encodeURIComponent).join("/");
+  if (input.provider === "bitbucket") {
+    return `${repositoryUrl}/src/${revision}/${path}#lines-${input.line}`;
+  }
   const files = input.provider === "gitlab" ? "-/blob" : "blob";
   return `${repositoryUrl}/${files}/${revision}/${path}#L${input.line}`;
 }

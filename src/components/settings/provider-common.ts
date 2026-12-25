@@ -40,6 +40,12 @@ export const providers: Array<{
     description: "PAT · Code (Read & write) permission",
     hostedDescription: "Organization PAT · Code (Read & write) permission",
   },
+  {
+    id: "bitbucket",
+    label: providerLabel("bitbucket"),
+    description: "Bitbucket Cloud · API token with scopes",
+    hostedDescription: "Bitbucket Cloud · API token with scopes",
+  },
 ];
 
 /** Returns the user-facing authorization method for a saved connection. */

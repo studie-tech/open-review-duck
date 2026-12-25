@@ -26,5 +26,12 @@ describe("links to a line of a repository file", () => {
         repositoryUrl: "https://dev.azure.com/acme/shop/_git/shop",
       }),
     ).toContain("_git/shop?path=%2Fsrc%2Fa+b.ts&version=GCabc&line=7");
+    expect(
+      repositoryFileUrl({
+        ...file,
+        provider: "bitbucket",
+        repositoryUrl: "https://bitbucket.org/acme/shop",
+      }),
+    ).toBe("https://bitbucket.org/acme/shop/src/abc/src/a%20b.ts#lines-7");
   });
 });

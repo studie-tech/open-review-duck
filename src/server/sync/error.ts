@@ -3,6 +3,7 @@ import { providerLabel } from "~/lib/provider-labels";
 import {
   classifyProviderFailure,
   classifyProviderFailureText,
+  FORK_UNSUPPORTED_FAILURE,
   reportsProviderStatusFailure,
 } from "~/server/providers/status-class";
 import { ProviderError, type ProviderName } from "~/server/providers/types";
@@ -61,6 +62,12 @@ export function providerSyncErrorMessage(
   cause: unknown,
 ) {
   const label = providerLabel(provider);
+  if (
+    cause instanceof ProviderError &&
+    cause.message === FORK_UNSUPPORTED_FAILURE
+  ) {
+    return forkedPullRequestMessage();
+  }
   const kind = classifyProviderFailure(cause);
   if (kind) {
     if (kind === "unauthorized") {
@@ -99,6 +106,9 @@ export function persistedSyncErrorMessage(
   provider: ProviderName,
   error: string | null,
 ) {
+  if (error?.includes(FORK_UNSUPPORTED_FAILURE)) {
+    return forkedPullRequestMessage();
+  }
   const kind = classifyProviderFailureText(error ?? "");
   const label = providerLabel(provider);
 
@@ -122,6 +132,11 @@ export function persistedSyncErrorMessage(
   }
 
   return `${label} synchronization failed. Check the provider connection and try again.`;
+}
+
+/** Sync copy for a Bitbucket pull request that comes from a fork. */
+function forkedPullRequestMessage() {
+  return `${FORK_UNSUPPORTED_FAILURE}, where ReviewDuck cannot read it. Open the pull request from a branch of the repository instead.`;
 }
 
 /** Sync copy for a rejected connected token. */

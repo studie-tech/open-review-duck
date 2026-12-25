@@ -4,6 +4,7 @@ const PROVIDER_LABELS = {
   github: "GitHub",
   gitlab: "GitLab",
   azure_devops: "Azure DevOps",
+  bitbucket: "Bitbucket",
 } as const satisfies Record<ProviderName, string>;
 
 export const PROVIDER_NAMES = Object.keys(

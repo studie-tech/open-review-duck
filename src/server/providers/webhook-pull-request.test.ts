@@ -62,6 +62,16 @@ describe("terminal pull-request webhooks", () => {
     ).toBe(expected);
   });
 
+  it.each([
+    ["pullrequest:fulfilled", "merged"],
+    ["pullrequest:rejected", "closed"],
+    ["pullrequest:push", undefined],
+  ])("classifies the Bitbucket event %s", (event, expected) => {
+    expect(terminalPullRequestState({ provider: "bitbucket", event })).toBe(
+      expected,
+    );
+  });
+
   it("leaves open provider events eligible for synchronization", () => {
     expect(
       terminalPullRequestState({

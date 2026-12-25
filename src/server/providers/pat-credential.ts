@@ -21,7 +21,7 @@ export function hostedPatBaseUrl(
   }
   if (baseUrl) {
     throw new Error(
-      "SaaS PAT connections support GitHub.com and GitLab.com only",
+      "SaaS PAT connections support GitHub.com, GitLab.com and Bitbucket Cloud only",
     );
   }
   return undefined;

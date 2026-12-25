@@ -11,6 +11,8 @@ const permissionHelp: Record<ProviderName, string> = {
     "Confirm the token has the api scope and Developer access or higher so its identity can approve merge requests.",
   azure_devops:
     "Confirm the token has Code: Read & write so it can manage code-review votes.",
+  bitbucket:
+    "Confirm the API token has the read scopes for user, workspace, repository and pullrequest, and write:pullrequest:bitbucket.",
 };
 
 /** Explains why the URL guard refused a provider URL before any request. */

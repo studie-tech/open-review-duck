@@ -8,7 +8,8 @@ import { startHostedProviderAuthorization } from "~/lib/hosted-provider-authoriz
 import type { RouterOutputs } from "~/trpc/react";
 import { ProviderReviewDecision } from "./provider-review-decision";
 
-vi.mock("~/lib/hosted-provider-authorization", () => ({
+vi.mock("~/lib/hosted-provider-authorization", async (original) => ({
+  ...(await original<object>()),
   startHostedProviderAuthorization: vi.fn().mockResolvedValue(undefined),
 }));
 

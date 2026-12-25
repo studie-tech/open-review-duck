@@ -20,7 +20,7 @@ export interface PriorityInboxItem extends NextReviewActionInput {
   id: string;
   labels?: readonly PullRequestLabel[];
   number: number;
-  provider: "github" | "gitlab" | "azure_devops";
+  provider: "github" | "gitlab" | "azure_devops" | "bitbucket";
   repositoryName: string;
   repositoryOwner: string;
   title: string;

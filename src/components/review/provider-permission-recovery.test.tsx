@@ -12,7 +12,8 @@ vi.mock("sonner", () => ({
   toast: { error: vi.fn() },
 }));
 
-vi.mock("~/lib/hosted-provider-authorization", () => ({
+vi.mock("~/lib/hosted-provider-authorization", async (original) => ({
+  ...(await original<object>()),
   startHostedProviderAuthorization: vi.fn(),
 }));
 

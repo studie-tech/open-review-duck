@@ -77,6 +77,14 @@ describe("ConnectionFormDialog", () => {
     ).not.toBeChecked();
   });
 
+  it("asks for a Bitbucket API token and no URL", async () => {
+    renderDialog();
+    await userEvent.click(screen.getByRole("radio", { name: "Bitbucket" }));
+
+    expect(screen.getByLabelText(/API token/)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/URL/)).not.toBeInTheDocument();
+  });
+
   it("explains why the form cannot be submitted yet", async () => {
     renderDialog([existingGitHub]);
     const submit = screen.getByRole("button", { name: "Verify & connect" });

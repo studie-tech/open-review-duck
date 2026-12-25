@@ -21,6 +21,7 @@ const providers = new Set<DashboardProviderFilter>([
   "github",
   "gitlab",
   "azure_devops",
+  "bitbucket",
 ]);
 
 export const defaultDashboardFilters: DashboardFilters = {

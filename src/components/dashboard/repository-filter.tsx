@@ -8,7 +8,7 @@ import { cn } from "~/lib/utils";
 export type RepositoryFilterOption = {
   key: string;
   label: string;
-  provider: "github" | "gitlab" | "azure_devops";
+  provider: "github" | "gitlab" | "azure_devops" | "bitbucket";
 };
 
 /** Returns the compact label for the current repository selection. */

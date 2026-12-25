@@ -82,7 +82,7 @@ describe("dashboardFilters", () => {
       dashboardFilters(
         memoryStorage({
           [DASHBOARD_FILTERS_STORAGE_KEY]: JSON.stringify({
-            provider: "bitbucket",
+            provider: "gitea",
             repository: 12,
             search: null,
           }),

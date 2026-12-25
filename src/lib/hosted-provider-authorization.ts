@@ -2,6 +2,13 @@ import { isHttpUrl } from "~/lib/http-url";
 
 export type HostedAuthorizationProvider = "github" | "gitlab";
 
+/** Tells whether a provider can be connected without a token of its own. */
+export function hasHostedAuthorization(
+  provider: string,
+): provider is HostedAuthorizationProvider {
+  return provider === "github" || provider === "gitlab";
+}
+
 export type HostedAuthorizationRequest = {
   purpose?: "workspace" | "user_identity";
   connectionId?: string;

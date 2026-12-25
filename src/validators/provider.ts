@@ -1,6 +1,11 @@
 import { z } from "zod";
 
-const providerNameSchema = z.enum(["github", "gitlab", "azure_devops"]);
+const providerNameSchema = z.enum([
+  "github",
+  "gitlab",
+  "azure_devops",
+  "bitbucket",
+]);
 
 export const connectProviderSchema = z
   .object({
@@ -17,6 +22,13 @@ export const connectProviderSchema = z
         code: "custom",
         path: ["baseUrl"],
         message: "Azure DevOps requires an organization URL",
+      });
+    }
+    if (value.provider === "bitbucket" && value.baseUrl) {
+      context.addIssue({
+        code: "custom",
+        path: ["baseUrl"],
+        message: "Bitbucket connections reach Bitbucket Cloud and take no URL",
       });
     }
   });

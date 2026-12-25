@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   boundedWebhookBody,
   verifyAzureWebhook,
+  verifyBitbucketWebhook,
   verifyGitHubWebhook,
   verifyGitLabWebhook,
 } from "./webhook-security";
@@ -23,6 +24,23 @@ describe("provider webhook verification", () => {
         secret,
         headers,
         new TextEncoder().encode("tampered"),
+      ),
+    ).toBe(false);
+  });
+
+  it("verifies Bitbucket by the header it signs with", () => {
+    const secret = "a-secure-bitbucket-webhook-secret";
+    const signature = `sha256=${createHmac("sha256", secret)
+      .update(body)
+      .digest("hex")}`;
+    const headers = new Headers({ "x-hub-signature": signature });
+    expect(verifyBitbucketWebhook(secret, headers, body)).toBe(true);
+    expect(verifyBitbucketWebhook("different", headers, body)).toBe(false);
+    expect(
+      verifyBitbucketWebhook(
+        secret,
+        new Headers({ "x-hub-signature-256": signature }),
+        body,
       ),
     ).toBe(false);
   });

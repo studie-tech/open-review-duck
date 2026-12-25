@@ -38,7 +38,10 @@ import { RepositoryDetail } from "~/components/settings/repository-detail";
 import { Button } from "~/components/ui/button";
 import { ConfirmationDialog } from "~/components/ui/confirmation-dialog";
 import { useWorkspaceAdministrator } from "~/components/workspace-access";
-import { startHostedProviderAuthorization } from "~/lib/hosted-provider-authorization";
+import {
+  hasHostedAuthorization,
+  startHostedProviderAuthorization,
+} from "~/lib/hosted-provider-authorization";
 import {
   supportsManagedReauthorization,
   supportsTokenReplacement,
@@ -361,7 +364,7 @@ export function ProviderSettings({
 
   /** Redirects SaaS users into a supported provider authorization flow. */
   const startHostedAuthorization = async (authorizationProvider: Provider) => {
-    if (authorizationProvider === "azure_devops") return;
+    if (!hasHostedAuthorization(authorizationProvider)) return;
     setAuthorizationPending(true);
     try {
       await startHostedProviderAuthorization(

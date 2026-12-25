@@ -31,6 +31,17 @@ describe("provider connection validation", () => {
     }
   });
 
+  it("connects Bitbucket Cloud and takes no URL of another host", () => {
+    const connection = { provider: "bitbucket", accessToken: "token" };
+    expect(connectProviderSchema.safeParse(connection).success).toBe(true);
+    expect(
+      connectProviderSchema.safeParse({
+        ...connection,
+        baseUrl: "https://bitbucket.example.com",
+      }).error?.issues[0]?.path,
+    ).toEqual(["baseUrl"]);
+  });
+
   it("accepts a connection ID when replacing an existing token", () => {
     expect(
       connectProviderSchema.safeParse({

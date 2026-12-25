@@ -19,7 +19,10 @@ import { toast } from "sonner";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { ConfirmationDialog } from "~/components/ui/confirmation-dialog";
-import { startHostedProviderAuthorization } from "~/lib/hosted-provider-authorization";
+import {
+  hasHostedAuthorization,
+  startHostedProviderAuthorization,
+} from "~/lib/hosted-provider-authorization";
 import { providerLabel } from "~/lib/provider-labels";
 import { providerSettingsHref } from "~/lib/provider-permission-recovery";
 import { cn } from "~/lib/utils";
@@ -73,7 +76,7 @@ export function ProviderReviewDecision({
 
   /** Connects the reviewer's identity without changing comment posting settings. */
   async function connectPersonalAccount() {
-    if (!state || provider === "azure_devops") return;
+    if (!state || !hasHostedAuthorization(provider)) return;
     setAuthorizationPending(true);
     try {
       await startHostedProviderAuthorization(

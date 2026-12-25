@@ -186,6 +186,9 @@ function refusalMessage(connection: Connection) {
       ? "GitHub refused the status. The ReviewDuck GitHub App needs the Commit statuses permission, which an owner of the GitHub account has to approve."
       : "GitHub refused the status. The connected token needs read and write access to commit statuses.";
   }
+  if (connection.provider === "bitbucket") {
+    return "Bitbucket refused the status. The connected token needs the read:repository:bitbucket scope and access to this repository.";
+  }
   return connection.provider === "gitlab"
     ? "GitLab refused the status. The connected account needs at least the Developer role in this project."
     : "Azure DevOps refused the status. The connected token needs the Code (Status) permission.";

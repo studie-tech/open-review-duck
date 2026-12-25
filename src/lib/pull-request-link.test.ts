@@ -89,13 +89,29 @@ describe("pull request links", () => {
   });
 });
 
+describe("Bitbucket links", () => {
+  it("reads a pull request of Bitbucket Cloud and no other host", () => {
+    expect(
+      parsePullRequestLink("https://bitbucket.org/acme/shop/pull-requests/3"),
+    ).toMatchObject({ provider: "bitbucket", number: 3 });
+    expect(
+      parsePullRequestLink(
+        "https://bitbucket.example.com/projects/FOO/repos/bar/pull-requests/3",
+      ),
+    ).toBeNull();
+  });
+});
+
 describe("import link helpers", () => {
   it("names unsupported code hosts", () => {
     expect(
       unsupportedPullRequestHost(
-        "https://bitbucket.org/foo/bar/pull-requests/3",
+        "https://bitbucket.example.com/projects/FOO/repos/bar/pull-requests/3",
       ),
-    ).toBe("Bitbucket");
+    ).toBe("Bitbucket Data Center");
+    expect(
+      unsupportedPullRequestHost("https://bitbucket.org/foo/bar"),
+    ).toBeUndefined();
     expect(
       unsupportedPullRequestHost("https://codeberg.org/foo/bar/pulls/3"),
     ).toBe("Codeberg");
