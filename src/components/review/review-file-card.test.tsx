@@ -547,6 +547,22 @@ describe("ReviewFileUnitMarker", () => {
       reviewUnitIsCollapsed({
         hasVisibleConversation: false,
         inspected: true,
+        simpleFolded: true,
+        startsCollapsed: false,
+      }),
+    ).toBe(true);
+    expect(
+      reviewUnitIsCollapsed({
+        hasVisibleConversation: true,
+        inspected: false,
+        simpleFolded: true,
+        startsCollapsed: false,
+      }),
+    ).toBe(false);
+    expect(
+      reviewUnitIsCollapsed({
+        hasVisibleConversation: false,
+        inspected: true,
         startsCollapsed: true,
       }),
     ).toBe(false);

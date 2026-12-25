@@ -19,6 +19,7 @@ import {
   UnfoldVertical,
 } from "lucide-react";
 import {
+  type ComponentProps,
   type KeyboardEvent,
   memo,
   type MouseEvent as ReactMouseEvent,
@@ -46,6 +47,13 @@ import {
 } from "~/lib/review-files";
 import { isPreviewableReviewImage } from "~/lib/review-images";
 import { cn } from "~/lib/utils";
+import { ReviewUnitOutline } from "./review-unit-outline";
+
+/** The units of the open file, listed under its row. */
+export type ReviewFileOutline = Pick<
+  ComponentProps<typeof ReviewUnitOutline>,
+  "activeUnitId" | "onSelect" | "units"
+>;
 
 /** Stable id for the focusable control of one tree row. */
 function reviewFileTreeControlId(path: string) {
@@ -279,6 +287,7 @@ const ReviewFileRow = memo(function ReviewFileRow({
   pending,
   level,
   tabStop,
+  outline,
   onSelect,
   onToggle,
   onResumeWaiting,
@@ -288,6 +297,7 @@ const ReviewFileRow = memo(function ReviewFileRow({
   pending: boolean;
   level: number;
   tabStop: boolean;
+  outline?: ReviewFileOutline;
   onSelect: (file: ReviewFileEntry) => void;
   onToggle: (file: ReviewFileEntry) => void;
   onResumeWaiting?: (file: ReviewFileEntry) => void;
@@ -295,89 +305,96 @@ const ReviewFileRow = memo(function ReviewFileRow({
   const name = file.path.split("/").at(-1) ?? file.path;
   const waitLabel = `${file.waitingUnits} waiting ${file.waitingUnits === 1 ? "unit" : "units"}`;
   const deleted = file.changeType === "deleted";
+  const indent = 8 + Math.min(level, 7) * 12;
   return (
     <li
       data-review-file-path={file.path}
       aria-current={selected ? "page" : undefined}
       aria-label={`${file.path}${deleted ? ", deleted" : ""}, ${file.reviewedUnits} of ${file.totalUnits} review units reviewed`}
-      className={cn(
-        "group flex min-w-0 items-center gap-2 rounded-lg py-1.5 pr-2 transition",
-        selected
-          ? deleted
-            ? "bg-coral/[.08]"
-            : "bg-cyan/[.075]"
-          : "hover:bg-surface-subtle",
-      )}
-      style={{ paddingLeft: `${8 + Math.min(level, 7) * 12}px` }}
     >
-      <FileReviewCheckbox
-        file={file}
-        pending={pending}
-        onToggle={onToggle}
-        onResumeWaiting={onResumeWaiting}
-      />
-      <button
-        type="button"
-        id={reviewFileTreeControlId(file.path)}
-        tabIndex={tabStop ? 0 : -1}
-        onMouseDown={keepPointerFocusOnCode}
-        onClick={() => onSelect(file)}
-        className="flex min-w-0 flex-1 items-center gap-1.5 rounded text-left focus-visible:outline-2 focus-visible:outline-cyan"
-        title={deleted ? `${file.path} (deleted)` : file.path}
+      <div
+        className={cn(
+          "group flex min-w-0 items-center gap-2 rounded-lg py-1.5 pr-2 transition",
+          selected
+            ? deleted
+              ? "bg-coral/[.08]"
+              : "bg-cyan/[.075]"
+            : "hover:bg-surface-subtle",
+        )}
+        style={{ paddingLeft: `${indent}px` }}
       >
-        {deleted ? (
-          <FileX2 className="text-coral size-3 shrink-0" />
-        ) : isPreviewableReviewImage(file.path) ? (
-          <FileImage className="text-fog size-3 shrink-0" />
-        ) : file.isBinary ? (
-          <FileCode2 className="text-fog size-3 shrink-0" />
-        ) : (
-          <FileDiff className="text-fog size-3 shrink-0" />
-        )}
-        <span
-          className={cn(
-            "min-w-0 flex-1 truncate font-mono text-[10px]",
-            deleted
-              ? "text-coral/90 line-through decoration-coral/40"
-              : "text-cloud",
-          )}
-        >
-          {name}
-        </span>
-        {deleted && (
-          <span className="border-coral/25 bg-coral/10 text-coral shrink-0 rounded border px-1 py-px text-[8px] font-medium tracking-wide uppercase">
-            Deleted
-          </span>
-        )}
-        {file.waitingUnits > 0 && !onResumeWaiting && (
-          <span className="text-cyan flex shrink-0 items-center gap-0.5 text-[8px]">
-            <Clock3 className="size-2.5" />
-            {file.waitingUnits}
-          </span>
-        )}
-        {file.newUnits + file.updatedUnits > 0 && (
-          <span className="text-cyan shrink-0 text-[8px]">
-            {file.newUnits + file.updatedUnits}
-          </span>
-        )}
-        {file.totalUnits > 0 && (
-          <span className="text-fog shrink-0 text-[8px]">
-            {file.reviewedUnits}/{file.totalUnits}
-          </span>
-        )}
-      </button>
-      {file.waitingUnits > 0 && onResumeWaiting && (
+        <FileReviewCheckbox
+          file={file}
+          pending={pending}
+          onToggle={onToggle}
+          onResumeWaiting={onResumeWaiting}
+        />
         <button
           type="button"
-          aria-label={`Resume ${waitLabel} in ${file.path}`}
-          title={`Resume ${waitLabel}`}
-          disabled={pending}
-          onClick={() => onResumeWaiting(file)}
-          className="text-cyan hover:bg-cyan/10 flex shrink-0 items-center gap-0.5 rounded px-0.5 text-[8px] transition disabled:opacity-55"
+          id={reviewFileTreeControlId(file.path)}
+          tabIndex={tabStop ? 0 : -1}
+          onMouseDown={keepPointerFocusOnCode}
+          onClick={() => onSelect(file)}
+          className="flex min-w-0 flex-1 items-center gap-1.5 rounded text-left focus-visible:outline-2 focus-visible:outline-cyan"
+          title={deleted ? `${file.path} (deleted)` : file.path}
         >
-          <Clock3 className="size-2.5" />
-          {file.waitingUnits}
+          {deleted ? (
+            <FileX2 className="text-coral size-3 shrink-0" />
+          ) : isPreviewableReviewImage(file.path) ? (
+            <FileImage className="text-fog size-3 shrink-0" />
+          ) : file.isBinary ? (
+            <FileCode2 className="text-fog size-3 shrink-0" />
+          ) : (
+            <FileDiff className="text-fog size-3 shrink-0" />
+          )}
+          <span
+            className={cn(
+              "min-w-0 flex-1 truncate font-mono text-[10px]",
+              deleted
+                ? "text-coral/90 line-through decoration-coral/40"
+                : "text-cloud",
+            )}
+          >
+            {name}
+          </span>
+          {deleted && (
+            <span className="border-coral/25 bg-coral/10 text-coral shrink-0 rounded border px-1 py-px text-[8px] font-medium tracking-wide uppercase">
+              Deleted
+            </span>
+          )}
+          {file.waitingUnits > 0 && !onResumeWaiting && (
+            <span className="text-cyan flex shrink-0 items-center gap-0.5 text-[8px]">
+              <Clock3 className="size-2.5" />
+              {file.waitingUnits}
+            </span>
+          )}
+          {file.newUnits + file.updatedUnits > 0 && (
+            <span className="text-cyan shrink-0 text-[8px]">
+              {file.newUnits + file.updatedUnits}
+            </span>
+          )}
+          {file.totalUnits > 0 && (
+            <span className="text-fog shrink-0 text-[8px]">
+              {file.reviewedUnits}/{file.totalUnits}
+            </span>
+          )}
         </button>
+        {file.waitingUnits > 0 && onResumeWaiting && (
+          <button
+            type="button"
+            aria-label={`Resume ${waitLabel} in ${file.path}`}
+            title={`Resume ${waitLabel}`}
+            disabled={pending}
+            onClick={() => onResumeWaiting(file)}
+            className="text-cyan hover:bg-cyan/10 flex shrink-0 items-center gap-0.5 rounded px-0.5 text-[8px] transition disabled:opacity-55"
+          >
+            <Clock3 className="size-2.5" />
+            {file.waitingUnits}
+          </button>
+        )}
+      </div>
+      {outline && (
+        <ReviewUnitOutline {...outline} indent={indent} path={file.path} />
       )}
     </li>
   );
@@ -497,6 +514,7 @@ function ReviewFileTreeRows({
   tabStopPath,
   pendingFileIds,
   expanded,
+  outline,
   onExpandedChange,
   onSelect,
   onToggle,
@@ -509,6 +527,7 @@ function ReviewFileTreeRows({
   tabStopPath?: string;
   pendingFileIds?: ReadonlySet<string>;
   expanded: Set<string>;
+  outline?: ReviewFileOutline;
   onExpandedChange: (path: string) => void;
   onSelect: (file: ReviewFileEntry) => void;
   onToggle: (file: ReviewFileEntry) => void;
@@ -525,6 +544,7 @@ function ReviewFileTreeRows({
           selected={node.path === selectedPath}
           tabStop={node.path === tabStopPath}
           pending={Boolean(pendingFileIds?.has(node.file.id))}
+          outline={node.path === selectedPath ? outline : undefined}
           onSelect={onSelect}
           onToggle={onToggle}
           onResumeWaiting={onResumeWaiting}
@@ -602,6 +622,7 @@ function ReviewFileTreeRows({
               tabStopPath={tabStopPath}
               pendingFileIds={pendingFileIds}
               expanded={expanded}
+              outline={outline}
               onExpandedChange={onExpandedChange}
               onSelect={onSelect}
               onToggle={onToggle}
@@ -630,6 +651,7 @@ export const ReviewFilesPanel = memo(function ReviewFilesPanel({
   pendingFileIds,
   treeLabel = "Changed files",
   emptyLabel = "No changed files match this view.",
+  outline,
   onSelect,
   onToggle,
   onToggleFolder,
@@ -641,6 +663,7 @@ export const ReviewFilesPanel = memo(function ReviewFilesPanel({
   pendingFileIds?: ReadonlySet<string>;
   treeLabel?: string;
   emptyLabel?: string;
+  outline?: ReviewFileOutline;
   onSelect: (file: ReviewFileEntry) => void;
   onToggle: (file: ReviewFileEntry) => void;
   onToggleFolder?: (path: string, files: ReviewFileEntry[]) => void;
@@ -873,6 +896,14 @@ export const ReviewFilesPanel = memo(function ReviewFilesPanel({
     }
     const expandable = current.kind !== "file";
     if (event.key === "ArrowRight") {
+      const unit = target
+        .closest("[data-review-file-path]")
+        ?.querySelector<HTMLButtonElement>(":scope ul button");
+      if (current.kind === "file" && unit) {
+        event.preventDefault();
+        unit.focus();
+        return;
+      }
       if (expandable && !openPaths.has(current.path)) {
         event.preventDefault();
         onExpandedChange(current.path);
@@ -986,6 +1017,7 @@ export const ReviewFilesPanel = memo(function ReviewFilesPanel({
               tabStopPath={tabStopPath}
               pendingFileIds={pendingFileIds}
               expanded={openPaths}
+              outline={outline}
               onExpandedChange={onExpandedChange}
               onSelect={onSelect}
               onToggle={onToggle}
@@ -1000,8 +1032,8 @@ export const ReviewFilesPanel = memo(function ReviewFilesPanel({
         )}
         <p id={describedById} className="sr-only">
           Use the up and down arrow keys to move between files and folders, left
-          and right to close or open a folder, and Space to sign off the focused
-          row.
+          and right to close or open a folder or step into the units of the open
+          file, and Space to sign off the focused row.
         </p>
       </div>
     </div>

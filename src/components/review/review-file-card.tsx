@@ -23,6 +23,7 @@ import {
   sourceEndLine,
   sourceStartLine,
 } from "~/lib/side-by-side-diff";
+import { unitBranchLabel } from "~/lib/unit-complexity";
 import { cn } from "~/lib/utils";
 import type { RouterOutputs } from "~/trpc/react";
 
@@ -42,6 +43,8 @@ type ReviewUnit = Pick<
   | "revisionState"
   | "signOffOrigin"
   | "changeType"
+  | "complexity"
+  | "language"
   | "changedLineCount"
   | "startLine"
   | "endLine"
@@ -87,7 +90,8 @@ export function reviewUnitStartsCollapsed(member: ReviewCardMemberState) {
 /**
  * Reports whether a file-card unit should hide its source lines.
  *
- * An explicit fold from the unit chevron wins. Visible conversations and
+ * An explicit fold from the unit chevron wins. Simple units follow while the
+ * reviewer keeps them folded. Visible conversations and
  * a file the reviewer just chose to inspect stay open. Otherwise signed-off
  * units start collapsed. Preserved sign-offs stay folded when their file is
  * selected; their own chevron or a visible conversation can reopen them.
@@ -96,10 +100,13 @@ export function reviewUnitIsCollapsed(input: {
   hasVisibleConversation: boolean;
   inspected: boolean;
   override?: boolean;
+  /** The reviewer keeps simple units folded, and this is one. */
+  simpleFolded?: boolean;
   startsCollapsed: boolean;
   signOffOrigin?: string;
 }) {
   if (input.override !== undefined) return input.override;
+  if (input.simpleFolded && !input.hasVisibleConversation) return true;
   if (
     input.hasVisibleConversation ||
     (input.inspected && input.signOffOrigin !== "preserved")
@@ -515,7 +522,7 @@ export function ReviewFileCardHeader({
               )}
               {itemLabel === "File" && (
                 <span
-                  className={`text-fog pointer-events-auto whitespace-nowrap tabular-nums ${PINNED_DETAIL}`}
+                  className={`text-fog pointer-events-auto whitespace-nowrap tabular-nums @max-md/review-pane:hidden ${PINNED_DETAIL}`}
                   title={
                     fileSizeBytes != null
                       ? `${deleted ? "Last version before removal" : "File size"}: ${fileSizeBytes.toLocaleString("en-US")} bytes`
@@ -625,6 +632,7 @@ export function ReviewFileUnitMarker({
     range.endLine > range.startLine
       ? `L${range.startLine}–${range.endLine}`
       : `L${range.startLine}`;
+  const branches = unitBranchLabel(member);
   const details = (
     <span className="order-last flex basis-full items-center gap-2 pl-7 @lg:order-none @lg:basis-auto @lg:pl-0">
       <span className="text-fog shrink-0 font-mono text-[9px]">
@@ -644,6 +652,14 @@ export function ReviewFileUnitMarker({
           title="Changes owned by this unit, including changes further down in its body"
         >
           {countLabel(member.changedLineCount, "changed line")}
+        </span>
+      )}
+      {branches && (
+        <span
+          className="text-fog shrink-0 text-[9px]"
+          title="Conditions, loops, cases and error handlers to follow in this unit"
+        >
+          {branches}
         </span>
       )}
     </span>

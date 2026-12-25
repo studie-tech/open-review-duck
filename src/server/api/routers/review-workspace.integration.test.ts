@@ -51,6 +51,7 @@ describe("review workspace payload", () => {
           "changeType",
           "changedLineCount",
           "changedSinceSignOff",
+          "complexity",
           "dependencies",
           "depth",
           "endLine",

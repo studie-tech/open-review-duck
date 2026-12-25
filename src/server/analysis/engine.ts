@@ -50,9 +50,9 @@ import type {
   SupportedLanguage,
 } from "./types";
 
-// A file's closing newline is not a changed line, and a comment a new file adds
-// outside its declarations is a card of its own, so stored units rebuild.
-export const CURRENT_ANALYSIS_VERSION = 49;
+// Stored units rebuild whenever this changes. Their complexity counts the
+// branches of every language with a parser of its own.
+export const CURRENT_ANALYSIS_VERSION = 50;
 
 type CountedUnit = Omit<AnalyzedUnit, "depth" | "reviewOrder">;
 
@@ -1242,6 +1242,7 @@ function absorbNewDeclarationMembers(
       return {
         ...unit,
         endLine: unit.bodyEndLine,
+        complexity: unit.bodyComplexity ?? unit.complexity,
         source,
         contentHash: sha256(source),
         semanticHash: sha256(
@@ -1803,7 +1804,10 @@ function mergeConceptUnits(file: SourceFile, members: UnitSymbolProfile[]) {
         .join("\0")}`,
     ),
     changeType,
-    complexity: members.reduce((total, { unit }) => total + unit.complexity, 0),
+    complexity: members.reduce(
+      (total, { unit }) => total + unit.complexity - 1,
+      1,
+    ),
     dependencies: [
       ...new Set(members.flatMap(({ unit }) => unit.dependencies)),
     ].filter((dependency) => !memberKeys.includes(dependency)),

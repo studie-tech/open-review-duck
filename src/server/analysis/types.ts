@@ -234,6 +234,8 @@ export interface AnalyzedUnit {
    * there are no separate members to sign off — only the one new thing.
    */
   bodyEndLine?: number;
+  /** The complexity of such a declaration together with its members. */
+  bodyComplexity?: number;
   /**
    * Marks a range the analyzer invented rather than a declaration it found.
    *

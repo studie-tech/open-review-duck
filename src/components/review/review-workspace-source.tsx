@@ -5,6 +5,7 @@ import {
   ChevronDown,
   Columns2,
   FileCode2,
+  FoldVertical,
 } from "lucide-react";
 import {
   Fragment,
@@ -20,6 +21,7 @@ import { toast } from "sonner";
 import { ShortcutHint } from "~/components/command-center";
 import { Button } from "~/components/ui/button";
 import type { KeyboardShortcut } from "~/lib/keyboard-shortcuts";
+import { countLabel } from "~/lib/plural";
 import type { MarkdownReviewView } from "~/lib/review-files";
 import {
   formatReviewSourceBytes,
@@ -31,6 +33,7 @@ import {
 } from "~/lib/review-source-display";
 import { currentChangedLineIndexes } from "~/lib/side-by-side-diff";
 import { useHighlightedSource } from "~/lib/syntax-highlighting";
+import { SIMPLE_UNIT_MAX_LINES } from "~/lib/unit-complexity";
 import { cn } from "~/lib/utils";
 import type { RouterOutputs } from "~/trpc/react";
 import { HighlightedTokens } from "./highlighted-tokens";
@@ -838,18 +841,44 @@ export function ReviewUnitViewOptions({
   fullFileVisible,
   importsDisabled = false,
   fullFileDisabled = false,
+  simpleUnitCount = 0,
+  simpleUnitsFolded = false,
   onToggleImports,
   onToggleFullFile,
+  onToggleSimpleUnits,
 }: {
   importsVisible: boolean;
   fullFileVisible: boolean;
   importsDisabled?: boolean;
   fullFileDisabled?: boolean;
+  /** How many units of the file are short and run straight through. */
+  simpleUnitCount?: number;
+  simpleUnitsFolded?: boolean;
   onToggleImports: () => void;
   onToggleFullFile: () => void;
+  onToggleSimpleUnits?: () => void;
 }) {
   return (
     <span className="flex items-center gap-1 font-sans">
+      {onToggleSimpleUnits && simpleUnitCount > 0 && (
+        <button
+          type="button"
+          aria-pressed={simpleUnitsFolded}
+          aria-label={`Fold ${countLabel(simpleUnitCount, "simple unit")}`}
+          title={`Fold units with at most ${SIMPLE_UNIT_MAX_LINES} changed lines and no branches, in every file`}
+          onClick={onToggleSimpleUnits}
+          className={cn(
+            "flex h-6 items-center gap-1 rounded-md border px-1.5 text-[9px] transition",
+            simpleUnitsFolded
+              ? "border-cyan/35 bg-cyan/10 text-cyan"
+              : "border-line text-fog hover:border-cyan/25 hover:text-cyan",
+          )}
+        >
+          <FoldVertical className="size-3" aria-hidden="true" />
+          <span className="hidden xl:inline">Fold simple</span>
+          <span className="tabular-nums">{simpleUnitCount}</span>
+        </button>
+      )}
       <button
         type="button"
         aria-pressed={importsVisible}
