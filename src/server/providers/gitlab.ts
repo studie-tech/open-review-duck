@@ -677,6 +677,42 @@ export class GitLabProvider implements PullRequestProvider {
     return { externalId: discussion.id };
   }
 
+  /** Posts a merge-request note, which GitLab never counts as unresolved. */
+  async createPullRequestComment(input: {
+    repositoryExternalId: string;
+    pullRequestNumber: number;
+    body: string;
+  }) {
+    const note = await providerFetch<GitLabDiscussionNote>(
+      this.name,
+      `${this.apiUrl}/projects/${encodeURIComponent(input.repositoryExternalId)}/merge_requests/${input.pullRequestNumber}/notes`,
+      {
+        method: "POST",
+        headers: { ...this.headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ body: input.body }),
+      },
+    );
+    return { externalId: String(note.id) };
+  }
+
+  /** Rewrites one GitLab merge-request note. */
+  async editPullRequestComment(input: {
+    repositoryExternalId: string;
+    pullRequestNumber: number;
+    commentExternalId: string;
+    body: string;
+  }) {
+    await providerFetch<GitLabDiscussionNote>(
+      this.name,
+      `${this.apiUrl}/projects/${encodeURIComponent(input.repositoryExternalId)}/merge_requests/${input.pullRequestNumber}/notes/${encodeURIComponent(input.commentExternalId)}`,
+      {
+        method: "PUT",
+        headers: { ...this.headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ body: input.body }),
+      },
+    );
+  }
+
   /** Publishes a note inside an existing GitLab merge-request discussion. */
   async replyToInlineThread(input: {
     repositoryExternalId: string;

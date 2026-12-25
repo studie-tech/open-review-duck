@@ -3653,3 +3653,110 @@ describe("pull request file commits", () => {
     ]);
   });
 });
+
+describe("pull request comments", () => {
+  const comment = {
+    repositoryExternalId: "42",
+    pullRequestNumber: 7,
+    body: "Summary",
+  };
+
+  /** Answers every request with one body and returns what was requested. */
+  function answerWith(body: unknown) {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => Response.json(body));
+    vi.stubGlobal("fetch", fetchMock);
+    return () =>
+      fetchMock.mock.calls.map(([url, init]) => ({
+        url: String(url),
+        method: init?.method,
+        body: JSON.parse(String(init?.body)) as unknown,
+      }));
+  }
+
+  it("keeps GitHub's in the conversation rather than on a line", async () => {
+    const requests = answerWith({ id: 71 });
+    const provider = new GitHubProvider("token");
+    await expect(provider.createPullRequestComment(comment)).resolves.toEqual({
+      externalId: "71",
+    });
+    await provider.editPullRequestComment({
+      ...comment,
+      commentExternalId: "71",
+      body: "Updated",
+    });
+    expect(requests()).toEqual([
+      {
+        url: "https://api.github.com/repositories/42/issues/7/comments",
+        method: "POST",
+        body: { body: "Summary" },
+      },
+      {
+        url: "https://api.github.com/repositories/42/issues/comments/71",
+        method: "PATCH",
+        body: { body: "Updated" },
+      },
+    ]);
+  });
+
+  it("posts GitLab's as a note that needs no resolution", async () => {
+    const requests = answerWith({ id: 71 });
+    const provider = new GitLabProvider("token");
+    await expect(provider.createPullRequestComment(comment)).resolves.toEqual({
+      externalId: "71",
+    });
+    await provider.editPullRequestComment({
+      ...comment,
+      commentExternalId: "71",
+      body: "Updated",
+    });
+    expect(requests()).toEqual([
+      {
+        url: "https://gitlab.com/api/v4/projects/42/merge_requests/7/notes",
+        method: "POST",
+        body: { body: "Summary" },
+      },
+      {
+        url: "https://gitlab.com/api/v4/projects/42/merge_requests/7/notes/71",
+        method: "PUT",
+        body: { body: "Updated" },
+      },
+    ]);
+  });
+
+  it("opens Azure DevOps's in a closed thread so it blocks nothing", async () => {
+    const requests = answerWith({ id: 71 });
+    const provider = new AzureDevOpsProvider(
+      "token",
+      "https://dev.azure.com/acme",
+    );
+    await expect(provider.createPullRequestComment(comment)).resolves.toEqual({
+      externalId: "71",
+    });
+    await provider.editPullRequestComment({
+      ...comment,
+      commentExternalId: "71",
+      body: "Updated",
+    });
+    const threads =
+      "https://dev.azure.com/acme/_apis/git/repositories/42/pullRequests/7/threads";
+    expect(requests()).toEqual([
+      {
+        url: `${threads}?api-version=7.1`,
+        method: "POST",
+        body: {
+          comments: [
+            { parentCommentId: 0, content: "Summary", commentType: 1 },
+          ],
+          status: 4,
+        },
+      },
+      {
+        url: `${threads}/71/comments/1?api-version=7.1`,
+        method: "PATCH",
+        body: { content: "Updated" },
+      },
+    ]);
+  });
+});

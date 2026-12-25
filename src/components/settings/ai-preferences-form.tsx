@@ -15,6 +15,7 @@ interface AiPreferenceValues {
   mode: AssistanceMode;
   reviewPullRequests: boolean;
   autoPublishFindings: boolean;
+  publishReviewSummary: boolean;
   maxReviewTokensInput: string;
 }
 
@@ -22,6 +23,7 @@ interface InitialAiPreferences {
   mode: AssistanceMode;
   reviewPullRequests: boolean;
   autoPublishFindings: boolean;
+  publishReviewSummary: boolean;
   maxReviewTokens: number | null;
 }
 
@@ -38,6 +40,7 @@ type AiPreferencesDeployment =
       introduction: string;
       deepReviewDescription: { available: string; unavailable: string };
       autoPublishDescription: { available: string; unavailable: string };
+      reviewSummaryDescription: { available: string; unavailable: string };
       tokenCapDescription: string;
     }
   | {
@@ -45,6 +48,7 @@ type AiPreferencesDeployment =
       introduction: string;
       deepReviewDescription: { available: string; unavailable: string };
       autoPublishDescription: { available: string; unavailable: string };
+      reviewSummaryDescription: { available: string; unavailable: string };
       tokenCapDescription: string;
       unavailableBadge: string;
     };
@@ -58,6 +62,7 @@ export function useAiPreferenceDraft(initial: InitialAiPreferences) {
     mode: initial.mode,
     reviewPullRequests: initial.reviewPullRequests,
     autoPublishFindings: initial.autoPublishFindings,
+    publishReviewSummary: initial.publishReviewSummary,
     maxReviewTokensInput: initial.maxReviewTokens?.toString() ?? "",
   });
   const maxReviewTokens = parseOptionalReviewTokenCap(
@@ -67,6 +72,7 @@ export function useAiPreferenceDraft(initial: InitialAiPreferences) {
     values.mode !== initial.mode ||
     values.reviewPullRequests !== initial.reviewPullRequests ||
     values.autoPublishFindings !== initial.autoPublishFindings ||
+    values.publishReviewSummary !== initial.publishReviewSummary ||
     maxReviewTokens.cap !== initial.maxReviewTokens;
 
   return { values, setValues, maxReviewTokens, dirty };
@@ -211,6 +217,42 @@ export function AiPreferencesForm({
               onValuesChange({
                 ...values,
                 autoPublishFindings: checked,
+              })
+            }
+          />
+        </div>
+
+        <div
+          className={cn(
+            "grid grid-cols-[minmax(0,1fr)_auto] items-start gap-4 px-5 py-5 sm:gap-6 sm:px-6",
+            !deepReviewAvailable && "bg-surface-subtle/60",
+          )}
+        >
+          <div className="min-w-0">
+            <p className="flex flex-wrap items-center gap-2">
+              <span className="text-cloud text-sm font-medium">
+                Post a review summary
+              </span>
+              {deployment.kind === "saas" && !deepReviewAvailable && (
+                <Badge className="border-violet/25 bg-violet/10 text-violet">
+                  {deployment.unavailableBadge}
+                </Badge>
+              )}
+            </p>
+            <p className="text-mist mt-1 text-xs leading-5">
+              {deepReviewAvailable
+                ? deployment.reviewSummaryDescription.available
+                : deployment.reviewSummaryDescription.unavailable}
+            </p>
+          </div>
+          <Switch
+            label="Post a review summary"
+            checked={values.publishReviewSummary}
+            disabled={!deepReviewAvailable || pending}
+            onCheckedChange={(checked) =>
+              onValuesChange({
+                ...values,
+                publishReviewSummary: checked,
               })
             }
           />

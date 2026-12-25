@@ -27,6 +27,7 @@ const freeConfiguration: SaasConfiguration = {
   managedModels: ["provider/model"],
   reviewPullRequests: false,
   autoPublishFindings: false,
+  publishReviewSummary: false,
   maxReviewTokens: null,
   deepReviewAvailable: false,
   ready: true,
@@ -191,6 +192,7 @@ describe("SaasAiSettings", () => {
       mode: "automatic",
       reviewPullRequests: false,
       autoPublishFindings: false,
+      publishReviewSummary: false,
       maxReviewTokens: null,
     });
     expect(mocks.configurationInvalidate).toHaveBeenCalledOnce();
@@ -237,6 +239,21 @@ describe("SaasAiSettings", () => {
     expect(
       screen.getByText(/One agent per file across a whole branch/),
     ).toHaveTextContent("so these are by far the largest use");
+  });
+
+  it("saves the review summary preference", async () => {
+    const user = userEvent.setup();
+    renderSaasSettings({ configuration: { deepReviewAvailable: true } });
+    await user.click(
+      screen.getByRole("checkbox", { name: "Post a review summary" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Save preferences" }));
+    expect(mocks.save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        autoPublishFindings: false,
+        publishReviewSummary: true,
+      }),
+    );
   });
 
   it("saves the automatic publish preference", async () => {

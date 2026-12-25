@@ -223,6 +223,11 @@ then reviews every new revision it prepares, without waiting for someone to open
 the pull request. Drafts wait until they are ready, and after five automatic
 reviews in a row a pull request waits until you start one yourself.
 
+Two more settings decide what a finished review posts to the pull request:
+findings can be published as inline comments, and a summary comment can list
+them in one place. Each later review updates that same comment. Both are off
+until you turn them on.
+
 Local installations can use Ollama, a local OpenAI-compatible server, OpenAI,
 OpenRouter, OpenCode Zen, Amazon Bedrock, or Azure AI Foundry with your own key.
 Those settings and credentials remain encrypted on the local volume.

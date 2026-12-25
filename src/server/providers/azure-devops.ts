@@ -797,6 +797,51 @@ export class AzureDevOpsProvider implements PullRequestProvider {
     return { externalId: String(thread.id) };
   }
 
+  /**
+   * Posts a comment in a closed thread of its own.
+   *
+   * Azure DevOps can require every thread to be resolved before completion,
+   * and a comment that asks for no answer must not hold the pull request up.
+   */
+  async createPullRequestComment(input: {
+    repositoryExternalId: string;
+    pullRequestNumber: number;
+    body: string;
+  }) {
+    const thread = await providerFetch<AzureThread>(
+      this.name,
+      `${this.organizationUrl}/_apis/git/repositories/${input.repositoryExternalId}/pullRequests/${input.pullRequestNumber}/threads?api-version=7.1`,
+      {
+        method: "POST",
+        headers: { ...this.headers, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          comments: [
+            { parentCommentId: 0, content: input.body, commentType: 1 },
+          ],
+          status: 4,
+        }),
+      },
+    );
+    return { externalId: String(thread.id) };
+  }
+
+  /** Rewrites the comment that opened one of those threads. */
+  async editPullRequestComment(input: {
+    repositoryExternalId: string;
+    pullRequestNumber: number;
+    commentExternalId: string;
+    body: string;
+  }) {
+    // Azure DevOps numbers the comments of each thread from one.
+    await this.editInlineComment({
+      repositoryExternalId: input.repositoryExternalId,
+      pullRequestNumber: input.pullRequestNumber,
+      threadExternalId: input.commentExternalId,
+      commentExternalId: "1",
+      body: input.body,
+    });
+  }
+
   /** Publishes a reply inside an existing Azure DevOps pull-request thread. */
   async replyToInlineThread(input: {
     repositoryExternalId: string;

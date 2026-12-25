@@ -139,6 +139,7 @@ export const aiRouter = createTRPCRouter({
       reviewPullRequests:
         preference?.reviewPullRequests ?? workspace.aiReviewEnabled,
       autoPublishFindings: preference?.autoPublishFindings ?? false,
+      publishReviewSummary: preference?.publishReviewSummary ?? false,
       maxReviewTokens: preference?.maxReviewTokens ?? null,
       // Both review entry points read this: the Review button and the
       // auto-start effect that fires on every pull-request page load. Without
@@ -369,6 +370,9 @@ export const aiRouter = createTRPCRouter({
         ...(input.autoPublishFindings !== undefined && {
           autoPublishFindings: input.autoPublishFindings,
         }),
+        ...(input.publishReviewSummary !== undefined && {
+          publishReviewSummary: input.publishReviewSummary,
+        }),
         ...(input.maxReviewTokens !== undefined && {
           maxReviewTokens: input.maxReviewTokens,
         }),
@@ -412,6 +416,9 @@ export const aiRouter = createTRPCRouter({
         mode: input.mode,
         reviewPullRequests: input.reviewPullRequests,
         autoPublishFindings: input.autoPublishFindings,
+        ...(input.publishReviewSummary !== undefined && {
+          publishReviewSummary: input.publishReviewSummary,
+        }),
         maxReviewTokens: input.maxReviewTokens ?? null,
       };
       await ctx.db

@@ -15,6 +15,7 @@ import {
 import { finalizeDeepReview } from "~/server/review/deep/finalize";
 import { sealReviewPlan } from "~/server/review/deep/plan";
 import { sanitizeReason } from "~/server/review/deep/redaction";
+import { publishReviewSummary } from "~/server/review/deep/review-summary";
 import { ensureDeepReviewSurveyItem } from "~/server/review/deep/survey";
 import { ensureWorkflowRunLink, openWorkflowMirror } from "./run-link";
 
@@ -163,6 +164,7 @@ async function completeDeepReviewRun(
     options,
   );
   await publishCompletedDeepReviewFindings(parentJobId);
+  await publishCompletedReviewSummary(parentJobId);
   try {
     await reviewRevisionPublishedMeanwhile(parentJobId);
   } catch {
@@ -198,6 +200,13 @@ async function publishCompletedDeepReviewFindings(parentJobId: string) {
   "use step";
 
   return await autoPublishDeepReviewFindings(db, parentJobId);
+}
+
+/** Brings the pull request's summary comment up to date when it is wanted. */
+async function publishCompletedReviewSummary(parentJobId: string) {
+  "use step";
+
+  return await publishReviewSummary(db, parentJobId);
 }
 
 /**

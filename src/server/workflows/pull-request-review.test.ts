@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   ensureDeepReviewSurveyItem: vi.fn(async () => "survey-item"),
   runDeepReviewDedupe: vi.fn(async () => ({ mergedCount: 0, rejected: false })),
   finalizeDeepReview: vi.fn(),
+  publishReviewSummary: vi.fn(),
   startAutomaticReview: vi.fn(),
   reviewScope: "pull_request",
   autoPublishDeepReviewFindings: vi.fn(async () => ({
@@ -78,6 +79,9 @@ vi.mock("~/server/review/deep/auto-publish", () => ({
 }));
 vi.mock("~/server/review/automatic-review", () => ({
   startAutomaticReview: mocks.startAutomaticReview,
+}));
+vi.mock("~/server/review/deep/review-summary", () => ({
+  publishReviewSummary: mocks.publishReviewSummary,
 }));
 vi.mock("./run-link", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./run-link")>()),
@@ -191,8 +195,15 @@ describe("pullRequestReviewWorkflow", () => {
         pullRequestNumber: 42,
       }),
     );
-    expect(mocks.startAutomaticReview).toHaveBeenCalledAfter(
+    expect(mocks.publishReviewSummary).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      parentJobId,
+    );
+    expect(mocks.publishReviewSummary).toHaveBeenCalledAfter(
       mocks.autoPublishDeepReviewFindings,
+    );
+    expect(mocks.startAutomaticReview).toHaveBeenCalledAfter(
+      mocks.publishReviewSummary,
     );
   });
 

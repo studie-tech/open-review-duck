@@ -246,6 +246,13 @@
       "when": 1798196523133,
       "tag": "0034_automatic_reviews",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1798197335877,
+      "tag": "0035_review_summary_comment",
+      "breakpoints": true
     }
   ]
 }

@@ -1136,6 +1136,42 @@ export class GitHubProvider implements PullRequestProvider {
     return { externalId: String(comment.id) };
   }
 
+  /** Posts a conversation comment, which GitHub keeps on the PR's issue. */
+  async createPullRequestComment(input: {
+    repositoryExternalId: string;
+    pullRequestNumber: number;
+    body: string;
+  }) {
+    const comment = await providerFetch<GitHubIssueComment>(
+      this.name,
+      `${this.apiUrl}/repositories/${input.repositoryExternalId}/issues/${input.pullRequestNumber}/comments`,
+      {
+        method: "POST",
+        headers: { ...this.headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ body: input.body }),
+      },
+    );
+    return { externalId: String(comment.id) };
+  }
+
+  /** Rewrites one GitHub conversation comment. */
+  async editPullRequestComment(input: {
+    repositoryExternalId: string;
+    pullRequestNumber: number;
+    commentExternalId: string;
+    body: string;
+  }) {
+    await providerFetch<GitHubIssueComment>(
+      this.name,
+      `${this.apiUrl}/repositories/${input.repositoryExternalId}/issues/comments/${encodeURIComponent(input.commentExternalId)}`,
+      {
+        method: "PATCH",
+        headers: { ...this.headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ body: input.body }),
+      },
+    );
+  }
+
   /** Reads paginated general PR comments and non-empty submitted review summaries. */
   async listPullRequestComments(
     repositoryExternalId: string,

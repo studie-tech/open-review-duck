@@ -72,6 +72,12 @@ const localPreferenceDeployment = {
     unavailable:
       "Automatic publishing needs a pull-request review this deployment cannot run.",
   },
+  reviewSummaryDescription: {
+    available:
+      "Keep one comment on the pull request that lists what the latest review found. Each review updates it.",
+    unavailable:
+      "A review summary needs a pull-request review this deployment cannot run.",
+  },
   tokenCapDescription: "Optional cap on one review. Leave empty for no limit.",
 } as const;
 
@@ -807,6 +813,7 @@ export function LocalAiSettings({
                   mode: preferences.values.mode,
                   reviewPullRequests: preferences.values.reviewPullRequests,
                   autoPublishFindings: preferences.values.autoPublishFindings,
+                  publishReviewSummary: preferences.values.publishReviewSummary,
                   maxReviewTokens: preferences.maxReviewTokens.cap,
                 }),
             }}
