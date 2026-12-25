@@ -363,6 +363,11 @@ import {
 } from "./review-workspace-source";
 import { liveConceptStatus } from "./review-workspace-stream";
 import {
+  ScanResultList,
+  ScanResultNotes,
+  useScanResults,
+} from "./scan-results";
+import {
   SourceLineWindow,
   WORKSPACE_SOURCE_ROW_HEIGHT_PX,
 } from "./source-line-window";
@@ -3850,9 +3855,21 @@ export function ReviewWorkspace({
     { refetchInterval: reviewRunning ? 4_000 : false },
   );
   const deepReviewFindings = deepReview.data?.findings;
+  const scanResults = useScanResults({
+    activePath: activeUnit?.path,
+    activeUnitId,
+    openUnit: openOutlineUnit,
+    pullRequestId: initialData.pullRequest.id,
+  });
   const unitsWithFindings = useMemo(
-    () => new Set(deepReviewFindings?.map(({ unitId }) => unitId)),
-    [deepReviewFindings],
+    () =>
+      new Set(
+        [
+          ...(deepReviewFindings ?? []),
+          ...(scanResults.scan?.results ?? []),
+        ].map(({ unitId }) => unitId),
+      ),
+    [deepReviewFindings, scanResults.scan],
   );
   const simpleUnitIds = useMemo(
     () =>
@@ -4345,6 +4362,7 @@ export function ReviewWorkspace({
             </article>
           );
         })}
+        <ScanResultNotes results={scanResults.byLine.get(lineNumber)} />
         {/* The model's claim reads above the human conversation about it. */}
         {lineDeepFindings
           .filter(
@@ -9185,6 +9203,7 @@ export function ReviewWorkspace({
                   </Button>
                 </div>
               )}
+            <ScanResultList onOpen={scanResults.open} scan={scanResults.scan} />
             {renderDeepReviewPanel()}
             {/* Rendered while loading too, so the sections below keep their place. */}
             {(aiUsage.data ? aiUsage.data.runs > 0 : aiUsage.isPending) && (

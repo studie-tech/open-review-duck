@@ -12,6 +12,7 @@ import { mergeCheckRouter } from "./routers/merge-check";
 import { providerRouter } from "./routers/provider";
 import { repoReviewsRouter } from "./routers/repo-reviews";
 import { reviewRouter } from "./routers/review";
+import { scanRouter } from "./routers/scan";
 import { teamRouter } from "./routers/team";
 import { workspaceRouter } from "./routers/workspace";
 
@@ -27,6 +28,7 @@ export const appRouter = createTRPCRouter({
   provider: providerRouter,
   repoReviews: repoReviewsRouter,
   review: reviewRouter,
+  scan: scanRouter,
   team: teamRouter,
   workspace: workspaceRouter,
 });

@@ -31,6 +31,10 @@ vi.mock("./review-check-settings", () => ({
   ReviewCheckSettings: () => null,
 }));
 
+vi.mock("./scan-settings", () => ({
+  ScanSettings: () => null,
+}));
+
 vi.mock("./repository-learnings", () => ({
   RepositoryLearnings: () => null,
 }));

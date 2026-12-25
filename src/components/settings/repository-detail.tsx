@@ -34,6 +34,7 @@ import {
 import { RepositoryData, type RetentionLimits } from "./repository-data";
 import { RepositoryLearnings } from "./repository-learnings";
 import { ReviewCheckSettings } from "./review-check-settings";
+import { ScanSettings } from "./scan-settings";
 
 const intakeOptions: Array<{
   mode: IntakeMode;
@@ -374,6 +375,8 @@ export function RepositoryDetail({
           repository={repository}
         />
       </fieldset>
+
+      <ScanSettings key={`scan-${repository.id}`} repository={repository} />
 
       {!manual && <DashboardSyncPanel synchronizing={synchronizing} />}
 

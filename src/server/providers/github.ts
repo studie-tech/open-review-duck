@@ -12,8 +12,15 @@ import {
 import { githubViewerCanMerge } from "~/lib/provider-permission-recovery";
 import { providerAccountIds } from "~/lib/pull-request-involvement";
 import { normalizePullRequestLabels } from "~/lib/pull-request-labels";
+import {
+  type ScanLevel,
+  type ScanResult,
+  shortened,
+  webAddress,
+} from "~/lib/scan-result";
 import { providerConnectionErrorMessage } from "./connection-error";
 import {
+  optionalProviderFetch,
   permissionAwareProviderFetch,
   providerBytes,
   providerFetch,
@@ -205,7 +212,14 @@ interface GitHubCheckRun {
   status: string;
   conclusion: string | null;
   html_url?: string | null;
-  output?: { title?: string | null };
+  output?: { title?: string | null; annotations_count?: number };
+}
+interface GitHubCheckAnnotation {
+  path: string;
+  start_line: number;
+  annotation_level: string | null;
+  title: string | null;
+  message: string | null;
 }
 interface GitHubCheckRuns {
   check_runs: GitHubCheckRun[];
@@ -266,6 +280,16 @@ const MAX_PROVIDER_PAGES = 100;
 const MAX_PROVIDER_ITEMS = 20_000;
 const GITHUB_GRAPHQL_BATCH_MAXIMUM_FILES = 50;
 const GITHUB_GRAPHQL_BATCH_MAXIMUM_BYTES = 6_000_000;
+/** Check runs of one commit whose annotations are read. */
+const ANNOTATED_CHECK_RUNS = 20;
+const ANNOTATION_LENGTH = 1_000;
+
+/** Reads the levels GitHub gives annotations on the scale of scan results. */
+const annotationLevels: Readonly<Record<string, ScanLevel>> = {
+  failure: "error",
+  warning: "warning",
+  notice: "note",
+};
 
 export class GitHubProvider implements PullRequestProvider {
   readonly name = "github" as const;
@@ -727,6 +751,50 @@ export class GitHubProvider implements PullRequestProvider {
       mergeActionLabel: "Merge",
       hasMergePermission,
     });
+  }
+
+  /** Lists the annotations of the check runs that finished on a commit. */
+  async listCheckAnnotations(repositoryExternalId: string, headSha: string) {
+    const repository = `${this.apiUrl}/repositories/${repositoryExternalId}`;
+    const checkRuns = await optionalProviderFetch<GitHubCheckRuns>(
+      this.name,
+      `${repository}/commits/${encodeURIComponent(headSha)}/check-runs?per_page=100`,
+      { headers: this.headers },
+    );
+    const annotated = (checkRuns?.check_runs ?? [])
+      .filter(
+        ({ output, status }) =>
+          status === "completed" && (output?.annotations_count ?? 0) > 0,
+      )
+      .slice(0, ANNOTATED_CHECK_RUNS);
+    return mapWithLimit(annotated, 4, async ({ html_url, id, name }) => ({
+      tool: name,
+      category: "",
+      results: (
+        (await optionalProviderFetch<GitHubCheckAnnotation[]>(
+          this.name,
+          `${repository}/check-runs/${id}/annotations?per_page=100`,
+          { headers: this.headers },
+        )) ?? []
+      ).flatMap((annotation): ScanResult[] => {
+        const message = annotation.message?.trim() || annotation.title?.trim();
+        return message
+          ? [
+              {
+                rule: annotation.message?.trim()
+                  ? annotation.title?.trim() || null
+                  : null,
+                level:
+                  annotationLevels[annotation.annotation_level ?? ""] ?? "note",
+                message: shortened(message, ANNOTATION_LENGTH),
+                path: annotation.path,
+                line: annotation.start_line,
+                helpUrl: webAddress(html_url),
+              },
+            ]
+          : [];
+      }),
+    }));
   }
 
   /** Publishes a GitHub draft using its immutable GraphQL node identity. */

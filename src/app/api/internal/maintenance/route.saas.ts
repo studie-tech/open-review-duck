@@ -13,6 +13,7 @@ import {
   reconcileRepositoryBranchMonitors,
 } from "~/server/repo-reviews/reconcile";
 import { reconcileReviewStats } from "~/server/review/experience";
+import { pruneExpiredScanReports } from "~/server/review/scan-results";
 import { hasBearerToken } from "~/server/security/bearer-token";
 import { pruneExpiredRateLimits } from "~/server/security/rate-limit";
 import { pruneUnlistedUnitVersions } from "~/server/sync/retention";
@@ -51,6 +52,7 @@ export async function POST(request: NextRequest) {
     unitVersions: () => pruneUnlistedUnitVersions(db, deadline),
     reviewStats: () => reconcileReviewStats(db, { deadline }),
     rateLimits: () => pruneExpiredRateLimits(db),
+    scanReports: () => pruneExpiredScanReports(db),
     streamLeases: () => pruneExpiredAiStreamLeases(db),
     sourceObjects: () => pruneOrphanSourceBlobsAndDrain(db),
     modelCatalog: () => synchronizeOpenRouterCatalog(db),
