@@ -45,6 +45,23 @@ describe("ProviderCommentBody", () => {
     expect(screen.getByText("Inspect the shared key")).toBeInTheDocument();
   });
 
+  it.each(["placeholder", "preview"] as const)(
+    "leaves decorative icons out of a %s",
+    (imageMode) => {
+      render(
+        <ProviderCommentBody
+          imageMode={imageMode}
+          body={
+            '<img src="https://example.com/major.svg" width="16" alt=""> Major'
+          }
+        />,
+      );
+      expect(screen.getByText("Major")).toBeInTheDocument();
+      expect(screen.queryByRole("img")).toBeNull();
+      expect(screen.queryByText("Attached image")).toBeNull();
+    },
+  );
+
   it.each([
     ["GitHub", "suggestion"],
     ["GitLab", "suggestion:-0+2"],

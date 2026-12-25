@@ -386,6 +386,84 @@ describe("ReviewDiscussionsPanel", () => {
     ).toHaveValue("");
   });
 
+  it("filters and ranks what review bots report by severity", async () => {
+    const user = userEvent.setup();
+    /** Builds a conversation a review bot started with one severity. */
+    const botThread = (externalId: string, severity: string, minute: number) =>
+      discussion({
+        externalId,
+        path: `src/${externalId}.ts`,
+        comments: [
+          {
+            ...baseComment,
+            externalId: `${externalId}-comment`,
+            author: "coderabbitai[bot]",
+            authorIsBot: true,
+            body: `_🎯 Correctness_ | _${severity}_\n\n**Fix ${externalId}.**\n\nDetails.`,
+            createdAt: `2026-07-20T11:0${minute}:00Z`,
+          },
+        ],
+      });
+    render(
+      <ReviewDiscussionsPanel
+        loading={false}
+        pullRequest={pullRequest}
+        threads={[
+          discussion(),
+          botThread("cache", "🟡 Minor", 2),
+          botThread("lock", "🔴 Critical", 1),
+        ]}
+        onClose={vi.fn()}
+        onOpenThread={vi.fn()}
+        onRefresh={vi.fn()}
+      />,
+    );
+    /** Reads the listed conversations from top to bottom. */
+    const listed = () =>
+      within(screen.getByRole("list", { name: "Discussion threads" }))
+        .getAllByRole("button")
+        .map((row) => row.textContent);
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "Sort discussions" }),
+      "severity",
+    );
+    expect(listed()).toEqual([
+      expect.stringMatching(/Fix lock.*critical.*CodeRabbit/),
+      expect.stringMatching(/Fix cache.*medium.*CodeRabbit/),
+      expect.stringContaining("Maya"),
+    ]);
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "Filter discussions by severity" }),
+      "high",
+    );
+    expect(listed()).toEqual([expect.stringContaining("Fix lock")]);
+
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
+    await user.click(screen.getByRole("button", { name: "Hide bots" }));
+    expect(listed()).toEqual([expect.stringContaining("Maya")]);
+  });
+
+  it("offers no bot filters when only people take part", () => {
+    render(
+      <ReviewDiscussionsPanel
+        loading={false}
+        pullRequest={pullRequest}
+        threads={[discussion()]}
+        onClose={vi.fn()}
+        onOpenThread={vi.fn()}
+        onRefresh={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Hide bots" })).toBeNull();
+    expect(
+      screen.queryByRole("combobox", {
+        name: "Filter discussions by severity",
+      }),
+    ).toBeNull();
+  });
+
   it("opens an image preview and closes only the preview on Escape", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();

@@ -33,6 +33,23 @@ describe("providerCommentHasImages", () => {
     ).toBe(false);
   });
 
+  it("excludes an icon that says nothing, but keeps a small labelled image", () => {
+    const icon = 'src="https://example.com/icon.svg" width="16" height="16"';
+    expect(providerCommentHasImages(`<img ${icon} alt=""> Major`)).toBe(false);
+    expect(providerCommentHasImages(`<img ${icon} alt="Login">`)).toBe(true);
+    expect(providerCommentHasImages(`<img ${icon} alt=Login>`)).toBe(true);
+    expect(
+      providerCommentHasImages(
+        '<img src="https://example.com/result.png" data-width="16" alt="">',
+      ),
+    ).toBe(true);
+    expect(
+      providerCommentHasImages(
+        '<img src="https://example.com/result.png" width="25%" alt="">',
+      ),
+    ).toBe(true);
+  });
+
   it("includes relative and reference attachments but ignores fenced examples", () => {
     expect(providerCommentHasImages("![Result](/uploads/abc/result.png)")).toBe(
       true,

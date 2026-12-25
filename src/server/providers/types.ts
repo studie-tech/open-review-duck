@@ -79,6 +79,8 @@ interface ProviderReviewComment {
   body: string;
   author: string;
   authorAvatarUrl?: string;
+  /** Set when the provider marks the account as an app or an access token. */
+  authorIsBot?: boolean;
   createdAt: string;
   webUrl?: string;
 }
@@ -90,6 +92,8 @@ export interface ProviderPullRequestComment {
   body: string;
   author: string;
   authorAvatarUrl?: string;
+  /** Set when the provider marks the account as an app or an access token. */
+  authorIsBot?: boolean;
   createdAt: string;
   webUrl?: string;
 }

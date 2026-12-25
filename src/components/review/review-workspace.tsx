@@ -99,6 +99,7 @@ import {
   pullRequestEnded,
 } from "~/lib/provider-lifecycle";
 import { ARCHIVE_AFTER_DAYS } from "~/lib/review-archive";
+import { threadBotFinding } from "~/lib/review-bots";
 import {
   FILES_VIEWER_PAGE_SIZE,
   FILES_VIEWER_PREFETCH_RADIUS,
@@ -203,9 +204,9 @@ import {
   findingCategories,
   findingSeverities,
   findingSeverityChipLabel,
-  findingSeverityStyle,
   reviewFailureClassCopy,
 } from "./deep-review-findings";
+import { findingSeverityStyle } from "./finding-severity-badge";
 import { HighlightedTokens } from "./highlighted-tokens";
 import {
   MergedReviewFooter,
@@ -4411,6 +4412,13 @@ export function ReviewWorkspace({
     () => overviewFindings(deepReviewFindings),
     [deepReviewFindings],
   );
+  const openBotFindings = useMemo(
+    () =>
+      providerConversations.data?.threads
+        .filter(isOpenProviderDiscussion)
+        .flatMap((thread) => threadBotFinding(thread) ?? []) ?? [],
+    [providerConversations.data?.threads],
+  );
   const mergeRisk = useMemo(
     () =>
       assessMergeRisk({
@@ -4420,8 +4428,9 @@ export function ReviewWorkspace({
           0,
         ),
         findings: confirmedFindings,
+        botFindings: openBotFindings,
       }),
-    [confirmedFindings, initialData.files, units],
+    [confirmedFindings, initialData.files, openBotFindings, units],
   );
   const overviewAiReview = overviewAiReviewState({
     available: deepReviewAvailable,

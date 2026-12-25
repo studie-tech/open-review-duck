@@ -24,6 +24,7 @@ import { reviewShortcuts } from "~/lib/review-shortcuts";
 import { cn } from "~/lib/utils";
 import type { RouterOutputs } from "~/trpc/react";
 import { CopyAiFixPromptButton } from "./copy-ai-fix-prompt-button";
+import { findingSeverityStyle } from "./finding-severity-badge";
 import { INLINE_CODE_CARD_INSET } from "./review-workspace-constants";
 
 type DeepReviewRun = NonNullable<RouterOutputs["review"]["deepReviewFindings"]>;
@@ -40,17 +41,6 @@ export const findingCategories = [
   "documentation",
   "other",
 ] as const;
-
-// Four severities, not the three the explain path renders. `critical` and
-// `high` both have to read as blocking without collapsing into one colour, so
-// critical is filled and high is only tinted.
-export const findingSeverityStyle: Record<string, string> = {
-  critical:
-    "border-red-500/45 bg-red-500/15 text-red-700 dark:border-red-300/35 dark:text-red-200",
-  high: "border-amber-500/40 bg-amber-400/10 text-amber-800 dark:border-amber-300/30 dark:text-amber-200",
-  medium: "border-cyan/30 bg-cyan/[.08] text-cyan",
-  low: "border-line bg-surface-subtle text-mist",
-};
 
 // The index gives one finding three pixels of colour and nothing else, so in
 // that column colour may only ever mean severity. Reusing the pill palette

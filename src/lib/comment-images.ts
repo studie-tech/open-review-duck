@@ -1,3 +1,5 @@
+import { htmlAttribute } from "./html-attribute";
+
 /** Leaves room for base64 and tRPC metadata under hosted request limits. */
 export const COMMENT_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 export const COMMENT_IMAGE_TYPES = [
@@ -31,7 +33,23 @@ export function canAutomaticallyPreviewCommentImage(
   }
 }
 
-/** Recognizes Markdown and HTML image attachments, excluding priority badges. */
+/** An image up to this wide sits in a line of text instead of illustrating it. */
+const ICON_MAX_WIDTH = 32;
+
+/** Recognizes an icon that its author marked as carrying no information. */
+export function isDecorativeCommentImage(image: {
+  alt?: string;
+  title?: string;
+  width?: string | number;
+}) {
+  // A width in percent says nothing about how wide the image is.
+  const width = /^\s*\d+(?:\.\d+)?(?:px)?\s*$/i.test(String(image.width))
+    ? Number.parseFloat(String(image.width))
+    : Number.POSITIVE_INFINITY;
+  return width <= ICON_MAX_WIDTH && !image.alt?.trim() && !image.title?.trim();
+}
+
+/** Recognizes Markdown and HTML image attachments, excluding badges and icons. */
 export function providerCommentHasImages(body: string) {
   const content = body
     .replace(/(`{3,}|~{3,})[\s\S]*?\1/gu, "")
@@ -60,11 +78,15 @@ export function providerCommentHasImages(body: string) {
   )
     return true;
   return [...content.matchAll(/<img\b[^>]*>/giu)].some(([tag]) => {
-    const alt = /\balt\s*=\s*["']([^"']*)["']/iu.exec(tag)?.[1] ?? "";
+    const alt = htmlAttribute(tag, "alt") ?? "";
     return (
-      isCommentImageSource(
-        /\bsrc\s*=\s*["']([^"']*)["']/iu.exec(tag)?.[1] ?? "",
-      ) && !/^P[0-4]$/iu.test(alt.trim())
+      isCommentImageSource(htmlAttribute(tag, "src") ?? "") &&
+      !/^P[0-4]$/iu.test(alt.trim()) &&
+      !isDecorativeCommentImage({
+        alt,
+        title: htmlAttribute(tag, "title"),
+        width: htmlAttribute(tag, "width"),
+      })
     );
   });
 }

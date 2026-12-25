@@ -2,6 +2,7 @@
 
 import {
   ArrowDownWideNarrow,
+  BotOff,
   Check,
   ChevronRight,
   CircleDot,
@@ -22,10 +23,18 @@ import {
 import { providerCommentHasImages } from "~/lib/comment-images";
 import { matchesShortcutStroke } from "~/lib/keyboard-shortcuts";
 import { providerLabel } from "~/lib/provider-labels";
+import {
+  botFindingLabel,
+  FINDING_SEVERITIES,
+  type FindingSeverity,
+  severityRank,
+  threadBotFinding,
+} from "~/lib/review-bots";
 import { reviewShortcuts } from "~/lib/review-shortcuts";
 import { cn } from "~/lib/utils";
 import type { RouterOutputs } from "~/trpc/react";
 import { CopyAiFixPromptButton } from "./copy-ai-fix-prompt-button";
+import { FindingSeverityBadge } from "./finding-severity-badge";
 import {
   discussionTimestamp,
   ReviewDiscussionDetail,
@@ -53,7 +62,14 @@ export type ProviderDiscussionConversation =
     };
 
 type DiscussionTab = "all" | "open" | "resolved" | "comments";
-type DiscussionSort = "recent" | "oldest" | "file";
+type DiscussionSort = "recent" | "oldest" | "file" | "severity";
+
+const SEVERITY_FILTER_LABEL: Record<FindingSeverity, string> = {
+  critical: "Critical only",
+  high: "High and above",
+  medium: "Medium and above",
+  low: "Low and above",
+};
 
 /** Treats provider-unknown resolution as active so it can never disappear. */
 export function isOpenProviderDiscussion(
@@ -92,6 +108,7 @@ function DiscussionRow({
   thread: ProviderDiscussionThread;
 }) {
   const latest = latestDiscussionComment(thread);
+  const finding = threadBotFinding(thread);
   const commentCount = thread.comments.length;
   const [commentExpanded, setCommentExpanded] = useState(false);
   const commentBody =
@@ -122,6 +139,9 @@ function DiscussionRow({
             <span className="text-fog shrink-0 font-mono text-[9px]">
               L{thread.line}
             </span>
+            {finding?.severity && (
+              <FindingSeverityBadge severity={finding.severity} />
+            )}
           </span>
           <span
             id={commentId}
@@ -292,6 +312,8 @@ export function ReviewDiscussionsPanel({
   const [query, setQuery] = useState("");
   const [path, setPath] = useState("");
   const [author, setAuthor] = useState("");
+  const [severity, setSeverity] = useState<FindingSeverity | "">("");
+  const [hideBots, setHideBots] = useState(false);
   const [imagesOnly, setImagesOnly] = useState(false);
   const [sort, setSort] = useState<DiscussionSort>("recent");
   const [selectedId, setSelectedId] = useState<string>();
@@ -340,6 +362,7 @@ export function ReviewDiscussionsPanel({
       ordered.map((thread) => ({
         thread,
         activity: discussionActivity(thread),
+        finding: threadBotFinding(thread),
         images: thread.comments.some(({ body }) =>
           providerCommentHasImages(body),
         ),
@@ -360,9 +383,11 @@ export function ReviewDiscussionsPanel({
         .filter(Boolean),
     ),
   ].sort();
+  const hasBots = indexed.some(({ finding }) => finding);
+  const hasSeverities = indexed.some(({ finding }) => finding?.severity);
   const visible = indexed
     .filter(
-      ({ thread, text, images }) =>
+      ({ thread, text, images, finding }) =>
         (tab === "all" ||
           (tab === "open"
             ? isOpenProviderDiscussion(thread)
@@ -372,21 +397,29 @@ export function ReviewDiscussionsPanel({
         (!path || thread.path === path) &&
         (!author ||
           thread.comments.some((comment) => comment.author === author)) &&
+        (!severity ||
+          severityRank(finding?.severity) <= severityRank(severity)) &&
+        (!hideBots || !finding) &&
         (!imagesOnly || images) &&
         (!term || text.includes(term)),
     )
     .sort((left, right) =>
       sort === "file"
         ? 0
-        : sort === "recent"
-          ? right.activity - left.activity
-          : left.activity - right.activity,
+        : sort === "severity"
+          ? severityRank(left.finding?.severity) -
+            severityRank(right.finding?.severity)
+          : sort === "recent"
+            ? right.activity - left.activity
+            : left.activity - right.activity,
     );
   const selected =
     visible.find(({ thread }) => thread.externalId === selectedId)?.thread ??
     visible[0]?.thread;
   const selectedThreadId = selected?.externalId;
-  const hasFilters = Boolean(query || path || author || imagesOnly);
+  const hasFilters = Boolean(
+    query || path || author || severity || hideBots || imagesOnly,
+  );
   // Nothing to search, filter or sort: one empty state replaces both panes.
   // Only a successful load can report an empty list; a background refresh of
   // an empty list keeps the empty state in place.
@@ -437,6 +470,8 @@ export function ReviewDiscussionsPanel({
     setQuery("");
     setPath("");
     setAuthor("");
+    setSeverity("");
+    setHideBots(false);
     setImagesOnly(false);
     setStatus("auto");
     setMobileDetail(false);
@@ -599,6 +634,41 @@ export function ReviewDiscussionsPanel({
                 </option>
               ))}
             </select>
+            {hasSeverities && (
+              <select
+                aria-label="Filter discussions by severity"
+                className={cn(filterClass, "max-w-40")}
+                value={severity}
+                onChange={(event) => {
+                  setSeverity(event.target.value as FindingSeverity | "");
+                  setMobileDetail(false);
+                }}
+              >
+                <option value="">Any severity</option>
+                {FINDING_SEVERITIES.map((value) => (
+                  <option key={value} value={value}>
+                    {SEVERITY_FILTER_LABEL[value]}
+                  </option>
+                ))}
+              </select>
+            )}
+            {hasBots && (
+              <button
+                type="button"
+                aria-pressed={hideBots}
+                onClick={() => {
+                  setHideBots((value) => !value);
+                  setMobileDetail(false);
+                }}
+                className={cn(
+                  filterClass,
+                  "flex items-center gap-1.5",
+                  hideBots && "border-cyan/40 bg-cyan/10 text-cyan",
+                )}
+              >
+                <BotOff className="size-3.5" /> Hide bots
+              </button>
+            )}
             <button
               type="button"
               aria-pressed={imagesOnly}
@@ -706,6 +776,7 @@ export function ReviewDiscussionsPanel({
                 <option value="recent">Recently active</option>
                 <option value="oldest">Oldest activity</option>
                 <option value="file">File and line</option>
+                {hasSeverities && <option value="severity">Severity</option>}
               </select>
             </label>
           </div>
@@ -807,17 +878,21 @@ export function ReviewDiscussionsPanel({
               </div>
             ) : visible.length ? (
               <ul aria-label="Discussion threads" className="space-y-1">
-                {visible.map(({ thread, images, activity }) => {
+                {visible.map(({ thread, images, activity, finding }) => {
                   const first = thread.comments[0];
                   const match = term
                     ? thread.comments.find(({ body }) =>
                         body.toLocaleLowerCase().includes(term),
                       )
                     : undefined;
-                  const preview = discussionPreview(
-                    (match ?? first)?.body || "No visible comments",
-                    query,
-                  );
+                  const matchesReply = match !== undefined && match !== first;
+                  const preview =
+                    finding?.title && !term && thread.kind !== "pull_request"
+                      ? finding.title
+                      : discussionPreview(
+                          (match ?? first)?.body || "No visible comments",
+                          query,
+                        );
                   const general = thread.kind === "pull_request";
                   const resolved = thread.status === "resolved";
                   const reviewSummary =
@@ -840,7 +915,7 @@ export function ReviewDiscussionsPanel({
                         aria-label={
                           general
                             ? `Read ${reviewSummary ? "review summary" : "PR comment"} by ${first?.author ?? "Unknown author"}: ${preview.slice(0, 70)}`
-                            : `Read discussion in ${thread.path} at line ${thread.line}`
+                            : `Read discussion in ${thread.path} at line ${thread.line}${finding ? `, ${botFindingLabel(finding)}` : ""}`
                         }
                         onClick={() => {
                           setSelectedId(thread.externalId);
@@ -877,8 +952,15 @@ export function ReviewDiscussionsPanel({
                           <DiscussionSearchText text={preview} query={query} />
                         </span>
                         <span className="text-fog mt-3 flex items-center gap-2 text-[10px]">
+                          {finding?.severity && (
+                            <FindingSeverityBadge severity={finding.severity} />
+                          )}
                           <span className="min-w-0 flex-1 truncate">
-                            {match?.author ?? first?.author ?? "Unknown author"}
+                            {matchesReply
+                              ? match.author
+                              : (finding?.bot ??
+                                first?.author ??
+                                "Unknown author")}
                           </span>
                           {images && (
                             <ImageIcon

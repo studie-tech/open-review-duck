@@ -16,19 +16,19 @@ import {
 } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { ShortcutHint } from "~/components/command-center";
-import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import type { MergeRisk, MergeRiskLevel } from "~/lib/merge-risk";
 import { countLabel } from "~/lib/plural";
 import { providerLabel } from "~/lib/provider-labels";
 import { pullRequestEnded } from "~/lib/provider-lifecycle";
 import type { ProviderMergeBlockedFix } from "~/lib/provider-merge-gate";
+import { severityRank, threadBotFinding } from "~/lib/review-bots";
 import type { ReviewFileEntry } from "~/lib/review-files";
 import { reviewShortcuts } from "~/lib/review-shortcuts";
 import { cn } from "~/lib/utils";
 import type { RouterOutputs } from "~/trpc/react";
-import { findingSeverityStyle } from "./deep-review-findings";
 import { DiscussionImageViewer } from "./discussion-image-viewer";
+import { FindingSeverityBadge } from "./finding-severity-badge";
 import { ReviewChangeComposition } from "./review-change-composition";
 import type { ProviderDiscussionThread } from "./review-discussions";
 import { ProviderCommentBody } from "./review-workspace-markdown";
@@ -201,6 +201,74 @@ function commentExcerpt(body: string) {
   return text.length > 160 ? `${text.slice(0, 159).trimEnd()}…` : text;
 }
 
+/** Reports a finding of ReviewDuck's own AI review. */
+function FindingRow({
+  finding,
+  onOpen,
+}: {
+  finding: DeepReviewFinding;
+  onOpen: (finding: DeepReviewFinding) => void;
+}) {
+  return (
+    <AttentionRow
+      icon={<FindingSeverityBadge severity={finding.severity} />}
+      title={
+        finding.contentAvailable
+          ? finding.title
+          : "This finding could not be decrypted"
+      }
+      detail={
+        finding.path && (
+          <span className="font-mono">
+            {finding.path}
+            {finding.startLine !== null && `:${finding.startLine}`}
+          </span>
+        )
+      }
+      onOpen={() => onOpen(finding)}
+    />
+  );
+}
+
+/** Reports an open conversation, with the severity a review bot gave it. */
+function ThreadRow({
+  onOpen,
+  thread,
+}: {
+  onOpen: (thread: ProviderDiscussionThread) => void;
+  thread: ProviderDiscussionThread;
+}) {
+  const [first] = thread.comments;
+  const finding = threadBotFinding(thread);
+  const author = finding?.bot ?? first?.author;
+  return (
+    <AttentionRow
+      icon={
+        finding?.severity ? (
+          <FindingSeverityBadge severity={finding.severity} />
+        ) : (
+          <MessageSquareText className="text-cyan size-4" />
+        )
+      }
+      title={
+        finding?.title ||
+        commentExcerpt(first?.body ?? "") ||
+        "Open conversation"
+      }
+      detail={
+        <>
+          {author && `${author} · `}
+          <span className="font-mono">
+            {thread.path}:{thread.line}
+          </span>
+        </>
+      }
+      onOpen={thread.unitId ? () => onOpen(thread) : undefined}
+      href={thread.webUrl}
+    />
+  );
+}
+
 /** Says why the AI review leaves something unread, and what to do about it. */
 const AI_REVIEW_GAPS = {
   not_run: {
@@ -296,6 +364,21 @@ function AttentionCard({
     threads.length +
     (changedSinceSignOff > 0 ? 1 : 0);
 
+  const problems = [
+    ...findings.map((finding) => ({
+      finding,
+      thread: undefined,
+      severity: finding.severity as string | undefined,
+    })),
+    ...threads.map((thread) => ({
+      finding: undefined,
+      thread,
+      severity: threadBotFinding(thread)?.severity,
+    })),
+  ].sort(
+    (left, right) => severityRank(left.severity) - severityRank(right.severity),
+  );
+
   const allRead =
     lifecycle !== undefined &&
     !checksWithheld &&
@@ -336,56 +419,21 @@ function AttentionCard({
             onOpen={onReviewChanged}
           />
         )}
-        {findings.map((finding) => (
-          <AttentionRow
-            key={finding.id}
-            icon={
-              <Badge
-                className={cn(
-                  "w-14 justify-center px-0 py-0.5 text-[10px] capitalize",
-                  findingSeverityStyle[finding.severity] ??
-                    findingSeverityStyle.low,
-                )}
-              >
-                {finding.severity}
-              </Badge>
-            }
-            title={
-              finding.contentAvailable
-                ? finding.title
-                : "This finding could not be decrypted"
-            }
-            detail={
-              finding.path && (
-                <span className="font-mono">
-                  {finding.path}
-                  {finding.startLine !== null && `:${finding.startLine}`}
-                </span>
-              )
-            }
-            onOpen={() => onOpenFinding(finding)}
-          />
-        ))}
-        {threads.map((thread) => {
-          const [first] = thread.comments;
-          return (
-            <AttentionRow
-              key={thread.externalId}
-              icon={<MessageSquareText className="text-cyan size-4" />}
-              title={commentExcerpt(first?.body ?? "") || "Open conversation"}
-              detail={
-                <>
-                  {first?.author && `${first.author} · `}
-                  <span className="font-mono">
-                    {thread.path}:{thread.line}
-                  </span>
-                </>
-              }
-              onOpen={thread.unitId ? () => onOpenThread(thread) : undefined}
-              href={thread.webUrl}
+        {problems.map((problem) =>
+          problem.finding ? (
+            <FindingRow
+              key={problem.finding.id}
+              finding={problem.finding}
+              onOpen={onOpenFinding}
             />
-          );
-        })}
+          ) : (
+            <ThreadRow
+              key={problem.thread.externalId}
+              onOpen={onOpenThread}
+              thread={problem.thread}
+            />
+          ),
+        )}
         <AiReviewRow state={aiReview} onOpen={onOpenAiReview} />
         {lifecycleError ? (
           <AttentionRow

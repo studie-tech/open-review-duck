@@ -76,9 +76,10 @@ function namePaths(paths: readonly string[]) {
     : first;
 }
 
-/** Weighs the findings of the latest AI review, leaving out the minor ones. */
+/** Counts findings by severity, leaving out the minor ones. */
 function findingReasons(
-  findings: readonly { severity: string }[],
+  findings: readonly { severity?: string }[],
+  source: { author?: string; detail: string },
 ): MergeRiskReason[] {
   const counts = (["critical", "high", "medium"] as const)
     .map((severity) => ({
@@ -89,13 +90,28 @@ function findingReasons(
   const [worst] = counts;
   if (!worst) return [];
   const total = counts.reduce((sum, { count }) => sum + count, 0);
+  const counted = counts
+    .map(({ count, severity }) => `${count} ${severity}`)
+    .join(", ");
   return [
     {
       level: worst.severity === "medium" ? "medium" : "high",
-      title: `${counts.map(({ count, severity }) => `${count} ${severity}`).join(", ")} ${total === 1 ? "finding" : "findings"}`,
-      detail: "Reported by the AI review of this revision",
+      title: `${counted} ${total === 1 ? "finding" : "findings"}${source.author ? ` from ${source.author}` : ""}`,
+      detail: source.detail,
     },
   ];
+}
+
+/** Weighs what each review bot still has open on the pull request. */
+function botFindingReasons(
+  findings: readonly { bot: string; severity?: string }[],
+) {
+  return [...new Set(findings.map(({ bot }) => bot))].flatMap((author) =>
+    findingReasons(
+      findings.filter(({ bot }) => bot === author),
+      { author, detail: "Still open on the pull request" },
+    ),
+  );
 }
 
 /** Weighs how much there is to read. */
@@ -150,9 +166,14 @@ export function assessMergeRisk(input: {
   /** Lines the reviewer is asked to read, without moved or generated code. */
   changedLines: number;
   findings: readonly { severity: string }[];
+  /** What other review bots reported and nobody resolved yet. */
+  botFindings?: readonly { bot: string; severity?: string }[];
 }): MergeRisk {
   const reasons = [
-    ...findingReasons(input.findings),
+    ...findingReasons(input.findings, {
+      detail: "Reported by the AI review of this revision",
+    }),
+    ...botFindingReasons(input.botFindings ?? []),
     ...sizeReasons(input.changedLines),
     ...areaReasons(input.files),
     ...testReasons(input.files),
