@@ -178,6 +178,15 @@ export const deepReviewFindingStateEnum = pgEnum("deep_review_finding_state", [
   "merged",
   "dropped",
 ]);
+/** What a later review made of a finding an earlier one reported. */
+export const findingFollowUpEnum = pgEnum("finding_follow_up", [
+  // The defect is still there, and the later review lists it as its own.
+  "open",
+  // The code no longer has the defect.
+  "addressed",
+  // The code it quoted is gone, and nothing shows whether the defect is.
+  "outdated",
+]);
 export const deepReviewVerdictEnum = pgEnum("deep_review_verdict", [
   "unverified",
   "not_refuted",
@@ -1761,6 +1770,14 @@ export const aiReviewFindings = createTable(
     unitVersionId: uuid(),
     mergedIntoId: varchar({ length: 64 }),
     orderIndex: integer(),
+    /** An earlier review of the pull request already reported it. */
+    reportedBefore: boolean().notNull().default(false),
+    /** The comment an earlier review's report of it was published in. */
+    commentId: uuid(),
+    /** What the next review made of it, once there is one. */
+    followUp: findingFollowUpEnum(),
+    /** The review that followed it up. */
+    followUpJobId: uuid(),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
@@ -1796,6 +1813,23 @@ export const aiReviewFindings = createTable(
       columns: [t.unitVersionId],
       foreignColumns: [reviewUnitVersions.id],
       name: "ai_review_finding_unit_version_fk",
+    }).onDelete("set null"),
+    // A review lists what it followed up, and deleting one releases it.
+    index("ai_review_finding_follow_up_idx")
+      .on(t.followUpJobId)
+      .where(sql`${t.followUpJobId} is not null`),
+    foreignKey({
+      columns: [t.followUpJobId],
+      foreignColumns: [aiJobs.id],
+      name: "ai_review_finding_follow_up_fk",
+    }).onDelete("set null"),
+    index("ai_review_finding_comment_idx")
+      .on(t.commentId)
+      .where(sql`${t.commentId} is not null`),
+    foreignKey({
+      columns: [t.commentId],
+      foreignColumns: [reviewComments.id],
+      name: "ai_review_finding_comment_fk",
     }).onDelete("set null"),
   ],
 );

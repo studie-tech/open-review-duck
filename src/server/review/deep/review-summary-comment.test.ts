@@ -24,6 +24,7 @@ describe("reviewSummaryComment", () => {
     const comment = reviewSummaryComment({
       headSha,
       files,
+      addressed: 0,
       findings: [
         finding(),
         finding({
@@ -58,11 +59,12 @@ describe("reviewSummaryComment", () => {
     const comment = reviewSummaryComment({
       headSha,
       files: { reviewed: 1, skipped: 4, failed: 1 },
+      addressed: 2,
       findings: [],
     });
     expect(comment).toContain("### ReviewDuck found no issues");
     expect(comment).toContain(
-      "Reviewed 1 file at `abcdef123`. 1 file could not be reviewed. Skipped 4 files.",
+      "Reviewed 1 file at `abcdef123`. 1 file could not be reviewed. Skipped 4 files. 2 earlier findings addressed.",
     );
     expect(comment).not.toContain("Review in ReviewDuck");
   });
@@ -71,6 +73,7 @@ describe("reviewSummaryComment", () => {
     const comment = reviewSummaryComment({
       headSha,
       files,
+      addressed: 0,
       findings: Array.from({ length: 23 }, () => finding()),
     });
     expect(comment.match(/\*\*high\*\*/g)).toHaveLength(20);
@@ -81,6 +84,7 @@ describe("reviewSummaryComment", () => {
     const comment = reviewSummaryComment({
       headSha,
       files,
+      addressed: 0,
       findings: [
         finding({
           title:
@@ -100,13 +104,19 @@ describe("reviewSummaryComment", () => {
       reviewSummaryComment({
         headSha,
         files,
+        addressed: 0,
         findings: [finding({ path: "src/a`b.ts" })],
       }),
     ).toContain("(`` src/a`b.ts:12 ``)");
   });
 
   it("does not take a reply that quotes the summary for the summary", () => {
-    const comment = reviewSummaryComment({ headSha, files, findings: [] });
+    const comment = reviewSummaryComment({
+      headSha,
+      files,
+      addressed: 0,
+      findings: [],
+    });
     expect(isReviewSummaryComment(`${comment}\n\nThanks!`)).toBe(false);
     expect(isReviewSummaryComment("Looks good")).toBe(false);
   });

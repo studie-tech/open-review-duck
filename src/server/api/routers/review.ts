@@ -98,7 +98,7 @@ import {
   openQueuedPullRequests,
   recentQueuedPullRequests,
 } from "~/server/review/dashboard";
-import { deepReviewRunPayload } from "~/server/review/deep/payload";
+import { latestDeepReview } from "~/server/review/deep/latest-review";
 import { isReviewSummaryComment } from "~/server/review/deep/review-summary-comment";
 import {
   lifetimeReviewTotals,
@@ -2284,9 +2284,9 @@ export const reviewRouter = createTRPCRouter({
   deepReviewFindings: protectedProcedure
     .input(reviewWorkspaceSchema)
     .query(async ({ ctx, input }) => {
-      // The snapshot is keyed on the id the authorization filters on, so it
-      // reads nothing that lookup produces and shares its round trip.
-      const [[accessible], snapshot] = await Promise.all([
+      // The review is keyed on the ids the authorization filters on, so it
+      // needs nothing that lookup produces and shares its round trip.
+      const [[accessible], review] = await Promise.all([
         ctx.db
           .select({ id: pullRequests.id })
           .from(pullRequests)
@@ -2300,42 +2300,13 @@ export const reviewRouter = createTRPCRouter({
           )
           .where(accessiblePullRequest(ctx.auth.userId, input.pullRequestId))
           .limit(1),
-        ctx.db.query.reviewSnapshots.findFirst({
-          columns: { id: true },
-          where: eq(reviewSnapshots.pullRequestId, input.pullRequestId),
-          orderBy: [desc(reviewSnapshots.version)],
+        latestDeepReview(ctx.db, {
+          pullRequestId: input.pullRequestId,
+          userId: ctx.auth.userId,
         }),
       ]);
       if (!accessible) throw new TRPCError({ code: "NOT_FOUND" });
-      if (!snapshot) return null;
-
-      // The same scope `ai.reviewStatus` resolves a run by, and the only one
-      // the findings below inherit: a deep-review parent is the reviewer's own
-      // run against this revision, and `parentJobId` excludes its children.
-      const job = await ctx.db.query.aiJobs.findFirst({
-        columns: {
-          id: true,
-          status: true,
-          createdAt: true,
-          completedAt: true,
-          completionReason: true,
-          deepReviewTerminalState: true,
-          runFailureClass: true,
-          error: true,
-        },
-        where: and(
-          eq(aiJobs.pullRequestId, input.pullRequestId),
-          eq(aiJobs.snapshotId, snapshot.id),
-          eq(aiJobs.userId, ctx.auth.userId),
-          eq(aiJobs.agentVersion, CURRENT_AI_AGENT_VERSION),
-          eq(aiJobs.kind, "review"),
-          aiJobsAboutNoUnit(aiJobs),
-          isNull(aiJobs.parentJobId),
-        ),
-        orderBy: [desc(aiJobs.createdAt)],
-      });
-      if (!job) return null;
-      return await deepReviewRunPayload(ctx.db, job);
+      return review;
     }),
 
   uploadCommentImage: protectedProcedure

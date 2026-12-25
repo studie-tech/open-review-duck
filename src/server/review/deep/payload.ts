@@ -1,7 +1,7 @@
 import "server-only";
 
 import { TRPCError } from "@trpc/server";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import {
   type aiJobs,
   aiReviewFindingLocations,
@@ -31,7 +31,7 @@ const SURFACED_DEEP_REVIEW_FINDING_STATES = [
   "refuted",
 ] as const;
 
-interface DeepReviewFindingContent {
+export interface DeepReviewFindingContent {
   title: string;
   body: string;
   existingCode: string;
@@ -73,7 +73,7 @@ function parseDeepReviewFindingContent(
  * A single unreadable payload must not take the whole run's findings with it,
  * so the failure is reported per row and the reviewer still sees the anchor.
  */
-async function openDeepReviewFindingContent(finding: {
+export async function openDeepReviewFindingContent(finding: {
   id: string;
   workspaceId: string;
   encryptedContent: string;
@@ -159,7 +159,7 @@ export async function deepReviewRunPayload(
   // findings list tell the truth about every file at once; the per-unit
   // discussion read can only answer for the unit that happens to be open. It
   // keys off the job alone, so it rides along with the item read.
-  const [items, publishedComments] = await Promise.all([
+  const [items, publishedComments, followedUp] = await Promise.all([
     db.query.aiReviewItems.findMany({
       columns: {
         id: true,
@@ -179,6 +179,21 @@ export async function deepReviewRunPayload(
         eq(reviewComments.status, "published"),
       ),
     }),
+    db.query.aiReviewFindings.findMany({
+      columns: {
+        id: true,
+        workspaceId: true,
+        encryptedContent: true,
+        severity: true,
+        path: true,
+        followUp: true,
+      },
+      where: and(
+        eq(aiReviewFindings.followUpJobId, job.id),
+        inArray(aiReviewFindings.followUp, ["addressed", "outdated"]),
+      ),
+      orderBy: [asc(aiReviewFindings.orderIndex), asc(aiReviewFindings.id)],
+    }),
   ]);
   const findingRows =
     items.length === 0
@@ -192,6 +207,17 @@ export async function deepReviewRunPayload(
             inArray(aiReviewFindings.state, [
               ...SURFACED_DEEP_REVIEW_FINDING_STATES,
             ]),
+          ),
+        });
+  const commentIds = findingRows.flatMap(({ commentId }) => commentId ?? []);
+  const earlierComments =
+    commentIds.length === 0
+      ? []
+      : await db.query.reviewComments.findMany({
+          columns: { id: true },
+          where: and(
+            inArray(reviewComments.id, commentIds),
+            eq(reviewComments.status, "published"),
           ),
         });
   const locationRows =
@@ -237,6 +263,8 @@ export async function deepReviewRunPayload(
         anchorAmbiguous: finding.anchorAmbiguous,
         unitId: finding.unitVersionId,
         publishable: isDeepReviewFindingPublishable(finding),
+        /** An earlier review of the pull request already reported it. */
+        reportedBefore: finding.reportedBefore,
         contentAvailable: content !== null,
         title: content?.title ?? "",
         body: content?.body ?? "",
@@ -255,12 +283,25 @@ export async function deepReviewRunPayload(
       comment.aiFindingIndex === null ? [] : [comment.aiFindingIndex],
     ),
   );
-  const publishedFindingIds = findings
+  const publishedCommentIds = new Set(earlierComments.map(({ id }) => id));
+  const publishedFindingIds = findingRows
     .filter(
-      (finding) =>
-        finding.orderIndex !== null && publishedRanks.has(finding.orderIndex),
+      ({ commentId, orderIndex }) =>
+        (orderIndex !== null && publishedRanks.has(orderIndex)) ||
+        (commentId !== null && publishedCommentIds.has(commentId)),
     )
     .map(({ id }) => id);
+  /** Findings of the review before this one that no longer stand. */
+  const settledFindings = await Promise.all(
+    followedUp.map(async ({ id, severity, path, followUp, ...sealed }) => ({
+      id,
+      severity,
+      path,
+      followUp,
+      title:
+        (await openDeepReviewFindingContent({ id, ...sealed }))?.title ?? "",
+    })),
+  );
 
   return {
     jobId: job.id,
@@ -288,6 +329,7 @@ export async function deepReviewRunPayload(
       }),
     findings,
     publishedFindingIds,
+    settledFindings,
   };
 }
 

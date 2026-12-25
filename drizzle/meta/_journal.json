@@ -253,6 +253,13 @@
       "when": 1798197335877,
       "tag": "0035_review_summary_comment",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1798204963530,
+      "tag": "0036_finding_follow_up",
+      "breakpoints": true
     }
   ]
 }

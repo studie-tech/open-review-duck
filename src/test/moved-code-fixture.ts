@@ -26,88 +26,23 @@ const shipping =
 const subtotal =
   "export function subtotal(items: Item[]) {\n  return items.reduce((sum, item) =>\n    sum + item.price * item.quantity, 0);\n}";
 
-/** Seeds a real analyzed snapshot with an edited extraction, a pure move and rewired imports. */
-export async function createMovedCodeFixture(
-  ownerId = `integration-${randomUUID()}`,
-) {
-  const workspaceId = randomUUID();
-  const connectionId = randomUUID();
-  const repositoryId = randomUUID();
-  const pullRequestId = randomUUID();
+/** Publishes one analyzed revision of a pull request, as synchronizing it does. */
+export async function publishFixtureRevision(input: {
+  workspaceId: string;
+  pullRequestId: string;
+  headSha: string;
+  version: number;
+  files: SourceFile[];
+}) {
+  const { workspaceId, pullRequestId, files } = input;
   const snapshotId = randomUUID();
-  await db.insert(users).values({ id: ownerId }).onConflictDoNothing();
-  await db.insert(workspaces).values({
-    id: workspaceId,
-    ownerId,
-    name: "Moved code fixture",
-    slug: `moves-${workspaceId}`,
-  });
-  await db
-    .insert(workspaceMembers)
-    .values({ workspaceId, userId: ownerId, role: "owner" });
-  await db.insert(providerConnections).values({
-    id: connectionId,
-    workspaceId,
-    provider: "github",
-    externalAccountId: `fixture-${workspaceId}`,
-    displayName: "Movement fixture",
-  });
-  await db.insert(repositories).values({
-    id: repositoryId,
-    workspaceId,
-    connectionId,
-    externalId: `fixture-${workspaceId}`,
-    owner: "commerce",
-    name: "storefront",
-    defaultBranch: "main",
-    webUrl: "https://github.com/commerce/storefront",
-  });
-  await db.insert(pullRequests).values({
-    id: pullRequestId,
-    repositoryId,
-    externalId: `fixture-${workspaceId}`,
-    number: 184,
-    title: "Extract pricing helpers",
-    authorLogin: "fixture",
-    sourceBranch: "extract-pricing",
-    targetBranch: "main",
-    headSha: "a".repeat(40),
-    baseSha: "b".repeat(40),
-    webUrl: "https://github.com/commerce/storefront/pull/184",
-  });
   await db.insert(reviewSnapshots).values({
     id: snapshotId,
     pullRequestId,
-    headSha: "a".repeat(40),
+    headSha: input.headSha,
     baseSha: "b".repeat(40),
-    version: 1,
+    version: input.version,
   });
-  const files: SourceFile[] = [
-    {
-      path: "src/checkout-helpers.ts",
-      content: "",
-      previousContent: `${shipping}\n\n${subtotal}`,
-      changeType: "deleted",
-    },
-    {
-      path: "src/pricing/shipping.ts",
-      content: shipping.replace("50", "75"),
-      changeType: "added",
-    },
-    {
-      path: "src/pricing/subtotal.ts",
-      content: `import type { Item } from "../types";\n\n${subtotal}`,
-      changeType: "added",
-    },
-    {
-      path: "src/checkout.ts",
-      previousContent:
-        'import { shippingCost, subtotal } from "./checkout-helpers";\n\nexport function checkout(items: Item[]) {\n  return subtotal(items) + shippingCost(subtotal(items));\n}',
-      content:
-        'import { shippingCost } from "./pricing/shipping";\nimport { subtotal } from "./pricing/subtotal";\n\nexport function checkout(items: Item[]) {\n  return subtotal(items) + shippingCost(subtotal(items));\n}',
-      changeType: "modified",
-    },
-  ];
   const analyzed = await analyzeFiles(files);
   const stored = await Promise.all(
     files.map(async (file) => ({
@@ -174,11 +109,95 @@ export async function createMovedCodeFixture(
       missingMemberError: (key) => `Fixture member ${key} missing`,
     });
   });
+  return { snapshotId, analyzedUnits: analyzed.units };
+}
+
+/** Seeds a real analyzed snapshot with an edited extraction, a pure move and rewired imports. */
+export async function createMovedCodeFixture(
+  ownerId = `integration-${randomUUID()}`,
+) {
+  const workspaceId = randomUUID();
+  const connectionId = randomUUID();
+  const repositoryId = randomUUID();
+  const pullRequestId = randomUUID();
+  await db.insert(users).values({ id: ownerId }).onConflictDoNothing();
+  await db.insert(workspaces).values({
+    id: workspaceId,
+    ownerId,
+    name: "Moved code fixture",
+    slug: `moves-${workspaceId}`,
+  });
+  await db
+    .insert(workspaceMembers)
+    .values({ workspaceId, userId: ownerId, role: "owner" });
+  await db.insert(providerConnections).values({
+    id: connectionId,
+    workspaceId,
+    provider: "github",
+    externalAccountId: `fixture-${workspaceId}`,
+    displayName: "Movement fixture",
+  });
+  await db.insert(repositories).values({
+    id: repositoryId,
+    workspaceId,
+    connectionId,
+    externalId: `fixture-${workspaceId}`,
+    owner: "commerce",
+    name: "storefront",
+    defaultBranch: "main",
+    webUrl: "https://github.com/commerce/storefront",
+  });
+  await db.insert(pullRequests).values({
+    id: pullRequestId,
+    repositoryId,
+    externalId: `fixture-${workspaceId}`,
+    number: 184,
+    title: "Extract pricing helpers",
+    authorLogin: "fixture",
+    sourceBranch: "extract-pricing",
+    targetBranch: "main",
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+    webUrl: "https://github.com/commerce/storefront/pull/184",
+  });
+  const files: SourceFile[] = [
+    {
+      path: "src/checkout-helpers.ts",
+      content: "",
+      previousContent: `${shipping}\n\n${subtotal}`,
+      changeType: "deleted",
+    },
+    {
+      path: "src/pricing/shipping.ts",
+      content: shipping.replace("50", "75"),
+      changeType: "added",
+    },
+    {
+      path: "src/pricing/subtotal.ts",
+      content: `import type { Item } from "../types";\n\n${subtotal}`,
+      changeType: "added",
+    },
+    {
+      path: "src/checkout.ts",
+      previousContent:
+        'import { shippingCost, subtotal } from "./checkout-helpers";\n\nexport function checkout(items: Item[]) {\n  return subtotal(items) + shippingCost(subtotal(items));\n}',
+      content:
+        'import { shippingCost } from "./pricing/shipping";\nimport { subtotal } from "./pricing/subtotal";\n\nexport function checkout(items: Item[]) {\n  return subtotal(items) + shippingCost(subtotal(items));\n}',
+      changeType: "modified",
+    },
+  ];
+  const { snapshotId, analyzedUnits } = await publishFixtureRevision({
+    workspaceId,
+    pullRequestId,
+    headSha: "a".repeat(40),
+    version: 1,
+    files,
+  });
   return {
     ownerId,
     workspaceId,
     pullRequestId,
     snapshotId,
-    analyzedUnits: analyzed.units,
+    analyzedUnits,
   };
 }

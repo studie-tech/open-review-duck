@@ -108,6 +108,7 @@ describe("PR-wide conversation reads", () => {
           headSha: "a".repeat(40),
           files: { reviewed: 1, skipped: 0, failed: 0 },
           findings: [],
+          addressed: 0,
         }),
       },
     ]);

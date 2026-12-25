@@ -18,6 +18,24 @@ export const unpublishableFindingReason: Record<string, string> = {
   anchored: "This finding no longer names a line a comment can sit on",
 };
 
+/** Explains why a finding cannot be published, or nothing when it can. */
+export function findingBlockedReason(finding: {
+  earlierRevision: string | null;
+  publishable: boolean;
+  state: string;
+}) {
+  if (finding.publishable) return undefined;
+  if (finding.earlierRevision) {
+    return finding.earlierRevision === "unchanged"
+      ? "Reported on an earlier revision. Review this one to publish it"
+      : "Reported on an earlier revision, and the code has changed since";
+  }
+  return (
+    unpublishableFindingReason[finding.state] ??
+    "Not anchored to a reviewable line"
+  );
+}
+
 export type DeepReviewFindingTarget =
   | { kind: "line"; unitIndex: number; line: number }
   | { kind: "unit"; unitIndex: number }

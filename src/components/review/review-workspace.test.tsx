@@ -19,6 +19,7 @@ import {
   DeepReviewInlineFinding,
   deepReviewFacetCounts,
   groupDeepReviewFindings,
+  SettledDeepReviewFindings,
 } from "./deep-review-findings";
 import {
   aiJobActive,
@@ -67,6 +68,8 @@ function finding(
     anchorAmbiguous: false,
     unitId: "unit-1",
     publishable: true,
+    reportedBefore: false,
+    earlierRevision: null,
     contentAvailable: true,
     title: "Unbounded read",
     body: "The handler reads the whole body into memory.",
@@ -906,6 +909,44 @@ describe("groupDeepReviewFindings", () => {
 });
 
 describe("DeepReviewInlineFinding", () => {
+  it("says where a finding of an earlier review comes from", () => {
+    const { rerender } = render(<SettledDeepReviewFindings findings={[]} />);
+    expect(document.body).not.toHaveTextContent("Addressed");
+    const settled = {
+      id: "settled",
+      severity: "high" as const,
+      path: "src/refund.ts",
+      title: "Refunds are not bounded",
+    };
+    rerender(
+      <SettledDeepReviewFindings
+        findings={[
+          { ...settled, followUp: "addressed" },
+          { ...settled, id: "gone", followUp: "outdated" },
+        ]}
+      />,
+    );
+    expect(
+      screen.getByText("Addressed since the last review"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Not found again after the code changed"),
+    ).toBeInTheDocument();
+    cleanup();
+    renderCard({
+      finding: finding({
+        publishable: false,
+        earlierRevision: "unchanged",
+        reportedBefore: true,
+      }),
+      onPublish: vi.fn(),
+    });
+    expect(screen.getByText("From an earlier revision")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Review this one to publish it/),
+    ).toBeInTheDocument();
+  });
+
   it("offers evaluation capture only to permitted users", () => {
     const rendered = renderCard({ canEvaluate: true });
     expect(screen.getByRole("link", { name: "Save to evals" })).toHaveAttribute(
