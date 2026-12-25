@@ -2,6 +2,9 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  aiJobs,
+  aiReviewFindings,
+  aiReviewItems,
   providerConnections,
   pullRequests,
   repositories,
@@ -56,6 +59,62 @@ function unit(id: string, kind: "function" | "file", order: number) {
 }
 
 const createCaller = createCallerFactory(reviewRouter);
+
+type FindingRow = typeof aiReviewFindings.$inferInsert;
+
+/** Records a finished AI review of the latest snapshot with these findings. */
+async function finishAiReview(
+  createdAt: Date,
+  findings: readonly Pick<FindingRow, "followUp" | "severity" | "verdict">[],
+) {
+  const id = randomUUID();
+  const childJobId = randomUUID();
+  const job = {
+    workspaceId: fixture.workspaceId,
+    pullRequestId: fixture.reviewedPullRequestId,
+    snapshotId: fixture.latestSnapshotId,
+    userId: fixture.userId,
+    provider: "openrouter",
+    model: "test",
+    createdAt,
+  };
+  await db.insert(aiJobs).values({
+    ...job,
+    id,
+    kind: "review",
+    status: "completed",
+    deepReviewTerminalState: "complete",
+  });
+  await db
+    .insert(aiJobs)
+    .values({ ...job, id: childJobId, kind: "review_file", parentJobId: id });
+  const [item] = await db
+    .insert(aiReviewItems)
+    .values({
+      workspaceId: fixture.workspaceId,
+      parentJobId: id,
+      childJobId,
+      path: "src/unit-1.ts",
+      changeType: "added",
+      fingerprint: "f".repeat(64),
+      state: "completed",
+    })
+    .returning({ id: aiReviewItems.id });
+  if (!item) throw new Error("Review item missing");
+  await db.insert(aiReviewFindings).values(
+    findings.map((finding) => ({
+      ...finding,
+      id: randomUUID(),
+      itemId: item.id,
+      jobId: childJobId,
+      workspaceId: fixture.workspaceId,
+      path: "src/unit-1.ts",
+      category: "bug" as const,
+      state: "anchored" as const,
+      encryptedContent: "sealed",
+    })),
+  );
+}
 
 beforeAll(async () => {
   await db
@@ -234,6 +293,35 @@ describe("dashboard review progress", () => {
     expect(
       rows.find(({ id }) => id === fixture.freshPullRequestId),
     ).toMatchObject({ totalUnits: 0, signedUnits: 0 });
+  });
+});
+
+describe("dashboard findings", () => {
+  it("counts what the latest AI review left open", async () => {
+    await finishAiReview(new Date("2026-03-05T00:00:00.000Z"), [
+      { severity: "critical" },
+    ]);
+    await finishAiReview(new Date("2026-03-06T00:00:00.000Z"), [
+      { severity: "critical", verdict: "refuted" },
+      { severity: "high" },
+      { severity: "high", followUp: "open" },
+      { severity: "high", followUp: "addressed" },
+      { severity: "medium" },
+    ]);
+    const rows = await createCaller({
+      db,
+      auth: { userId: fixture.userId, has: () => true },
+      headers: new Headers(),
+    }).dashboard();
+
+    expect(
+      Object.fromEntries(
+        rows.map(({ id, openFindings }) => [id, openFindings]),
+      ),
+    ).toEqual({
+      [fixture.reviewedPullRequestId]: { critical: 0, high: 2 },
+      [fixture.freshPullRequestId]: { critical: 0, high: 0 },
+    });
   });
 });
 

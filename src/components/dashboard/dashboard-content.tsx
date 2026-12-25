@@ -47,10 +47,10 @@ import { countLabel } from "~/lib/plural";
 import {
   comparePriorityInboxText,
   filterPriorityInbox,
+  inboxProgress,
   type PriorityInboxItem,
   type PriorityInboxView,
   prioritizeInbox,
-  priorityInboxGroup,
   priorityInboxRepositoryKey,
 } from "~/lib/priority-inbox";
 import { PROVIDER_NAMES, providerLabel } from "~/lib/provider-labels";
@@ -566,7 +566,7 @@ export function PullRequestsContent({
       isHistoryView(workView) || workView === "all"
         ? sourceItems
         : sourceItems.filter(
-            (pullRequest) => priorityInboxGroup(pullRequest).id === workView,
+            (pullRequest) => inboxProgress(pullRequest) === workView,
           ),
     [sourceItems, workView],
   );
@@ -584,7 +584,7 @@ export function PullRequestsContent({
       isHistoryView(workView) || workView === "all"
         ? scopedItems
         : scopedItems.filter(
-            (pullRequest) => priorityInboxGroup(pullRequest).id === workView,
+            (pullRequest) => inboxProgress(pullRequest) === workView,
           ),
     [scopedItems, workView],
   );
@@ -780,7 +780,7 @@ export function PullRequestsContent({
     return isHistoryView(workView) || workView === "all"
       ? matching
       : matching.filter(
-          (pullRequest) => priorityInboxGroup(pullRequest).id === workView,
+          (pullRequest) => inboxProgress(pullRequest) === workView,
         );
   }, [availableUnimported, inboxFilters, sourceItems, workView]);
   const draftsHidden =

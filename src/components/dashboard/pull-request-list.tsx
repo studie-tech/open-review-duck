@@ -27,10 +27,12 @@ import {
   AiReviewStatusDialog,
   aiReviewStatusLabel,
 } from "~/components/review/ai-review-status-dialog";
+import { findingSeverityStyle } from "~/components/review/finding-severity-badge";
 import { aiJobActive } from "~/components/review/review-workspace-hooks";
 import { Badge } from "~/components/ui/badge";
 import { LinkNavigationStatus } from "~/components/ui/link-status";
 import { Spinner } from "~/components/ui/spinner";
+import { nextReviewAction } from "~/lib/next-review-action";
 import {
   priorityInboxGroup,
   priorityInboxRepositoryKey,
@@ -40,13 +42,17 @@ import { formatRelativeTime, useRelativeClock } from "~/lib/relative-time";
 import { cn } from "~/lib/utils";
 import { api, type RouterOutputs } from "~/trpc/react";
 
+type OpenPullRequest = RouterOutputs["review"]["dashboard"][number];
+
 /**
  * One row of the review inbox. Only history rows carry the provider link,
- * since only the closed list offers it.
+ * since only the closed list offers it, and only open ones carry findings,
+ * since they no longer matter once the pull request is closed.
  */
-export type InboxPullRequest = RouterOutputs["review"]["dashboard"][number] & {
-  webUrl?: string;
-};
+export type InboxPullRequest = Omit<OpenPullRequest, "openFindings"> &
+  Partial<Pick<OpenPullRequest, "openFindings">> & {
+    webUrl?: string;
+  };
 type PullRequests = readonly InboxPullRequest[];
 export type PullRequestListKind = "active" | "reviewed" | "closed" | "removed";
 
@@ -70,11 +76,32 @@ function progressLabel(
   if (kind === "closed") {
     return pullRequest.state === "merged" ? "Merged" : "Closed";
   }
-  if (pullRequest.totalUnits === 0) return "No supported units";
-  if (pullRequest.signedUnits > 0) return "Continue review";
-  return pullRequest.state === "draft"
-    ? "Draft · Ready to start"
-    : "Ready to start";
+  return nextReviewAction(pullRequest).label;
+}
+
+/** Counts the pressing findings the latest AI review left open. */
+function PressingFindingsBadge({
+  findings,
+}: {
+  findings: PullRequests[number]["openFindings"];
+}) {
+  if (!findings) return null;
+  const counted = (["critical", "high"] as const).filter(
+    (severity) => findings[severity] > 0,
+  );
+  const [worst] = counted;
+  if (!worst) return null;
+  return (
+    <Badge
+      title="Open findings of your latest AI review"
+      className={cn("py-0.5 text-[10px]", findingSeverityStyle[worst])}
+    >
+      {counted
+        .map((severity) => `${findings[severity]} ${severity}`)
+        .join(" · ")}{" "}
+      {findings.critical + findings.high === 1 ? "finding" : "findings"}
+    </Badge>
+  );
 }
 
 /** Renders one section of the review inbox with reversible queue actions. */
@@ -203,7 +230,7 @@ export function PullRequestList({
                     aria-hidden="true"
                     className={cn(
                       "size-1.5 rounded-full",
-                      priorityGroup.id === "continue"
+                      priorityGroup.id === "your-move"
                         ? "bg-lime"
                         : priorityGroup.id === "ready"
                           ? "bg-cyan"
@@ -311,15 +338,26 @@ export function PullRequestList({
                           {pullRequest.targetBranch}
                         </span>
                       </span>
-                      <time
-                        className="inline-flex shrink-0 items-center gap-1.5 text-fog"
-                        dateTime={pullRequest.lastSyncedAt.toISOString()}
-                        title={`Last synced ${pullRequest.lastSyncedAt.toISOString()}`}
-                      >
-                        <Clock3 aria-hidden="true" className="size-3" />
-                        Synced{" "}
-                        {formatRelativeTime(pullRequest.lastSyncedAt, now)}
-                      </time>
+                      {kind === "active" ? (
+                        <time
+                          className="inline-flex shrink-0 items-center gap-1.5 text-fog"
+                          dateTime={pullRequest.queuedAt.toISOString()}
+                          title={`Last synced ${pullRequest.lastSyncedAt.toISOString()}`}
+                        >
+                          <Clock3 aria-hidden="true" className="size-3" />
+                          Added {formatRelativeTime(pullRequest.queuedAt, now)}
+                        </time>
+                      ) : (
+                        <time
+                          className="inline-flex shrink-0 items-center gap-1.5 text-fog"
+                          dateTime={pullRequest.lastSyncedAt.toISOString()}
+                          title={`Last synced ${pullRequest.lastSyncedAt.toISOString()}`}
+                        >
+                          <Clock3 aria-hidden="true" className="size-3" />
+                          Synced{" "}
+                          {formatRelativeTime(pullRequest.lastSyncedAt, now)}
+                        </time>
+                      )}
                     </span>
                     <span className="col-span-full flex flex-wrap items-center gap-x-3 gap-y-1 text-xs @xl/prlist:mt-1.5">
                       <span className="text-fog min-w-0 truncate">
@@ -338,6 +376,9 @@ export function PullRequestList({
                         mergeConflictKeys?.has(
                           `${priorityInboxRepositoryKey(pullRequest)}:${pullRequest.number}`,
                         ) && <MergeConflictBadge />}
+                      <PressingFindingsBadge
+                        findings={pullRequest.openFindings}
+                      />
                       <PullRequestLabelPills
                         labels={pullRequest.labels}
                         className="mt-0"
@@ -352,7 +393,14 @@ export function PullRequestList({
                     )}
                   >
                     <span className="text-mist flex items-center justify-end gap-2 text-[11px] font-medium">
-                      <span className="min-w-0">
+                      <span
+                        className={cn(
+                          "min-w-0",
+                          kind === "active" &&
+                            priorityGroup.id === "your-move" &&
+                            "text-lime",
+                        )}
+                      >
                         {progressLabel(pullRequest, kind)}
                       </span>
                       <ArrowUpRight className="hidden size-3.5 shrink-0 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5 @xl/prlist:block" />
@@ -360,7 +408,7 @@ export function PullRequestList({
                     {kind === "active" && (
                       <span className="text-fog block text-[11px] @xl/prlist:mt-1">
                         {pullRequest.totalUnits === 0
-                          ? "No supported review units"
+                          ? "Nothing to sign off here"
                           : pullRequest.signedUnits > 0
                             ? `${pullRequest.signedUnits}/${pullRequest.totalUnits} units reviewed`
                             : `${pullRequest.totalUnits} review ${pullRequest.totalUnits === 1 ? "unit" : "units"}`}

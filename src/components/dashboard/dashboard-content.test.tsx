@@ -353,6 +353,9 @@ describe("PullRequestsContent", () => {
       assignedToViewer: false,
       authoredByViewer: false,
       queueState: "active",
+      queuedAt: new Date("2026-08-14T12:00:00Z"),
+      changedUnits: 0,
+      openFindings: { critical: 0, high: 0 },
       totalUnits: 4,
       signedUnits: 0,
       labels: [],
@@ -370,14 +373,16 @@ describe("PullRequestsContent", () => {
   const mergedSettlement = () =>
     closedPullRequest({ id: "closed", number: 88, title: "Merged settlement" });
 
-  it("shows sync freshness independently of local record updates", () => {
+  it("shows how long a review waits, and its last sync on hover", () => {
     const lastSyncedAt = new Date("2026-08-15T12:00:37.245Z");
+    const queuedAt = new Date("2026-08-12T12:00:00Z");
     render(
       <PullRequestsContent
         initialPullRequests={[
           pullRequest({
             id: "synced",
             lastSyncedAt,
+            queuedAt,
             updatedAt: new Date("2026-08-16T12:00:00Z"),
           }),
         ]}
@@ -386,16 +391,37 @@ describe("PullRequestsContent", () => {
       />,
     );
 
-    expect(screen.getByText(/^Synced /u)).toHaveAttribute(
+    expect(screen.getByText(/^Added /u)).toHaveAttribute(
       "datetime",
-      lastSyncedAt.toISOString(),
+      queuedAt.toISOString(),
     );
-    expect(screen.getByText(/^Synced /u)).toHaveAttribute(
+    expect(screen.getByText(/^Added /u)).toHaveAttribute(
       "title",
       `Last synced ${lastSyncedAt.toISOString()}`,
     );
     expect(screen.getByText("feature/dashboard")).toBeVisible();
     expect(screen.getByText("main")).toBeVisible();
+  });
+
+  it("names the next action and the findings behind it", () => {
+    render(
+      <PullRequestsContent
+        initialPullRequests={[
+          pullRequest({
+            id: "mine",
+            authoredByViewer: true,
+            openFindings: { critical: 1, high: 2 },
+          }),
+          pullRequest({ id: "changed", signedUnits: 2, changedUnits: 2 }),
+        ]}
+        fetchedAt={Date.parse("2026-08-16T12:00:00Z")}
+        initialClosedHistory={closedHistory()}
+      />,
+    );
+
+    expect(screen.getByText("Check 2 changed units")).toBeVisible();
+    expect(screen.getByText("Address 3 findings")).toBeVisible();
+    expect(screen.getByText("1 critical · 2 high findings")).toBeVisible();
   });
 
   it("shows durable sync progress and refreshes reviews when it finishes", async () => {
@@ -746,7 +772,7 @@ describe("PullRequestsContent", () => {
       continued.compareDocumentPosition(ready) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
-    expect(screen.getByText("Continue reviewing")).toBeVisible();
+    expect(screen.getByText("Your move")).toBeVisible();
     expect(screen.getByText("size:XXL")).toBeVisible();
     expect(screen.getByText("feat")).toBeVisible();
     expect(screen.getAllByText("Ready to start").length).toBeGreaterThan(0);

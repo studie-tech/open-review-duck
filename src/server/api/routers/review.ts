@@ -7,7 +7,6 @@ import {
   gte,
   inArray,
   isNull,
-  ne,
   notExists,
   or,
   sql,
@@ -23,7 +22,6 @@ import {
   reviewConceptDependencies,
   reviewConceptLayouts,
   reviewConcepts,
-  reviewQueueItems,
   reviewSessions,
   reviewSnapshots,
   reviewWaits,
@@ -40,6 +38,7 @@ import {
   importPathCandidates,
 } from "~/lib/import-navigation";
 import { attributeFileCommits } from "~/lib/line-commit-history";
+import { prioritizeInbox } from "~/lib/priority-inbox";
 import {
   buildProviderLifecycle,
   providerSupportsBranchUpdate,
@@ -49,6 +48,7 @@ import {
   matchesPullRequestRepository,
   parsePullRequestLink,
 } from "~/lib/pull-request-link";
+import { partitionReviewQueue } from "~/lib/review-queue";
 import { activeReviewStreak } from "~/lib/review-streak";
 import {
   definitionIsWhereTheNameWasRead,
@@ -109,10 +109,6 @@ import {
 import { reviewFileSizes } from "~/server/review/file-sizes";
 import { importLinkDestination } from "~/server/review/import-target";
 import { snapshotMovedCode } from "~/server/review/moved-code";
-import {
-  latestReviewSnapshots,
-  snapshotReviewProgress,
-} from "~/server/review/progress";
 import { projectImportMaps } from "~/server/review/project-import-maps";
 import {
   accessiblePullRequest,
@@ -299,65 +295,26 @@ export const reviewRouter = createTRPCRouter({
   nextReview: protectedProcedure
     .input(reviewWorkspaceSchema)
     .query(async ({ ctx, input }) => {
-      // Only open, queued pull requests can be next, so the reviewer's
-      // closed and removed history is never counted here.
-      const candidates = await ctx.db
-        .select({
-          id: pullRequests.id,
-          number: pullRequests.number,
-          title: pullRequests.title,
-          state: pullRequests.state,
-          repositoryOwner: repositories.owner,
-          repositoryName: repositories.name,
-          queueState: reviewQueueItems.state,
-        })
-        .from(pullRequests)
-        .innerJoin(
-          reviewQueueItems,
-          and(
-            eq(reviewQueueItems.pullRequestId, pullRequests.id),
-            eq(reviewQueueItems.userId, ctx.auth.userId),
-            eq(reviewQueueItems.state, "active"),
-          ),
-        )
-        .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))
-        .innerJoin(
-          workspaceMembers,
-          eq(repositories.workspaceId, workspaceMembers.workspaceId),
-        )
-        .where(
-          and(
-            eq(workspaceMembers.userId, ctx.auth.userId),
-            inArray(pullRequests.state, ["open", "draft"]),
-            ne(pullRequests.id, input.pullRequestId),
-          ),
-        )
-        .orderBy(desc(pullRequests.updatedAt));
-      const snapshots = await latestReviewSnapshots(
-        ctx.db,
-        candidates.map(({ id }) => id),
+      // The inbox and this suggestion agree on what comes first.
+      const { needsReview } = partitionReviewQueue(
+        await openQueuedPullRequests(ctx.db, ctx.auth.userId),
       );
-      const progress = await snapshotReviewProgress(
-        ctx.db,
-        ctx.auth.userId,
-        snapshots.map(({ id }) => id),
+      const [next] = prioritizeInbox(
+        needsReview.filter(
+          ({ id, totalUnits }) => id !== input.pullRequestId && totalUnits > 0,
+        ),
       );
-      const snapshotByPullRequest = new Map(
-        snapshots.map((snapshot) => [snapshot.pullRequestId, snapshot.id]),
-      );
-      for (const candidate of candidates) {
-        const counts = progress.get(
-          snapshotByPullRequest.get(candidate.id) ?? "",
-        );
-        if (counts && counts.signed < counts.total) {
-          return {
-            ...candidate,
-            totalUnits: counts.total,
-            signedUnits: counts.signed,
-          };
-        }
-      }
-      return null;
+      return next
+        ? {
+            id: next.id,
+            number: next.number,
+            title: next.title,
+            repositoryOwner: next.repositoryOwner,
+            repositoryName: next.repositoryName,
+            signedUnits: next.signedUnits,
+            totalUnits: next.totalUnits,
+          }
+        : null;
     }),
 
   removeFromQueue: protectedProcedure
