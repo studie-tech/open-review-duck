@@ -16,7 +16,7 @@ const DAY_MS = 86_400_000;
  * it again, so the files a branch keeps reading stay cached while files it
  * moved past expire, all within the repository's source retention.
  */
-const IDLE_LIFETIME_MS = 4 * DAY_MS;
+const IDLE_LIFETIME_MS = 2 * DAY_MS;
 /**
  * How old a checkpoint's extension must be before a read renews it, so a busy
  * branch does not rewrite its checkpoints on every synchronization.

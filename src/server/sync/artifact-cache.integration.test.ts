@@ -207,17 +207,17 @@ describe("checkpoint expiry", () => {
       );
   }
 
-  it("keeps a checkpoint nobody reads for four days", async () => {
+  it("keeps a checkpoint nobody reads for two days", async () => {
     await (await openCache()).loadSource("idle", async () => "idle");
 
     const days = ((await expiry("idle")) - Date.now()) / 86_400_000;
-    expect(days).toBeGreaterThan(3.9);
-    expect(days).toBeLessThanOrEqual(4);
+    expect(days).toBeGreaterThan(1.9);
+    expect(days).toBeLessThanOrEqual(2);
   });
 
   it("extends a checkpoint each synchronization reads", async () => {
     await (await openCache()).loadSource("busy", async () => "busy");
-    await expireIn("busy", 1);
+    await expireIn("busy", 0.5);
 
     const load = vi.fn(async () => "fresh");
     await expect((await openCache()).loadSource("busy", load)).resolves.toBe(
@@ -226,13 +226,13 @@ describe("checkpoint expiry", () => {
 
     expect(load).not.toHaveBeenCalled();
     expect((await expiry("busy")) - Date.now()).toBeGreaterThan(
-      3.9 * 86_400_000,
+      1.9 * 86_400_000,
     );
   });
 
   it("leaves a checkpoint renewed within the last day as it is", async () => {
     await (await openCache()).loadSource("recent", async () => "recent");
-    await expireIn("recent", 3.5);
+    await expireIn("recent", 1.5);
     const before = await expiry("recent");
     const update = vi.spyOn(db, "update");
 
