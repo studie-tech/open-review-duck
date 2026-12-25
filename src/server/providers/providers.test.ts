@@ -1139,6 +1139,38 @@ describe("provider normalization", () => {
     });
   });
 
+  it("publishes a GitHub comment about several lines as a range", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(async () => jsonResponse({ id: 901 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const comment = {
+      repositoryExternalId: "42",
+      pullRequestNumber: 8,
+      headSha: "head-sha",
+      path: "src/format.ts",
+      line: 17,
+      side: "right" as const,
+      body: "```suggestion\nreturn value;\n```",
+      idempotencyKey: "github-attempt",
+    };
+    const provider = new GitHubProvider("token");
+    await provider.publishInlineComment({ ...comment, endLine: 19 });
+    await provider.publishInlineComment({ ...comment, endLine: 17 });
+
+    const [range, single] = fetchMock.mock.calls.map((call) =>
+      JSON.parse(String(call[1]?.body)),
+    );
+    expect(range).toMatchObject({
+      start_line: 17,
+      start_side: "RIGHT",
+      line: 19,
+      side: "RIGHT",
+    });
+    expect(single).toMatchObject({ line: 17 });
+    expect(single).not.toHaveProperty("start_line");
+  });
+
   it("replies to an existing GitHub review conversation", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ id: 902 }));
     vi.stubGlobal("fetch", fetchMock);

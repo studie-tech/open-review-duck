@@ -321,6 +321,7 @@ report_finding contract:
 - Keep existing_code to the smallest contiguous run of lines that identifies the issue. If several disjoint places are involved, quote the single most relevant one and describe the rest in the body.
 - Never report a line number, in any field or inside existing_code. Position is resolved by matching your snippet against the file, so a snippet that does not appear verbatim cannot be placed and its finding is demoted to a file-level note.
 - title is one short sentence naming the defect. body states the triggering input or environment when the issue is conditional, then the concrete impact. Do not paste a patch into the body.
+- suggestion_code is optional. A reviewer can commit it with one click, so it must replace exactly the lines in existing_code and leave the file correct. When the fix needs other lines or other files, describe it in the body and omit suggestion_code.
 - Pick the severity and category that fit the impact you can demonstrate, not the impact you can imagine.`;
 
 export const DEEP_REVIEW_REPOSITORY_SCOUT_SYSTEM_PROMPT = `You are ReviewDuck's read-only repository reviewer. You review exactly one file from a complete monitored repository snapshot.

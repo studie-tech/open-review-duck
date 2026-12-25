@@ -5,6 +5,7 @@ import { TRPCError } from "@trpc/server";
 import { and, eq } from "drizzle-orm";
 import type { z } from "zod";
 import { aiJobs, reviewComments } from "@/drizzle/schema";
+import { codeFence } from "~/lib/prompt-markdown";
 import { providerLabel } from "~/lib/provider-labels";
 import { UNIFIED_DIFF_CONTEXT_LINES } from "~/lib/side-by-side-diff";
 import type { db as database } from "~/server/db";
@@ -24,11 +25,58 @@ import {
   reviewUnitContainsLine,
 } from "~/server/review/provider-thread";
 import { holdPublishedSnapshots } from "~/server/review/published-snapshots";
+import {
+  committableSuggestion,
+  suggestionBlock,
+} from "~/server/review/suggested-change";
+import { snapshotFileSources } from "~/server/storage/snapshot-file-sources";
 import { providerSyncErrorMessage } from "~/server/sync/error";
 import type { publishReviewCommentSchema } from "~/validators/review";
 
 type Database = typeof database;
 type PublishReviewCommentInput = z.infer<typeof publishReviewCommentSchema>;
+
+/**
+ * Adds a finding's suggestion to its comment.
+ *
+ * The reviewer can commit it from the provider when it replaces the anchored
+ * lines exactly. Otherwise it is quoted as code, so the advice is not lost and
+ * nobody is offered a commit that would land on the wrong lines.
+ */
+async function findingCommentWithSuggestion(
+  db: Database,
+  scope: Awaited<ReturnType<typeof providerScopeForUnit>>,
+  finding: Awaited<ReturnType<typeof deepReviewFindingForPublication>>,
+): Promise<{ body: string; endLine?: number }> {
+  const { body, suggestion } = finding;
+  if (!suggestion) return { body };
+  if (
+    suggestion.matchesAnchor &&
+    reviewUnitContainsLine(scope, suggestion.endLine)
+  ) {
+    // An unreadable source costs the reviewer the commit button, never the
+    // comment itself.
+    const sources = await snapshotFileSources(
+      db,
+      scope.snapshotId,
+      scope.path,
+    ).catch(() => undefined);
+    const change =
+      sources &&
+      committableSuggestion({
+        existingCode: suggestion.existingCode,
+        suggestionCode: suggestion.code,
+        startLine: suggestion.startLine,
+        endLine: suggestion.endLine,
+        ...sources,
+      });
+    const block = change && suggestionBlock(scope.connection.provider, change);
+    if (block) return { body: `${body}\n\n${block}`, endLine: change.endLine };
+  }
+  return {
+    body: `${body}\n\nSuggested change:\n\n${codeFence(suggestion.code)}`,
+  };
+}
 
 /**
  * Posts one review comment to the provider and records it on the unit.
@@ -56,6 +104,7 @@ export async function publishReviewComment(
   }
 
   let body = input.body;
+  let endLine: number | undefined;
   let source: "user" | "ai" = "user";
   let aiResultIndex = input.aiFindingIndex ?? input.aiCommentIndex;
   if (
@@ -88,8 +137,12 @@ export async function publishReviewComment(
         path: scope.path,
         line: input.line,
       });
-      body = finding.body;
       aiResultIndex = finding.orderIndex;
+      ({ body, endLine } = await findingCommentWithSuggestion(
+        db,
+        scope,
+        finding,
+      ));
     } else if (input.aiFindingIndex !== undefined) {
       const finding = job?.result?.findings[input.aiFindingIndex];
       if (
@@ -242,6 +295,7 @@ export async function publishReviewComment(
           headSha: scope.headSha,
           path: scope.path,
           line: input.line,
+          endLine,
           side: scope.changeType === "deleted" ? "left" : "right",
           body: providerCommentBody(body, comment.id),
           idempotencyKey: publicationAttemptKey(comment.id),

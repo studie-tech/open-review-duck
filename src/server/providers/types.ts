@@ -334,13 +334,19 @@ export interface PullRequestProvider {
     pullRequestNumber: number;
     file: File;
   }): Promise<string>;
-  /** Publishes an inline review comment to the code provider. */
+  /**
+   * Publishes an inline review comment to the code provider.
+   *
+   * `endLine` is the last line of a comment about several lines. A provider
+   * that attaches comments to a single line uses `line` and ignores it.
+   */
   publishInlineComment(input: {
     repositoryExternalId: string;
     pullRequestNumber: number;
     headSha: string;
     path: string;
     line: number;
+    endLine?: number;
     side: "left" | "right";
     body: string;
     idempotencyKey: string;

@@ -341,5 +341,22 @@ export async function deepReviewFindingForPublication(
       message: "This AI finding could not be read back for publication",
     });
   }
-  return { body: `**${content.title}**\n\n${content.body}`, orderIndex };
+  return {
+    body: `**${content.title}**\n\n${content.body}`,
+    orderIndex,
+    suggestion: content.suggestionCode?.trim()
+      ? {
+          code: content.suggestionCode,
+          existingCode: content.existingCode,
+          startLine: finding.startLine,
+          endLine: finding.endLine ?? finding.startLine,
+          // A relocated finding quotes other lines than the ones its
+          // suggestion was written for, and only the reviewed revision can be
+          // changed.
+          matchesAnchor:
+            finding.anchorSide === "current" &&
+            finding.anchorTier !== "relocated",
+        }
+      : null,
+  };
 }

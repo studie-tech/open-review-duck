@@ -504,7 +504,30 @@ describe("deep review publication", () => {
     expect(await deepReviewFindingForPublication(db, request)).toEqual({
       body: "**Unhandled rejection**\n\nThe promise is never awaited.",
       orderIndex: 7,
+      suggestion: {
+        code: "const value = await compute();",
+        existingCode: "const value = compute();",
+        startLine: 12,
+        endLine: 12,
+        matchesAnchor: true,
+      },
     });
+  });
+
+  it("does not match a suggestion to a relocated quote", async () => {
+    // Relocation replaces the quote after the suggestion was written.
+    const db = createPublishDb({
+      finding: {
+        ...(await finding({ id: "f-publishable" })),
+        anchorTier: "relocated",
+      },
+      item: { parentJobId },
+    });
+
+    expect(
+      (await deepReviewFindingForPublication(db, request)).suggestion
+        ?.matchesAnchor,
+    ).toBe(false);
   });
 
   it("refuses a finding sealed under a different run", async () => {
@@ -541,7 +564,7 @@ describe("deep review publication", () => {
       item: { parentJobId },
     });
 
-    expect(await deepReviewFindingForPublication(db, request)).toEqual({
+    expect(await deepReviewFindingForPublication(db, request)).toMatchObject({
       body: "**A title**\n\nA body",
       orderIndex: 3,
     });
