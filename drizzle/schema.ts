@@ -486,6 +486,13 @@ export const repositories = createTable(
     intakeOwnerId: text().references(() => users.id, {
       onDelete: "set null",
     }),
+    // The member whose AI allowance pays for automatic reviews of this
+    // repository, and since when. Both are set while they are on.
+    automaticReviewUserId: text().references(() => users.id, {
+      onDelete: "set null",
+    }),
+    automaticReviewEnabledAt: timestamp({ withTimezone: true }),
+    automaticReviewLastError: text(),
     pullRequestStateLastCheckedAt: timestamp({ withTimezone: true }),
     pullRequestStateLastError: text(),
     // Set when a synchronization ended outside its workflow while the
@@ -1403,6 +1410,8 @@ export const aiJobs = createTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     kind: aiJobKindEnum().notNull(),
+    /** Whether a new revision started this review rather than a person. */
+    automatic: boolean().notNull().default(false),
     question: text(),
     focusLine: integer(),
     threadId: uuid(),

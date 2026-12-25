@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   status: "running",
   completed: vi.fn().mockReturnValue([{}]),
   settle: vi.fn(),
+  startAutomaticReview: vi.fn(),
   Ended: class PullRequestEndedError extends Error {},
 }));
 vi.mock("workflow", () => ({
@@ -50,6 +51,9 @@ vi.mock("./run-link", () => ({
 vi.mock("~/server/sync/service", () => ({
   syncPullRequest: mocks.sync,
   PullRequestEndedError: mocks.Ended,
+}));
+vi.mock("~/server/review/automatic-review", () => ({
+  startAutomaticReview: mocks.startAutomaticReview,
 }));
 vi.mock("~/server/review/queue", () => ({ assignPullRequestToQueue: vi.fn() }));
 vi.mock("./sync-settlement", () => ({
@@ -110,6 +114,31 @@ describe("synchronization readiness", () => {
       syncRuns,
       expect.objectContaining({ status: "completed" }),
     );
+  });
+});
+
+describe("automatic reviews", () => {
+  it("offers the published revision for review before maintenance", async () => {
+    await syncPullRequestWorkflow("sync");
+    expect(mocks.startAutomaticReview).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      expect.objectContaining({ repositoryId: "repo", pullRequestNumber: 42 }),
+    );
+    expect(mocks.startAutomaticReview).toHaveBeenCalledBefore(mocks.settle);
+  });
+
+  it("keeps the synchronization successful when a review cannot start", async () => {
+    mocks.startAutomaticReview.mockRejectedValueOnce(new Error("Unreachable"));
+    await expect(syncPullRequestWorkflow("sync")).resolves.toMatchObject({
+      snapshotId: "snapshot",
+    });
+    expect(mocks.settle).toHaveBeenCalledOnce();
+  });
+
+  it("starts no review when the source could not be synchronized", async () => {
+    mocks.sync.mockRejectedValue(new Error("Download failed"));
+    await expect(syncPullRequestWorkflow("sync")).rejects.toThrow();
+    expect(mocks.startAutomaticReview).not.toHaveBeenCalled();
   });
 });
 

@@ -23,6 +23,7 @@ import { LinkPendingSpinner } from "~/components/ui/link-status";
 import { followActiveReviewJobs } from "~/lib/sync-progress";
 import { cn } from "~/lib/utils";
 import { api } from "~/trpc/react";
+import { AutomaticReviews } from "./automatic-reviews";
 import {
   type ImportedRepository,
   type IntakeMode,
@@ -60,6 +61,7 @@ const intakeOptions: Array<{
 /** Renders the console detail pane for one imported repository. */
 export function RepositoryDetail({
   intakeUpdatePending,
+  onAutomaticReviewsChanged,
   onReconcile,
   onRemove,
   onRequestIntakeChange,
@@ -69,6 +71,7 @@ export function RepositoryDetail({
   retentionLimits,
 }: {
   intakeUpdatePending: boolean;
+  onAutomaticReviewsChanged: (enabled: boolean) => void;
   onReconcile: () => void;
   onRemove: () => void;
   onRequestIntakeChange: (mode: IntakeMode) => void;
@@ -221,7 +224,7 @@ export function RepositoryDetail({
         <p className="text-mist mt-0.5 text-xs">
           Choose how this repository enters your review queue.
         </p>
-        <div className="mt-4 grid gap-3 @2xl:grid-cols-3">
+        <div className="mt-4 grid gap-3 @xl:grid-cols-3">
           {intakeOptions.map((option) => {
             const active = repository.reviewIntakeMode === option.mode;
             const unsupported =
@@ -343,6 +346,12 @@ export function RepositoryDetail({
           </div>
         )}
       </section>
+
+      <AutomaticReviews
+        key={`automatic-reviews-${repository.id}`}
+        onChanged={onAutomaticReviewsChanged}
+        repository={repository}
+      />
 
       {!manual && <DashboardSyncPanel synchronizing={synchronizing} />}
 

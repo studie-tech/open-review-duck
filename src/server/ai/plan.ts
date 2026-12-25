@@ -1,8 +1,11 @@
 import "server-only";
 
+import { isClerkAPIResponseError } from "@clerk/nextjs/errors";
+import { clerkClient } from "@clerk/nextjs/server";
 import { env } from "~/env";
 import { readMonthlyTokenUsage } from "~/server/ai/monthly-usage";
 import type { db as database } from "~/server/db";
+import { isLocalDeployment } from "~/server/deployment";
 
 type Database = typeof database;
 
@@ -22,6 +25,60 @@ export function managedAiPlanTier(
   if (hasFeature(GROWTH_AI_FEATURE)) return "growth";
   if (hasFeature(PAID_AI_FEATURE)) return "pro";
   return "free";
+}
+
+type BillingSubscription = Awaited<
+  ReturnType<
+    Awaited<
+      ReturnType<typeof clerkClient>
+    >["billing"]["getUserBillingSubscription"]
+  >
+>;
+
+/** Reports whether a subscription item grants its plan's features right now. */
+function subscriptionItemIsCurrent(
+  item: Pick<
+    BillingSubscription["subscriptionItems"][number],
+    "status" | "periodStart" | "periodEnd" | "endedAt"
+  >,
+  now: number,
+) {
+  if (item.endedAt !== null || item.periodStart > now) return false;
+  if (item.status === "active" || item.status === "past_due") return true;
+  // A cancelled plan stays paid for until the period it was bought for ends.
+  return (
+    item.status === "canceled" &&
+    item.periodEnd !== null &&
+    item.periodEnd > now
+  );
+}
+
+/**
+ * Resolves an account's managed-AI entitlement without one of its sessions.
+ *
+ * Work that nobody is signed in for, such as an automatic review, has no
+ * session claims to read, so the subscription itself is asked.
+ */
+export async function managedAiPlanTierForUser(
+  userId: string,
+): Promise<ManagedAiPlanTier> {
+  if (isLocalDeployment()) return "free";
+  const { billing } = await clerkClient();
+  let subscription: BillingSubscription;
+  try {
+    subscription = await billing.getUserBillingSubscription(userId);
+  } catch (cause) {
+    // An account that never chose a plan has no subscription to return.
+    if (isClerkAPIResponseError(cause) && cause.status === 404) return "free";
+    throw cause;
+  }
+  const now = Date.now();
+  const features = new Set(
+    subscription.subscriptionItems
+      .filter((item) => subscriptionItemIsCurrent(item, now))
+      .flatMap((item) => item.plan?.features.map(({ slug }) => slug) ?? []),
+  );
+  return managedAiPlanTier((feature) => features.has(feature));
 }
 
 /** Returns the single managed model selected by the SaaS deployment. */

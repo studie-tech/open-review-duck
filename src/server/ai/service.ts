@@ -289,6 +289,8 @@ export async function createAiJob(
      * inserted by `sealReviewPlan`.
      */
     kind: "explain" | "review" | "semantic_cluster";
+    /** Set when a new revision starts the review rather than a person. */
+    automatic?: boolean;
     question?: string;
     layoutKey?: string;
     focusLine?: number;
@@ -461,6 +463,7 @@ export async function createAiJob(
         unitVersionId: unit?.unitVersionId ?? null,
         userId: input.userId,
         kind: input.kind,
+        automatic: input.automatic ?? false,
         question: input.question,
         focusLine: input.focusLine,
         threadId: input.threadId,

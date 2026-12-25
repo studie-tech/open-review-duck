@@ -23,6 +23,11 @@ import {
   excludeImportedPullRequests,
   sortUnimportedPullRequests,
 } from "~/lib/unimported-pull-requests";
+import { managedAiPlanTier } from "~/server/ai/plan";
+import {
+  DEEP_REVIEW_UNENTITLED_MESSAGE,
+  deepReviewAvailable,
+} from "~/server/ai/service";
 import type { db as database } from "~/server/db";
 import { isLocalDeployment } from "~/server/deployment";
 import { createProvider } from "~/server/providers";
@@ -78,6 +83,7 @@ import {
   connectPersonalProviderSchema,
   connectProviderSchema,
   importRepositorySchema,
+  repositoryAutomaticReviewsSchema,
   repositoryIdSchema,
   repositoryIntakeSchema,
   repositoryRetentionSchema,
@@ -1041,6 +1047,8 @@ export const providerRouter = createTRPCRouter({
         intakeLastAttemptAt: repositories.intakeLastAttemptAt,
         intakeLastReconciledAt: repositories.intakeLastReconciledAt,
         intakeLastError: repositories.intakeLastError,
+        automaticReviews: sql<boolean>`${repositories.automaticReviewUserId} is not null`,
+        automaticReviewLastError: repositories.automaticReviewLastError,
         sourceRetentionDays: repositories.sourceRetentionDays,
         sourceRetentionSnapshots: repositories.sourceRetentionSnapshots,
       })
@@ -1532,6 +1540,42 @@ export const providerRouter = createTRPCRouter({
         });
       if (!updated) throw new TRPCError({ code: "NOT_FOUND" });
       return updated;
+    }),
+
+  updateRepositoryAutomaticReviews: protectedProcedure
+    .input(repositoryAutomaticReviewsSchema)
+    .mutation(async ({ ctx, input }) => {
+      const workspace = await requirePersonalWorkspaceAdministrator(
+        ctx.db,
+        ctx.auth.userId,
+      );
+      if (
+        input.enabled &&
+        !deepReviewAvailable(
+          managedAiPlanTier((feature) => ctx.auth.has({ feature })) !== "free",
+        )
+      ) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: DEEP_REVIEW_UNENTITLED_MESSAGE,
+        });
+      }
+      const [updated] = await ctx.db
+        .update(repositories)
+        .set({
+          automaticReviewUserId: input.enabled ? ctx.auth.userId : null,
+          automaticReviewEnabledAt: input.enabled ? new Date() : null,
+          automaticReviewLastError: null,
+        })
+        .where(
+          and(
+            eq(repositories.id, input.repositoryId),
+            eq(repositories.workspaceId, workspace.id),
+          ),
+        )
+        .returning({ id: repositories.id });
+      if (!updated) throw new TRPCError({ code: "NOT_FOUND" });
+      return { id: updated.id, automaticReviews: input.enabled };
     }),
 
   reconcileRepositoryIntake: protectedProcedure

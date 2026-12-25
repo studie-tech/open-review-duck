@@ -421,6 +421,25 @@ export function ProviderSettings({
     });
   }
 
+  /** Shows a repository's new automatic-review setting at once. */
+  function handleAutomaticReviewsChanged(
+    repositoryId: string,
+    enabled: boolean,
+  ) {
+    setRepositories((current) =>
+      current.map((repository) =>
+        repository.id === repositoryId
+          ? {
+              ...repository,
+              automaticReviews: enabled,
+              automaticReviewLastError: null,
+            }
+          : repository,
+      ),
+    );
+    void utils.provider.listImportedRepositories.invalidate();
+  }
+
   /** Records a saved retention window on the repository it belongs to. */
   function handleRetentionSaved(
     repositoryId: string,
@@ -623,6 +642,9 @@ export function ProviderSettings({
                     mode,
                   })
                 }
+                onAutomaticReviewsChanged={(enabled) =>
+                  handleAutomaticReviewsChanged(selectedRepository.id, enabled)
+                }
                 onRetentionSaved={(retention) =>
                   handleRetentionSaved(selectedRepository.id, retention)
                 }
@@ -740,6 +762,13 @@ export function ProviderSettings({
                     : "ReviewDuck will add every open pull request in this repository."}
                 </span>
                 <IntakePreviewSummary preview={intakePreview.data} />
+                {pendingIntakeRepository.automaticReviews && (
+                  <span className="mt-3 block text-xs">
+                    Automatic AI reviews are on here, so each new review that is
+                    not a draft is also reviewed with AI and uses your
+                    allowance.
+                  </span>
+                )}
                 <span className="text-mist mt-3 block text-xs">
                   Future matches are added automatically. You can remove any
                   review from your queue or return to Manual at any time.

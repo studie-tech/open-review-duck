@@ -22,10 +22,23 @@ vi.mock("~/server/ai/monthly-usage", () => ({
   readMonthlyTokenUsage: monthlyUsage.read,
 }));
 
+const billing = vi.hoisted(() => ({ subscription: vi.fn(), local: false }));
+
+vi.mock("@clerk/nextjs/server", () => ({
+  clerkClient: async () => ({
+    billing: { getUserBillingSubscription: billing.subscription },
+  }),
+}));
+vi.mock("~/server/deployment", () => ({
+  isLocalDeployment: () => billing.local,
+}));
+
+import { ClerkAPIResponseError } from "@clerk/nextjs/errors";
 import {
   managedAiMonthlyTokenLimit,
   managedAiMonthWindow,
   managedAiPlanTier,
+  managedAiPlanTierForUser,
   managedAiPlanUsage,
   managedAiUserDailyRequestLimit,
   managedSaasModel,
@@ -129,5 +142,72 @@ describe("managed AI plans", () => {
     });
     expect(usage.usedTokens).toBe(150_000);
     expect(usage.remainingTokens).toBe(0);
+  });
+});
+
+describe("managedAiPlanTierForUser", () => {
+  const hour = 60 * 60_000;
+
+  /** Builds a subscription item that grants one feature. */
+  function item(feature: string, overrides: Record<string, unknown> = {}) {
+    return {
+      status: "active",
+      periodStart: Date.now() - hour,
+      periodEnd: Date.now() + hour,
+      endedAt: null,
+      plan: { features: [{ slug: feature }] },
+      ...overrides,
+    };
+  }
+
+  it("grants the features of the plans an account pays for now", async () => {
+    billing.subscription.mockResolvedValue({
+      subscriptionItems: [
+        item("managed_ai_growth"),
+        item("managed_ai_ultra", {
+          status: "upcoming",
+          periodStart: Date.now() + hour,
+        }),
+      ],
+    });
+    await expect(managedAiPlanTierForUser("user")).resolves.toBe("growth");
+  });
+
+  it("keeps a cancelled plan until its paid period ends", async () => {
+    billing.subscription.mockResolvedValueOnce({
+      subscriptionItems: [item("paid_ai_models", { status: "canceled" })],
+    });
+    await expect(managedAiPlanTierForUser("user")).resolves.toBe("pro");
+    billing.subscription.mockResolvedValueOnce({
+      subscriptionItems: [
+        item("paid_ai_models", {
+          status: "canceled",
+          periodEnd: Date.now() - 1,
+        }),
+      ],
+    });
+    await expect(managedAiPlanTierForUser("user")).resolves.toBe("free");
+  });
+
+  it("treats an account without a subscription as free", async () => {
+    billing.subscription.mockRejectedValueOnce(
+      new ClerkAPIResponseError("Not found", { data: [], status: 404 }),
+    );
+    await expect(managedAiPlanTierForUser("user")).resolves.toBe("free");
+  });
+
+  it("does not mistake an outage for a free plan", async () => {
+    billing.subscription.mockRejectedValueOnce(
+      new ClerkAPIResponseError("Unavailable", { data: [], status: 503 }),
+    );
+    await expect(managedAiPlanTierForUser("user")).rejects.toThrow();
+  });
+
+  it("asks nobody on a local deployment", async () => {
+    billing.subscription.mockClear();
+    billing.local = true;
+    await expect(managedAiPlanTierForUser("user")).resolves.toBe("free");
+    expect(billing.subscription).not.toHaveBeenCalled();
+    billing.local = false;
   });
 });

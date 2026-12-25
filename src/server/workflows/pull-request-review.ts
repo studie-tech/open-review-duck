@@ -1,9 +1,10 @@
 import { eq } from "drizzle-orm";
 import { FatalError, getWorkflowMetadata } from "workflow";
-import { aiJobs, workflowRuns } from "@/drizzle/schema";
+import { aiJobs, pullRequests, workflowRuns } from "@/drizzle/schema";
 import { env } from "~/env";
 import { failAiJob } from "~/server/ai/agent-loop";
 import { db } from "~/server/db";
+import { startAutomaticReview } from "~/server/review/automatic-review";
 import { autoPublishDeepReviewFindings } from "~/server/review/deep/auto-publish";
 import { runDeepReviewDedupe } from "~/server/review/deep/dedupe";
 import {
@@ -162,7 +163,34 @@ async function completeDeepReviewRun(
     options,
   );
   await publishCompletedDeepReviewFindings(parentJobId);
+  try {
+    await reviewRevisionPublishedMeanwhile(parentJobId);
+  } catch {
+    // `startAutomaticReview` recorded why; this review is complete regardless.
+  }
   return result;
+}
+
+/**
+ * Starts the automatic review of a revision published while this one ran.
+ *
+ * Only one review of a pull request runs at a time, so a push during a review
+ * cannot start its own.
+ */
+async function reviewRevisionPublishedMeanwhile(parentJobId: string) {
+  "use step";
+
+  const [reviewed] = await db
+    .select({
+      repositoryId: pullRequests.repositoryId,
+      pullRequestNumber: pullRequests.number,
+      reviewScope: aiJobs.reviewScope,
+    })
+    .from(aiJobs)
+    .innerJoin(pullRequests, eq(aiJobs.pullRequestId, pullRequests.id))
+    .where(eq(aiJobs.id, parentJobId));
+  if (reviewed?.reviewScope !== "pull_request") return;
+  await startAutomaticReview(db, reviewed);
 }
 
 /** Posts remaining publishable findings when the preference is on. */
