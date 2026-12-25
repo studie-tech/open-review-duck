@@ -10,8 +10,12 @@ import {
   workspaceMembers,
 } from "@/drizzle/schema";
 import { activeReviewStreak } from "~/lib/review-streak";
+import { canAdministerWorkspace } from "~/lib/workspace-roles";
 import { isLocalDeployment } from "~/server/deployment";
-import { ensurePersonalWorkspace } from "~/server/workspaces/service";
+import {
+  currentWorkspace,
+  ensureCurrentWorkspace,
+} from "~/server/workspaces/service";
 import { createTRPCRouter, protectedProcedure } from "../trpc";
 
 /** Most open pull requests quick actions can jump to. */
@@ -19,11 +23,11 @@ const JUMP_PULL_REQUEST_LIMIT = 500;
 
 export const workspaceRouter = createTRPCRouter({
   current: protectedProcedure.query(({ ctx }) =>
-    ensurePersonalWorkspace(ctx.db, ctx.auth.userId),
+    ensureCurrentWorkspace(ctx.db, ctx.auth.userId),
   ),
 
   guidance: protectedProcedure.query(async ({ ctx }) => {
-    const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+    const { role, workspace } = await currentWorkspace(ctx.db, ctx.auth.userId);
     const now = new Date();
     const todayUtc = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
@@ -55,6 +59,7 @@ export const workspaceRouter = createTRPCRouter({
       ]);
 
     return {
+      administrator: canAdministerWorkspace(role),
       hasProviderConnection: Boolean(connection),
       // SaaS accounts start on the managed model, so there is nothing to set
       // up before AI assistance works.

@@ -62,8 +62,8 @@ import {
 } from "~/server/security/remote-url";
 import { sealVaultSecret } from "~/server/security/vault";
 import { cancelWorkflowRun } from "~/server/workflows/service";
-import { requirePersonalWorkspaceAdministrator } from "~/server/workspaces/access";
-import { ensurePersonalWorkspace } from "~/server/workspaces/service";
+import { requireCurrentWorkspaceAdministrator } from "~/server/workspaces/access";
+import { ensureCurrentWorkspace } from "~/server/workspaces/service";
 import {
   aiJobLookupSchema,
   deleteAiQuestionThreadSchema,
@@ -92,11 +92,11 @@ function publicConfiguration(managedModel: string) {
 
 /** Requires the platform admin flag. Workspace admin is not enough. */
 async function requirePromptAdministrator(
-  db: Parameters<typeof ensurePersonalWorkspace>[0],
+  db: Parameters<typeof ensureCurrentWorkspace>[0],
   userId: string,
 ) {
   if (isLocalDeployment()) return;
-  await ensurePersonalWorkspace(db, userId);
+  await ensureCurrentWorkspace(db, userId);
   const user = await db.query.users.findFirst({
     columns: { isAdmin: true },
     where: eq(users.id, userId),
@@ -111,7 +111,7 @@ async function requirePromptAdministrator(
 
 export const aiRouter = createTRPCRouter({
   configuration: protectedProcedure.query(async ({ ctx }) => {
-    const workspace = await ensurePersonalWorkspace(ctx.db, ctx.auth.userId);
+    const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
     const local = isLocalDeployment();
     const [preference, localConfiguration, user] = await Promise.all([
       ctx.db.query.aiPreferences.findFirst({
@@ -218,7 +218,7 @@ export const aiRouter = createTRPCRouter({
           message: "Bring-your-own-provider configuration is local-only",
         });
       }
-      const workspace = await requirePersonalWorkspaceAdministrator(
+      const workspace = await requireCurrentWorkspaceAdministrator(
         ctx.db,
         ctx.auth.userId,
       );
@@ -274,7 +274,7 @@ export const aiRouter = createTRPCRouter({
   saveConfiguration: protectedProcedure
     .input(saveAiConfigurationSchema)
     .mutation(async ({ ctx, input }) => {
-      const workspace = await requirePersonalWorkspaceAdministrator(
+      const workspace = await requireCurrentWorkspaceAdministrator(
         ctx.db,
         ctx.auth.userId,
       );
@@ -396,7 +396,7 @@ export const aiRouter = createTRPCRouter({
   savePreferences: protectedProcedure
     .input(saveAiPreferencesSchema)
     .mutation(async ({ ctx, input }) => {
-      const workspace = await requirePersonalWorkspaceAdministrator(
+      const workspace = await requireCurrentWorkspaceAdministrator(
         ctx.db,
         ctx.auth.userId,
       );

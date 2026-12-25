@@ -41,6 +41,13 @@ pull requests that wait for them, never source code or findings. The webhook
 address is stored encrypted and is deleted when the reviewer removes the
 digest.
 
+Members of a workspace see each other's name, email address, and picture, and
+the pull requests of its repositories with the comments written on them. Each
+member's sign-offs, AI reviews, and AI conversations are visible to them alone.
+An invitation link is stored only as a hash, works once, and expires after
+seven days. Removing a member ends their access and deletes the provider
+accounts they connected to that workspace.
+
 Sentry receives errors, sampled traces, releases, and redacted structured
 completion events with default PII disabled. Source, prompts, output,
 credentials, OAuth data, storage identifiers, signed URLs, repository paths,

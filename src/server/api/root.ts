@@ -9,9 +9,10 @@ import { evaluationsRouter } from "./routers/evaluations";
 import { providerRouter } from "./routers/provider";
 import { repoReviewsRouter } from "./routers/repo-reviews";
 import { reviewRouter } from "./routers/review";
+import { teamRouter } from "./routers/team";
 import { workspaceRouter } from "./routers/workspace";
 
-/** Primary tRPC router: health, ai, digest, evaluations, provider, repoReviews, review, and workspace. */
+/** Primary tRPC router: health, ai, digest, evaluations, provider, repoReviews, review, team, and workspace. */
 export const appRouter = createTRPCRouter({
   health: publicProcedure.query(() => ({ status: "ok" as const })),
   ai: aiRouter,
@@ -20,6 +21,7 @@ export const appRouter = createTRPCRouter({
   provider: providerRouter,
   repoReviews: repoReviewsRouter,
   review: reviewRouter,
+  team: teamRouter,
   workspace: workspaceRouter,
 });
 

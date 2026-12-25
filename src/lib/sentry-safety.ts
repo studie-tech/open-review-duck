@@ -35,6 +35,9 @@ export function sentryIngestOrigin(dsn: string | undefined) {
   }
 }
 
+/** The part of an invitation link that lets someone join a workspace. */
+const INVITATION_TOKEN = /(\/join\/)[^/?#\s]+/giu;
+
 /** Removes query credentials from integration and webhook URLs. */
 function sanitizedUrl(value: string) {
   if (!SENSITIVE_ROUTE.test(value)) return value;
@@ -58,9 +61,12 @@ function redactSensitiveRoutes(value: unknown): void {
   const record = value as Record<string, unknown>;
   let sensitiveRouteContext = false;
   for (const [key, nested] of Object.entries(record)) {
-    if (typeof nested === "string" && SENSITIVE_ROUTE.test(nested)) {
+    if (typeof nested !== "string") continue;
+    if (SENSITIVE_ROUTE.test(nested)) {
       sensitiveRouteContext = true;
       record[key] = sanitizedUrl(nested);
+    } else {
+      record[key] = nested.replace(INVITATION_TOKEN, "$1[REDACTED]");
     }
   }
   for (const [key, nested] of Object.entries(record)) {

@@ -6,7 +6,7 @@ const mocks = vi.hoisted(() => ({
   createAiJob: vi.fn(),
   scheduleAiJob: vi.fn(),
   enforceRateLimit: vi.fn(async () => undefined),
-  ensurePersonalWorkspace: vi.fn(async () => ({ id: "workspace-1" })),
+  ensureCurrentWorkspace: vi.fn(async () => ({ id: "workspace-1" })),
   startRepositoryBranchSync: vi.fn(),
 }));
 
@@ -22,7 +22,7 @@ vi.mock("~/server/workflows/service", () => ({
   startRepositoryBranchSync: mocks.startRepositoryBranchSync,
 }));
 vi.mock("~/server/workspaces/service", () => ({
-  ensurePersonalWorkspace: mocks.ensurePersonalWorkspace,
+  ensureCurrentWorkspace: mocks.ensureCurrentWorkspace,
 }));
 
 import { DEEP_REVIEW_UNENTITLED_MESSAGE } from "~/server/ai/service";
@@ -78,7 +78,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.createAiJob.mockResolvedValue({ id: "job-1" });
   mocks.scheduleAiJob.mockResolvedValue({ workflowRunId: "run-1" });
-  mocks.ensurePersonalWorkspace.mockResolvedValue({ id: "workspace-1" });
+  mocks.ensureCurrentWorkspace.mockResolvedValue({ id: "workspace-1" });
 });
 
 describe("repoReviews.startRun entitlement", () => {

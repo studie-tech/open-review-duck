@@ -22,6 +22,7 @@ import { mapWithLimit } from "~/lib/concurrency";
 import type { db as database } from "~/server/db";
 import { isLocalDeployment } from "~/server/deployment";
 import { assignPullRequestToQueue } from "~/server/review/queue";
+import { queueForTeam } from "~/server/review/shared-queue";
 import { pullRequestsMissingSnapshotSources } from "~/server/storage/snapshot-sources";
 import { SYNC_QUIET_PERIOD_MS } from "~/server/sync/coalescing";
 import {
@@ -371,6 +372,10 @@ async function reconcileIntakeForRepository(
         source: repository.reviewIntakeMode,
         headSha: candidate.headSha,
         explicit: false,
+      });
+      await queueForTeam(db, {
+        pullRequestId: known.id,
+        headSha: candidate.headSha,
       });
       if (queueItem?.state === "active") directlyAssigned += 1;
     }

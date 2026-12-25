@@ -8,7 +8,7 @@ import {
   githubAppJwt,
   githubInstallationSettingsUrl,
 } from "~/server/providers/github-app-authorization";
-import { requirePersonalWorkspaceAdministrator } from "~/server/workspaces/access";
+import { requireCurrentWorkspaceAdministrator } from "~/server/workspaces/access";
 import { providerRouter } from "./provider";
 
 vi.mock("~/server/providers/github-app-authorization", () => ({
@@ -19,7 +19,7 @@ vi.mock("~/server/providers/credentials", () => ({
   providerForConnection: vi.fn(),
 }));
 vi.mock("~/server/workspaces/access", () => ({
-  requirePersonalWorkspaceAdministrator: vi.fn(),
+  requireCurrentWorkspaceAdministrator: vi.fn(),
 }));
 
 const connection = {
@@ -47,7 +47,7 @@ function fixture(savedConnection: unknown = connection) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  vi.mocked(requirePersonalWorkspaceAdministrator).mockResolvedValue({
+  vi.mocked(requireCurrentWorkspaceAdministrator).mockResolvedValue({
     id: connection.workspaceId,
   } as never);
   vi.mocked(githubAppJwt).mockResolvedValue("app-jwt");
@@ -64,7 +64,7 @@ describe("provider GitHub installation settings", () => {
     ).resolves.toEqual({
       url: "https://github.com/organizations/acme/settings/installations/42",
     });
-    expect(requirePersonalWorkspaceAdministrator).toHaveBeenCalledWith(
+    expect(requireCurrentWorkspaceAdministrator).toHaveBeenCalledWith(
       db,
       "owner",
     );
@@ -79,7 +79,7 @@ describe("provider GitHub installation settings", () => {
   });
 
   it("rejects non-administrators before looking up GitHub settings", async () => {
-    vi.mocked(requirePersonalWorkspaceAdministrator).mockRejectedValue(
+    vi.mocked(requireCurrentWorkspaceAdministrator).mockRejectedValue(
       new TRPCError({ code: "FORBIDDEN" }),
     );
     const { caller, findFirst } = fixture();

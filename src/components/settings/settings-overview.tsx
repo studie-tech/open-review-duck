@@ -1,4 +1,4 @@
-import { ArrowRight, BellRing, Bot, PlugZap } from "lucide-react";
+import { ArrowRight, BellRing, Bot, PlugZap, UsersRound } from "lucide-react";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { PageContainer } from "~/components/page-container";
@@ -21,6 +21,7 @@ type Connection = RouterOutputs["provider"]["listConnections"][number];
 type Repository = RouterOutputs["provider"]["listImportedRepositories"][number];
 type AiConfiguration = RouterOutputs["ai"]["configuration"];
 type Digest = RouterOutputs["digest"]["current"];
+type Team = RouterOutputs["team"]["current"];
 type AiPlanUsage = NonNullable<RouterOutputs["ai"]["planUsage"]>;
 
 type Tone = "ok" | "attention" | "muted";
@@ -54,6 +55,7 @@ export function SettingsOverview({
   digest,
   aiConfiguration,
   aiPlanUsage,
+  team,
 }: {
   localMode: boolean;
   connections: Connection[];
@@ -61,6 +63,7 @@ export function SettingsOverview({
   digest: Digest;
   aiConfiguration?: AiConfiguration;
   aiPlanUsage?: AiPlanUsage | null;
+  team?: Team;
 }) {
   return (
     <PageContainer className="@container/settings">
@@ -85,6 +88,7 @@ export function SettingsOverview({
         ) : (
           <SaasAiSection usage={aiPlanUsage ?? null} />
         )}
+        {team && <TeamSection team={team} />}
         <DigestSection digest={digest} />
       </div>
     </PageContainer>
@@ -281,6 +285,29 @@ function SaasAiSection({ usage }: { usage: AiPlanUsage | null }) {
         </div>
       )}
     </SettingsSection>
+  );
+}
+
+/** Summarizes who works in the current workspace. */
+function TeamSection({ team }: { team: Team }) {
+  const alone = team.members.length === 1;
+  return (
+    <SettingsSection
+      icon={<UsersRound className="size-5" aria-hidden="true" />}
+      title="Team"
+      status={
+        alone
+          ? { label: "Just you", tone: "muted" }
+          : { label: `${team.members.length} people`, tone: "ok" }
+      }
+      summary={
+        alone
+          ? "Invite teammates to review with the same connections and repositories."
+          : `${team.name} · ${countLabel(team.members.length, "person", "people")} share its connections and repositories.`
+      }
+      href="/settings/team"
+      action={alone ? "Invite teammates" : "Manage the team"}
+    />
   );
 }
 

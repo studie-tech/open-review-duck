@@ -56,6 +56,7 @@ vi.mock("~/server/review/automatic-review", () => ({
   startAutomaticReview: mocks.startAutomaticReview,
 }));
 vi.mock("~/server/review/queue", () => ({ assignPullRequestToQueue: vi.fn() }));
+vi.mock("~/server/review/shared-queue", () => ({ queueForTeam: vi.fn() }));
 vi.mock("./sync-settlement", () => ({
   settleEndedPullRequestSync: mocks.settle,
 }));

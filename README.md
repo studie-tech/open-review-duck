@@ -69,6 +69,12 @@ The inbox puts pull requests that wait for you first. Under **Settings → Daily
 digest** you can have that list posted to Slack, Mattermost, or another chat
 with a Slack-compatible incoming webhook, every weekday at an hour you choose.
 
+In the hosted app, **Settings → Team** invites teammates into your workspace
+with a link. They review with the same connections and repositories, and pull
+requests reach each inbox by the repository's intake: every open one reaches
+everyone, assigned ones reach the people they are assigned to. Sign-offs, AI
+reviews, and AI usage stay personal.
+
 Use the hosted app at [reviewduck.ai](https://reviewduck.ai), or run the local
 appliance below.
 

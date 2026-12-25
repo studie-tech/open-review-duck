@@ -11,7 +11,7 @@ import {
 import { createCaller } from "~/server/api/root";
 import { db } from "~/server/db";
 import { openVaultSecret } from "~/server/security/vault";
-import { ensurePersonalWorkspace } from "~/server/workspaces/service";
+import { ensureCurrentWorkspace } from "~/server/workspaces/service";
 
 vi.mock("~/server/providers", () => ({
   createProvider: () => ({
@@ -28,7 +28,7 @@ const reviewerIds: string[] = [];
 async function localReviewer() {
   const userId = `credential-recovery-${randomUUID()}`;
   reviewerIds.push(userId);
-  const workspace = await ensurePersonalWorkspace(db, userId);
+  const workspace = await ensureCurrentWorkspace(db, userId);
   return {
     workspaceId: workspace.id,
     userId,

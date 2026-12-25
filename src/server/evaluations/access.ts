@@ -3,11 +3,11 @@ import { eq } from "drizzle-orm";
 import { users } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
 import { isLocalDeployment } from "~/server/deployment";
-import { ensurePersonalWorkspace } from "~/server/workspaces/service";
+import { ensureCurrentWorkspace } from "~/server/workspaces/service";
 
 /** Local users may evaluate; SaaS requires the platform administrator flag. */
 export async function evaluationAccess(db: typeof database, userId: string) {
-  const workspace = await ensurePersonalWorkspace(db, userId);
+  const workspace = await ensureCurrentWorkspace(db, userId);
   const user = await db.query.users.findFirst({
     where: eq(users.id, userId),
     columns: { isAdmin: true },

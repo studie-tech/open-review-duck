@@ -102,6 +102,18 @@ describe("Sentry telemetry safety", () => {
     });
   });
 
+  it("removes the token from an invitation link", () => {
+    expect(
+      redactSentryEvent({
+        request: { url: "https://reviewduck.ai/join/abc-123_x?from=mail" },
+        transaction: "/join/[token]",
+      }),
+    ).toEqual({
+      request: { url: "https://reviewduck.ai/join/[REDACTED]?from=mail" },
+      transaction: "/join/[REDACTED]",
+    });
+  });
+
   it("keeps the intended trace budgets", () => {
     expect(tracesSampler({ name: "GET /health" })).toBe(0);
     expect(tracesSampler({ name: "sync pull request" })).toBe(0.1);

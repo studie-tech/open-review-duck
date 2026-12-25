@@ -37,6 +37,7 @@ const involvementColumns = {
   connectionAccountId: providerConnections.externalAccountId,
   connectionDisplayName: providerConnections.displayName,
   queueSource: reviewQueueItems.source,
+  viewerRole: workspaceMembers.role,
 };
 
 /** Columns an inbox row renders, besides the reviewer's progress and involvement. */

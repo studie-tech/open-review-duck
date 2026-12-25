@@ -20,6 +20,7 @@ import { AiPromptEditor } from "~/components/settings/ai-prompt-editor";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { useUnsavedChangesGuard } from "~/components/unsaved-changes-guard";
+import { useWorkspaceAdministrator } from "~/components/workspace-access";
 import { hydratedQueryOptions } from "~/lib/hydration-clock";
 import { formatTokenCount } from "~/lib/token-usage";
 import { userFacingErrorMessage } from "~/lib/user-facing-error";
@@ -145,6 +146,7 @@ export function SaasAiSettings({
   initialPlanUsage: PlanUsage;
   fetchedAt: number;
 }) {
+  const administrator = useWorkspaceAdministrator();
   const router = useRouter();
   const utils = api.useUtils();
   const preferences = useAiPreferenceDraft(initialConfiguration);
@@ -346,30 +348,40 @@ export function SaasAiSettings({
           </div>
         </section>
 
-        <AiPreferencesForm
-          values={preferences.values}
-          onValuesChange={preferences.setValues}
-          deepReviewAvailable={deepReviewAvailable}
-          deployment={saasPreferenceDeployment}
-          persistence={{
-            pending: save.isPending,
-            dirty: preferences.dirty,
-            onSave: () =>
-              save.mutate({
-                provider: "openrouter",
-                model: initialConfiguration.managedModel,
-                clearApiKey: false,
-                clearHeaders: false,
-                headers: {},
-                useManagedModels: true,
-                mode: preferences.values.mode,
-                reviewPullRequests: preferences.values.reviewPullRequests,
-                autoPublishFindings: preferences.values.autoPublishFindings,
-                publishReviewSummary: preferences.values.publishReviewSummary,
-                maxReviewTokens: preferences.maxReviewTokens.cap,
-              }),
-          }}
-        />
+        <fieldset disabled={!administrator} className="contents">
+          <AiPreferencesForm
+            values={preferences.values}
+            onValuesChange={preferences.setValues}
+            deepReviewAvailable={deepReviewAvailable}
+            deployment={
+              administrator
+                ? saasPreferenceDeployment
+                : {
+                    ...saasPreferenceDeployment,
+                    introduction:
+                      "How ReviewDuck spends tokens in this workspace. Only its administrators can change this.",
+                  }
+            }
+            persistence={{
+              pending: save.isPending,
+              dirty: preferences.dirty,
+              onSave: () =>
+                save.mutate({
+                  provider: "openrouter",
+                  model: initialConfiguration.managedModel,
+                  clearApiKey: false,
+                  clearHeaders: false,
+                  headers: {},
+                  useManagedModels: true,
+                  mode: preferences.values.mode,
+                  reviewPullRequests: preferences.values.reviewPullRequests,
+                  autoPublishFindings: preferences.values.autoPublishFindings,
+                  publishReviewSummary: preferences.values.publishReviewSummary,
+                  maxReviewTokens: preferences.maxReviewTokens.cap,
+                }),
+            }}
+          />
+        </fieldset>
       </div>
 
       {initialConfiguration.canEditPrompts && (

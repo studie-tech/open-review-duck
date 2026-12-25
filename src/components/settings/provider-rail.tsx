@@ -41,7 +41,8 @@ export function ProviderRail({
 }: {
   className?: string;
   connections: Connection[];
-  onAddConnection: () => void;
+  /** Omitted for viewers who may not add connections or repositories. */
+  onAddConnection?: () => void;
   onSearchChange: (search: string) => void;
   onSelect: (selection: SettingsSelection) => void;
   repositories: ImportedRepository[];
@@ -182,16 +183,18 @@ export function ProviderRail({
                     </button>
                   );
                 })}
-                <button
-                  type="button"
-                  onClick={() =>
-                    onSelect({ kind: "connection", id: connection.id })
-                  }
-                  className="text-mist hover:text-cloud flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition"
-                >
-                  <Plus className="size-3 shrink-0" aria-hidden="true" />
-                  Add repositories
-                </button>
+                {onAddConnection && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onSelect({ kind: "connection", id: connection.id })
+                    }
+                    className="text-mist hover:text-cloud flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition"
+                  >
+                    <Plus className="size-3 shrink-0" aria-hidden="true" />
+                    Add repositories
+                  </button>
+                )}
               </div>
             </div>
           );
@@ -202,14 +205,16 @@ export function ProviderRail({
           </p>
         )}
       </div>
-      <Button
-        variant="secondary"
-        size="sm"
-        onClick={onAddConnection}
-        className="w-full shrink-0"
-      >
-        <Plus className="size-4" /> Add connection
-      </Button>
+      {onAddConnection && (
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={onAddConnection}
+          className="w-full shrink-0"
+        >
+          <Plus className="size-4" /> Add connection
+        </Button>
+      )}
     </nav>
   );
 }

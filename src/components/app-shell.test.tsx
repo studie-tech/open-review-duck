@@ -128,6 +128,7 @@ function renderShell() {
     <AppShell
       deploymentMode="local"
       initialGuidance={{
+        administrator: true,
         hasProviderConnection: false,
         hasAiConfiguration: false,
         reviewedToday: false,

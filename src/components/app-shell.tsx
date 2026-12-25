@@ -43,6 +43,8 @@ import { PageCommandCenterProvider } from "~/components/page-command-center";
 import { ThemeToggle } from "~/components/theme-toggle";
 import { LinkNavigationStatus } from "~/components/ui/link-status";
 import { Spinner } from "~/components/ui/spinner";
+import { WorkspaceAccessProvider } from "~/components/workspace-access";
+import { WorkspaceSwitcher } from "~/components/workspace-switcher";
 import type { DeploymentMode } from "~/lib/deployment";
 import {
   commandMenuShortcut,
@@ -218,6 +220,7 @@ export function AppShell({
   initialAiConfiguration,
   initialAiPlanUsage,
   canEvaluate = false,
+  workspaces = [],
 }: {
   canEvaluate?: boolean;
   children: ReactNode;
@@ -225,6 +228,8 @@ export function AppShell({
   initialGuidance: Guidance;
   initialAiConfiguration?: AiConfiguration;
   initialAiPlanUsage?: AiPlanUsage;
+  /** Every workspace the reviewer can switch to, the current one included. */
+  workspaces?: RouterOutputs["team"]["workspaces"];
 }) {
   const navigation = useMemo(
     () =>
@@ -470,6 +475,12 @@ export function AppShell({
           <BrandMark className="size-10" />
           <span className="font-semibold tracking-tight">ReviewDuck.ai</span>
         </Link>
+        {workspaces.length > 1 && (
+          <WorkspaceSwitcher
+            className="mt-6 shrink-0"
+            workspaces={workspaces}
+          />
+        )}
         <nav
           aria-label="Workspace"
           className="mt-10 space-y-1 [@media(max-height:45rem)]:mt-6"
@@ -625,6 +636,12 @@ export function AppShell({
                   hidden={!mobileMoreOpen}
                   className="bg-panel absolute top-[calc(100%+.65rem)] right-0 z-30 w-52 overflow-hidden rounded-2xl border border-line p-1.5 shadow-[0_18px_60px_var(--app-shadow)] md:left-0 md:right-auto"
                 >
+                  {workspaces.length > 1 && (
+                    <WorkspaceSwitcher
+                      className="mb-1.5"
+                      workspaces={workspaces}
+                    />
+                  )}
                   {secondaryNavigation.map(({ href, label, icon: Icon }) => {
                     const active = isNavigationActive(pathname, href);
                     return (
@@ -692,7 +709,9 @@ export function AppShell({
             pendingShortcut={pendingShortcut}
             register={registerPageCommands}
           >
-            {children}
+            <WorkspaceAccessProvider workspaces={workspaces}>
+              {children}
+            </WorkspaceAccessProvider>
           </PageCommandCenterProvider>
         </div>
         <footer className="text-fog flex flex-wrap items-center justify-center gap-x-4 gap-y-2 border-t border-line px-5 py-6 text-[11px]">

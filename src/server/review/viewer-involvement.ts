@@ -14,11 +14,15 @@ type InvolvementRow = {
   connectionId: string;
   queueSource: string | null;
   reviewerExternalIds: readonly string[] | null;
+  viewerRole: string;
 };
 
 /**
  * Replaces stored participant ids with whether this reviewer opened or is
  * assigned each pull request. The client never receives the account ids.
+ *
+ * The account behind a connection is the workspace owner's. Other members are
+ * recognized by the provider account they connected themselves.
  */
 export async function withViewerInvolvement<T extends InvolvementRow>(
   db: Database,
@@ -56,16 +60,24 @@ export async function withViewerInvolvement<T extends InvolvementRow>(
       connectionDisplayName,
       connectionId: _connectionId,
       reviewerExternalIds,
+      viewerRole,
       ...rest
     } = row;
+    const owner = viewerRole === "owner";
     return {
       ...rest,
       ...viewerOwnsPullRequest({
-        accountIds: [connectionAccountId, credential?.externalAccountId],
+        accountIds: [
+          owner ? connectionAccountId : null,
+          credential?.externalAccountId,
+        ],
         assigneeExternalIds,
         authorExternalId,
         authorLogin: row.authorLogin,
-        logins: [connectionDisplayName, credential?.displayLogin],
+        logins: [
+          owner ? connectionDisplayName : null,
+          credential?.displayLogin,
+        ],
         queueSource: row.queueSource,
         reviewerExternalIds,
       }),

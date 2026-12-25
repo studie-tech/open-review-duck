@@ -1,5 +1,6 @@
 import { relations, sql } from "drizzle-orm";
 import {
+  type AnyPgColumn,
   bigint,
   boolean,
   check,
@@ -226,6 +227,10 @@ export const users = createTable("user", {
   // When the statistics above were last recomputed from the review events;
   // the daily reconciliation visits the oldest first.
   reviewStatsComputedAt: timestamp({ withTimezone: true }),
+  // The workspace this person works in; their own while it is not set.
+  activeWorkspaceId: uuid().references((): AnyPgColumn => workspaces.id, {
+    onDelete: "set null",
+  }),
   createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp({ withTimezone: true })
     .notNull()
@@ -266,6 +271,30 @@ export const workspaceMembers = createTable(
   (t) => [
     primaryKey({ columns: [t.workspaceId, t.userId] }),
     index("workspace_member_user_idx").on(t.userId),
+  ],
+);
+
+/** Links that let one more person each join a workspace. */
+export const workspaceInvitations = createTable(
+  "workspace_invitation",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    workspaceId: uuid()
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    // Only the hash is kept, so a link cannot be read back.
+    tokenHash: varchar({ length: 64 }).notNull().unique(),
+    role: varchar({ length: 24 }).notNull(),
+    createdBy: text()
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    expiresAt: timestamp({ withTimezone: true }).notNull(),
+    acceptedAt: timestamp({ withTimezone: true }),
+    createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("workspace_invitation_workspace_idx").on(t.workspaceId),
+    index("workspace_invitation_creator_idx").on(t.createdBy),
   ],
 );
 

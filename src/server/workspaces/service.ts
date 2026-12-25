@@ -1,5 +1,5 @@
 import { clerkClient } from "@clerk/nextjs/server";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { cache } from "react";
 import { users, workspaceMembers, workspaces } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
@@ -17,12 +17,27 @@ function slugify(value: string, suffix: string) {
   return `${base || "workspace"}-${suffix.slice(-6).toLowerCase()}`;
 }
 
-/** Creates or returns the caller's personal workspace and their role in it. */
-async function resolvePersonalWorkspace(db: Database, userId: string) {
-  const membership = await db.query.workspaceMembers.findFirst({
+/**
+ * Returns the workspace the caller works in and their role in it.
+ *
+ * That is the one they last switched to while they still belong to it, and
+ * their own otherwise. Someone without any workspace gets one of their own.
+ */
+async function resolveCurrentWorkspace(db: Database, userId: string) {
+  const memberships = await db.query.workspaceMembers.findMany({
     where: eq(workspaceMembers.userId, userId),
-    with: { workspace: true, user: { columns: { isAdmin: true } } },
+    orderBy: asc(workspaceMembers.createdAt),
+    with: {
+      workspace: true,
+      user: { columns: { activeWorkspaceId: true, isAdmin: true } },
+    },
   });
+  const membership =
+    memberships.find(
+      ({ user, workspaceId }) => workspaceId === user.activeWorkspaceId,
+    ) ??
+    memberships.find(({ role }) => role === "owner") ??
+    memberships[0];
   const local = isLocalDeployment();
   if (membership) {
     // Existing local owners predate the admin column, so promote them here
@@ -90,7 +105,7 @@ async function resolvePersonalWorkspace(db: Database, userId: string) {
 }
 
 /**
- * Resolves the caller's personal workspace once per React render pass.
+ * Resolves the caller's current workspace once per React render pass.
  *
  * Nearly every protected procedure opens by asking for the workspace, and a
  * server-rendered route awaits several of them across its layout and page, so
@@ -99,10 +114,10 @@ async function resolvePersonalWorkspace(db: Database, userId: string) {
  * workers install no cache dispatcher, so there `cache` calls straight
  * through and each caller reads for itself.
  */
-export const personalWorkspace = cache(resolvePersonalWorkspace);
+export const currentWorkspace = cache(resolveCurrentWorkspace);
 
-/** Creates or returns the authenticated user's personal workspace. */
-export async function ensurePersonalWorkspace(db: Database, userId: string) {
-  const { workspace } = await personalWorkspace(db, userId);
+/** Returns the workspace the caller works in, creating their first one. */
+export async function ensureCurrentWorkspace(db: Database, userId: string) {
+  const { workspace } = await currentWorkspace(db, userId);
   return workspace;
 }

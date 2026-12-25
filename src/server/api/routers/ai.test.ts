@@ -23,7 +23,7 @@ const mocks = vi.hoisted(() => {
     settleAiJobQuota: vi.fn(async () => {
       mocks.order.push("settleAiJobQuota");
     }),
-    personalWorkspace: vi.fn(async () => workspace),
+    currentWorkspace: vi.fn(async () => workspace),
     readLocalAiSecret: vi.fn(
       async (): Promise<
         { baseUrl: string; headers: Record<string, string> } | undefined
@@ -69,10 +69,10 @@ vi.mock("~/server/ai/local-configuration", async (importOriginal) => ({
   readLocalAiSecret: mocks.readLocalAiSecret,
 }));
 vi.mock("~/server/workspaces/service", () => ({
-  ensurePersonalWorkspace: mocks.personalWorkspace,
+  ensureCurrentWorkspace: mocks.currentWorkspace,
 }));
 vi.mock("~/server/workspaces/access", () => ({
-  requirePersonalWorkspaceAdministrator: mocks.requireAdmin,
+  requireCurrentWorkspaceAdministrator: mocks.requireAdmin,
 }));
 vi.mock("~/server/ai/plan", () => ({
   PAID_AI_FEATURE: "paid_ai_models",
@@ -183,7 +183,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.isLocalDeployment.mockReturnValue(false);
   freeDeepReview.enabled = false;
-  mocks.personalWorkspace.mockResolvedValue(mocks.workspace);
+  mocks.currentWorkspace.mockResolvedValue(mocks.workspace);
   mocks.requireAdmin.mockResolvedValue(mocks.workspace);
 });
 
