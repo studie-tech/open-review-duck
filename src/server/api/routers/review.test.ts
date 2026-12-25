@@ -99,6 +99,7 @@ async function finding(seed: FindingSeed) {
     startLine: seed.startLine === undefined ? 12 : seed.startLine,
     endLine: seed.endLine === undefined ? 12 : seed.endLine,
     anchorAmbiguous: false,
+    dismissal: null,
     unitId: seed.unitId === undefined ? unitId : seed.unitId,
     mergedIntoId: null,
     orderIndex: seed.orderIndex === undefined ? 0 : seed.orderIndex,

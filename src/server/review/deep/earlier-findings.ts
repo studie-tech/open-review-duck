@@ -7,6 +7,7 @@ import {
   aiReviewFindingLocations,
   aiReviewFindings,
   aiReviewItems,
+  repositoryLearnings,
   reviewComments,
   reviewUnitVersions,
 } from "@/drizzle/schema";
@@ -171,6 +172,15 @@ function quotedCode({ finding, content, locations }: ReadableFinding) {
   );
 }
 
+/** Reports whether two findings of one file carry the same title. */
+function hasSameTitle(earlier: ReadableFinding, later: ReadableFinding) {
+  return (
+    earlier.finding.path === later.finding.path &&
+    normalizeFindingTitle(earlier.content.title) ===
+      normalizeFindingTitle(later.content.title)
+  );
+}
+
 /**
  * Reports whether two findings name the same defect.
  *
@@ -182,13 +192,8 @@ function namesSameDefect(
   anchor: AnchorResult | undefined,
   later: ReadableFinding,
 ) {
+  if (hasSameTitle(earlier, later)) return true;
   if (earlier.finding.path !== later.finding.path) return false;
-  if (
-    normalizeFindingTitle(earlier.content.title) ===
-    normalizeFindingTitle(later.content.title)
-  ) {
-    return true;
-  }
   const { startLine, endLine } = later.finding;
   return (
     earlier.finding.category === later.finding.category &&
@@ -301,7 +306,11 @@ async function followUpFile(
             ambiguous: false,
           };
     const repeated = input.later.find((later) =>
-      namesSameDefect(entry, anchor, later),
+      // The reviewer knew of the dismissal, so what it reports in other words
+      // about the same lines is taken for another defect.
+      finding.dismissal
+        ? hasSameTitle(entry, later)
+        : namesSameDefect(entry, anchor, later),
     );
     if (repeated) {
       outcomes.set(finding.id, {
@@ -314,6 +323,13 @@ async function followUpFile(
         anchor,
         unitId: match.unit.id,
       });
+    } else if (finding.dismissal) {
+      outcomes.set(
+        finding.id,
+        anchor
+          ? { state: "open", anchor, unitId: unitForAnchor(anchor, units) }
+          : { state: "outdated" },
+      );
     } else {
       uncertain.push({ entry, anchor });
     }
@@ -437,6 +453,7 @@ async function carriedFinding(
       anchorAmbiguous: anchor.ambiguous,
       unitVersionId: unitId,
       reportedBefore: true,
+      dismissal: finding.dismissal,
     } satisfies typeof aiReviewFindings.$inferInsert,
     locations: await carriedLocations(context, id, entry),
   };
@@ -450,6 +467,7 @@ async function carriedFinding(
  * the code no longer has is recorded as addressed, and one whose code is gone
  * without a verdict as outdated. It runs before the review is finalized, so
  * what it carries over is ranked, counted and published like everything else.
+ * A dismissed finding is carried over as dismissed while its code is there.
  */
 export async function followUpEarlierFindings(
   db: Database,
@@ -563,11 +581,15 @@ export async function followUpEarlierFindings(
         )
         .returning({ id: aiReviewFindings.id });
       if (!claimed) continue;
-      result[outcome.state] += 1;
+      if (!finding.dismissal) result[outcome.state] += 1;
       if ("repeatedAs" in outcome) {
         await tx
           .update(aiReviewFindings)
-          .set({ reportedBefore: true, commentId })
+          .set({
+            reportedBefore: true,
+            commentId,
+            dismissal: finding.dismissal,
+          })
           .where(eq(aiReviewFindings.id, outcome.repeatedAs));
       }
       const copy = carried.get(finding.id);
@@ -582,6 +604,22 @@ export async function followUpEarlierFindings(
           .values(copy.locations)
           .onConflictDoNothing();
       }
+    }
+    // Restoring a finding in this review takes back what its dismissal in an
+    // earlier one taught.
+    const taught = new Set<string>();
+    for (const { dismissal, id } of pending) {
+      const outcome = outcomes.get(id);
+      const successor =
+        outcome && "repeatedAs" in outcome
+          ? outcome.repeatedAs
+          : carried.get(id)?.finding.id;
+      if (!dismissal || !successor || taught.has(successor)) continue;
+      taught.add(successor);
+      await tx
+        .update(repositoryLearnings)
+        .set({ findingId: successor })
+        .where(eq(repositoryLearnings.findingId, id));
     }
   });
   return result;

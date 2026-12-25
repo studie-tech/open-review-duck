@@ -13,6 +13,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import Link from "next/link";
+import { useState } from "react";
 import { ShortcutHint } from "~/components/command-center";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -20,12 +21,14 @@ import {
   type AiFixPromptPullRequest,
   findingFixPrompt,
 } from "~/lib/ai-fix-prompt";
+import type { FindingDismissal } from "~/lib/finding-dismissal";
 import { providerLabel } from "~/lib/provider-labels";
 import { findingBlockedReason } from "~/lib/review-navigation";
 import { reviewShortcuts } from "~/lib/review-shortcuts";
 import { cn } from "~/lib/utils";
 import type { RouterOutputs } from "~/trpc/react";
 import { CopyAiFixPromptButton } from "./copy-ai-fix-prompt-button";
+import { FindingDismissalForm } from "./finding-dismissal";
 import { findingSeverityStyle } from "./finding-severity-badge";
 import { INLINE_CODE_CARD_INSET } from "./review-workspace-constants";
 
@@ -424,8 +427,10 @@ export function DeepReviewFindingChip({
 export function DeepReviewInlineFinding({
   finding,
   canEvaluate = false,
+  dismissing = false,
   locationIndex,
   onCollapse,
+  onDismiss,
   onEdit,
   onOpenLocation,
   onPublish,
@@ -437,8 +442,10 @@ export function DeepReviewInlineFinding({
 }: {
   finding: DeepReviewFinding;
   canEvaluate?: boolean;
+  dismissing?: boolean;
   locationIndex: number;
   onCollapse: () => void;
+  onDismiss?: (dismissal: FindingDismissal, note: string) => void;
   onEdit?: () => void;
   onOpenLocation: (index: number) => void;
   onPublish?: () => void;
@@ -448,6 +455,7 @@ export function DeepReviewInlineFinding({
   publishing: boolean;
   variant: "line" | "detached";
 }) {
+  const [askingWhy, setAskingWhy] = useState(false);
   const providerName = providerLabel(pullRequest.provider);
   // The read path already decides publishability against the same predicate
   // the publish mutation enforces; restating it here would let the button and
@@ -684,6 +692,18 @@ export function DeepReviewInlineFinding({
             prompt={() => findingFixPrompt(pullRequest, finding)}
           />
         )}
+        {onDismiss && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 px-2 text-[10px]"
+            aria-expanded={askingWhy}
+            onClick={() => setAskingWhy((asking) => !asking)}
+          >
+            <Ban className="size-3" />
+            Dismiss
+          </Button>
+        )}
         <Button
           size="sm"
           variant="ghost"
@@ -694,6 +714,13 @@ export function DeepReviewInlineFinding({
           <ShortcutHint shortcut={[{ key: "Escape" }]} />
         </Button>
       </div>
+      {askingWhy && onDismiss && (
+        <FindingDismissalForm
+          pending={dismissing}
+          onCancel={() => setAskingWhy(false)}
+          onDismiss={onDismiss}
+        />
+      )}
     </article>
   );
 }

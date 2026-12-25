@@ -52,6 +52,7 @@ export async function pressingFindings(
         inArray(aiReviewFindings.severity, ["critical", "high"]),
         eq(aiReviewFindings.state, "anchored"),
         ne(aiReviewFindings.verdict, "refuted"),
+        isNull(aiReviewFindings.dismissal),
         or(
           isNull(aiReviewFindings.followUp),
           eq(aiReviewFindings.followUp, "open"),

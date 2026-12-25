@@ -6,6 +6,7 @@ import {
 import { aiRouter } from "./routers/ai";
 import { digestRouter } from "./routers/digest";
 import { evaluationsRouter } from "./routers/evaluations";
+import { findingRouter } from "./routers/finding";
 import { providerRouter } from "./routers/provider";
 import { repoReviewsRouter } from "./routers/repo-reviews";
 import { reviewRouter } from "./routers/review";
@@ -18,6 +19,7 @@ export const appRouter = createTRPCRouter({
   ai: aiRouter,
   digest: digestRouter,
   evaluations: evaluationsRouter,
+  finding: findingRouter,
   provider: providerRouter,
   repoReviews: repoReviewsRouter,
   review: reviewRouter,

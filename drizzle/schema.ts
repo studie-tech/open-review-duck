@@ -181,6 +181,16 @@ export const deepReviewFindingStateEnum = pgEnum("deep_review_finding_state", [
   "dropped",
 ]);
 /** What a later review made of a finding an earlier one reported. */
+/** Why a reviewer dismissed a finding. */
+export const findingDismissalEnum = pgEnum("finding_dismissal", [
+  // The finding is mistaken about what the code does.
+  "incorrect",
+  // The code does it on purpose.
+  "intended",
+  // The finding is right, and not worth changing the code for.
+  "minor",
+]);
+
 export const findingFollowUpEnum = pgEnum("finding_follow_up", [
   // The defect is still there, and the later review lists it as its own.
   "open",
@@ -1804,6 +1814,8 @@ export const aiReviewFindings = createTable(
     reportedBefore: boolean().notNull().default(false),
     /** The comment an earlier review's report of it was published in. */
     commentId: uuid(),
+    /** Why the reviewer dismissed it; null while it stands. */
+    dismissal: findingDismissalEnum(),
     /** What the next review made of it, once there is one. */
     followUp: findingFollowUpEnum(),
     /** The review that followed it up. */
@@ -1861,6 +1873,41 @@ export const aiReviewFindings = createTable(
       foreignColumns: [reviewComments.id],
       name: "ai_review_finding_comment_fk",
     }).onDelete("set null"),
+  ],
+);
+
+/**
+ * What a repository's reviews learned from a finding somebody dismissed.
+ *
+ * It outlives the finding, whose review is deleted with its pull request. The
+ * wording is sealed because a finding may quote the code it is about.
+ */
+export const repositoryLearnings = createTable(
+  "repository_learning",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    workspaceId: uuid()
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    repositoryId: uuid()
+      .notNull()
+      .references(() => repositories.id, { onDelete: "cascade" }),
+    /** The dismissed finding, while its review is kept. */
+    findingId: varchar({ length: 64 }).references(() => aiReviewFindings.id, {
+      onDelete: "set null",
+    }),
+    dismissal: findingDismissalEnum().notNull(),
+    /** The file the finding was about; null when it was about several. */
+    path: text(),
+    encryptedContent: text().notNull(),
+    createdBy: text().references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("repository_learning_finding_unique").on(t.findingId),
+    index("repository_learning_repository_idx").on(t.repositoryId, t.createdAt),
+    index("repository_learning_workspace_idx").on(t.workspaceId),
+    index("repository_learning_creator_idx").on(t.createdBy),
   ],
 );
 

@@ -1,7 +1,7 @@
 import "server-only";
 
 import { TRPCError } from "@trpc/server";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import {
   type aiJobs,
   aiReviewFindingLocations,
@@ -108,11 +108,13 @@ function isDeepReviewFindingPublishable<
     verdict: string | null;
     path: string | null;
     startLine: number | null;
+    dismissal: string | null;
   },
 >(finding: T): finding is T & { path: string; startLine: number } {
   return (
     finding.state === "anchored" &&
     finding.verdict !== "refuted" &&
+    finding.dismissal === null &&
     finding.path !== null &&
     finding.startLine !== null
   );
@@ -190,6 +192,7 @@ export async function deepReviewRunPayload(
       },
       where: and(
         eq(aiReviewFindings.followUpJobId, job.id),
+        isNull(aiReviewFindings.dismissal),
         inArray(aiReviewFindings.followUp, ["addressed", "outdated"]),
       ),
       orderBy: [asc(aiReviewFindings.orderIndex), asc(aiReviewFindings.id)],
@@ -241,8 +244,21 @@ export async function deepReviewRunPayload(
           orderBy: [aiReviewFindingLocations.position],
         });
 
+  const dismissedFindings = await Promise.all(
+    findingRows
+      .filter(({ dismissal }) => dismissal !== null)
+      .sort(compareDeepReviewFindings)
+      .map(async (finding) => ({
+        id: finding.id,
+        dismissal: finding.dismissal,
+        path: finding.path,
+        severity: finding.severity,
+        title: (await openDeepReviewFindingContent(finding))?.title ?? "",
+      })),
+  );
+  const standing = findingRows.filter(({ dismissal }) => dismissal === null);
   const findings = await Promise.all(
-    [...findingRows].sort(compareDeepReviewFindings).map(async (finding) => {
+    standing.sort(compareDeepReviewFindings).map(async (finding) => {
       // A payload the vault refuses is reported as an empty finding rather
       // than dropped: a discard the reader cannot see is indistinguishable
       // from a finding the run never made.
@@ -330,6 +346,7 @@ export async function deepReviewRunPayload(
     findings,
     publishedFindingIds,
     settledFindings,
+    dismissedFindings,
   };
 }
 
@@ -364,8 +381,9 @@ export async function deepReviewFindingForPublication(
   if (!isDeepReviewFindingPublishable(finding)) {
     throw new TRPCError({
       code: "BAD_REQUEST",
-      message:
-        "This AI finding is not anchored to a line of the pull request, so it can only be read in ReviewDuck",
+      message: finding.dismissal
+        ? "This AI finding was dismissed. Restore it before you post it"
+        : "This AI finding is not anchored to a line of the pull request, so it can only be read in ReviewDuck",
     });
   }
   if (finding.path !== input.path || finding.startLine !== input.line) {

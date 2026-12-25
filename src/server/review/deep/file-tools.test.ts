@@ -156,6 +156,7 @@ function fakeRepository(overrides: Partial<DeepReviewContext> = {}) {
         ? { allowed: false, reason: "protected_path" }
         : { allowed: true },
     guidelines: async () => [{ path: "AGENTS.md", text: "Validate input." }],
+    learnings: async () => [],
     dispose: () => undefined,
     ...overrides,
   } as unknown as DeepReviewContext;

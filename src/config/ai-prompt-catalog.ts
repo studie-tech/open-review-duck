@@ -181,6 +181,10 @@ export const AI_PROMPT_CATALOG: Record<AiPromptKey, AiPromptDefinition> = {
         name: "repository_guidelines",
         description: "The repository's own guidelines for this file",
       },
+      {
+        name: "dismissed_findings",
+        description: "Earlier findings that reviewers dismissed, and why",
+      },
       { name: "review_plan", description: "Optional pre-scan checkpoints" },
     ],
   },

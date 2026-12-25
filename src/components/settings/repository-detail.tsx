@@ -31,6 +31,7 @@ import {
   providerLabel,
 } from "./provider-common";
 import { RepositoryData, type RetentionLimits } from "./repository-data";
+import { RepositoryLearnings } from "./repository-learnings";
 
 const intakeOptions: Array<{
   mode: IntakeMode;
@@ -467,6 +468,11 @@ export function RepositoryDetail({
           </Button>
         </div>
       )}
+
+      <RepositoryLearnings
+        key={`learnings-${repository.id}`}
+        repositoryId={repository.id}
+      />
 
       <fieldset disabled={!administrator} className="contents">
         <RepositoryData

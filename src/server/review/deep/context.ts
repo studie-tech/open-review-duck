@@ -19,6 +19,7 @@ import {
 } from "~/server/ai/source-policy";
 import type { db as database } from "~/server/db";
 import { providerForConnection } from "~/server/providers/credentials";
+import { listRepositoryLearnings } from "~/server/review/dismissals";
 import {
   loadSnapshotUnits,
   type ReviewUnitRow,
@@ -36,6 +37,7 @@ import {
   type ReviewGuideline,
   readGuideline,
 } from "./guidelines";
+import { learningsForFile, type ReviewLearning } from "./learnings";
 
 type Database = typeof database;
 
@@ -132,6 +134,8 @@ export interface DeepReviewContext {
   ): Promise<DeepReviewSourceDecision>;
   /** The repository's own review guidelines for one file. */
   guidelines(path: string): Promise<ReviewGuideline[]>;
+  /** What earlier dismissals say about reviewing one file. */
+  learnings(path: string): Promise<ReviewLearning[]>;
   dispose(): void;
 }
 
@@ -295,6 +299,7 @@ async function buildDeepReviewContext(
     string,
     Promise<{ path: string; source: string } | undefined>
   >();
+  let learned: ReturnType<typeof listRepositoryLearnings> | undefined;
   let cachedBytes = 0;
 
   /** Authenticates against the provider once for every child of the run. */
@@ -495,6 +500,16 @@ async function buildDeepReviewContext(
           .map((file) => readGuideline(file, path))
           .filter((guideline) => guideline !== null),
       );
+    },
+    async learnings(path) {
+      learned ??= listRepositoryLearnings(db, scope.repository.id);
+      try {
+        return learningsForFile(await learned, path);
+      } catch (error) {
+        // A read that failed is not kept for the rest of the run.
+        learned = undefined;
+        throw error;
+      }
     },
     dispose: evict,
   };

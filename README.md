@@ -234,6 +234,11 @@ Every tRPC procedure checks workspace membership before it reads data.
 A finding that enforces a guideline names the file it came from. A pull request
 that edits a guideline is reviewed under the version it started from.
 
+Dismiss a finding that does not apply and say why: it is incorrect, intended, or
+not worth it. It stops counting, stays dismissed on later revisions, and later
+reviews of the repository are given your answer so they do not raise it again.
+The repository's settings list what reviews learned and let you remove an entry.
+
 Each repository can turn on automatic AI reviews in its settings. ReviewDuck
 then reviews every new revision it prepares, without waiting for someone to open
 the pull request. Drafts wait until they are ready, and after five automatic

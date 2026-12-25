@@ -23,6 +23,10 @@ vi.mock("./automatic-reviews", () => ({
   AutomaticReviews: () => null,
 }));
 
+vi.mock("./repository-learnings", () => ({
+  RepositoryLearnings: () => null,
+}));
+
 vi.mock("./repository-data", () => ({
   RepositoryData: () => null,
 }));
