@@ -20,6 +20,10 @@
     {
       "path": "/api/internal/maintenance",
       "schedule": "17 2 * * *"
+    },
+    {
+      "path": "/api/internal/digests",
+      "schedule": "2 * * * *"
     }
   ],
   "git": {

@@ -35,6 +35,12 @@ settings can lower them further or export its review records as JSON.
 Unreferenced objects
 are transactionally claimed, deleted, and reconciled daily.
 
+A reviewer can have a weekday digest of their inbox posted to a chat webhook
+they enter in settings. It holds the titles, repositories, and numbers of the
+pull requests that wait for them, never source code or findings. The webhook
+address is stored encrypted and is deleted when the reviewer removes the
+digest.
+
 Sentry receives errors, sampled traces, releases, and redacted structured
 completion events with default PII disabled. Source, prompts, output,
 credentials, OAuth data, storage identifiers, signed URLs, repository paths,

@@ -10,10 +10,11 @@ export const metadata: Metadata = { title: "Settings" };
 export default async function SettingsPage() {
   await protectApplicationRoute();
   const localMode = isLocalDeployment();
-  const [connections, repositories, aiConfiguration, aiPlanUsage] =
+  const [connections, repositories, digest, aiConfiguration, aiPlanUsage] =
     await Promise.all([
       api.provider.listConnections(),
       api.provider.listImportedRepositories(),
+      api.digest.current(),
       localMode ? api.ai.configuration() : Promise.resolve(undefined),
       localMode ? Promise.resolve(null) : api.ai.planUsage(),
     ]);
@@ -22,6 +23,7 @@ export default async function SettingsPage() {
       localMode={localMode}
       connections={connections}
       repositories={repositories}
+      digest={digest}
       aiConfiguration={aiConfiguration}
       aiPlanUsage={aiPlanUsage}
     />
