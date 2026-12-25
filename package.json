@@ -57,6 +57,7 @@
     "@lumis-sh/wasm-sql": "0.26.8",
     "@lumis-sh/wasm-svelte": "0.26.5",
     "@lumis-sh/wasm-systemverilog": "0.26.9",
+    "@modelcontextprotocol/server": "2.6.0",
     "@node-rs/argon2": "2.2.2",
     "@openrouter/ai-sdk-provider": "3.1.0",
     "@plurnk/plurnk-mimetypes-grammar-fsharp": "2.0.0",

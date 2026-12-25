@@ -47,6 +47,7 @@ describe("SettingsOverview", () => {
     render(
       <SettingsOverview
         localMode
+        agentTokens={[]}
         digest={null}
         connections={[]}
         repositories={[]}
@@ -73,6 +74,7 @@ describe("SettingsOverview", () => {
     render(
       <SettingsOverview
         localMode
+        agentTokens={[]}
         digest={null}
         connections={[
           connection,
@@ -108,6 +110,7 @@ describe("SettingsOverview", () => {
     render(
       <SettingsOverview
         localMode
+        agentTokens={[]}
         digest={null}
         connections={[connection]}
         repositories={[repository()]}
@@ -136,6 +139,7 @@ describe("SettingsOverview", () => {
     render(
       <SettingsOverview
         localMode={false}
+        agentTokens={[]}
         digest={null}
         connections={[connection]}
         repositories={[repository()]}
@@ -167,5 +171,31 @@ describe("SettingsOverview", () => {
     expect(
       within(ai).getByRole("progressbar", { name: "Monthly AI token usage" }),
     ).toHaveAttribute("aria-valuenow", "25000");
+  });
+
+  it("names the coding agents that have access", () => {
+    render(
+      <SettingsOverview
+        localMode
+        agentTokens={[
+          {
+            id: "token-1",
+            label: "Work laptop",
+            createdAt: new Date(),
+            lastUsedAt: null,
+          },
+        ]}
+        digest={null}
+        connections={[]}
+        repositories={[]}
+      />,
+    );
+    const agents = screen.getByRole("region", { name: "Coding agents" });
+    expect(
+      within(agents).getByText("Access with 1 token: Work laptop"),
+    ).toBeVisible();
+    expect(
+      within(agents).getByRole("link", { name: "Manage access" }),
+    ).toHaveAttribute("href", "/settings/agents");
   });
 });

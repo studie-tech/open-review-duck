@@ -50,6 +50,12 @@ settings, and included in later AI reviews of that repository.
 Results that linters and scanners upload are stored encrypted for 30 days. The
 names of the tools and the commit are not encrypted. Upload tokens are stored
 only as hashes.
+
+A coding agent connected with one of your tokens can read the title, links,
+findings and changed units of every pull request you can open. What it sends to
+its own model provider is outside ReviewDuck's control. These tokens are stored
+only as hashes too, and stop working as soon as you revoke them.
+
 An invitation link is stored only as a hash, works once, and expires after
 seven days. Removing a member ends their access and deletes the provider
 accounts they connected to that workspace.

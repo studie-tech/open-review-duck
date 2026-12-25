@@ -279,6 +279,21 @@ curl --fail --data-binary @results.sarif \
 A file over 4 MB can be compressed with gzip first. A later run of the same tool
 on the same commit replaces the earlier one.
 
+### Fix findings with your coding agent
+
+Claude Code, Codex, Cursor and other agents can read your reviews over the Model
+Context Protocol (MCP). Create a token under **Settings → Coding agents** and copy
+the setup for your agent, then ask it to fix the open findings of a pull request:
+
+```bash
+claude mcp add --transport http reviewduck https://www.reviewduck.ai/api/mcp \
+  --header "Authorization: Bearer $REVIEWDUCK_TOKEN"
+```
+
+An agent sees what you see: your inbox, the units that are not signed off, open
+findings with suggested fixes, checks that are not met, and results from your CI.
+It cannot change anything. Signing off stays with people.
+
 ## Back up and upgrade
 
 The appliance provides a small set of administration commands. Run them in a
