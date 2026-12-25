@@ -32,8 +32,11 @@ import {
   managedAiPlanUsage,
   managedSaasModel,
 } from "~/server/ai/plan";
-import { defaultAiPromptBody } from "~/server/ai/prompt-defaults";
-import { listAiPrompts, saveAiPrompt } from "~/server/ai/prompt-store";
+import {
+  listAiPrompts,
+  restoreAiPrompt,
+  saveAiPrompt,
+} from "~/server/ai/prompt-store";
 import { checkProviderConnection } from "~/server/ai/provider-check";
 import { providerTestFailureMessage } from "~/server/ai/provider-test-errors";
 import { withAiQuestionConversationIds } from "~/server/ai/question-threads";
@@ -201,11 +204,7 @@ export const aiRouter = createTRPCRouter({
     .input(restoreAiPromptSchema)
     .mutation(async ({ ctx, input }) => {
       await requirePromptAdministrator(ctx.db, ctx.auth.userId);
-      await saveAiPrompt(ctx.db, {
-        key: input.key,
-        body: defaultAiPromptBody(input.key),
-        userId: ctx.auth.userId,
-      });
+      await restoreAiPrompt(ctx.db, input.key);
       return { ok: true as const };
     }),
 
