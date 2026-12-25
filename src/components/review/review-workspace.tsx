@@ -86,6 +86,7 @@ import {
   writeCommentDraft,
 } from "~/lib/comment-drafts";
 import { lockDocumentScroll } from "~/lib/document-scroll-lock";
+import type { FindingDismissal } from "~/lib/finding-dismissal";
 import {
   findImportTargetUnit,
   type ImportReference,
@@ -208,6 +209,10 @@ import {
   reviewFailureClassCopy,
   SettledDeepReviewFindings,
 } from "./deep-review-findings";
+import {
+  DismissedDeepReviewFindings,
+  useFindingDismissal,
+} from "./finding-dismissal";
 import { findingSeverityStyle } from "./finding-severity-badge";
 import { HighlightedTokens } from "./highlighted-tokens";
 import {
@@ -3683,6 +3688,19 @@ export function ReviewWorkspace({
     return () => release.current();
   }, [activeUnitId]);
   const hasLiveConversation = activeUnitHasConversation;
+  /** Dismisses one finding for a reason. */
+  function findingDismissActions(finding: DeepReviewFinding) {
+    return {
+      dismissing: dismissal.dismiss.isPending,
+      onDismiss: (reason: FindingDismissal, note: string) =>
+        dismissal.dismiss.mutate({
+          findingId: finding.id,
+          dismissal: reason,
+          note,
+        }),
+    };
+  }
+
   /** Posts or rewrites one finding against a line the reviewer can comment on. */
   function findingCommentActions(finding: DeepReviewFinding, line: number) {
     if (!activeUnit) return { publishing: false };
@@ -3722,6 +3740,7 @@ export function ReviewWorkspace({
         published={findingPublished(finding)}
         onOpenLocation={(index) => openFinding(finding, index)}
         onCollapse={() => collapseFinding(finding.id)}
+        {...findingDismissActions(finding)}
         {...findingCommentActions(finding, lineNumber)}
       />
     );
@@ -3800,6 +3819,7 @@ export function ReviewWorkspace({
               ? () => openFinding(activeFinding, activeFindingLocationIndex)
               : undefined
           }
+          {...findingDismissActions(activeFinding)}
           {...(commentLine === undefined
             ? { publishing: false }
             : findingCommentActions(activeFinding, commentLine))}
@@ -4459,6 +4479,7 @@ export function ReviewWorkspace({
     units,
   });
   clearFindingLineRef.current = () => setFindingLine(undefined);
+  const dismissal = useFindingDismissal(collapseFinding);
   const confirmedFindings = useMemo(
     () => overviewFindings(deepReviewFindings),
     [deepReviewFindings],
@@ -6015,7 +6036,9 @@ export function ReviewWorkspace({
         {findings.length === 0 ? (
           !running && (
             <p className="text-mist mt-3 text-[11px] leading-5">
-              No findings were surfaced.
+              {run.dismissedFindings.length > 0
+                ? "No finding is open."
+                : "No findings were surfaced."}
             </p>
           )
         ) : (
@@ -6153,6 +6176,11 @@ export function ReviewWorkspace({
             </div>
           </>
         )}
+        <DismissedDeepReviewFindings
+          findings={run.dismissedFindings}
+          restoring={dismissal.restore.isPending}
+          onRestore={(findingId) => dismissal.restore.mutate({ findingId })}
+        />
         <SettledDeepReviewFindings findings={run.settledFindings} />
       </section>
     );

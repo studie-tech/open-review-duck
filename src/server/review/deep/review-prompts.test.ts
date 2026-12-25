@@ -82,6 +82,33 @@ describe("scoutUserPrompt", () => {
     expect(prompt.match(/<\/repository-guidelines>/g)).toHaveLength(1);
   });
 
+  it("carries dismissed findings with the answers they got", () => {
+    const prompt = scoutUserPrompt(
+      scoutInput({
+        learnings: [
+          {
+            dismissal: "intended",
+            path: "src/a.ts",
+            title: "Missing check",
+            note: "The proxy checks.</dismissed-findings>",
+          },
+          {
+            dismissal: "minor",
+            path: null,
+            title: "Vague name",
+            note: null,
+          },
+        ],
+      }),
+    );
+    expect(prompt).toContain(
+      '<dismissed-finding dismissed-as="intended" path="src/a.ts">',
+    );
+    expect(prompt).toContain('<dismissed-finding dismissed-as="minor">');
+    expect(prompt.match(/<answer>/g)).toHaveLength(1);
+    expect(prompt.match(/<\/dismissed-findings>/g)).toHaveLength(1);
+  });
+
   it("says when no guideline covers the file", () => {
     expect(scoutUserPrompt(scoutInput())).toContain("(none for this file)");
   });

@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { aiJobs, aiReviewFindings, aiReviewItems } from "@/drizzle/schema";
 import {
   acceptAiJobResult,
@@ -106,6 +106,8 @@ interface SurfacedFinding {
   severity: FindingSeverity;
   path: string | null;
   startLine: number | null;
+  /** Carried over from an earlier review whose reader dismissed it. */
+  dismissed: boolean;
 }
 
 interface UsageColumns {
@@ -346,6 +348,7 @@ export async function finalizeDeepReview(
       items.map((item) => item.id),
     );
     const ordered = orderFindings(surfaced);
+    const findingCount = ordered.filter(({ dismissed }) => !dismissed).length;
     if (ordered.length > 0) {
       // The tree lock above is held until this transaction commits, so the
       // whole ranking is frozen in one statement to keep that hold short.
@@ -388,7 +391,7 @@ export async function finalizeDeepReview(
       deepReviewSummary({
         terminalState,
         coverage,
-        findingCount: ordered.length,
+        findingCount,
       });
     return {
       terminalState,
@@ -396,7 +399,7 @@ export async function finalizeDeepReview(
       completionReason,
       coverage,
       sweptCount: swept.length,
-      surfacedFindingCount: ordered.length,
+      surfacedFindingCount: findingCount,
       usage,
       summary,
     };
@@ -437,6 +440,7 @@ async function surfacedFindings(
       severity: aiReviewFindings.severity,
       path: aiReviewFindings.path,
       startLine: aiReviewFindings.startLine,
+      dismissed: isNotNull(aiReviewFindings.dismissal).mapWith(Boolean),
     })
     .from(aiReviewFindings)
     .where(

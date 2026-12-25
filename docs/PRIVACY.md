@@ -44,6 +44,9 @@ digest.
 Members of a workspace see each other's name, email address, and picture, and
 the pull requests of its repositories with the comments written on them. Each
 member's sign-offs, AI reviews, and AI conversations are visible to them alone.
+A finding a member dismisses is the exception: its title, file, and the reason
+given are stored encrypted, shown to the other members in the repository's
+settings, and included in later AI reviews of that repository.
 An invitation link is stored only as a hash, works once, and expires after
 seven days. Removing a member ends their access and deletes the provider
 accounts they connected to that workspace.

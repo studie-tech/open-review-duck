@@ -24,6 +24,11 @@ import { CURRENT_AI_AGENT_VERSION } from "~/server/ai/service";
 import type { SourceFile } from "~/server/analysis/types";
 import { db } from "~/server/db";
 import { providerCommentBody } from "~/server/review/comments";
+import {
+  dismissFinding,
+  listRepositoryLearnings,
+  restoreFinding,
+} from "~/server/review/dismissals";
 import { loadSnapshotUnits } from "~/server/review/snapshot-units";
 import { sealVaultSecret } from "~/server/security/vault";
 import {
@@ -328,6 +333,95 @@ describe("followUpEarlierFindings", () => {
       followUpEarlierFindings(db, second.id, { judge: true }),
     ).resolves.toEqual({ open: 0, addressed: 0, outdated: 0 });
     expect((await deepReviewRunPayload(db, job)).findings).toHaveLength(2);
+  });
+
+  it("keeps a dismissed finding dismissed without asking about it", async () => {
+    const first = await startReview(await publishRevision([stock, price]));
+    const kept = await reportFinding(first, {
+      unit: "stock",
+      code: "  return count - 1;",
+      title: "Stock can go negative",
+      orderIndex: 0,
+    });
+    const raisedAgain = await reportFinding(first, {
+      unit: "price",
+      code: "  return amount * 1.25;",
+      title: "The tax rate is fixed",
+      orderIndex: 1,
+    });
+    await dismissFinding(db, {
+      findingId: kept.id,
+      userId,
+      dismissal: "intended",
+      note: "Backorders are allowed.",
+    });
+    await dismissFinding(db, {
+      findingId: raisedAgain.id,
+      userId,
+      dismissal: "minor",
+      note: null,
+    });
+
+    const second = await startReview(
+      await publishRevision([
+        stock.replace("  return", "  audit(count);\n  return"),
+        price,
+      ]),
+    );
+    const repeated = await reportFinding(second, {
+      unit: "price",
+      code: "  return amount * 1.25;",
+      title: "The tax rate is fixed",
+      orderIndex: 0,
+    });
+    // Another defect on lines a dismissed finding is about still counts.
+    const other = await reportFinding(second, {
+      unit: "price",
+      code: "  return amount * 1.25;",
+      title: "Amounts lose cents",
+      orderIndex: 1,
+    });
+
+    await expect(
+      followUpEarlierFindings(db, second.id, { judge: true }),
+    ).resolves.toEqual({ open: 0, addressed: 0, outdated: 0 });
+    expect(model.generateText).not.toHaveBeenCalled();
+
+    const job = await db.query.aiJobs.findFirst({
+      where: eq(aiJobs.id, second.id),
+    });
+    if (!job) throw new Error("Review missing");
+    const run = await deepReviewRunPayload(db, job);
+    expect(run.findings.map(({ id }) => id)).toEqual([other.id]);
+    expect(run.settledFindings).toEqual([]);
+    expect(run.dismissedFindings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          dismissal: "intended",
+          title: "Stock can go negative",
+        }),
+        expect.objectContaining({ dismissal: "minor", id: repeated.id }),
+      ]),
+    );
+    expect(run.dismissedFindings).toHaveLength(2);
+
+    // Restoring it here also takes back what the first review was taught.
+    const carried = run.dismissedFindings.find(
+      ({ dismissal }) => dismissal === "intended",
+    );
+    if (!carried) throw new Error("Carried finding missing");
+    await restoreFinding(db, { findingId: carried.id, userId });
+    const { repositoryId } = await db.query.pullRequests
+      .findFirst({ where: eq(pullRequests.id, pullRequestId) })
+      .then((row) => row ?? Promise.reject(new Error("Missing")));
+    await expect(listRepositoryLearnings(db, repositoryId)).resolves.toEqual([
+      expect.objectContaining({
+        dismissal: "minor",
+        note: null,
+        path,
+        title: "The tax rate is fixed",
+      }),
+    ]);
   });
 
   it("recognises a finding the review reported again", async () => {

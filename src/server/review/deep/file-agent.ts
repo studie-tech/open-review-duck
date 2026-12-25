@@ -998,10 +998,13 @@ async function buildScoutPrompt(
         ? "repository_snapshot"
         : "pull_request",
   };
-  const guidelines =
+  const [guidelines, learnings] =
     input.parent.reviewScope === "repository_snapshot"
-      ? undefined
-      : await repository.guidelines(item.path);
+      ? []
+      : await Promise.all([
+          repository.guidelines(item.path),
+          repository.learnings(item.path),
+        ]);
   const planCheckpoints =
     item.changedLineCount >= DEEP_REVIEW_PLAN_LINE_THRESHOLD
       ? await resolvePlanCheckpoints(db, input, promptInput)
@@ -1009,7 +1012,7 @@ async function buildScoutPrompt(
   return {
     role: "user",
     content: scoutUserPrompt(
-      { ...promptInput, guidelines, planCheckpoints },
+      { ...promptInput, guidelines, learnings, planCheckpoints },
       deepReviewPromptBodies(input.prompts),
     ),
   };

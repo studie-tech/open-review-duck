@@ -357,6 +357,7 @@ function fakeRepository(): DeepReviewContext {
     changedFiles: () => [],
     sourceDecision: async () => ({ allowed: true }),
     guidelines: async () => [],
+    learnings: async () => [],
     dispose: () => undefined,
   } as unknown as DeepReviewContext;
 }
