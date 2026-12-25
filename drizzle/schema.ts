@@ -2125,6 +2125,37 @@ export const semanticUploadCredentials = createTable(
   (t) => [index("semantic_upload_repository_idx").on(t.repositoryId)],
 );
 
+/** What a team's linters and scanners reported about one revision. */
+export const scanReports = createTable(
+  "scan_report",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    workspaceId: uuid()
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    repositoryId: uuid()
+      .notNull()
+      .references(() => repositories.id, { onDelete: "cascade" }),
+    commitSha: varchar({ length: 64 }).notNull(),
+    tool: varchar({ length: 120 }).notNull(),
+    /** Tells apart several runs of one tool on one revision. */
+    category: varchar({ length: 200 }).notNull(),
+    /** The compressed results. */
+    encryptedResults: text().notNull(),
+    createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("scan_report_revision_idx").on(
+      t.repositoryId,
+      t.commitSha,
+      t.tool,
+      t.category,
+    ),
+    index("scan_report_workspace_idx").on(t.workspaceId),
+    index("scan_report_created_idx").on(t.createdAt),
+  ],
+);
+
 export const reviewComments = createTable(
   "review_comment",
   {

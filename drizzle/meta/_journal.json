@@ -295,6 +295,13 @@
       "when": 1798211314460,
       "tag": "0041_review_checks",
       "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "7",
+      "when": 1798212116667,
+      "tag": "0042_scan_reports",
+      "breakpoints": true
     }
   ]
 }

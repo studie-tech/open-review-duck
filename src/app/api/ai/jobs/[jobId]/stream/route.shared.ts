@@ -9,8 +9,8 @@ import {
   aiStreamLeases,
 } from "@/drizzle/schema";
 import type { AiQuestionStreamUpdate } from "~/lib/ai-question-stream";
-import { applicationAuth } from "~/server/auth";
 import { aiQuestionProgress } from "~/server/ai/question-progress";
+import { applicationAuth } from "~/server/auth";
 import { db } from "~/server/db";
 import { enforceRateLimit } from "~/server/security/rate-limit";
 import { openVaultSecret } from "~/server/security/vault";

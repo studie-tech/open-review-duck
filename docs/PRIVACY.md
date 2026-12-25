@@ -47,6 +47,9 @@ member's sign-offs, AI reviews, and AI conversations are visible to them alone.
 A finding a member dismisses is the exception: its title, file, and the reason
 given are stored encrypted, shown to the other members in the repository's
 settings, and included in later AI reviews of that repository.
+Results that linters and scanners upload are stored encrypted for 30 days. The
+names of the tools and the commit are not encrypted. Upload tokens are stored
+only as hashes.
 An invitation link is stored only as a hash, works once, and expires after
 seven days. Removing a member ends their access and deletes the provider
 accounts they connected to that workspace.

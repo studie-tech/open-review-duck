@@ -263,6 +263,22 @@ Local installations can use Ollama, a local OpenAI-compatible server, OpenAI,
 OpenRouter, OpenCode Zen, Amazon Bedrock, or Azure AI Foundry with your own key.
 Those settings and credentials remain encrypted on the local volume.
 
+### Results from your CI
+
+What your linters and scanners say about the changed code stands beside its
+lines, whether or not you use AI. Annotations of GitHub checks appear on their
+own. From any other CI or tool, upload a SARIF 2.1 file with a token from the
+repository's settings, naming the newest commit of the pull request:
+
+```bash
+curl --fail --data-binary @results.sarif \
+  -H "Authorization: Bearer $REVIEWDUCK_TOKEN" \
+  "https://www.reviewduck.ai/api/sarif?commit=$COMMIT_SHA"
+```
+
+A file over 4 MB can be compressed with gzip first. A later run of the same tool
+on the same commit replaces the earlier one.
+
 ## Back up and upgrade
 
 The appliance provides a small set of administration commands. Run them in a

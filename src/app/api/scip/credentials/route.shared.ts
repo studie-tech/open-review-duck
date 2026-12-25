@@ -1,5 +1,4 @@
-import { hash } from "@node-rs/argon2";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import {
   repositories,
@@ -8,7 +7,7 @@ import {
 } from "@/drizzle/schema";
 import { applicationAuth } from "~/server/auth";
 import { db } from "~/server/db";
-import { newSemanticUploadCredential } from "~/server/semantic/upload-credentials";
+import { createUploadCredential } from "~/server/semantic/upload-credentials";
 
 /** Issues one repository-scoped SCIP upload capability and stores only its hash. */
 export async function POST(request: Request) {
@@ -47,36 +46,9 @@ export async function POST(request: Request) {
   if (!["owner", "admin"].includes(repository.role)) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
-  const label = body.label;
-  const { id, token } = newSemanticUploadCredential();
-  const credential = await db.transaction(async (tx) => {
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtext(${`scip-credentials:${repository.id}`}))`,
-    );
-    const active = await tx.$count(
-      semanticUploadCredentials,
-      and(
-        eq(semanticUploadCredentials.repositoryId, repository.id),
-        isNull(semanticUploadCredentials.revokedAt),
-      ),
-    );
-    if (active >= 20) return undefined;
-    const tokenHash = await hash(token, {
-      algorithm: 2,
-      memoryCost: 19_456,
-      timeCost: 2,
-      parallelism: 1,
-    });
-    const [created] = await tx
-      .insert(semanticUploadCredentials)
-      .values({
-        id,
-        repositoryId: repository.id,
-        label,
-        tokenHash,
-      })
-      .returning({ id: semanticUploadCredentials.id });
-    return created;
+  const credential = await createUploadCredential(db, {
+    label: body.label,
+    repositoryId: repository.id,
   });
   if (!credential) {
     return NextResponse.json(
@@ -84,10 +56,10 @@ export async function POST(request: Request) {
       { status: 409 },
     );
   }
-  return NextResponse.json(
-    { id: credential?.id, token },
-    { status: 201, headers: { "Cache-Control": "no-store" } },
-  );
+  return NextResponse.json(credential, {
+    status: 201,
+    headers: { "Cache-Control": "no-store" },
+  });
 }
 
 /** Revokes one repository-scoped SCIP upload capability. */

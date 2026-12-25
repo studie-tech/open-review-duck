@@ -1,5 +1,6 @@
 import type { ProviderMergeBlockedFix } from "~/lib/provider-merge-gate";
 import type { PullRequestLabel } from "~/lib/pull-request-labels";
+import type { ScanReport } from "~/lib/scan-result";
 import type { SourceFile } from "~/server/analysis/types";
 
 export type ProviderName = "github" | "gitlab" | "azure_devops";
@@ -369,6 +370,14 @@ export interface PullRequestProvider {
    * reported under the same name before.
    */
   reportStatus(input: ProviderStatusReport): Promise<void>;
+  /**
+   * Lists what the finished CI jobs of a revision marked on its lines, one
+   * report per job. A provider whose CI marks no lines omits this.
+   */
+  listCheckAnnotations?(
+    repositoryExternalId: string,
+    headSha: string,
+  ): Promise<ScanReport[]>;
   /** Rewrites a comment `createPullRequestComment` posted. */
   editPullRequestComment(input: {
     repositoryExternalId: string;
