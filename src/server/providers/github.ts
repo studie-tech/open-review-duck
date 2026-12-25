@@ -1610,6 +1610,31 @@ export class GitHubProvider implements PullRequestProvider {
     return pending;
   }
 
+  /** Searches the repository's default branch, the only one GitHub indexes. */
+  async searchCode(input: {
+    repositoryExternalId: string;
+    names: readonly [string, ...string[]];
+    ref: string;
+  }) {
+    const repository = await this.repository(input.repositoryExternalId);
+    const terms = input.names.map((name) => `"${name.replaceAll('"', "")}"`);
+    const query = `${terms.join(" ")} in:file repo:${repository.full_name}`;
+    const result = await providerFetch<{
+      incomplete_results: boolean;
+      items: Array<{ path: string }>;
+      total_count: number;
+    }>(
+      this.name,
+      `${this.apiUrl}/search/code?per_page=100&q=${encodeURIComponent(query)}`,
+      { headers: this.headers },
+    );
+    return {
+      complete:
+        !result.incomplete_results && result.total_count <= result.items.length,
+      paths: [...new Set(result.items.map(({ path }) => path))],
+    };
+  }
+
   /** Fetches file content at a provider revision within the configured size limit. */
   getFileContent(
     repositoryExternalId: string,

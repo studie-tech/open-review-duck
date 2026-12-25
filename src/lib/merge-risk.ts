@@ -30,8 +30,14 @@ const LINES_THAT_NEED_TESTS = 50;
 /** This many moderate reasons together weigh as much as one serious one. */
 const REASONS_THAT_ADD_UP = 3;
 
+/** Where tests live by the conventions of the supported languages. */
 const TEST_FILE =
   /(?:^|\/)(?:tests?|__tests__|specs?|e2e)\/|[._-](?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+$|(?:Test|Tests|Spec)\.[a-z]+$/;
+
+/** Whether a path names a test by its directory or file name. */
+export function isTestFile(path: string) {
+  return TEST_FILE.test(path);
+}
 
 const CODE_FILE =
   /\.(?:[cm]?[jt]sx?|vue|svelte|py|rb|go|rs|java|kts?|scala|cs|fs|php|swift|mm?|c|cc|cpp|cxx|h|hpp|ex|exs|erl|dart|lua|pl|sh|sql)$/i;

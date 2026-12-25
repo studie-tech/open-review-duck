@@ -187,6 +187,7 @@ import {
   readSnapshotDependencyGraph,
   snapshotDependencies,
 } from "~/server/review/unit-dependencies";
+import { findUnitUsages, usageSource } from "~/server/review/unit-usages";
 import {
   unitsWithoutSource,
   WORKSPACE_CONCEPT_COLUMNS,
@@ -239,6 +240,7 @@ import {
   signOffSchema,
   symbolDefinitionSchema,
   syncPullRequestSchema,
+  unitUsagesSchema,
   unreviewBatchSchema,
   unreviewConceptSchema,
   unreviewFileSchema,
@@ -2091,6 +2093,69 @@ export const reviewRouter = createTRPCRouter({
         return { kind: "unresolved" as const, reason: "self" as const };
       }
       return found;
+    }),
+
+  usageSource: protectedProcedure
+    .input(unitUsagesSchema.omit({ unitId: true }))
+    .query(async ({ ctx, input }) => {
+      const [scope, snapshot] = await Promise.all([
+        providerScopeForPullRequest(
+          ctx.db,
+          ctx.auth.userId,
+          input.pullRequestId,
+        ),
+        ctx.db.query.reviewSnapshots.findFirst({
+          where: and(
+            eq(reviewSnapshots.id, input.snapshotId),
+            eq(reviewSnapshots.pullRequestId, input.pullRequestId),
+          ),
+          columns: { headSha: true },
+        }),
+      ]);
+      if (!snapshot) throw new TRPCError({ code: "NOT_FOUND" });
+      return usageSource(ctx.db, scope, snapshot.headSha);
+    }),
+
+  unitUsages: protectedProcedure
+    .input(unitUsagesSchema)
+    .query(async ({ ctx, input }) => {
+      await enforceRateLimit(
+        ctx.db,
+        `review-usages:${ctx.auth.userId}`,
+        30,
+        60_000,
+      );
+      const [scope, snapshot, units] = await Promise.all([
+        providerScopeForPullRequest(
+          ctx.db,
+          ctx.auth.userId,
+          input.pullRequestId,
+        ),
+        ctx.db.query.reviewSnapshots.findFirst({
+          where: and(
+            eq(reviewSnapshots.id, input.snapshotId),
+            eq(reviewSnapshots.pullRequestId, input.pullRequestId),
+          ),
+          columns: { headSha: true, id: true },
+        }),
+        loadSnapshotUnits(
+          ctx.db,
+          { snapshotId: input.snapshotId },
+          {
+            columns: {
+              endLine: true,
+              kind: true,
+              name: true,
+              path: true,
+              startLine: true,
+            },
+            ids: [input.unitId],
+          },
+        ),
+      ]);
+      const [unit] = units;
+      if (!snapshot || !unit) throw new TRPCError({ code: "NOT_FOUND" });
+      return findUnitUsages(ctx.db, scope, snapshot, unit);
     }),
 
   fileSizes: protectedProcedure

@@ -209,6 +209,8 @@ export async function providerScopeForPullRequest(
         headSha: pullRequests.headSha,
         baseSha: pullRequests.baseSha,
         repositoryExternalId: repositories.externalId,
+        repositoryId: repositories.id,
+        repositoryWebUrl: repositories.webUrl,
         connection: providerConnections,
       })
       .from(pullRequests)

@@ -155,6 +155,9 @@ interface GitLabDiscussionNote {
 const MAX_PROVIDER_PAGES = 100;
 const MAX_PROVIDER_ITEMS = 20_000;
 
+/** Matching lines one code search returns at most. */
+const GITLAB_SEARCH_RESULTS = 100;
+
 export class GitLabProvider implements PullRequestProvider {
   readonly name = "gitlab" as const;
   private readonly headers: HeadersInit;
@@ -632,6 +635,24 @@ export class GitLabProvider implements PullRequestProvider {
       .filter((entry) => entry.type === "blob")
       .map((entry) => entry.path);
   }
+
+  /** Searches the files of one revision for the first name. */
+  async searchCode(input: {
+    repositoryExternalId: string;
+    names: readonly [string, ...string[]];
+    ref: string;
+  }) {
+    const results = await providerFetch<Array<{ path: string }>>(
+      this.name,
+      `${this.apiUrl}/projects/${encodeURIComponent(input.repositoryExternalId)}/search?scope=blobs&per_page=${GITLAB_SEARCH_RESULTS}&ref=${encodeURIComponent(input.ref)}&search=${encodeURIComponent(input.names[0])}`,
+      { headers: this.headers },
+    );
+    return {
+      complete: results.length < GITLAB_SEARCH_RESULTS,
+      paths: [...new Set(results.map(({ path }) => path))],
+    };
+  }
+
   /** Publishes an inline review comment to the code provider. */
   async publishInlineComment(input: {
     repositoryExternalId: string;

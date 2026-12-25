@@ -286,6 +286,7 @@ import {
   reviewSyncStatusLabel,
 } from "./review-sync-status";
 import { ReviewToolbar, ReviewToolbarTooltip } from "./review-toolbar-tooltip";
+import { ReviewUnitUsages } from "./review-unit-usages";
 import { ReviewWaitingCompletion } from "./review-waiting-completion";
 import { ReviewWhitespaceToggle } from "./review-whitespace-toggle";
 import {
@@ -986,6 +987,15 @@ export function ReviewWorkspace({
         ? unreviewedPrerequisites(activeUnit, unitsById, unitIndexById)
         : [],
     [activeUnit, unitIndexById, unitsById],
+  );
+  const activeUnitDependents = useMemo(
+    () =>
+      activeUnit
+        ? units.filter(({ dependencies }) =>
+            dependencies.includes(activeUnit.id),
+          )
+        : [],
+    [activeUnit, units],
   );
   const updateSelectedCardChrome = useCallback(() => {
     const pane = codeScrollRef.current;
@@ -9237,6 +9247,19 @@ export function ReviewWorkspace({
                 </ul>
               )}
             </div>
+            {snapshotId && (
+              <ReviewUnitUsages
+                key={activeUnit.id}
+                dependents={activeUnitDependents}
+                onOpenUnit={(unitId) => {
+                  const index = unitIndexById.get(unitId);
+                  if (index !== undefined) selectUnit(index);
+                }}
+                pullRequestId={initialData.pullRequest.id}
+                snapshotId={snapshotId}
+                unit={activeUnit}
+              />
+            )}
           </div>
           <div className="shrink-0 border-t border-line p-3">
             <button

@@ -322,6 +322,19 @@ export interface PullRequestProvider {
     ref: string,
     maximumBytes?: number,
   ): Promise<RepositoryFileContent[]>;
+  /**
+   * Finds files that may contain every one of the given names.
+   *
+   * A provider searches the revision it has indexed, which can be behind
+   * `ref`, and may match text a caller does not mean. Every path has to be
+   * checked against its content at `ref`. `complete` is false when the
+   * provider held results back. A provider without code search omits this.
+   */
+  searchCode?(input: {
+    repositoryExternalId: string;
+    names: readonly [string, ...string[]];
+    ref: string;
+  }): Promise<{ complete: boolean; paths: string[] }>;
   /** Lists and normalizes inline review conversations from the provider. */
   listInlineCommentThreads(
     repositoryExternalId: string,
