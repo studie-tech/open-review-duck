@@ -11,7 +11,11 @@ import {
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { overviewAiReviewState, ReviewOverview } from "./review-overview";
+import {
+  overviewAiReviewState,
+  overviewFindings,
+  ReviewOverview,
+} from "./review-overview";
 
 // Keep the real Markdown renderer while avoiding Next's async chunk loader.
 vi.mock(
@@ -459,5 +463,13 @@ describe("overviewAiReviewState", () => {
     ],
   ])("reads %o as %s", (input, state) => {
     expect(overviewAiReviewState(input)).toBe(state);
+  });
+});
+
+describe("overviewFindings", () => {
+  it("leaves out what the review itself did not stand by", () => {
+    const refuted = { ...finding, id: "refuted", publishable: false };
+    expect(overviewFindings([refuted, finding])).toEqual([finding]);
+    expect(overviewFindings(undefined)).toEqual([]);
   });
 });

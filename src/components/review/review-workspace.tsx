@@ -251,7 +251,11 @@ import { ReviewDiffWithLineHistory } from "./review-line-history";
 import { ReviewMarkdownViewSwitch } from "./review-markdown-view-switch";
 import { ReviewModeSwitch } from "./review-mode-switch";
 import { ReviewMovedCodeToggle } from "./review-moved-code-toggle";
-import { overviewAiReviewState, ReviewOverview } from "./review-overview";
+import {
+  overviewAiReviewState,
+  overviewFindings,
+  ReviewOverview,
+} from "./review-overview";
 import {
   REVIEW_INSIGHTS_PANEL_WIDTHS,
   REVIEW_PATH_PANEL_WIDTHS,
@@ -4403,6 +4407,10 @@ export function ReviewWorkspace({
     units,
   });
   clearFindingLineRef.current = () => setFindingLine(undefined);
+  const confirmedFindings = useMemo(
+    () => overviewFindings(deepReviewFindings),
+    [deepReviewFindings],
+  );
   const mergeRisk = useMemo(
     () =>
       assessMergeRisk({
@@ -4411,9 +4419,9 @@ export function ReviewWorkspace({
           (sum, { changedLineCount }) => sum + changedLineCount,
           0,
         ),
-        findings: deepReviewFindings ?? [],
+        findings: confirmedFindings,
       }),
-    [deepReviewFindings, initialData.files, units],
+    [confirmedFindings, initialData.files, units],
   );
   const overviewAiReview = overviewAiReviewState({
     available: deepReviewAvailable,
@@ -7203,7 +7211,7 @@ export function ReviewWorkspace({
                 commandBindingsSuspended || commandCenterMode !== undefined
               }
               files={reviewFiles}
-              findings={deepReviewFindings ?? []}
+              findings={confirmedFindings}
               lifecycle={providerLifecycle.data}
               lifecycleError={providerLifecycle.error?.message}
               lifecycleLoading={providerLifecycle.isLoading}
