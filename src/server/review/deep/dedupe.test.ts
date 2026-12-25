@@ -21,8 +21,6 @@ vi.mock("ai", () => ({ generateText: mocks.generateText }));
 vi.mock("~/server/ai/models", () => ({ resolveAiModel: mocks.resolveAiModel }));
 
 import { aiJobs, aiJobToolCalls } from "@/drizzle/schema";
-import { AI_PROMPT_KEYS } from "~/config/ai-prompt-catalog";
-import { defaultAiPromptBody } from "~/server/ai/prompt-defaults";
 import { sealVaultSecret } from "~/server/security/vault";
 import {
   collapseIdenticalFindings,
@@ -142,12 +140,8 @@ function createFakeDb(rows: FakeFindingRow[], options: FakeDbOptions = {}) {
         findFirst: async () => checkpoint,
       },
       aiPrompts: {
-        /** Returns the shipped catalog, matching an initialized prompt store. */
-        findMany: async () =>
-          AI_PROMPT_KEYS.map((key) => ({
-            key,
-            body: defaultAiPromptBody(key),
-          })),
+        /** Stores no edits, so every prompt is the shipped default. */
+        findMany: async () => [],
       },
     },
     select() {

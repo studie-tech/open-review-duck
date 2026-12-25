@@ -75,8 +75,6 @@ import {
   aiJobTurns,
   aiReviewItems,
 } from "@/drizzle/schema";
-import { AI_PROMPT_KEYS } from "~/config/ai-prompt-catalog";
-import { defaultAiPromptBody } from "~/server/ai/prompt-defaults";
 import type { DeepReviewContext } from "./context";
 import {
   deepReviewRunStop,
@@ -184,12 +182,8 @@ function createFakeDb(
         }),
       },
       aiPrompts: {
-        /** Returns the shipped catalog, matching an initialized prompt store. */
-        findMany: async () =>
-          AI_PROMPT_KEYS.map((key) => ({
-            key,
-            body: defaultAiPromptBody(key),
-          })),
+        /** Stores no edits, so every prompt is the shipped default. */
+        findMany: async () => [],
       },
     },
     /** Records an update and applies the state changes the turn depends on. */
