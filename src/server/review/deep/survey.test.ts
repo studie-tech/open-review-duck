@@ -102,6 +102,7 @@ function fakeDatabase(
 ) {
   const inserts: InsertedRow[] = [];
   const updates: { table: string; values: Record<string, unknown> }[] = [];
+  const deletes: string[] = [];
   const stored = new Map<string, Map<string, Record<string, unknown>>>();
   /** Records one insert once per primary key, as the real conflict clause does. */
   const write = async (
@@ -164,6 +165,11 @@ function fakeDatabase(
         },
       }),
     }),
+    delete: (table: unknown) => ({
+      where: async () => {
+        deletes.push(tableName(table));
+      },
+    }),
     update: (table: unknown) => ({
       set: (values: Record<string, unknown>) => ({
         where: async () => {
@@ -187,7 +193,7 @@ function fakeDatabase(
       }
     },
   };
-  return { database: database as never, inserts, updates, stored };
+  return { database: database as never, deletes, inserts, updates, stored };
 }
 
 /** Exposes a promise and its resolver for deliberately interleaved calls. */
@@ -215,6 +221,13 @@ function fakeExecutor() {
   return { execute, handlerRuns };
 }
 
+/** Builds a repository that wants findings of one severity and above. */
+function asking(reviewMinimumSeverity: "low" | "critical") {
+  return fakeRepository({
+    repository: { id: "repository", reviewMinimumSeverity },
+  } as never);
+}
+
 /** Builds a repository context covering one changed and one unchanged file. */
 function fakeRepository(
   overrides: Partial<DeepReviewContext> = {},
@@ -222,7 +235,7 @@ function fakeRepository(
   return {
     runJobId: "run",
     snapshot: { id: "snapshot" },
-    repository: { id: "repository" },
+    repository: { id: "repository", reviewMinimumSeverity: "low" },
     listFiles: async () => ["src/a.ts", "src/b.ts"],
     readFile: async (path: string) =>
       path === "src/a.ts"
@@ -540,6 +553,21 @@ describe("report_survey_finding", () => {
     expect(inserts).toEqual([]);
   });
 
+  it("declines findings milder than the repository asks for", async () => {
+    const { database, inserts } = fakeDatabase();
+    const tools = deepReviewSurveyTools({
+      db: database,
+      job,
+      itemId,
+      repository: asking("critical"),
+      execute: fakeExecutor().execute,
+    });
+    await expect(
+      tools.report_survey_finding.execute?.(input, toolOptions("call-1")),
+    ).resolves.toMatchObject({ accepted: 0, declined: 1 });
+    expect(inserts).toEqual([]);
+  });
+
   it("reserves the cap before concurrent survey writes can overlap", async () => {
     const entered = deferred();
     const release = deferred();
@@ -621,12 +649,13 @@ describe("validateDeepReviewSurveyFindings", () => {
   async function validate(
     evidence: Record<string, unknown>[],
     snippets: [string, string] = ["const value = compute();", "use(value);"],
+    repository = asking("low"),
   ) {
     const locations = [
       await sealedLocation("loc-1", snippets[0]),
       await sealedLocation("loc-2", snippets[1]),
     ];
-    const { database, updates } = fakeDatabase({
+    const { database, deletes, updates } = fakeDatabase({
       ai_review_finding: [{ id: "finding-1", severity: "critical" }],
       // Seeded against their positions: the finding surfaces on the first
       // location that resolves, so only a read ordered by `position` puts
@@ -650,9 +679,9 @@ describe("validateDeepReviewSurveyFindings", () => {
     const tally = await validateDeepReviewSurveyFindings(database, {
       job,
       itemId,
-      repository: fakeRepository(),
+      repository,
     });
-    return { tally, updates };
+    return { deletes, tally, updates };
   }
 
   it("anchors each location and keeps a grounded severity", async () => {
@@ -689,6 +718,19 @@ describe("validateDeepReviewSurveyFindings", () => {
       state: "anchored",
       severity: "high",
     });
+  });
+
+  it("drops a finding that a lost level makes milder than asked for", async () => {
+    const { deletes, tally, updates } = await validate(
+      [],
+      undefined,
+      asking("critical"),
+    );
+    expect(deletes).toEqual(["ai_review_finding"]);
+    expect(updates.some(({ table }) => table === "ai_review_finding")).toBe(
+      false,
+    );
+    expect(tally).toMatchObject({ anchored: 0, downgraded: 0 });
   });
 
   it("does not let a read of one file ground an anchor in another", async () => {

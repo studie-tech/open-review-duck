@@ -33,6 +33,7 @@ const scope = {
   repositoryExternalId: "1",
   repositoryId: "repository",
   repositoryWebUrl: "https://github.com/acme/shop",
+  targetsDefaultBranch: true,
 } as unknown as Parameters<typeof findUnitUsages>[1];
 const snapshot = { headSha: "abc", id: "snapshot" };
 const unit = {
@@ -213,6 +214,25 @@ describe("usages in the repository", () => {
       ],
     });
   });
+
+  it.each([
+    ["github", false],
+    ["bitbucket", false],
+    ["gitlab", true],
+  ])(
+    "knows whether %s searched another target branch",
+    async (name, complete) => {
+      repository({ "src/price.ts": "" });
+      const elsewhere = {
+        ...scope,
+        connection: { ...scope.connection, provider: name },
+        targetsDefaultBranch: false,
+      } as typeof scope;
+      expect(await findUnitUsages(db, elsewhere, snapshot, unit)).toMatchObject(
+        { complete, usages: [] },
+      );
+    },
+  );
 
   it("says when the provider held results back", async () => {
     repository({ "src/price.ts": "" }, false);

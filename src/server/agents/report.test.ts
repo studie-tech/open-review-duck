@@ -107,6 +107,30 @@ const note = \`
 - error, src/refund.ts:13, Linter: Never awaited`);
 });
 
+it("says how many CI results it leaves out", () => {
+  const report = findingsReport({
+    headSha,
+    review: null,
+    scan: {
+      results: [
+        {
+          level: "error",
+          line: 13,
+          message: "Never awaited",
+          path: "src/refund.ts",
+          rule: null,
+          tool: "Linter",
+          unitIds: [],
+        },
+      ] as never,
+      tools: ["Linter"],
+      total: 3,
+    },
+  });
+  expect(report).toContain("## From CI (3)");
+  expect(report).toMatch(/2 more results not listed here\.$/);
+});
+
 it("says which revision its findings are about", () => {
   /** Reports the first line for a review. */
   const status = (review: Findings["review"]) =>

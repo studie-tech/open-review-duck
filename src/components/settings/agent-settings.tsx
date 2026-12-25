@@ -49,7 +49,8 @@ export function AgentSettings({
   address: string;
   initialTokens: RouterOutputs["agent"]["tokens"];
 }) {
-  const [token, setToken] = useState<string>();
+  const [created, setCreated] = useState<{ id: string; token: string }>();
+  const token = created?.token;
   const utils = api.useUtils();
   const tokens = api.agent.tokens.useQuery(undefined, {
     initialData: initialTokens,
@@ -58,13 +59,16 @@ export function AgentSettings({
   const refresh = () => utils.agent.tokens.invalidate();
   const create = api.agent.createToken.useMutation({
     onSuccess: async (created) => {
-      setToken(created.token);
+      setCreated(created);
       await refresh();
     },
     onError: (error) => toast.error(userFacingErrorMessage(error)),
   });
   const revoke = api.agent.revokeToken.useMutation({
-    onSuccess: refresh,
+    onSuccess: async (_revoked, { id }) => {
+      setCreated((shown) => (shown?.id === id ? undefined : shown));
+      await refresh();
+    },
     onError: (error) => toast.error(userFacingErrorMessage(error)),
   });
   return (

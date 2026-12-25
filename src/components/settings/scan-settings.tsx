@@ -24,7 +24,7 @@ export function ScanSettings({
   repository: Pick<ImportedRepository, "id" | "provider">;
 }) {
   const administrator = useWorkspaceAdministrator();
-  const [token, setToken] = useState<string>();
+  const [created, setCreated] = useState<{ id: string; token: string }>();
   const utils = api.useUtils();
   const input = { repositoryId: repository.id };
   const tokens = api.scan.tokens.useQuery(input, { enabled: administrator });
@@ -32,13 +32,16 @@ export function ScanSettings({
   const refresh = () => utils.scan.tokens.invalidate(input);
   const create = api.scan.createToken.useMutation({
     onSuccess: async (created) => {
-      setToken(created.token);
+      setCreated(created);
       await refresh();
     },
     onError: (error) => toast.error(userFacingErrorMessage(error)),
   });
   const revoke = api.scan.revokeToken.useMutation({
-    onSuccess: refresh,
+    onSuccess: async (_revoked, { id }) => {
+      setCreated((shown) => (shown?.id === id ? undefined : shown));
+      await refresh();
+    },
     onError: (error) => toast.error(userFacingErrorMessage(error)),
   });
   if (!tokens.data) return null;
@@ -67,7 +70,7 @@ export function ScanSettings({
         hint="Save this as the secret REVIEWDUCK_TOKEN in your CI."
         placeholder="Such as GitHub Actions"
         tokens={tokens.data}
-        created={token}
+        created={created?.token}
         creating={create.isPending}
         revoking={revoke.isPending}
         onCreate={(label, done) =>

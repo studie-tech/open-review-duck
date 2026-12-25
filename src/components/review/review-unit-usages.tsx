@@ -299,7 +299,9 @@ export function ReviewUnitUsages({
           <p className="text-mist mt-3 text-[11px]">
             {code.length > 0
               ? `${placesLabel(code)} outside this pull request`
-              : "No other code outside this pull request uses it"}
+              : found.complete
+                ? "No other code outside this pull request uses it"
+                : "No use outside this pull request in the files checked"}
           </p>
           {code.length > 0 && <UsageFiles usages={code} />}
           {tests.length > 0 ? (
@@ -316,13 +318,15 @@ export function ReviewUnitUsages({
             !removed && (
               <p className="mt-3 flex items-center gap-1.5 text-[11px] text-amber-800 dark:text-amber-200">
                 <FlaskConical className="size-3 shrink-0" />
-                No test names it
+                {found.complete
+                  ? "No test names it"
+                  : "No test in the files checked names it"}
               </p>
             )
           )}
           {!found.complete && (
             <p className="text-fog mt-2 text-[10px] leading-4">
-              More files mention this name than were checked.
+              The search did not cover every file that could use it.
             </p>
           )}
         </>

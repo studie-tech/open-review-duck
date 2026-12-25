@@ -745,6 +745,13 @@ describe("discussionPreview", () => {
     );
   });
 
+  it("writes out character references", () => {
+    expect(discussionPreview("**High**&nbsp;&nbsp;a &lt; b")).toBe(
+      "High a < b",
+    );
+    expect(discussionPreview("Write `&lt;` for &lt;")).toBe("Write &lt; for <");
+  });
+
   it("removes block syntax, emphasis, links and markup", () => {
     expect(
       discussionPreview(
