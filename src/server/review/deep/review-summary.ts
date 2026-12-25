@@ -90,6 +90,9 @@ export async function publishReviewSummary(
         ? [{ ...finding, path: finding.path, startLine: finding.startLine }]
         : [],
     ),
+    addressed: run.settledFindings.filter(
+      ({ followUp }) => followUp === "addressed",
+    ).length,
     // A local installation answers only on its owner's computer.
     reviewUrl:
       env.APP_URL && !isLocalDeployment()

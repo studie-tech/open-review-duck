@@ -7,6 +7,8 @@ const mocks = vi.hoisted(() => ({
   ensureDeepReviewSurveyItem: vi.fn(async () => "survey-item"),
   runDeepReviewDedupe: vi.fn(async () => ({ mergedCount: 0, rejected: false })),
   finalizeDeepReview: vi.fn(),
+  followUpEarlierFindings: vi.fn(),
+  resolveAddressedThreads: vi.fn(),
   publishReviewSummary: vi.fn(),
   startAutomaticReview: vi.fn(),
   reviewScope: "pull_request",
@@ -70,6 +72,12 @@ vi.mock("~/server/review/deep/survey", () => ({
 }));
 vi.mock("~/server/review/deep/dedupe", () => ({
   runDeepReviewDedupe: mocks.runDeepReviewDedupe,
+}));
+vi.mock("~/server/review/deep/earlier-findings", () => ({
+  followUpEarlierFindings: mocks.followUpEarlierFindings,
+}));
+vi.mock("~/server/review/deep/addressed-threads", () => ({
+  resolveAddressedThreads: mocks.resolveAddressedThreads,
 }));
 vi.mock("~/server/review/deep/finalize", () => ({
   finalizeDeepReview: mocks.finalizeDeepReview,
@@ -204,6 +212,36 @@ describe("pullRequestReviewWorkflow", () => {
     );
     expect(mocks.startAutomaticReview).toHaveBeenCalledAfter(
       mocks.publishReviewSummary,
+    );
+  });
+
+  it("follows up earlier findings before it closes, and their threads after", async () => {
+    mocks.sealReviewPlan.mockResolvedValue(sealedPlan(1));
+    await pullRequestReviewWorkflow(parentJobId);
+    expect(mocks.followUpEarlierFindings).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      parentJobId,
+      { judge: true },
+    );
+    expect(mocks.followUpEarlierFindings).toHaveBeenCalledBefore(
+      mocks.finalizeDeepReview,
+    );
+    expect(mocks.resolveAddressedThreads).toHaveBeenCalledAfter(
+      mocks.autoPublishDeepReviewFindings,
+    );
+  });
+
+  it("completes when earlier findings cannot be followed up", async () => {
+    mocks.sealReviewPlan.mockResolvedValue(sealedPlan(1));
+    mocks.executeReviewFileTurn.mockRejectedValue(new Error("Stopped"));
+    mocks.followUpEarlierFindings.mockRejectedValueOnce(new Error("Offline"));
+    await expect(pullRequestReviewWorkflow(parentJobId)).resolves.toMatchObject(
+      { terminalState: "complete" },
+    );
+    expect(mocks.followUpEarlierFindings).toHaveBeenCalledWith(
+      expect.anything(),
+      parentJobId,
+      { judge: false },
     );
   });
 

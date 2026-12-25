@@ -38,6 +38,18 @@ describe("assessMergeRisk", () => {
     ).toBe(level);
   });
 
+  it("says when the findings are those of an earlier revision", () => {
+    const [reason] = assessMergeRisk({
+      files: [],
+      changedLines: 10,
+      findings: [{ severity: "high" }],
+      findingsOutdated: true,
+    }).reasons;
+    expect(reason?.detail).toBe(
+      "Reported by the AI review of an earlier revision",
+    );
+  });
+
   it("names every serious finding in one leading reason", () => {
     const risk = assessMergeRisk({
       files: [file("package.json")],

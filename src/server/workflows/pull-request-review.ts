@@ -5,8 +5,10 @@ import { env } from "~/env";
 import { failAiJob } from "~/server/ai/agent-loop";
 import { db } from "~/server/db";
 import { startAutomaticReview } from "~/server/review/automatic-review";
+import { resolveAddressedThreads } from "~/server/review/deep/addressed-threads";
 import { autoPublishDeepReviewFindings } from "~/server/review/deep/auto-publish";
 import { runDeepReviewDedupe } from "~/server/review/deep/dedupe";
+import { followUpEarlierFindings } from "~/server/review/deep/earlier-findings";
 import {
   DEEP_REVIEW_FILE_MAX_TURNS,
   executeReviewFileTurn,
@@ -140,6 +142,11 @@ export async function pullRequestReviewWorkflow(
     // sweep in finalize attributes every unreached file to it.
     runFailure = cause instanceof Error ? cause.message : "Deep review failed";
   }
+  try {
+    await followUpEarlierDeepReviewFindings(parentJobId, runFailure);
+  } catch {
+    // What this review found on its own is worth closing without them.
+  }
 
   return await completeDeepReviewRun(parentJobId, workflowRunId, {
     expectedItemCount: plan.itemCount,
@@ -164,6 +171,7 @@ async function completeDeepReviewRun(
     options,
   );
   await publishCompletedDeepReviewFindings(parentJobId);
+  await resolveAddressedReviewThreads(parentJobId);
   await publishCompletedReviewSummary(parentJobId);
   try {
     await reviewRevisionPublishedMeanwhile(parentJobId);
@@ -200,6 +208,13 @@ async function publishCompletedDeepReviewFindings(parentJobId: string) {
   "use step";
 
   return await autoPublishDeepReviewFindings(db, parentJobId);
+}
+
+/** Closes the conversations of findings this review found addressed. */
+async function resolveAddressedReviewThreads(parentJobId: string) {
+  "use step";
+
+  return await resolveAddressedThreads(db, parentJobId);
 }
 
 /** Brings the pull request's summary comment up to date when it is wanted. */
@@ -330,6 +345,23 @@ async function dedupeDeepReviewFindings(
   if (!job) return { mergedCount: 0, rejected: false };
   const result = await runDeepReviewDedupe(db, { parentJobId, job });
   return { mergedCount: result.mergedCount, rejected: result.rejected };
+}
+
+/**
+ * Carries over what still stands of the review before this one.
+ *
+ * A run that ended early asks no model anything more, so it carries over only
+ * the findings whose code is still there.
+ */
+async function followUpEarlierDeepReviewFindings(
+  parentJobId: string,
+  runFailure: string | undefined,
+) {
+  "use step";
+
+  return await followUpEarlierFindings(db, parentJobId, {
+    judge: runFailure === undefined,
+  });
 }
 
 /**

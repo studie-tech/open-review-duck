@@ -78,6 +78,8 @@ const finding: OverviewProps["findings"][number] = {
   anchorAmbiguous: false,
   unitId: "unit-1",
   publishable: true,
+  reportedBefore: false,
+  earlierRevision: null,
   contentAvailable: true,
   title: "Refund ignores the currency",
   body: "",
@@ -497,7 +499,15 @@ describe("overviewAiReviewState", () => {
 describe("overviewFindings", () => {
   it("leaves out what the review itself did not stand by", () => {
     const refuted = { ...finding, id: "refuted", publishable: false };
-    expect(overviewFindings([refuted, finding])).toEqual([finding]);
+    const earlier = {
+      ...refuted,
+      id: "earlier",
+      earlierRevision: "changed" as const,
+    };
+    expect(overviewFindings([refuted, finding, earlier])).toEqual([
+      finding,
+      earlier,
+    ]);
     expect(overviewFindings(undefined)).toEqual([]);
   });
 });

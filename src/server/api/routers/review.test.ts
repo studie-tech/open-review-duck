@@ -422,7 +422,7 @@ describe("deep review read path", () => {
     });
   });
 
-  it("reads no finding at all for a run whose plan sealed empty", async () => {
+  it("reads no finding of its own for a run whose plan sealed empty", async () => {
     const { db, reads } = createReadDb({
       items: [],
       findings: [],
@@ -432,9 +432,9 @@ describe("deep review read path", () => {
     const run = await deepReviewRunPayload(db, job);
 
     expect(run.findings).toEqual([]);
-    // The comment read keys off the job alone, so it is issued next to the
-    // coverage read rather than behind the findings the plan never made.
-    expect(reads).toEqual({ comments: 1, findings: 0, locations: 0 });
+    // Comments and settled findings key off the job alone, so both are read
+    // next to the coverage rather than behind findings the plan never made.
+    expect(reads).toEqual({ comments: 1, findings: 1, locations: 0 });
     expect(run.terminalState).toBe("partial");
   });
 

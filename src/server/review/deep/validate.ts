@@ -29,6 +29,7 @@ import {
 import { sanitizeReason } from "./redaction";
 import {
   applyRefuteVerdicts,
+  type RefuteResolution,
   type RefuteVerdict,
   type RefuteVote,
 } from "./refute-policy";
@@ -179,7 +180,9 @@ function parseFindingContent(payload: string): FindingContent | null {
 }
 
 /** Joins a finding's title and body into the one text the judges are shown. */
-function findingText(content: FindingContent): string {
+export function findingText(
+  content: Pick<FindingContent, "title" | "body">,
+): string {
   return content.body ? `${content.title}\n\n${content.body}` : content.title;
 }
 
@@ -256,7 +259,7 @@ function unitsForPath(
 }
 
 /** Returns the innermost unit a current-side finding can be posted on. */
-function unitForAnchor(
+export function unitForAnchor(
   anchor: AnchorResult,
   units: readonly DeepReviewValidationUnit[],
 ): string | null {
@@ -630,12 +633,64 @@ function overlappingEvidence(
   return evidence.filter((row) => row.startLine <= end && row.endLine >= start);
 }
 
+/** One file's findings and the source that may disprove them. */
+interface RefuteFileFindingsInput
+  extends Pick<
+    ValidateFileFindingsInput,
+    | "currentSource"
+    | "model"
+    | "previousSource"
+    | "promptBodies"
+    | "refuteSystemPrompt"
+    | "snapshotPaths"
+  > {
+  path: string;
+  findings: readonly { id: string; content: string; existingCode: string }[];
+}
+
+/**
+ * Asks the model which of one file's findings its source disproves.
+ *
+ * `applied` is false when the answer was unusable: a provider error, a timeout
+ * or a response that is not a vote list. Every finding is then unverified, and
+ * so is one whose vote does not name evidence.
+ */
+export async function refuteFileFindings(
+  input: RefuteFileFindingsInput,
+): Promise<{ applied: boolean; resolutions: Map<string, RefuteResolution> }> {
+  let votes: RefuteVote[] | null = null;
+  try {
+    const text = await input.model?.generate({
+      system: input.refuteSystemPrompt ?? DEEP_REVIEW_REFUTE_SYSTEM_PROMPT,
+      prompt: refuteUserPrompt(input, input.promptBodies),
+      maxOutputTokens: MAX_REFUTE_OUTPUT_TOKENS,
+    });
+    votes = text === undefined ? null : parseRefuteVotes(text);
+  } catch {
+    votes = null;
+  }
+  const resolutions = applyRefuteVerdicts({
+    votes: votes ?? [],
+    findingIds: input.findings.map(({ id }) => id),
+    snapshotPaths: input.snapshotPaths,
+  });
+  for (const [id, { verdict, reason }] of resolutions) {
+    resolutions.set(id, {
+      verdict,
+      reason: reason
+        ? sanitizeReason(reason, { maxLength: MAX_VERDICT_REASON_LENGTH })
+        : null,
+    });
+  }
+  return { applied: votes !== null, resolutions };
+}
+
 /**
  * Judges one file's anchored findings in a single batched call.
  *
- * Returns whether the batch was applied at all: a provider error, a timeout,
- * an unparseable answer or a duplicated id all leave every finding unverified
- * and surfaced, because this call is the only one that discards a finding.
+ * Returns whether the batch was applied at all: an unusable answer leaves
+ * every finding unverified and surfaced, because this call is the only one
+ * that discards a finding.
  */
 async function refuteFindings(
   input: ValidateFileFindingsInput,
@@ -647,46 +702,19 @@ async function refuteFindings(
   }[],
 ): Promise<boolean> {
   if (!input.model) return false;
-  let votes: RefuteVote[] | null = null;
-  try {
-    const text = await input.model.generate({
-      system: input.refuteSystemPrompt ?? DEEP_REVIEW_REFUTE_SYSTEM_PROMPT,
-      prompt: refuteUserPrompt(
-        {
-          path: input.item.path,
-          findings: batch.map((entry) => ({
-            id: entry.id,
-            content: entry.content,
-            existingCode: entry.existingCode,
-          })),
-          currentSource: input.currentSource,
-          previousSource: input.previousSource,
-        },
-        input.promptBodies,
-      ),
-      maxOutputTokens: MAX_REFUTE_OUTPUT_TOKENS,
-    });
-    votes = parseRefuteVotes(text);
-  } catch {
-    votes = null;
-  }
-  const resolutions = applyRefuteVerdicts({
-    votes: votes ?? [],
-    findingIds: batch.map((entry) => entry.id),
-    snapshotPaths: input.snapshotPaths,
+  const { applied, resolutions } = await refuteFileFindings({
+    ...input,
+    path: input.item.path,
+    findings: batch,
   });
   for (const entry of batch) {
     const resolution = resolutions.get(entry.id);
     if (!resolution) continue;
     entry.finding.verdict = resolution.verdict;
-    entry.finding.verdictReason = resolution.reason
-      ? sanitizeReason(resolution.reason, {
-          maxLength: MAX_VERDICT_REASON_LENGTH,
-        })
-      : null;
+    entry.finding.verdictReason = resolution.reason;
     if (resolution.verdict === "refuted") entry.finding.state = "refuted";
   }
-  return votes !== null;
+  return applied;
 }
 
 /**

@@ -166,12 +166,16 @@ export function assessMergeRisk(input: {
   /** Lines the reviewer is asked to read, without moved or generated code. */
   changedLines: number;
   findings: readonly { severity: string }[];
+  /** Whether the findings are those of an earlier revision. */
+  findingsOutdated?: boolean;
   /** What other review bots reported and nobody resolved yet. */
   botFindings?: readonly { bot: string; severity?: string }[];
 }): MergeRisk {
   const reasons = [
     ...findingReasons(input.findings, {
-      detail: "Reported by the AI review of this revision",
+      detail: input.findingsOutdated
+        ? "Reported by the AI review of an earlier revision"
+        : "Reported by the AI review of this revision",
     }),
     ...botFindingReasons(input.botFindings ?? []),
     ...sizeReasons(input.changedLines),

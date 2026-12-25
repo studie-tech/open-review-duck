@@ -205,6 +205,7 @@ import {
   findingSeverities,
   findingSeverityChipLabel,
   reviewFailureClassCopy,
+  SettledDeepReviewFindings,
 } from "./deep-review-findings";
 import { findingSeverityStyle } from "./finding-severity-badge";
 import { HighlightedTokens } from "./highlighted-tokens";
@@ -4428,9 +4429,16 @@ export function ReviewWorkspace({
           0,
         ),
         findings: confirmedFindings,
+        findingsOutdated: Boolean(deepReview.data?.outdatedHeadSha),
         botFindings: openBotFindings,
       }),
-    [confirmedFindings, initialData.files, openBotFindings, units],
+    [
+      confirmedFindings,
+      deepReview.data?.outdatedHeadSha,
+      initialData.files,
+      openBotFindings,
+      units,
+    ],
   );
   const overviewAiReview = overviewAiReviewState({
     available: deepReviewAvailable,
@@ -5801,12 +5809,15 @@ export function ReviewWorkspace({
       ? visibleFindings[0]?.id
       : (activeFindingId ?? visibleFindings[0]?.id);
     const running = aiJobActive(run.status);
-    const terminal = run.terminalState
-      ? deepReviewTerminalCopy[run.terminalState]
-      : undefined;
+    const terminal =
+      run.terminalState && !run.outdatedHeadSha
+        ? deepReviewTerminalCopy[run.terminalState]
+        : undefined;
     // The run failed when coverage says so, or when the parent job itself died
     // before it could record a terminal state at all.
-    const runFailed = run.terminalState === "failed" || run.status === "failed";
+    const runFailed =
+      !run.outdatedHeadSha &&
+      (run.terminalState === "failed" || run.status === "failed");
     const reviewed = run.coverage.completed + run.coverage.reused;
     return (
       <section
@@ -5840,6 +5851,27 @@ export function ReviewWorkspace({
             )
           )}
         </div>
+        {run.outdatedHeadSha && (
+          <div className="border-line bg-surface mt-3 rounded-lg border p-3">
+            <p className="text-mist text-[11px] leading-5">
+              The last review read{" "}
+              <span className="font-mono">
+                {run.outdatedHeadSha.slice(0, 9)}
+              </span>
+              . Its findings stay here until this revision is reviewed.
+            </p>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={reviewRunning}
+              onClick={() => setAiReviewDialogOpen(true)}
+              className="mt-2 h-7 border border-line px-2.5 text-[10px]"
+            >
+              <RefreshCw className="size-3" />
+              Review this revision
+            </Button>
+          </div>
+        )}
         {!running && runFailed && (
           <div
             role="status"
@@ -6071,6 +6103,7 @@ export function ReviewWorkspace({
             </div>
           </>
         )}
+        <SettledDeepReviewFindings findings={run.settledFindings} />
       </section>
     );
   }

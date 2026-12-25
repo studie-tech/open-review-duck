@@ -73,7 +73,11 @@ export function overviewAiReviewState(input: {
 export function overviewFindings(
   findings: readonly DeepReviewFinding[] | undefined,
 ) {
-  return findings?.filter(({ publishable }) => publishable) ?? [];
+  return (
+    findings?.filter(
+      ({ earlierRevision, publishable }) => publishable || earlierRevision,
+    ) ?? []
+  );
 }
 
 const RISK_COPY: Record<MergeRiskLevel, { title: string; tone: string }> = {
@@ -219,10 +223,13 @@ function FindingRow({
       }
       detail={
         finding.path && (
-          <span className="font-mono">
-            {finding.path}
-            {finding.startLine !== null && `:${finding.startLine}`}
-          </span>
+          <>
+            <span className="font-mono">
+              {finding.path}
+              {finding.startLine !== null && `:${finding.startLine}`}
+            </span>
+            {finding.earlierRevision && " · From an earlier revision"}
+          </>
         )
       }
       onOpen={() => onOpen(finding)}

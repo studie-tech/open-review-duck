@@ -4,7 +4,9 @@ import {
   Ban,
   BookOpenCheck,
   Check,
+  CircleCheck,
   FileCode2,
+  History,
   LoaderCircle,
   MessageSquareText,
   Send,
@@ -19,7 +21,7 @@ import {
   findingFixPrompt,
 } from "~/lib/ai-fix-prompt";
 import { providerLabel } from "~/lib/provider-labels";
-import { unpublishableFindingReason } from "~/lib/review-navigation";
+import { findingBlockedReason } from "~/lib/review-navigation";
 import { reviewShortcuts } from "~/lib/review-shortcuts";
 import { cn } from "~/lib/utils";
 import type { RouterOutputs } from "~/trpc/react";
@@ -221,7 +223,10 @@ function DeepReviewFindingMarker({
   finding,
   published,
 }: {
-  finding: Pick<DeepReviewFinding, "publishable" | "state" | "verdict">;
+  finding: Pick<
+    DeepReviewFinding,
+    "earlierRevision" | "publishable" | "state" | "verdict"
+  >;
   published: boolean;
 }) {
   // Priority, not accumulation: three glyphs in a 14px column would be
@@ -230,6 +235,15 @@ function DeepReviewFindingMarker({
   if (published) {
     return (
       <Check className="text-lime size-3" role="img" aria-label="Published" />
+    );
+  }
+  if (finding.earlierRevision) {
+    return (
+      <History
+        className="text-fog size-3"
+        role="img"
+        aria-label="From an earlier revision"
+      />
     );
   }
   if (finding.verdict === "not_refuted") {
@@ -246,10 +260,7 @@ function DeepReviewFindingMarker({
       <Ban
         className="text-fog size-3"
         role="img"
-        aria-label={
-          unpublishableFindingReason[finding.state] ??
-          "Not anchored to a reviewable line"
-        }
+        aria-label={findingBlockedReason(finding)}
       />
     );
   }
@@ -272,7 +283,8 @@ export function DeepReviewFindingRow({
   published: boolean;
   tabIndex: number;
 }) {
-  const withheld = published || !finding.publishable;
+  const withheld =
+    published || (!finding.publishable && !finding.earlierRevision);
   return (
     <button
       type="button"
@@ -311,6 +323,57 @@ export function DeepReviewFindingRow({
       </span>
     </button>
   );
+}
+
+/** Lists what became of the findings that no longer stand. */
+export function SettledDeepReviewFindings({
+  findings,
+}: {
+  findings: DeepReviewRun["settledFindings"];
+}) {
+  const groups = [
+    {
+      followUp: "addressed",
+      label: "Addressed since the last review",
+      icon: <CircleCheck className="text-success size-3" aria-hidden="true" />,
+    },
+    {
+      followUp: "outdated",
+      label: "Not found again after the code changed",
+      icon: <History className="text-fog size-3" aria-hidden="true" />,
+    },
+  ].flatMap((group) => {
+    const settled = findings.filter(
+      ({ followUp }) => followUp === group.followUp,
+    );
+    return settled.length > 0 ? [{ ...group, settled }] : [];
+  });
+  return groups.map(({ followUp, icon, label, settled }) => (
+    <div key={followUp} className="mt-3">
+      <p className="text-mist flex items-center gap-1.5 px-1.5 text-[10px] leading-4">
+        {icon}
+        <span className="min-w-0 flex-1">{label}</span>
+        <span className="text-fog tabular-nums">{settled.length}</span>
+      </p>
+      <ul className="mt-1 grid grid-cols-1 gap-1">
+        {settled.map((finding) => (
+          <li key={finding.id} className="min-w-0 px-1.5 pl-6">
+            <span className="text-mist block text-[11px] leading-4 break-words">
+              {finding.title || "Could not be decrypted"}
+            </span>
+            {finding.path && (
+              <span
+                title={finding.path}
+                className="text-fog block truncate font-mono text-[9px] leading-4"
+              >
+                {finding.path}
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  ));
 }
 
 /** Renders a collapsed pill for a finding that accuses this source line. */
@@ -389,10 +452,7 @@ export function DeepReviewInlineFinding({
   // The read path already decides publishability against the same predicate
   // the publish mutation enforces; restating it here would let the button and
   // the server disagree.
-  const blocked = finding.publishable
-    ? undefined
-    : (unpublishableFindingReason[finding.state] ??
-      "Not anchored to a reviewable line");
+  const blocked = findingBlockedReason(finding);
   const lines =
     finding.startLine === null
       ? ""
@@ -461,6 +521,14 @@ export function DeepReviewInlineFinding({
           <span className="text-lime inline-flex items-center gap-1 text-[9px]">
             <ShieldCheck className="size-3" aria-hidden="true" />
             Verified
+          </span>
+        )}
+        {(finding.reportedBefore || finding.earlierRevision) && (
+          <span className="text-mist inline-flex items-center gap-1 text-[9px]">
+            <History className="size-3" aria-hidden="true" />
+            {finding.earlierRevision
+              ? "From an earlier revision"
+              : "Reported before"}
           </span>
         )}
         {/* Announced, because opening a finding moved the code pane out from

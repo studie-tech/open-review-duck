@@ -92,6 +92,8 @@ export function reviewSummaryComment(input: {
   headSha: string;
   files: SummaryFiles;
   findings: readonly SummaryFinding[];
+  /** How many findings of the review before it the code no longer has. */
+  addressed: number;
   /** Opens the review in ReviewDuck; absent when others cannot reach it. */
   reviewUrl?: string;
 }) {
@@ -109,7 +111,14 @@ export function reviewSummaryComment(input: {
       )
       .concat(unlisted > 0 ? [`- and ${unlisted} more`] : [])
       .join("\n"),
-    coverageText(input.headSha, input.files),
+    [
+      coverageText(input.headSha, input.files),
+      input.addressed > 0
+        ? `${countLabel(input.addressed, "earlier finding")} addressed.`
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" "),
     input.reviewUrl ? `[Review in ReviewDuck](${input.reviewUrl})` : "",
     SUMMARY_MARKER,
   ]
