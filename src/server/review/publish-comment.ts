@@ -23,6 +23,7 @@ import { deepReviewFindingForPublication } from "~/server/review/deep/payload";
 import {
   providerScopeForUnit,
   reviewUnitContainsLine,
+  reviewUnitContainsRange,
 } from "~/server/review/provider-thread";
 import { holdPublishedSnapshots } from "~/server/review/published-snapshots";
 import {
@@ -52,7 +53,7 @@ async function findingCommentWithSuggestion(
   if (!suggestion) return { body };
   if (
     suggestion.matchesAnchor &&
-    reviewUnitContainsLine(scope, suggestion.endLine)
+    reviewUnitContainsRange(scope, suggestion.startLine, suggestion.endLine)
   ) {
     // An unreadable source costs the reviewer the commit button, never the
     // comment itself.
@@ -287,6 +288,19 @@ export async function publishReviewComment(
           comment.id,
         )
       : undefined;
+    if (!existingThread && comment.body !== body) {
+      // A retry can format a suggestion differently from the first attempt, and
+      // the record has to match what the provider receives.
+      await db
+        .update(reviewComments)
+        .set({ body })
+        .where(
+          and(
+            eq(reviewComments.id, comment.id),
+            eq(reviewComments.publicationLeaseToken, publicationLeaseToken),
+          ),
+        );
+    }
     const published = existingThread
       ? { externalId: existingThread.externalId }
       : await provider.publishInlineComment({
