@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   ensureDeepReviewSurveyItem: vi.fn(async () => "survey-item"),
   runDeepReviewDedupe: vi.fn(async () => ({ mergedCount: 0, rejected: false })),
   finalizeDeepReview: vi.fn(),
+  runDeepReviewChecks: vi.fn(),
   followUpEarlierFindings: vi.fn(),
   resolveAddressedThreads: vi.fn(),
   publishReviewSummary: vi.fn(),
@@ -72,6 +73,9 @@ vi.mock("~/server/review/deep/survey", () => ({
 }));
 vi.mock("~/server/review/deep/dedupe", () => ({
   runDeepReviewDedupe: mocks.runDeepReviewDedupe,
+}));
+vi.mock("~/server/review/deep/checks", () => ({
+  runDeepReviewChecks: mocks.runDeepReviewChecks,
 }));
 vi.mock("~/server/review/deep/earlier-findings", () => ({
   followUpEarlierFindings: mocks.followUpEarlierFindings,
@@ -321,6 +325,11 @@ describe("pullRequestReviewWorkflow", () => {
     await pullRequestReviewWorkflow(parentJobId);
 
     expect(mocks.executeReviewFileTurn).not.toHaveBeenCalled();
+    // Its checks are left to a reviewer, not taken as met.
+    expect(mocks.runDeepReviewChecks).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ model: undefined }),
+    );
     expect(mocks.finalizeDeepReview).toHaveBeenCalledWith(
       expect.anything(),
       parentJobId,

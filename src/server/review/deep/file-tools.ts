@@ -12,11 +12,11 @@ import {
   type sourceBlobs,
 } from "@/drizzle/schema";
 import { env } from "~/env";
-import { sideBySideDiff } from "~/lib/side-by-side-diff";
 import { untrustedFileSource } from "~/server/ai/untrusted-content";
 import type { db as database } from "~/server/db";
 import { sealVaultSecret } from "~/server/security/vault";
 import type { DeepReviewContext } from "./context";
+import { diffHunks, renderHunks, sourceLines } from "./file-diff";
 import { findingCapacity } from "./finding-cap";
 import {
   deepReviewFindingId,
@@ -32,8 +32,6 @@ const MAX_TITLE_LENGTH = 200;
 const MAX_BODY_LENGTH = 4_000;
 const MAX_SNIPPET_LENGTH = 4_000;
 const MAX_SUMMARY_LENGTH = 2_000;
-const DIFF_CONTEXT_LINES = 3;
-const MAX_DIFF_LINES = 1_200;
 const MAX_LISTED_PATHS = 500;
 const MAX_POLICY_CHECKED_PATHS = 2_000;
 const MAX_SEARCH_EXCERPT = 1_000;
@@ -118,19 +116,6 @@ export const deepReviewReportFindingSchema = z.object({
     .max(MAX_FINDINGS_PER_CALL),
 });
 
-interface DiffHunk {
-  previousStart: number;
-  previousLines: number;
-  currentStart: number;
-  currentLines: number;
-  lines: string[];
-}
-
-/** Splits source into lines without inventing one for empty text. */
-function sourceLines(source: string): string[] {
-  return source === "" ? [] : source.split("\n");
-}
-
 /** Maps one-based line numbers onto their byte offsets in the same text. */
 function lineByteOffsets(lines: readonly string[]): number[] {
   const offsets = [0];
@@ -149,106 +134,6 @@ function lineRangeBytes(
   const start = offsets[Math.max(0, startLine - 1)] ?? 0;
   const end = Math.max(start, (offsets[endLine] ?? start) - 1);
   return { startByte: start, endByte: end };
-}
-
-/** Renders every line of a wholly added or wholly deleted file as one hunk. */
-function wholeFileHunk(source: string, marker: "+" | "-"): DiffHunk[] {
-  const lines = sourceLines(source);
-  if (lines.length === 0) return [];
-  const rendered = lines
-    .slice(0, MAX_DIFF_LINES)
-    .map((line) => `${marker}${line}`);
-  return [
-    {
-      previousStart: marker === "-" ? 1 : 0,
-      previousLines: marker === "-" ? rendered.length : 0,
-      currentStart: marker === "+" ? 1 : 0,
-      currentLines: marker === "+" ? rendered.length : 0,
-      lines: rendered,
-    },
-  ];
-}
-
-/**
- * Builds context-bounded hunks from the same diff the reviewer UI displays.
- *
- * The scout anchors findings by quoting code, so the diff it reads has to be
- * the diff the anchor tiers search rather than a separately computed one.
- */
-function diffHunks(
-  previousSource: string | undefined,
-  currentSource: string | undefined,
-): DiffHunk[] {
-  if (!previousSource) return wholeFileHunk(currentSource ?? "", "+");
-  if (!currentSource) return wholeFileHunk(previousSource, "-");
-  const previousLines = sourceLines(previousSource);
-  const currentLines = sourceLines(currentSource);
-  const rows = sideBySideDiff(previousSource, currentSource);
-  const kept = rows.map((_, index) =>
-    rows
-      .slice(
-        Math.max(0, index - DIFF_CONTEXT_LINES),
-        index + DIFF_CONTEXT_LINES + 1,
-      )
-      .some((row) => row.kind !== "unchanged"),
-  );
-  const hunks: DiffHunk[] = [];
-  let hunk: DiffHunk | undefined;
-  let rendered = 0;
-  // A hunk that opens on an inserted line has no line number of its own on the
-  // previous side, so each side carries the index its next line would take.
-  let nextPrevious = 0;
-  let nextCurrent = 0;
-  for (const [index, row] of rows.entries()) {
-    const previous =
-      row.previousIndex === undefined
-        ? undefined
-        : (previousLines[row.previousIndex] ?? "");
-    const current =
-      row.currentIndex === undefined
-        ? undefined
-        : (currentLines[row.currentIndex] ?? "");
-    if (!kept[index] || rendered >= MAX_DIFF_LINES) {
-      hunk = undefined;
-    } else {
-      if (!hunk) {
-        hunk = {
-          previousStart: (row.previousIndex ?? nextPrevious) + 1,
-          previousLines: 0,
-          currentStart: (row.currentIndex ?? nextCurrent) + 1,
-          currentLines: 0,
-          lines: [],
-        };
-        hunks.push(hunk);
-      }
-      if (row.kind === "unchanged") {
-        hunk.lines.push(` ${current ?? previous ?? ""}`);
-        rendered += 1;
-      } else {
-        if (previous !== undefined) hunk.lines.push(`-${previous}`);
-        if (current !== undefined) hunk.lines.push(`+${current}`);
-        rendered +=
-          (previous === undefined ? 0 : 1) + (current === undefined ? 0 : 1);
-      }
-      if (previous !== undefined) hunk.previousLines += 1;
-      if (current !== undefined) hunk.currentLines += 1;
-    }
-    if (row.previousIndex !== undefined) nextPrevious = row.previousIndex + 1;
-    if (row.currentIndex !== undefined) nextCurrent = row.currentIndex + 1;
-  }
-  return hunks;
-}
-
-/** Renders hunks as the unified patch text the model reads. */
-function renderHunks(hunks: readonly DiffHunk[]): string {
-  return hunks
-    .map((hunk) =>
-      [
-        `@@ -${hunk.previousStart},${hunk.previousLines} +${hunk.currentStart},${hunk.currentLines} @@`,
-        ...hunk.lines,
-      ].join("\n"),
-    )
-    .join("\n");
 }
 
 /**

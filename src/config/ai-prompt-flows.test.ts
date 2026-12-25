@@ -31,6 +31,7 @@ describe("AI prompt flows", () => {
       "validate",
       "survey",
       "dedupe",
+      "checks",
     ]);
     expect(deepReview?.nodes.flatMap((node) => [...node.keys])).toContain(
       "deep_review.scout.system_repository",

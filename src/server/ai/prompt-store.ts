@@ -102,6 +102,7 @@ export function deepReviewPromptBodies(
     refuteUser: bodies["deep_review.refute.user"],
     surveyUser: bodies["deep_review.survey.user"],
     dedupeUser: bodies["deep_review.dedupe.user"],
+    checksUser: bodies["deep_review.checks.user"],
   };
 }
 

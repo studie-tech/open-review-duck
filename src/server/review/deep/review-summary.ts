@@ -90,6 +90,7 @@ export async function publishReviewSummary(
         ? [{ ...finding, path: finding.path, startLine: finding.startLine }]
         : [],
     ),
+    checks: run.checks,
     addressed: run.settledFindings.filter(
       ({ followUp }) => followUp === "addressed",
     ).length,

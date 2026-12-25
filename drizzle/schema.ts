@@ -188,6 +188,11 @@ export const mergeCheckSeverityEnum = pgEnum("merge_check_severity", [
   "critical",
   "high",
 ]);
+export const reviewCheckOutcomeEnum = pgEnum("review_check_outcome", [
+  "passed",
+  "failed",
+  "inconclusive",
+]);
 export const findingDismissalEnum = pgEnum("finding_dismissal", [
   // The finding is mistaken about what the code does.
   "incorrect",
@@ -552,6 +557,7 @@ export const repositories = createTable(
     // Without any, no status is reported.
     mergeCheckSeverity: mergeCheckSeverityEnum(),
     mergeCheckSignOffs: boolean().notNull().default(false),
+    mergeCheckReviewChecks: boolean().notNull().default(false),
     mergeCheckLastError: text(),
     pullRequestStateLastCheckedAt: timestamp({ withTimezone: true }),
     pullRequestStateLastError: text(),
@@ -1921,6 +1927,57 @@ export const repositoryLearnings = createTable(
     index("repository_learning_repository_idx").on(t.repositoryId, t.createdAt),
     index("repository_learning_workspace_idx").on(t.workspaceId),
     index("repository_learning_creator_idx").on(t.createdBy),
+  ],
+);
+
+/** What a team wants each pull request of a repository held against. */
+export const reviewChecks = createTable(
+  "review_check",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    workspaceId: uuid()
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    repositoryId: uuid()
+      .notNull()
+      .references(() => repositories.id, { onDelete: "cascade" }),
+    /** The name and the instructions. */
+    encryptedContent: text().notNull(),
+    createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("review_check_repository_idx").on(t.repositoryId, t.createdAt),
+    index("review_check_workspace_idx").on(t.workspaceId),
+  ],
+);
+
+/** What one AI review concluded about each check. */
+export const reviewCheckResults = createTable(
+  "review_check_result",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    workspaceId: uuid()
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    /** The review, not one of its file or survey jobs. */
+    jobId: uuid()
+      .notNull()
+      .references(() => aiJobs.id, { onDelete: "cascade" }),
+    /** Null once the check was removed or asks something else. */
+    checkId: uuid().references(() => reviewChecks.id, { onDelete: "set null" }),
+    position: integer().notNull(),
+    outcome: reviewCheckOutcomeEnum().notNull(),
+    /** The check's name at the time and the explanation. */
+    encryptedContent: text().notNull(),
+    /** Set while a reviewer accepts the pull request despite the outcome. */
+    acceptedAt: timestamp({ withTimezone: true }),
+    acceptedBy: text().references(() => users.id, { onDelete: "set null" }),
+  },
+  (t) => [
+    uniqueIndex("review_check_result_position_unique").on(t.jobId, t.position),
+    index("review_check_result_check_idx").on(t.checkId),
+    index("review_check_result_workspace_idx").on(t.workspaceId),
+    index("review_check_result_accepter_idx").on(t.acceptedBy),
   ],
 );
 

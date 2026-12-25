@@ -39,12 +39,8 @@ export function MergeCheckSettings({
   const input = { repositoryId: repository.id };
   const settings = api.mergeCheck.settings.useQuery(input);
   const save = api.mergeCheck.save.useMutation({
-    onMutate: ({ severity, signOffs }) =>
-      utils.mergeCheck.settings.setData(input, {
-        severity,
-        signOffs,
-        lastError: null,
-      }),
+    onMutate: ({ repositoryId: _repositoryId, ...changed }) =>
+      utils.mergeCheck.settings.setData(input, { ...changed, lastError: null }),
     onError: (error) =>
       toast.error("Could not change the merge check", {
         description: userFacingErrorMessage(error),
@@ -53,6 +49,7 @@ export function MergeCheckSettings({
   });
   const conditions: MergeCheckConditions = settings.data ?? {
     severity: null,
+    checks: false,
     signOffs: false,
   };
   const enabled = hasMergeCheck(conditions);
@@ -62,6 +59,7 @@ export function MergeCheckSettings({
     save.mutate({
       ...input,
       severity: conditions.severity,
+      checks: conditions.checks,
       signOffs: conditions.signOffs,
       ...changed,
     });
@@ -73,8 +71,8 @@ export function MergeCheckSettings({
         Reports a ReviewDuck status on each pull request, which passes once
         these conditions are met.
       </p>
-      <div className="mt-4 grid gap-3 @xl:grid-cols-2">
-        <div className="bg-surface-subtle flex items-center justify-between gap-3 rounded-xl border border-line px-4 py-3">
+      <div className="bg-surface-subtle mt-4 divide-y divide-line rounded-xl border border-line">
+        <div className="flex min-h-14 items-center justify-between gap-3 px-4 py-2">
           <label htmlFor={severityId} className="min-w-0 text-xs font-medium">
             No open AI finding
           </label>
@@ -100,17 +98,25 @@ export function MergeCheckSettings({
             ))}
           </select>
         </div>
-        <div className="bg-surface-subtle flex min-h-[3.75rem] items-center justify-between gap-3 rounded-xl border border-line px-4 py-3">
-          <span className="min-w-0 text-xs font-medium">
-            Every unit signed off
-          </span>
-          <Switch
-            label="Every unit signed off"
-            checked={conditions.signOffs}
-            disabled={pending}
-            onCheckedChange={(signOffs) => change({ signOffs })}
-          />
-        </div>
+        {(
+          [
+            ["checks", "Every check passes"],
+            ["signOffs", "Every unit signed off"],
+          ] as const
+        ).map(([condition, label]) => (
+          <div
+            key={condition}
+            className="flex min-h-14 items-center justify-between gap-3 px-4 py-2"
+          >
+            <span className="min-w-0 text-xs font-medium">{label}</span>
+            <Switch
+              label={label}
+              checked={conditions[condition]}
+              disabled={pending}
+              onCheckedChange={(required) => change({ [condition]: required })}
+            />
+          </div>
+        ))}
       </div>
       {enabled && (
         <p className="text-mist mt-3 text-xs leading-5">

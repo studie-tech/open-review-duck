@@ -1,4 +1,5 @@
 import { countLabel } from "~/lib/plural";
+import type { ReviewCheckOutcome } from "~/lib/review-check";
 
 /** Hidden text that tells the summary apart from everybody else's comments. */
 const SUMMARY_MARKER = "<!-- reviewduck:review-summary -->";
@@ -14,6 +15,13 @@ interface SummaryFinding {
   path: string;
   startLine: number;
   endLine: number | null;
+}
+
+interface SummaryCheck {
+  name: string;
+  outcome: ReviewCheckOutcome;
+  explanation: string;
+  accepted: boolean;
 }
 
 /** Reports whether a provider comment is a review summary. */
@@ -87,11 +95,28 @@ function coverageText(headSha: string, files: SummaryFiles) {
     .join(" ");
 }
 
+/** Lists how the repository's own checks came out, unmet ones by name. */
+function checksText(checks: readonly SummaryCheck[]) {
+  const open = checks.filter(
+    ({ accepted, outcome }) => outcome !== "passed" && !accepted,
+  );
+  const met = checks.length - open.length;
+  if (checks.length === 0) return "";
+  return [
+    `**Checks:** ${met} of ${countLabel(checks.length, "check")} met`,
+    ...open.map(
+      ({ explanation, name, outcome }) =>
+        `- **${outcome === "failed" ? "failed" : "undecided"}** ${plainInlineText(name)}${explanation ? `: ${plainInlineText(explanation)}` : ""}`,
+    ),
+  ].join("\n");
+}
+
 /** Writes the comment that sums up one finished review. */
 export function reviewSummaryComment(input: {
   headSha: string;
   files: SummaryFiles;
   findings: readonly SummaryFinding[];
+  checks: readonly SummaryCheck[];
   /** How many findings of the review before it the code no longer has. */
   addressed: number;
   /** Opens the review in ReviewDuck; absent when others cannot reach it. */
@@ -111,6 +136,7 @@ export function reviewSummaryComment(input: {
       )
       .concat(unlisted > 0 ? [`- and ${unlisted} more`] : [])
       .join("\n"),
+    checksText(input.checks),
     [
       coverageText(input.headSha, input.files),
       input.addressed > 0

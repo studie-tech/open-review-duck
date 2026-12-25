@@ -4,6 +4,7 @@ import {
   publicProcedure,
 } from "~/server/api/trpc";
 import { aiRouter } from "./routers/ai";
+import { checkRouter } from "./routers/check";
 import { digestRouter } from "./routers/digest";
 import { evaluationsRouter } from "./routers/evaluations";
 import { findingRouter } from "./routers/finding";
@@ -20,6 +21,7 @@ export const appRouter = createTRPCRouter({
   ai: aiRouter,
   digest: digestRouter,
   evaluations: evaluationsRouter,
+  check: checkRouter,
   finding: findingRouter,
   mergeCheck: mergeCheckRouter,
   provider: providerRouter,

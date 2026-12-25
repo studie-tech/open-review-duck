@@ -32,6 +32,14 @@ import {
 import { dismissFinding } from "./dismissals";
 import { recordSignOffChanges, reviewStatsTransaction } from "./experience";
 import { updateMergeCheck } from "./merge-check";
+import {
+  acceptReviewCheckResult,
+  listReviewChecks,
+  recordReviewCheckResults,
+  removeReviewCheck,
+  reviewCheckResultsOf,
+  saveReviewCheck,
+} from "./review-checks";
 import { loadSnapshotUnits } from "./snapshot-units";
 
 const provider = vi.hoisted(() => ({
@@ -73,6 +81,7 @@ async function require(conditions: Partial<MergeCheckConditions>) {
     .update(repositories)
     .set({
       mergeCheckSeverity: conditions.severity ?? null,
+      mergeCheckReviewChecks: conditions.checks ?? false,
       mergeCheckSignOffs: conditions.signOffs ?? false,
       mergeCheckLastError: null,
     })
@@ -208,6 +217,67 @@ describe("updateMergeCheck", () => {
     ]);
   });
 
+  it("holds back until every check passes or is accepted", async () => {
+    await require({ checks: true });
+    await saveReviewCheck(db, {
+      workspaceId,
+      repositoryId,
+      name: "Changelog",
+      instructions: "Has an entry in CHANGELOG.md",
+    });
+    await backgroundReports();
+    const [check] = await listReviewChecks(db, repositoryId);
+    if (!check) throw new Error("Check missing");
+    const { jobId } = await review();
+    await updateMergeCheck(db, pullRequestId);
+    await recordReviewCheckResults(db, { id: jobId, workspaceId }, [
+      {
+        check,
+        outcome: "failed",
+        explanation: "No entry.",
+        acceptedAt: null,
+        acceptedBy: null,
+      },
+    ]);
+    await updateMergeCheck(db, pullRequestId);
+    const [result] = await reviewCheckResultsOf(db, jobId);
+    await acceptReviewCheckResult(db, {
+      accepted: true,
+      resultId: result?.id ?? "",
+      userId: ownerId,
+    });
+    await backgroundReports();
+    await acceptReviewCheckResult(db, {
+      accepted: false,
+      resultId: result?.id ?? "",
+      userId: ownerId,
+    });
+    await backgroundReports();
+    // A new name asks the same; new instructions need a new answer.
+    const saved = {
+      ...check,
+      name: "Release notes",
+      workspaceId,
+      repositoryId,
+    };
+    await saveReviewCheck(db, saved);
+    await backgroundReports();
+    await saveReviewCheck(db, { ...saved, instructions: "Has a migration" });
+    await backgroundReports();
+    // Without the check, nothing is left to pass.
+    await removeReviewCheck(db, { id: check.id, workspaceId });
+    await backgroundReports();
+    expect(reported()).toEqual([
+      "c pending: Waiting for an AI review of this revision",
+      "c pending: The AI review did not run every check; run it again",
+      "c failure: 1 check failed",
+      "c success: Every check passes",
+      "c failure: 1 check failed",
+      "c pending: The AI review did not run every check; run it again",
+      "c success: Every check passes",
+    ]);
+  });
+
   it("counts a unit once anybody signed it off", async () => {
     await require({ signOffs: true });
     const [first, ...rest] = await loadSnapshotUnits(db, { snapshotId });
@@ -258,15 +328,26 @@ describe("updateMergeCheck", () => {
 describe("merge check settings", () => {
   it("reports on the open pull requests as soon as they are saved", async () => {
     await expect(
-      settings().save({ repositoryId, severity: "high", signOffs: false }),
+      settings().save({
+        repositoryId,
+        severity: "high",
+        checks: false,
+        signOffs: false,
+      }),
     ).resolves.toBeUndefined();
     await expect(settings().settings({ repositoryId })).resolves.toEqual({
       severity: "high",
+      checks: false,
       signOffs: false,
       lastError: null,
     });
     // A provider may still require the status once the conditions are gone.
-    await settings().save({ repositoryId, severity: null, signOffs: false });
+    await settings().save({
+      repositoryId,
+      severity: null,
+      checks: false,
+      signOffs: false,
+    });
     expect(reported()).toEqual([
       "c pending: Waiting for an AI review of this revision",
       "c success: This repository no longer has merge conditions",
@@ -277,7 +358,12 @@ describe("merge check settings", () => {
     provider.reportStatus.mockRejectedValueOnce(
       new ProviderError("github", "403 Forbidden", 403),
     );
-    await settings().save({ repositoryId, severity: "high", signOffs: false });
+    await settings().save({
+      repositoryId,
+      severity: "high",
+      checks: false,
+      signOffs: false,
+    });
     await expect(settings().settings({ repositoryId })).resolves.toMatchObject({
       lastError: expect.stringContaining("write access to commit statuses"),
     });

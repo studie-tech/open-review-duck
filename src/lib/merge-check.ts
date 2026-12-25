@@ -8,6 +8,8 @@ export type MergeCheckSeverity = (typeof MERGE_CHECK_SEVERITIES)[number];
 export interface MergeCheckConditions {
   /** Open findings of this severity or above fail the check. */
   severity: MergeCheckSeverity | null;
+  /** Every check of the repository has to pass or be accepted. */
+  checks: boolean;
   /** Every unit has to be signed off by someone. */
   signOffs: boolean;
 }
@@ -27,13 +29,20 @@ export interface ReportedMergeCheck extends MergeCheckVerdict {
 /** What is known about the revision the check is about. */
 export interface MergeCheckFacts {
   /** The latest AI review of the revision, unless it has none. */
-  review?: { finished: boolean; critical: number; high: number };
+  review?: {
+    finished: boolean;
+    critical: number;
+    high: number;
+    checks: { failed: number; undecided: number; missing: number };
+  };
   units: { signed: number; total: number };
 }
 
 /** Tells whether any condition is set. */
 export function hasMergeCheck(conditions: MergeCheckConditions) {
-  return conditions.severity !== null || conditions.signOffs;
+  return (
+    conditions.severity !== null || conditions.checks || conditions.signOffs
+  );
 }
 
 /**
@@ -47,34 +56,53 @@ export function mergeCheckVerdict(
   facts: MergeCheckFacts,
 ): MergeCheckVerdict {
   const { review, units } = facts;
-  if (conditions.severity !== null && review) {
+  const { checks, severity, signOffs } = conditions;
+  const problems: string[] = [];
+  if (severity !== null && review) {
     const blocking = [
       { count: review.critical, name: "critical" },
-      { count: conditions.severity === "high" ? review.high : 0, name: "high" },
+      { count: severity === "high" ? review.high : 0, name: "high" },
     ].filter(({ count }) => count > 0);
     if (blocking.length > 0) {
       const total = blocking.reduce((sum, { count }) => sum + count, 0);
-      return {
-        state: "failure",
-        description: `${countLabel(total, "open finding")}: ${blocking
+      problems.push(
+        `${countLabel(total, "open finding")}: ${blocking
           .map(({ count, name }) => `${count} ${name}`)
           .join(", ")}`,
-      };
+      );
     }
   }
-  if (conditions.severity !== null && !review) {
+  if (checks && review && review.checks.failed > 0) {
+    problems.push(`${countLabel(review.checks.failed, "check")} failed`);
+  }
+  if (problems.length > 0) {
+    return { state: "failure", description: problems.join(". ") };
+  }
+  if ((severity !== null || checks) && !review) {
     return {
       state: "pending",
       description: "Waiting for an AI review of this revision",
     };
   }
-  if (conditions.severity !== null && !review?.finished) {
+  if (severity !== null && !review?.finished) {
     return {
       state: "pending",
       description: "The AI review did not cover every file; run it again",
     };
   }
-  if (conditions.signOffs && units.signed < units.total) {
+  if (checks && review && review.checks.missing > 0) {
+    return {
+      state: "pending",
+      description: "The AI review did not run every check; run it again",
+    };
+  }
+  if (checks && review && review.checks.undecided > 0) {
+    return {
+      state: "pending",
+      description: `${countLabel(review.checks.undecided, "check")} could not be decided and needs a reviewer`,
+    };
+  }
+  if (signOffs && units.signed < units.total) {
     // Without a count, a sign-off changes the status only when it decides it.
     return {
       state: "pending",
@@ -84,11 +112,10 @@ export function mergeCheckVerdict(
   return {
     state: "success",
     description: [
-      conditions.severity === "critical" ? "No critical finding is open" : "",
-      conditions.severity === "high"
-        ? "No critical or high finding is open"
-        : "",
-      conditions.signOffs ? "Every unit is signed off" : "",
+      severity === "critical" ? "No critical finding is open" : "",
+      severity === "high" ? "No critical or high finding is open" : "",
+      checks ? "Every check passes" : "",
+      signOffs ? "Every unit is signed off" : "",
     ]
       .filter(Boolean)
       .join(". "),

@@ -249,9 +249,13 @@ findings can be published as inline comments, and a summary comment can list
 them in one place. Each later review updates that same comment. Both are off
 until you turn them on.
 
-A merge check in the same settings reports a **ReviewDuck** status on each pull
-request. It can wait until no critical (or high) finding is open, until every
-unit is signed off by someone, or both. Require that status in your provider's
+Checks in a repository's settings are rules of your own in plain words, such as
+"a change that users notice has a changelog entry". Each AI review says whether
+the pull request meets them, and a reviewer can accept one that does not.
+
+A merge check reports a **ReviewDuck** status on each pull request. It can wait
+until no critical (or high) finding is open, every check passes or is accepted,
+and every unit is signed off by someone. Require that status in your provider's
 branch rules to hold back merges until it passes. On GitHub this takes write
 access to commit statuses.
 

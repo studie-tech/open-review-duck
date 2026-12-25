@@ -8,8 +8,14 @@ import { MergeCheckSettings } from "./merge-check-settings";
 
 const state = vi.hoisted(() => ({
   save: vi.fn(),
-  settings: { severity: null, signOffs: false, lastError: null } as {
+  settings: {
+    severity: null,
+    checks: false,
+    signOffs: false,
+    lastError: null,
+  } as {
     severity: "critical" | "high" | null;
+    checks: boolean;
     signOffs: boolean;
     lastError: string | null;
   },
@@ -27,7 +33,12 @@ vi.mock("~/trpc/react", () => ({
 
 beforeEach(() => {
   state.save.mockReset();
-  state.settings = { severity: null, signOffs: false, lastError: null };
+  state.settings = {
+    severity: null,
+    checks: false,
+    signOffs: false,
+    lastError: null,
+  };
 });
 afterEach(cleanup);
 
@@ -50,6 +61,7 @@ it("changes one condition and keeps the other", async () => {
   expect(state.save).toHaveBeenCalledWith({
     repositoryId: "repository-1",
     severity: "high",
+    checks: false,
     signOffs: true,
   });
 });
@@ -73,6 +85,7 @@ it("explains how to require it once it is on", () => {
 it("shows why the provider does not take the status", () => {
   state.settings = {
     severity: "critical",
+    checks: false,
     signOffs: false,
     lastError: "GitHub refused the status.",
   };

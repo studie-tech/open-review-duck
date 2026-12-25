@@ -7,6 +7,7 @@ import { db } from "~/server/db";
 import { startAutomaticReview } from "~/server/review/automatic-review";
 import { resolveAddressedThreads } from "~/server/review/deep/addressed-threads";
 import { autoPublishDeepReviewFindings } from "~/server/review/deep/auto-publish";
+import { runDeepReviewChecks } from "~/server/review/deep/checks";
 import { runDeepReviewDedupe } from "~/server/review/deep/dedupe";
 import { followUpEarlierFindings } from "~/server/review/deep/earlier-findings";
 import {
@@ -19,6 +20,7 @@ import { sealReviewPlan } from "~/server/review/deep/plan";
 import { sanitizeReason } from "~/server/review/deep/redaction";
 import { publishReviewSummary } from "~/server/review/deep/review-summary";
 import { ensureDeepReviewSurveyItem } from "~/server/review/deep/survey";
+import { deepReviewValidationModel } from "~/server/review/deep/validate";
 import { updateMergeCheck } from "~/server/review/merge-check";
 import { ensureWorkflowRunLink, openWorkflowMirror } from "./run-link";
 
@@ -102,6 +104,7 @@ export async function pullRequestReviewWorkflow(
   const plan = await sealDeepReviewPlan(parentJobId, workflowRunId, startToken);
   if (!plan) return { superseded: true as const };
   if (plan.files.length === 0 && !plan.surveyJobId) {
+    await runReviewChecks(parentJobId);
     return await completeDeepReviewRun(parentJobId, workflowRunId, {
       expectedItemCount: plan.itemCount,
     });
@@ -136,6 +139,12 @@ export async function pullRequestReviewWorkflow(
         if (result.done) break;
       }
       await dedupeDeepReviewFindings(parentJobId, plan.surveyJobId);
+      try {
+        await runReviewChecks(parentJobId, plan.surveyJobId);
+      } catch {
+        // The review is worth finishing without an answer to its checks.
+        await runReviewChecks(parentJobId);
+      }
     }
   } catch (cause) {
     // One file's failure is recorded on its own item and never thrown, so
@@ -363,6 +372,26 @@ async function dedupeDeepReviewFindings(
   if (!job) return { mergedCount: 0, rejected: false };
   const result = await runDeepReviewDedupe(db, { parentJobId, job });
   return { mergedCount: result.mergedCount, rejected: result.rejected };
+}
+
+/**
+ * Holds the pull request against its repository's own checks, charging the
+ * model to `surveyJobId`. Without one, the checks are recorded as undecided.
+ */
+async function runReviewChecks(parentJobId: string, surveyJobId?: string) {
+  "use step";
+
+  const review = await db.query.aiJobs.findFirst({
+    where: eq(aiJobs.id, parentJobId),
+  });
+  const survey =
+    surveyJobId &&
+    (await db.query.aiJobs.findFirst({ where: eq(aiJobs.id, surveyJobId) }));
+  if (!review) return;
+  await runDeepReviewChecks(db, {
+    review,
+    model: survey ? deepReviewValidationModel(db, survey) : undefined,
+  });
 }
 
 /**

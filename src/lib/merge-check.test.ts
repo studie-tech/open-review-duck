@@ -2,14 +2,16 @@ import { expect, it } from "vitest";
 import { type MergeCheckConditions, mergeCheckVerdict } from "./merge-check";
 
 const units = { signed: 1, total: 3 };
-const clean = { finished: true, critical: 0, high: 0 };
+const checks = { failed: 0, undecided: 0, missing: 0 };
+const clean = { finished: true, critical: 0, high: 0, checks };
 
 /** Names the conditions of one case. */
 function requiring(
   severity: MergeCheckConditions["severity"],
   signOffs = false,
+  checks = false,
 ) {
-  return { severity, signOffs };
+  return { severity, checks, signOffs };
 }
 
 it.each([
@@ -37,7 +39,7 @@ it.each([
   [
     "fails on what an unfinished review found",
     requiring("critical"),
-    { review: { finished: false, critical: 1, high: 0 }, units },
+    { review: { ...clean, finished: false, critical: 1 }, units },
     "failure",
     "1 open finding: 1 critical",
   ],
@@ -68,6 +70,37 @@ it.each([
     { review: clean, units: { signed: 3, total: 3 } },
     "success",
     "No critical or high finding is open. Every unit is signed off",
+  ],
+  [
+    "names every reason to fail",
+    requiring("high", true, true),
+    {
+      review: { ...clean, high: 1, checks: { ...checks, failed: 2 } },
+      units,
+    },
+    "failure",
+    "1 open finding: 1 high. 2 checks failed",
+  ],
+  [
+    "does not pass a check that did not run",
+    requiring(null, false, true),
+    { review: { ...clean, checks: { ...checks, missing: 1 } }, units },
+    "pending",
+    "The AI review did not run every check; run it again",
+  ],
+  [
+    "leaves an undecided check to a reviewer",
+    requiring(null, false, true),
+    { review: { ...clean, checks: { ...checks, undecided: 1 } }, units },
+    "pending",
+    "1 check could not be decided and needs a reviewer",
+  ],
+  [
+    "judges checks alone on an unfinished review",
+    requiring(null, false, true),
+    { review: { ...clean, finished: false }, units },
+    "success",
+    "Every check passes",
   ],
 ] as const)("%s", (_name, conditions, facts, state, description) => {
   expect(mergeCheckVerdict(conditions, facts)).toEqual({ state, description });
