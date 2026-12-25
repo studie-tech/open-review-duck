@@ -27,6 +27,7 @@ const configuredLocalAi: LocalConfiguration = {
   managedModels: ["gpt-4.1-mini"],
   reviewPullRequests: true,
   autoPublishFindings: false,
+  publishReviewSummary: false,
   maxReviewTokens: null,
   deepReviewAvailable: true,
   ready: true,
@@ -280,6 +281,7 @@ describe("LocalAiSettings", () => {
       mode: "off",
       reviewPullRequests: true,
       autoPublishFindings: false,
+      publishReviewSummary: false,
       maxReviewTokens: 12_345,
     });
   });

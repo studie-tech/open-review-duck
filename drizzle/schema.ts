@@ -581,6 +581,10 @@ export const pullRequests = createTable(
      * null when that never happened.
      */
     archivedAt: timestamp({ withTimezone: true }),
+    /** The provider comment that holds the review summary, once posted. */
+    summaryCommentExternalId: text(),
+    /** The identity that posted it, which alone may edit it. */
+    summaryCommentPublishedAs: varchar({ length: 24 }),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp({ withTimezone: true })
       .notNull()
@@ -1178,6 +1182,7 @@ export const aiPreferences = createTable("ai_preference", {
   mode: aiModeEnum().notNull().default("on_demand"),
   reviewPullRequests: boolean().notNull().default(false),
   autoPublishFindings: boolean().notNull().default(false),
+  publishReviewSummary: boolean().notNull().default(false),
   maxReviewTokens: integer(),
   createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp({ withTimezone: true })

@@ -11,6 +11,7 @@ const aiPreferencesSchema = z.object({
   mode: z.enum(["off", "on_demand", "automatic"]),
   reviewPullRequests: z.boolean(),
   autoPublishFindings: z.boolean(),
+  publishReviewSummary: z.boolean().optional(),
   maxReviewTokens: z
     .number()
     .int()

@@ -44,6 +44,11 @@ const saasPreferenceDeployment = {
     unavailable:
       "Publishing findings automatically needs a paid plan. Free accounts review and post each finding themselves.",
   },
+  reviewSummaryDescription: {
+    available:
+      "Keep one comment on the pull request that lists what the latest review found. Each review updates it.",
+    unavailable: "A review summary needs a paid plan.",
+  },
   tokenCapDescription:
     "Optional cap on one review. Leave empty to let a review use what is left of your monthly plan tokens. Work stops when they run out.",
   unavailableBadge: "Paid",
@@ -360,6 +365,7 @@ export function SaasAiSettings({
                 mode: preferences.values.mode,
                 reviewPullRequests: preferences.values.reviewPullRequests,
                 autoPublishFindings: preferences.values.autoPublishFindings,
+                publishReviewSummary: preferences.values.publishReviewSummary,
                 maxReviewTokens: preferences.maxReviewTokens.cap,
               }),
           }}

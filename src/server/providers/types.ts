@@ -328,6 +328,19 @@ export interface PullRequestProvider {
     repositoryExternalId: string,
     pullRequestNumber: number,
   ): Promise<ProviderPullRequestComment[]>;
+  /** Posts a general comment on the pull request, outside any line of code. */
+  createPullRequestComment(input: {
+    repositoryExternalId: string;
+    pullRequestNumber: number;
+    body: string;
+  }): Promise<{ externalId: string }>;
+  /** Rewrites a comment `createPullRequestComment` posted. */
+  editPullRequestComment(input: {
+    repositoryExternalId: string;
+    pullRequestNumber: number;
+    commentExternalId: string;
+    body: string;
+  }): Promise<void>;
   /** Uploads an image into the provider so comments retain its access rules. */
   uploadCommentImage?(input: {
     repositoryExternalId: string;

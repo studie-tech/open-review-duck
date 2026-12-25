@@ -99,6 +99,7 @@ import {
   recentQueuedPullRequests,
 } from "~/server/review/dashboard";
 import { deepReviewRunPayload } from "~/server/review/deep/payload";
+import { isReviewSummaryComment } from "~/server/review/deep/review-summary-comment";
 import {
   lifetimeReviewTotals,
   recordSignOffChanges,
@@ -1548,7 +1549,7 @@ export const reviewRouter = createTRPCRouter({
       const units = allUnits.filter(({ kind }) => kind !== "file");
       try {
         const provider = await providerForConnection(ctx.db, scope.connection);
-        const [threads, pullRequestComments] = await Promise.all([
+        const [threads, everyPullRequestComment] = await Promise.all([
           provider.listInlineCommentThreads(
             scope.repositoryExternalId,
             scope.pullRequestNumber,
@@ -1558,6 +1559,10 @@ export const reviewRouter = createTRPCRouter({
             scope.pullRequestNumber,
           ) ?? [],
         ]);
+        // The summary repeats findings this page already shows in full.
+        const pullRequestComments = everyPullRequestComment.filter(
+          ({ body }) => !isReviewSummaryComment(body),
+        );
         const [waits, localComments] = await Promise.all([
           reviewerWaitsOnMembers(
             ctx.db,

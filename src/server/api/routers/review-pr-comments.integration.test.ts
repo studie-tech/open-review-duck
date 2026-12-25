@@ -16,6 +16,7 @@ import type {
   ProviderPullRequestComment,
   ProviderReviewThread,
 } from "~/server/providers/types";
+import { reviewSummaryComment } from "~/server/review/deep/review-summary-comment";
 import {
   loadSnapshotUnits,
   type ReviewUnitRow,
@@ -95,6 +96,25 @@ describe("PR-wide conversation reads", () => {
     expect(result.threads).toEqual([]);
     expect(result.pullRequestComments).toEqual([general]);
     expect(result.answeredUnitIds).toEqual([]);
+  });
+
+  it("leaves out the review summary, whose findings it already shows", async () => {
+    provider.general.mockResolvedValueOnce([
+      general,
+      {
+        ...general,
+        externalId: "issue-comment:summary",
+        body: reviewSummaryComment({
+          headSha: "a".repeat(40),
+          files: { reviewed: 1, skipped: 0, failed: 0 },
+          findings: [],
+        }),
+      },
+    ]);
+    const result = await caller(fixture.ownerId).providerConversations({
+      pullRequestId: fixture.pullRequestId,
+    });
+    expect(result.pullRequestComments).toEqual([general]);
   });
 
   it("does not treat PR comments as replies to paused code units or assign them to code", async () => {
