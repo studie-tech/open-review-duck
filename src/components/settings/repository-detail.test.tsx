@@ -19,6 +19,10 @@ const queryState = vi.hoisted(() => ({
   failuresRefetch: vi.fn(),
 }));
 
+vi.mock("./automatic-reviews", () => ({
+  AutomaticReviews: () => null,
+}));
+
 vi.mock("./repository-data", () => ({
   RepositoryData: () => null,
 }));
@@ -133,6 +137,7 @@ describe("RepositoryDetail", () => {
     const view = render(
       <RepositoryDetail
         intakeUpdatePending={false}
+        onAutomaticReviewsChanged={vi.fn()}
         onReconcile={vi.fn()}
         onRemove={vi.fn()}
         onRequestIntakeChange={vi.fn()}
@@ -174,6 +179,7 @@ describe("RepositoryDetail", () => {
     view.rerender(
       <RepositoryDetail
         intakeUpdatePending={false}
+        onAutomaticReviewsChanged={vi.fn()}
         onReconcile={vi.fn()}
         onRemove={vi.fn()}
         onRequestIntakeChange={vi.fn()}
@@ -216,6 +222,7 @@ describe("RepositoryDetail", () => {
     render(
       <RepositoryDetail
         intakeUpdatePending={false}
+        onAutomaticReviewsChanged={vi.fn()}
         onReconcile={vi.fn()}
         onRemove={vi.fn()}
         onRequestIntakeChange={vi.fn()}
@@ -256,6 +263,7 @@ describe("RepositoryDetail", () => {
     render(
       <RepositoryDetail
         intakeUpdatePending={false}
+        onAutomaticReviewsChanged={vi.fn()}
         onReconcile={vi.fn()}
         onRemove={vi.fn()}
         onRequestIntakeChange={vi.fn()}

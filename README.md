@@ -218,6 +218,11 @@ Every tRPC procedure checks workspace membership before it reads data.
 A finding that enforces a guideline names the file it came from. A pull request
 that edits a guideline is reviewed under the version it started from.
 
+Each repository can turn on automatic AI reviews in its settings. ReviewDuck
+then reviews every new revision it prepares, without waiting for someone to open
+the pull request. Drafts wait until they are ready, and after five automatic
+reviews in a row a pull request waits until you start one yourself.
+
 Local installations can use Ollama, a local OpenAI-compatible server, OpenAI,
 OpenRouter, OpenCode Zen, Amazon Bedrock, or Azure AI Foundry with your own key.
 Those settings and credentials remain encrypted on the local volume.

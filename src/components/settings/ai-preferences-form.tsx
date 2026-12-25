@@ -4,6 +4,7 @@ import { Loader2 } from "lucide-react";
 import { useState } from "react";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { Switch } from "~/components/ui/switch";
 import { parseOptionalReviewTokenCap } from "~/lib/token-usage";
 import { cn } from "~/lib/utils";
 
@@ -166,7 +167,7 @@ export function AiPreferencesForm({
                 : deployment.deepReviewDescription.unavailable}
             </p>
           </div>
-          <PreferenceSwitch
+          <Switch
             label="Review the full pull request"
             checked={values.reviewPullRequests}
             disabled={!deepReviewAvailable || pending}
@@ -202,7 +203,7 @@ export function AiPreferencesForm({
                 : deployment.autoPublishDescription.unavailable}
             </p>
           </div>
-          <PreferenceSwitch
+          <Switch
             label="Publish findings automatically"
             checked={values.autoPublishFindings}
             disabled={!deepReviewAvailable || pending}
@@ -263,41 +264,5 @@ export function AiPreferencesForm({
         </Button>
       </div>
     </section>
-  );
-}
-
-/** Renders one lime preference switch with a visually hidden checkbox. */
-function PreferenceSwitch({
-  label,
-  checked,
-  disabled,
-  onCheckedChange,
-}: {
-  label: string;
-  checked: boolean;
-  disabled: boolean;
-  onCheckedChange: (checked: boolean) => void;
-}) {
-  return (
-    <label className="mt-0.5 inline-flex shrink-0 items-center gap-2">
-      <span className="sr-only">{label}</span>
-      <span className="relative inline-flex">
-        <input
-          type="checkbox"
-          checked={checked}
-          disabled={disabled}
-          onChange={(event) => onCheckedChange(event.target.checked)}
-          className="peer sr-only"
-        />
-        <span
-          aria-hidden="true"
-          className="bg-surface-subtle peer-checked:bg-lime peer-focus-visible:ring-lime/55 peer-disabled:opacity-45 block h-6 w-10 rounded-full border border-line transition peer-checked:border-lime peer-focus-visible:ring-2 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-ink peer-disabled:cursor-not-allowed"
-        />
-        <span
-          aria-hidden="true"
-          className="bg-cloud pointer-events-none absolute top-0.5 left-0.5 size-5 rounded-full shadow-sm transition peer-checked:translate-x-4 peer-checked:bg-accent-foreground peer-disabled:opacity-45"
-        />
-      </span>
-    </label>
   );
 }

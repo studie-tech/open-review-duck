@@ -28,6 +28,11 @@ export const SAFE_AI_START_MESSAGES = new Set([
   "Too many requests. Wait a moment and try again.",
 ]);
 
+/** Reports whether a start failed on a policy the caller may be told about. */
+export function isSafeAiStartError(cause: unknown) {
+  return cause instanceof Error && SAFE_AI_START_MESSAGES.has(cause.message);
+}
+
 /** Converts expected policy failures into a safe user-facing start error. */
 export function mapAiStartError(
   cause: unknown,

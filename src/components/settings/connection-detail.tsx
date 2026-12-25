@@ -89,6 +89,8 @@ export function ConnectionDetail({
         intakeLastAttemptAt: repository.intakeLastAttemptAt,
         intakeLastReconciledAt: repository.intakeLastReconciledAt,
         intakeLastError: repository.intakeLastError,
+        automaticReviews: repository.automaticReviewUserId !== null,
+        automaticReviewLastError: repository.automaticReviewLastError,
         sourceRetentionDays: repository.sourceRetentionDays,
         sourceRetentionSnapshots: repository.sourceRetentionSnapshots,
       });

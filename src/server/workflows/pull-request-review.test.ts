@@ -7,6 +7,8 @@ const mocks = vi.hoisted(() => ({
   ensureDeepReviewSurveyItem: vi.fn(async () => "survey-item"),
   runDeepReviewDedupe: vi.fn(async () => ({ mergedCount: 0, rejected: false })),
   finalizeDeepReview: vi.fn(),
+  startAutomaticReview: vi.fn(),
+  reviewScope: "pull_request",
   autoPublishDeepReviewFindings: vi.fn(async () => ({
     published: 0,
     failed: 0,
@@ -29,6 +31,20 @@ vi.mock("~/server/db", () => ({
         findFirst: async () => ({ id: "survey", workspaceId: "workspace" }),
       },
     },
+    /** Answers which pull request the finished run reviewed. */
+    select: () => ({
+      from: () => ({
+        innerJoin: () => ({
+          where: async () => [
+            {
+              repositoryId: "repository",
+              pullRequestNumber: 42,
+              reviewScope: mocks.reviewScope,
+            },
+          ],
+        }),
+      }),
+    }),
     /** Records a durable status write without modelling drizzle's builder. */
     update: (table: unknown) => ({
       set: (values: unknown) => ({
@@ -59,6 +75,9 @@ vi.mock("~/server/review/deep/finalize", () => ({
 }));
 vi.mock("~/server/review/deep/auto-publish", () => ({
   autoPublishDeepReviewFindings: mocks.autoPublishDeepReviewFindings,
+}));
+vi.mock("~/server/review/automatic-review", () => ({
+  startAutomaticReview: mocks.startAutomaticReview,
 }));
 vi.mock("./run-link", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./run-link")>()),
@@ -116,6 +135,8 @@ const settledOnFirstTurn = async () => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.reviewScope = "pull_request";
+  mocks.startAutomaticReview.mockResolvedValue("off");
   mocks.ensureWorkflowRunLink.mockResolvedValue({ id: "workflow-run" });
   mocks.executeReviewFileTurn.mockImplementation(settledOnFirstTurn);
   mocks.executeReviewSurveyTurn.mockImplementation(settledOnFirstTurn);
@@ -157,6 +178,36 @@ describe("pullRequestReviewWorkflow", () => {
     expect(mocks.autoPublishDeepReviewFindings).toHaveBeenCalledWith(
       expect.anything(),
       parentJobId,
+    );
+  });
+
+  it("reviews a revision published while it ran, after its own findings", async () => {
+    mocks.sealReviewPlan.mockResolvedValue(sealedPlan(1));
+    await pullRequestReviewWorkflow(parentJobId);
+    expect(mocks.startAutomaticReview).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      expect.objectContaining({
+        repositoryId: "repository",
+        pullRequestNumber: 42,
+      }),
+    );
+    expect(mocks.startAutomaticReview).toHaveBeenCalledAfter(
+      mocks.autoPublishDeepReviewFindings,
+    );
+  });
+
+  it("starts nothing after a repository review", async () => {
+    mocks.reviewScope = "repository_snapshot";
+    mocks.sealReviewPlan.mockResolvedValue(sealedPlan(1));
+    await pullRequestReviewWorkflow(parentJobId);
+    expect(mocks.startAutomaticReview).not.toHaveBeenCalled();
+  });
+
+  it("stays complete when the next review cannot start", async () => {
+    mocks.sealReviewPlan.mockResolvedValue(sealedPlan(1));
+    mocks.startAutomaticReview.mockRejectedValue(new Error("Unreachable"));
+    await expect(pullRequestReviewWorkflow(parentJobId)).resolves.toMatchObject(
+      { terminalState: "complete" },
     );
   });
 

@@ -40,8 +40,10 @@ export async function syncPullRequestWorkflow(
       workflowRunId,
       startToken,
     );
-    if (!("superseded" in result))
+    if (!("superseded" in result)) {
+      await startReviewOfNewRevision(syncId);
       await finishSynchronizationMaintenance(syncId);
+    }
     return result;
   } catch (cause) {
     await recordTerminalSynchronizationFailure(
@@ -51,6 +53,34 @@ export async function syncPullRequestWorkflow(
     );
     throw cause;
   }
+}
+
+/**
+ * Starts the automatic review a published revision calls for.
+ *
+ * The revision is already usable, so a review that cannot start is recorded on
+ * the repository and never fails the synchronization.
+ */
+async function startReviewOfNewRevision(syncId: string) {
+  try {
+    await startAutomaticReviewAfterSync(syncId);
+  } catch {
+    // `startAutomaticReview` recorded why before the step gave up.
+  }
+}
+
+/** Runs the automatic review start as its own retryable step. */
+async function startAutomaticReviewAfterSync(syncId: string) {
+  "use step";
+  const sync = await db.query.syncRuns.findFirst({
+    columns: { repositoryId: true, pullRequestNumber: true },
+    where: eq(syncRuns.id, syncId),
+  });
+  if (!sync) return;
+  const { startAutomaticReview } = await import(
+    "~/server/review/automatic-review"
+  );
+  await startAutomaticReview(db, sync);
 }
 
 /** Records a workflow-level failure when a step exhausts retries without re-entering application code. */
