@@ -181,6 +181,12 @@ relationships. ReviewDuck uses those links to place foundational changes before
 the code that depends on them. Related edits and removals can appear together
 when the relationship is clear enough.
 
+Press `O` for an overview of the pull request. It names the merge risk and the
+reasons for it, such as serious findings, a large change, or files that touch
+the database, sign-in, payments, deployment or dependencies. Beside it are the
+failing checks, conflicts, AI findings and open conversations that still need
+you, and the parts of the change in reading order.
+
 There are 63 bundled language grammars, including SQL. The current list lives in
 [`tree-sitter-languages.json`](./tree-sitter-languages.json). Grammars load only
 when a file needs them, and browser parsing runs in a worker so large diffs do

@@ -22,7 +22,6 @@ export function useReviewDialogController({
   const [conceptGroupingDialogOpen, setConceptGroupingDialogOpen] =
     useState(false);
   const [splitConceptDialogOpen, setSplitConceptDialogOpen] = useState(false);
-  const [pullRequestDetailsOpen, setPullRequestDetailsOpen] = useState(false);
   const [moveMemberDialogOpen, setMoveMemberDialogOpen] = useState(false);
 
   return {
@@ -37,18 +36,15 @@ export function useReviewDialogController({
       aiReviewDialogOpen ||
       conceptGroupingDialogOpen ||
       splitConceptDialogOpen ||
-      pullRequestDetailsOpen ||
       moveMemberDialogOpen,
     conceptGroupingDialogOpen,
     hierarchyOpen,
     moveMemberDialogOpen,
-    pullRequestDetailsOpen,
     resetDialogOpen,
     setAiReviewDialogOpen,
     setConceptGroupingDialogOpen,
     setHierarchyOpen,
     setMoveMemberDialogOpen,
-    setPullRequestDetailsOpen,
     setResetDialogOpen,
     setSplitConceptDialogOpen,
     splitConceptDialogOpen,
