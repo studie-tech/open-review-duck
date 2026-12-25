@@ -64,6 +64,18 @@ export function overviewAiReviewState(input: {
     : "finished";
 }
 
+/**
+ * Picks the findings of an AI review that call for the reviewer.
+ *
+ * The run also keeps what it refuted, merged into another finding or could not
+ * place in the change. Those stay in its results without raising the risk.
+ */
+export function overviewFindings(
+  findings: readonly DeepReviewFinding[] | undefined,
+) {
+  return findings?.filter(({ publishable }) => publishable) ?? [];
+}
+
 const RISK_COPY: Record<MergeRiskLevel, { title: string; tone: string }> = {
   low: { title: "Low merge risk", tone: "text-success" },
   medium: {
@@ -218,7 +230,7 @@ function AiReviewRow({
       <AttentionRow
         icon={<LoaderCircle className="text-violet size-4 animate-spin" />}
         title="AI review is running"
-        detail="Findings appear here as files are reviewed"
+        detail="Findings appear here once they are checked"
         onOpen={onOpen}
       />
     );
