@@ -44,7 +44,19 @@ describe("stored AI prompts", () => {
     expect(bodies[key]).toBe("Our wording");
   });
 
-  it("keeps an edit after its author's account is deleted", async () => {
+  it.each([
+    ["a new row", undefined],
+    // A clock that runs ahead leaves the row dated after the edit.
+    ["an untouched copy", new Date(Date.now() + 60_000)],
+  ])("keeps an edit to %s after its author is deleted", async (_name, date) => {
+    if (date) {
+      await db.insert(aiPrompts).values({
+        key,
+        body: "Older default",
+        createdAt: date,
+        updatedAt: date,
+      });
+    }
     const authorId = `prompt-store-${randomUUID()}`;
     await db.insert(users).values({ id: authorId });
     await saveAiPrompt(db, { key, body: "Our wording", userId: authorId });
