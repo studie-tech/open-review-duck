@@ -113,6 +113,9 @@ export const LINE_OUTSIDE_DIFF_FAILURE =
  */
 export const BRANCH_HEAD_MOVED_FAILURE = "pull request head moved";
 
+/** Names GitLab's refusal to report a status in the state it already has. */
+export const STATUS_UNCHANGED_FAILURE = "status already has this state";
+
 /** Classifies a provider failure without exposing its raw response body. */
 async function providerFailureMessage(
   provider: ProviderName,
@@ -159,6 +162,13 @@ async function providerFailureMessage(
     normalized.includes("expected head sha")
   ) {
     return `${status}: ${BRANCH_HEAD_MOVED_FAILURE}`;
+  }
+  if (
+    provider === "gitlab" &&
+    response.status === 400 &&
+    normalized.includes("cannot transition status")
+  ) {
+    return `${status}: ${STATUS_UNCHANGED_FAILURE}`;
   }
   return status;
 }

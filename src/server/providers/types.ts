@@ -152,6 +152,19 @@ export interface ProviderPullRequestCheck {
   required?: boolean;
 }
 
+/** A status ReviewDuck reports on a revision, which a provider can require. */
+export interface ProviderStatusReport {
+  repositoryExternalId: string;
+  pullRequestNumber: number;
+  headSha: string;
+  name: string;
+  state: "pending" | "success" | "failure";
+  /** One line; GitHub refuses more than 140 characters. */
+  description: string;
+  /** Where the status links to, when others can reach it. */
+  targetUrl?: string;
+}
+
 /** Live checks and mergeability for the pull request being reviewed. */
 export interface ProviderPullRequestLifecycle {
   checks: ProviderPullRequestCheck[];
@@ -351,6 +364,11 @@ export interface PullRequestProvider {
     pullRequestNumber: number;
     body: string;
   }): Promise<{ externalId: string }>;
+  /**
+   * Reports a status on one revision of the pull request, replacing the one
+   * reported under the same name before.
+   */
+  reportStatus(input: ProviderStatusReport): Promise<void>;
   /** Rewrites a comment `createPullRequestComment` posted. */
   editPullRequestComment(input: {
     repositoryExternalId: string;

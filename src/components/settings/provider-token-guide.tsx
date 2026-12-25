@@ -66,7 +66,7 @@ const providerGuides: Record<CodeProvider, ProviderGuide> = {
         name: "Commit statuses",
         access: "Read-only",
         reason:
-          "Shows CI results and merge readiness for the reviewed revision.",
+          "Shows CI results and merge readiness for the reviewed revision. The merge check needs Read and write.",
       },
       {
         name: "Metadata",

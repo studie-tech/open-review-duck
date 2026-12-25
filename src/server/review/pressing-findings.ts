@@ -34,7 +34,27 @@ export async function pressingFindings(
       ),
     )
     .orderBy(aiJobs.pullRequestId, desc(aiJobs.createdAt), desc(aiJobs.id));
-  if (reviews.length === 0) return counts;
+  const countsByReview = await pressingFindingsOfReviews(
+    db,
+    reviews.map(({ id }) => id),
+  );
+  for (const { id, pullRequestId } of reviews) {
+    const found = countsByReview.get(id);
+    if (pullRequestId && found) counts.set(pullRequestId, found);
+  }
+  return counts;
+}
+
+/**
+ * Counts the open critical and high findings of each AI review, keyed by its
+ * job. A review without any is absent from the result.
+ */
+export async function pressingFindingsOfReviews(
+  db: Pick<typeof database, "select">,
+  jobIds: readonly string[],
+) {
+  const counts = new Map<string, PressingFindings>();
+  if (jobIds.length === 0) return counts;
   const rows = await db
     .select({
       count: sql<number>`count(*)`.mapWith(Number),
@@ -45,10 +65,7 @@ export async function pressingFindings(
     .innerJoin(aiReviewFindings, eq(aiReviewFindings.itemId, aiReviewItems.id))
     .where(
       and(
-        inArray(
-          aiReviewItems.parentJobId,
-          reviews.map(({ id }) => id),
-        ),
+        inArray(aiReviewItems.parentJobId, [...jobIds]),
         inArray(aiReviewFindings.severity, ["critical", "high"]),
         eq(aiReviewFindings.state, "anchored"),
         ne(aiReviewFindings.verdict, "refuted"),
@@ -60,16 +77,10 @@ export async function pressingFindings(
       ),
     )
     .groupBy(aiReviewItems.parentJobId, aiReviewFindings.severity);
-  const pullRequestByJob = new Map(
-    reviews.map(({ id, pullRequestId }) => [id, pullRequestId]),
-  );
   for (const { count, jobId, severity } of rows) {
-    const pullRequestId = pullRequestByJob.get(jobId);
-    if (!pullRequestId || (severity !== "critical" && severity !== "high")) {
-      continue;
-    }
-    const found = counts.get(pullRequestId) ?? { critical: 0, high: 0 };
-    counts.set(pullRequestId, { ...found, [severity]: count });
+    if (severity !== "critical" && severity !== "high") continue;
+    const found = counts.get(jobId) ?? { critical: 0, high: 0 };
+    counts.set(jobId, { ...found, [severity]: count });
   }
   return counts;
 }

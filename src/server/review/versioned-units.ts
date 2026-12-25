@@ -1100,18 +1100,18 @@ export interface VersionedReviewCounts {
 
 /**
  * Counts each snapshot's reviewable members and one reviewer's progress
- * through them.
+ * through them, or everybody's together when no reviewer is named.
  *
  * The totals are the counts publication stored on the snapshot, or are
  * counted from the flags when it stored none. What the reviewer signed is
- * found from their own sign-offs on the pull request, each matched to the
+ * found from the sign-offs on the pull request, each matched to the
  * versions that name its code and kept when the snapshot lists one, so the
  * work grows with their sign-offs rather than with the snapshot's members.
  * Snapshots without reviewable members are absent.
  */
 export async function versionedReviewCounts(
   db: ExecuteReader,
-  userId: string,
+  userId: string | null,
   snapshotIds: readonly string[],
 ): Promise<VersionedReviewCounts[]> {
   if (snapshotIds.length === 0) return [];
@@ -1138,7 +1138,7 @@ export async function versionedReviewCounts(
           bool_or(sign_off."signedOffAt" < snapshot."createdAt") as carried
         from ${signOffTable} sign_off
         where sign_off."pullRequestId" = snapshot."pullRequestId"
-          and sign_off."userId" = ${userId}
+          ${userId === null ? sql`` : sql`and sign_off."userId" = ${userId}`}
           and sign_off."invalidatedAt" is null
         group by sign_off."stableKey", sign_off."semanticHash"
       ) signed_key

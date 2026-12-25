@@ -17,6 +17,7 @@ import { openDeepReviewFindingContent } from "~/server/review/deep/payload";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
 import { requireWorkspaceMembership } from "~/server/workspaces/access";
 import type { ReviewLearning } from "./deep/learnings";
+import { queueMergeCheck } from "./merge-check";
 
 type Database = typeof database;
 
@@ -39,6 +40,7 @@ async function ownFinding(db: Database, findingId: string, userId: string) {
   const [row] = await db
     .select({
       finding: aiReviewFindings,
+      pullRequestId: pullRequests.id,
       repositoryId: pullRequests.repositoryId,
     })
     .from(aiReviewFindings)
@@ -74,7 +76,7 @@ export async function dismissFinding(
     userId: string;
   },
 ) {
-  const { finding, repositoryId } = await ownFinding(
+  const { finding, pullRequestId, repositoryId } = await ownFinding(
     db,
     input.findingId,
     input.userId,
@@ -111,6 +113,7 @@ export async function dismissFinding(
       createdBy: input.userId,
     });
   });
+  queueMergeCheck(db, pullRequestId);
 }
 
 /** Takes a dismissal back, along with what was learned from it. */
@@ -118,7 +121,11 @@ export async function restoreFinding(
   db: Database,
   input: { findingId: string; userId: string },
 ) {
-  const { finding } = await ownFinding(db, input.findingId, input.userId);
+  const { finding, pullRequestId } = await ownFinding(
+    db,
+    input.findingId,
+    input.userId,
+  );
   await db.transaction(async (tx) => {
     await tx
       .update(aiReviewFindings)
@@ -128,6 +135,7 @@ export async function restoreFinding(
       .delete(repositoryLearnings)
       .where(eq(repositoryLearnings.findingId, finding.id));
   });
+  queueMergeCheck(db, pullRequestId);
 }
 
 /** Lists what a repository's reviews have learned, newest first. */

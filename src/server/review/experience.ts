@@ -13,6 +13,7 @@ import {
 } from "drizzle-orm";
 import { reviewEvents, signOffs, users } from "@/drizzle/schema";
 import type { db as database } from "~/server/db";
+import { queueMergeChecksForSignOffs } from "./merge-check";
 import { signOffComplexity } from "./snapshot-units";
 
 /** Calculates experience awarded for a completed review unit. */
@@ -322,14 +323,15 @@ async function applySignOffChanges(
 /**
  * Runs a sign-off transaction and brings the reviewer's review events and
  * statistics up to date with the sign-off rows it recorded, before it commits.
+ * Once it has, the merge checks that depend on those sign-offs follow.
  */
 export async function reviewStatsTransaction<T>(
   db: Database,
   userId: string,
   work: (tx: Transaction) => Promise<T>,
 ) {
-  return db.transaction(async (tx) => {
-    const changes: SignOffChanges = { added: new Set(), removed: new Set() };
+  const changes: SignOffChanges = { added: new Set(), removed: new Set() };
+  const settled = await db.transaction(async (tx) => {
     pendingChanges.set(tx, changes);
     try {
       const result = await work(tx);
@@ -339,6 +341,8 @@ export async function reviewStatsTransaction<T>(
       pendingChanges.delete(tx);
     }
   });
+  queueMergeChecksForSignOffs(db, [...changes.added, ...changes.removed]);
+  return settled;
 }
 
 /** Whether PostgreSQL refused a transaction because of a concurrent update. */

@@ -42,7 +42,9 @@ const githubAppReadPermissions = {
 /** Mints one short-lived GitHub App installation token. */
 async function requestGitHubInstallationToken(
   installationId: string,
-  permissions: { contents: "read" | "write"; pull_requests: "write" },
+  permissions:
+    | { contents: "read" | "write"; pull_requests: "write" }
+    | { statuses: "write" },
 ): Promise<Omit<GitHubInstallationToken, "contents"> | undefined> {
   const jwt = await githubAppJwt({
     appId: env.GITHUB_APP_ID,
@@ -484,6 +486,41 @@ export async function providerForConnection(
     connection.baseUrl ?? undefined,
     connection.credentialKind,
     githubInstallationContents,
+  );
+}
+
+/**
+ * Opens the client that reports statuses on a connection's repositories.
+ *
+ * Statuses are a permission of their own on a GitHub App installation, so a
+ * token that carries only it is asked for. Without the permission there is
+ * no client.
+ */
+export async function providerForStatusReports(
+  db: Database,
+  connection: typeof providerConnections.$inferSelect,
+): Promise<PullRequestProvider | undefined> {
+  if (
+    isLocalDeployment() ||
+    connection.provider !== "github" ||
+    connection.credentialKind !== "github_app" ||
+    connection.credentialStatus !== "active" ||
+    !connection.installationId
+  ) {
+    return providerForConnection(db, connection);
+  }
+  const token = await requestGitHubInstallationToken(
+    connection.installationId,
+    { statuses: "write" },
+  );
+  return (
+    token &&
+    createProvider(
+      connection.provider,
+      token.token,
+      connection.baseUrl ?? undefined,
+      connection.credentialKind,
+    )
   );
 }
 

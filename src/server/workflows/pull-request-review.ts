@@ -19,6 +19,7 @@ import { sealReviewPlan } from "~/server/review/deep/plan";
 import { sanitizeReason } from "~/server/review/deep/redaction";
 import { publishReviewSummary } from "~/server/review/deep/review-summary";
 import { ensureDeepReviewSurveyItem } from "~/server/review/deep/survey";
+import { updateMergeCheck } from "~/server/review/merge-check";
 import { ensureWorkflowRunLink, openWorkflowMirror } from "./run-link";
 
 /**
@@ -174,6 +175,11 @@ async function completeDeepReviewRun(
   await resolveAddressedReviewThreads(parentJobId);
   await publishCompletedReviewSummary(parentJobId);
   try {
+    await updateReviewedMergeCheck(parentJobId);
+  } catch {
+    // Opening the pull request brings its merge check up to date as well.
+  }
+  try {
     await reviewRevisionPublishedMeanwhile(parentJobId);
   } catch {
     // `startAutomaticReview` recorded why; this review is complete regardless.
@@ -222,6 +228,18 @@ async function publishCompletedReviewSummary(parentJobId: string) {
   "use step";
 
   return await publishReviewSummary(db, parentJobId);
+}
+
+/** Has the pull request's merge check take the finished review into account. */
+async function updateReviewedMergeCheck(parentJobId: string) {
+  "use step";
+
+  const job = await db.query.aiJobs.findFirst({
+    columns: { pullRequestId: true, reviewScope: true },
+    where: eq(aiJobs.id, parentJobId),
+  });
+  if (job?.reviewScope !== "pull_request" || !job.pullRequestId) return;
+  await updateMergeCheck(db, job.pullRequestId);
 }
 
 /**
