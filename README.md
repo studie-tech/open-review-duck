@@ -244,6 +244,7 @@ Dismiss a finding that does not apply and say why: it is incorrect, intended, or
 not worth it. It stops counting, stays dismissed on later revisions, and later
 reviews of the repository are given your answer so they do not raise it again.
 The repository's settings list what reviews learned and let you remove an entry.
+They also set how severe a finding has to be for reviews to report it.
 
 Each repository can turn on automatic AI reviews in its settings. ReviewDuck
 then reviews every new revision it prepares, without waiting for someone to open

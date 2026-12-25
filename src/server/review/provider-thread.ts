@@ -1,7 +1,7 @@
 import "server-only";
 
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import {
   providerConnections,
   pullRequests,
@@ -211,6 +211,7 @@ export async function providerScopeForPullRequest(
         repositoryExternalId: repositories.externalId,
         repositoryId: repositories.id,
         repositoryWebUrl: repositories.webUrl,
+        targetsDefaultBranch: sql<boolean>`${pullRequests.targetBranch} = ${repositories.defaultBranch}`,
         connection: providerConnections,
       })
       .from(pullRequests)

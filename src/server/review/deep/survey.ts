@@ -13,6 +13,7 @@ import {
   aiReviewItems,
   pullRequests,
 } from "@/drizzle/schema";
+import { meetsSeverity } from "~/lib/finding-severity";
 import type { db as database } from "~/server/db";
 import { loadSnapshotDependencies } from "~/server/review/unit-dependencies";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
@@ -28,6 +29,7 @@ import {
   type DeepReviewToolExecutor,
   type DeepReviewToolLimits,
   deepReviewFileTools,
+  severityRequest,
 } from "./file-tools";
 import { findingCapacity } from "./finding-cap";
 import {
@@ -276,6 +278,7 @@ export async function ensureDeepReviewSurveyItem(
 export function deepReviewSurveyTools(context: DeepReviewSurveyToolContext) {
   const { db, job, itemId, repository } = context;
   const maxFindings = context.limits?.maxFindings ?? MAX_SURVEY_FINDINGS;
+  const minimumSeverity = repository.repository.reviewMinimumSeverity;
   const findings = findingCapacity(maxFindings, context.reportedFindings ?? 0);
   let finished = false;
 
@@ -299,7 +302,8 @@ export function deepReviewSurveyTools(context: DeepReviewSurveyToolContext) {
     read_diff,
     report_survey_finding: tool({
       description:
-        "Report one or more defects that span two or more files. Quote the exact existing code at each location; never report a line number.",
+        "Report one or more defects that span two or more files. Quote the exact existing code at each location; never report a line number." +
+        severityRequest(minimumSeverity),
       inputSchema: deepReviewReportSurveyFindingSchema,
       execute: (input, options) =>
         context.execute({
@@ -313,7 +317,11 @@ export function deepReviewSurveyTools(context: DeepReviewSurveyToolContext) {
             const eligible = input.findings.filter(
               (finding) =>
                 new Set(finding.locations.map((location) => location.path))
-                  .size >= 2,
+                  .size >= 2 &&
+                meetsSeverity(
+                  normalizeFindingSeverity(finding.severity),
+                  minimumSeverity,
+                ),
             );
             return findings.withReservation(eligible.length, async (count) => {
               const accepted = eligible.slice(0, count);
@@ -604,6 +612,18 @@ export async function validateDeepReviewSurveyFindings(
       severity: finding.severity,
       locations: byFinding.get(finding.id) ?? [],
     });
+    // Losing a level can make a finding milder than the repository asks for.
+    if (
+      !meetsSeverity(
+        resolution.severity,
+        input.repository.repository.reviewMinimumSeverity,
+      )
+    ) {
+      await db
+        .delete(aiReviewFindings)
+        .where(eq(aiReviewFindings.id, finding.id));
+      continue;
+    }
     await db
       .update(aiReviewFindings)
       .set({

@@ -146,3 +146,19 @@ describe("dismissing a finding", () => {
     await expect(as(ownerId).learnings({ repositoryId })).resolves.toEqual([]);
   });
 });
+
+describe("the mildest finding a repository reports", () => {
+  it("is every finding until an administrator says otherwise", async () => {
+    await expect(as(ownerId).threshold({ repositoryId })).resolves.toBe("low");
+    await as(ownerId).setThreshold({ repositoryId, threshold: "high" });
+    await expect(as(ownerId).threshold({ repositoryId })).resolves.toBe("high");
+  });
+
+  it("is nobody else's to see or change", async () => {
+    const stranger = as(strangerId);
+    await expect(stranger.threshold({ repositoryId })).rejects.toThrow();
+    await expect(
+      stranger.setThreshold({ repositoryId, threshold: "low" }),
+    ).rejects.toThrow();
+  });
+});

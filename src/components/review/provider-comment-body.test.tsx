@@ -45,6 +45,32 @@ describe("ProviderCommentBody", () => {
     expect(screen.getByText("Inspect the shared key")).toBeInTheDocument();
   });
 
+  it.each([
+    ["a line feed", "\n"],
+    ["a Windows line ending", "\r\n"],
+    ["a hard break", "  \n"],
+  ])("names an alert instead of showing its marker before %s", (_, end) => {
+    render(
+      <ProviderCommentBody
+        body={`> [!WARNING]${end}> Refunds are **not** retried.`}
+      />,
+    );
+    const quote = screen.getByText("Warning").closest("blockquote");
+    expect(quote).toHaveTextContent("Warning Refunds are not retried.");
+    expect(screen.queryByText(/\[!WARNING\]/)).toBeNull();
+  });
+
+  it("leaves quotes that only look like an alert alone", () => {
+    render(
+      <ProviderCommentBody
+        body={"> [!NOTE] on one line\n\n> [!LATER]\n> Something else."}
+      />,
+    );
+    expect(screen.getByText("[!NOTE] on one line")).toBeInTheDocument();
+    expect(screen.getByText(/\[!LATER\]/)).toBeInTheDocument();
+    expect(screen.queryByText("Note")).toBeNull();
+  });
+
   it.each(["placeholder", "preview"] as const)(
     "leaves decorative icons out of a %s",
     (imageMode) => {

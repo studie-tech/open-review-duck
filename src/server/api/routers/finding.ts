@@ -1,18 +1,23 @@
 import { TRPCError } from "@trpc/server";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { repositories, repositoryLearnings } from "@/drizzle/schema";
 import {
   DISMISSAL_NOTE_LENGTH,
   FINDING_DISMISSALS,
 } from "~/lib/finding-dismissal";
+import { FINDING_THRESHOLDS } from "~/lib/finding-severity";
 import { canAdministerWorkspace } from "~/lib/workspace-roles";
 import {
   dismissFinding,
   listRepositoryLearnings,
   restoreFinding,
 } from "~/server/review/dismissals";
-import { requireWorkspaceMembership } from "~/server/workspaces/access";
+import {
+  requireCurrentWorkspaceAdministrator,
+  requireWorkspaceMembership,
+} from "~/server/workspaces/access";
+import { ensureCurrentWorkspace } from "~/server/workspaces/service";
 import { createTRPCRouter, protectedProcedure } from "../trpc";
 
 const findingId = z.string().min(1).max(64);
@@ -43,6 +48,47 @@ export const findingRouter = createTRPCRouter({
         userId: ctx.auth.userId,
       }),
     ),
+
+  /** Reads the mildest severity the reviews of a repository report. */
+  threshold: protectedProcedure
+    .input(z.object({ repositoryId: z.string().uuid() }))
+    .query(async ({ ctx, input }) => {
+      const workspace = await ensureCurrentWorkspace(ctx.db, ctx.auth.userId);
+      const repository = await ctx.db.query.repositories.findFirst({
+        columns: { reviewMinimumSeverity: true },
+        where: and(
+          eq(repositories.id, input.repositoryId),
+          eq(repositories.workspaceId, workspace.id),
+        ),
+      });
+      if (!repository) throw new TRPCError({ code: "NOT_FOUND" });
+      return repository.reviewMinimumSeverity;
+    }),
+
+  setThreshold: protectedProcedure
+    .input(
+      z.object({
+        repositoryId: z.string().uuid(),
+        threshold: z.enum(FINDING_THRESHOLDS),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const workspace = await requireCurrentWorkspaceAdministrator(
+        ctx.db,
+        ctx.auth.userId,
+      );
+      const [saved] = await ctx.db
+        .update(repositories)
+        .set({ reviewMinimumSeverity: input.threshold })
+        .where(
+          and(
+            eq(repositories.id, input.repositoryId),
+            eq(repositories.workspaceId, workspace.id),
+          ),
+        )
+        .returning({ id: repositories.id });
+      if (!saved) throw new TRPCError({ code: "NOT_FOUND" });
+    }),
 
   /** Lists what the reviews of one repository have learned. */
   learnings: protectedProcedure

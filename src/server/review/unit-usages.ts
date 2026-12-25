@@ -271,6 +271,9 @@ async function readFiles(
 /** Providers whose code search can name the files that use a unit. */
 const PROVIDERS_WITH_CODE_SEARCH = new Set(["bitbucket", "github", "gitlab"]);
 
+/** The ones among them that search nothing but the default branch. */
+const PROVIDERS_SEARCHING_DEFAULT_BRANCH = new Set(["bitbucket", "github"]);
+
 /**
  * Says what can answer who uses the code of a revision: the semantic index
  * uploaded for it, the provider's code search, or nothing.
@@ -308,6 +311,7 @@ export async function findUnitUsages(
     repositoryExternalId: string;
     repositoryId: string;
     repositoryWebUrl: string;
+    targetsDefaultBranch: boolean;
   },
   snapshot: { headSha: string; id: string },
   unit: {
@@ -428,10 +432,17 @@ export async function findUnitUsages(
           left.path.localeCompare(right.path) ||
           left.line - right.line,
       );
+    // Code that is only on another target branch cannot be found by a search
+    // of the default branch.
+    const searchedTarget =
+      references !== undefined ||
+      scope.targetsDefaultBranch ||
+      !PROVIDERS_SEARCHING_DEFAULT_BRANCH.has(scope.connection.provider);
     return {
       kind: "found",
       complete:
         (candidates?.complete ?? false) &&
+        searchedTarget &&
         paths.length <= MAXIMUM_FILES &&
         all.length <= MAXIMUM_USAGES,
       usages: all.slice(0, MAXIMUM_USAGES),

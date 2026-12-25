@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
+import {
+  FINDING_SEVERITIES,
+  type FindingSeverity,
+} from "~/lib/finding-severity";
 
-export type FindingSeverity = "critical" | "high" | "medium" | "low";
+export type { FindingSeverity };
+
 export type FindingCategory =
   | "bug"
   | "security"
@@ -10,14 +15,6 @@ export type FindingCategory =
   | "style"
   | "documentation"
   | "other";
-
-/** Ordered worst-first so the index doubles as the sort rank. */
-const findingSeverities: readonly FindingSeverity[] = [
-  "critical",
-  "high",
-  "medium",
-  "low",
-];
 
 const findingCategories: readonly FindingCategory[] = [
   "bug",
@@ -30,7 +27,7 @@ const findingCategories: readonly FindingCategory[] = [
   "other",
 ];
 
-const severityValues = new Set<string>(findingSeverities);
+const severityValues = new Set<string>(FINDING_SEVERITIES);
 const categoryValues = new Set<string>(findingCategories);
 
 /** Degrades an unrecognized severity to the least alarming value, never rejecting. */
@@ -97,7 +94,7 @@ const categorySynonyms: Readonly<Record<string, FindingCategory>> = {
 
 /** Ranks severities from 0 for `critical` to 3 for `low`, worst surfaced first. */
 export function findingSeverityRank(severity: FindingSeverity): number {
-  return findingSeverities.indexOf(severity);
+  return FINDING_SEVERITIES.indexOf(severity);
 }
 
 /** Strips whitespace and one diff marker so a reported line matches file text. */

@@ -9,6 +9,8 @@ type Database = typeof database;
 
 /** How many tokens a person can have at a time. */
 const MAXIMUM_TOKENS = 20;
+/** How old the time of last use gets before another call refreshes it. */
+const LAST_USED_PRECISION_MS = 60_000;
 /** Names the application, so that a leaked token can be recognized. */
 const TOKEN_PREFIX = "reviewduck_";
 
@@ -65,13 +67,28 @@ export async function revokeAgentToken(
     .where(and(eq(agentTokens.id, id), eq(agentTokens.userId, userId)));
 }
 
-/** Finds whose token this is, and records that it was used. */
+/** Finds whose token this is, and records roughly when it was last used. */
 export async function authorizeAgentToken(db: Database, token: string) {
   if (!token.startsWith(TOKEN_PREFIX)) return undefined;
-  const [used] = await db
-    .update(agentTokens)
-    .set({ lastUsedAt: new Date() })
-    .where(eq(agentTokens.tokenHash, tokenHash(token)))
-    .returning({ userId: agentTokens.userId });
-  return used?.userId;
+  const [found] = await db
+    .select({
+      id: agentTokens.id,
+      lastUsedAt: agentTokens.lastUsedAt,
+      userId: agentTokens.userId,
+    })
+    .from(agentTokens)
+    .where(eq(agentTokens.tokenHash, tokenHash(token)));
+  if (!found) return undefined;
+  const now = new Date();
+  // Agents call in bursts, so not every call is worth a write.
+  if (
+    !found.lastUsedAt ||
+    now.getTime() - found.lastUsedAt.getTime() > LAST_USED_PRECISION_MS
+  ) {
+    await db
+      .update(agentTokens)
+      .set({ lastUsedAt: now })
+      .where(eq(agentTokens.id, found.id));
+  }
+  return found.userId;
 }

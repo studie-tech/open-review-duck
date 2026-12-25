@@ -21,6 +21,7 @@ import {
   discussionFixPrompt,
 } from "~/lib/ai-fix-prompt";
 import { providerCommentHasImages } from "~/lib/comment-images";
+import { decodeEntities, protectCodeEntities } from "~/lib/html-entities";
 import { matchesShortcutStroke } from "~/lib/keyboard-shortcuts";
 import { providerLabel } from "~/lib/provider-labels";
 import {
@@ -223,7 +224,7 @@ function DiscussionRow({
  * like the comment and a search for them still matches.
  */
 export function discussionPreview(body: string, query = "") {
-  const text = body
+  const words = protectCodeEntities(body)
     .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/giu, " ")
     .replace(/<[^>]+>/gu, " ")
     .replace(/!?\[([^\]]*)\]\([^)]*\)/gu, "$1")
@@ -235,9 +236,8 @@ export function discussionPreview(body: string, query = "") {
     .replace(/\*\*(?=\S)([^*\n]*?\S)\*\*/gu, "$1")
     .replace(/(?<![\w*])\*(?=\S)([^*\n]*?\S)\*(?![\w*])/gu, "$1")
     .replace(/~~(?=\S)([^~\n]*?\S)~~/gu, "$1")
-    .replace(/(`+)([^`\n]+?)\1/gu, "$2")
-    .replace(/\s+/gu, " ")
-    .trim();
+    .replace(/(`+)([^`\n]+?)\1/gu, "$2");
+  const text = decodeEntities(words).replace(/\s+/gu, " ").trim();
   const index = query.trim()
     ? text.toLocaleLowerCase().indexOf(query.trim().toLocaleLowerCase())
     : -1;

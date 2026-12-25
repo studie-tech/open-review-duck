@@ -570,6 +570,8 @@ export const repositories = createTable(
     }),
     automaticReviewEnabledAt: timestamp({ withTimezone: true }),
     automaticReviewLastError: text(),
+    // The mildest finding AI reviews of this repository report.
+    reviewMinimumSeverity: findingSeverityEnum().notNull().default("low"),
     // The conditions of the status ReviewDuck reports on each pull request.
     // Without any, no status is reported.
     mergeCheckSeverity: mergeCheckSeverityEnum(),

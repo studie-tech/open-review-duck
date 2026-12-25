@@ -118,7 +118,22 @@ describe("where a unit is used", () => {
     });
     show();
     expect(screen.getByText("same name")).toBeTruthy();
-    expect(screen.getByText(/More files mention this name/)).toBeTruthy();
+    expect(screen.getByText(/did not cover every file/)).toBeTruthy();
+  });
+
+  it("claims no more than the files it checked", () => {
+    source.mockReturnValue("index");
+    usages.mockReturnValue({
+      data: { kind: "found", complete: false, usages: [] },
+      isFetching: false,
+    });
+    show();
+    expect(
+      screen.getByText("No use outside this pull request in the files checked"),
+    ).toBeTruthy();
+    expect(
+      screen.getByText("No test in the files checked names it"),
+    ).toBeTruthy();
   });
 
   it("offers another try when the provider is busy", () => {

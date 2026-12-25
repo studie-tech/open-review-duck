@@ -1,6 +1,16 @@
 "use client";
 
-import { ChevronRight, ImageIcon, Maximize2 } from "lucide-react";
+import {
+  ChevronRight,
+  ImageIcon,
+  Info,
+  Lightbulb,
+  type LucideIcon,
+  Maximize2,
+  MessageSquareWarning,
+  OctagonAlert,
+  TriangleAlert,
+} from "lucide-react";
 import {
   Children,
   type ComponentPropsWithoutRef,
@@ -27,6 +37,7 @@ import {
   rehypeMarkdownChanges,
   rehypeMarkdownSourceDetails,
 } from "~/lib/markdown-diff";
+import { ALERT_KINDS, type AlertKind, remarkAlerts } from "~/lib/remark-alerts";
 import { isMermaidSource } from "~/lib/review-mermaid";
 import { cn } from "~/lib/utils";
 import { ReviewMermaidDiagram } from "./review-mermaid-diagram";
@@ -99,11 +110,90 @@ function MarkdownSourceAction({
   ) : null;
 }
 
+/** How each kind of alert presents itself. */
+const alerts: Record<
+  AlertKind,
+  { icon: LucideIcon; label: string; border: string; text: string }
+> = {
+  note: {
+    icon: Info,
+    label: "Note",
+    border: "border-cyan/60",
+    text: "text-cyan",
+  },
+  tip: {
+    icon: Lightbulb,
+    label: "Tip",
+    border: "border-emerald-500/60",
+    text: "text-emerald-700 dark:text-emerald-300",
+  },
+  important: {
+    icon: MessageSquareWarning,
+    label: "Important",
+    border: "border-violet-500/60",
+    text: "text-violet-700 dark:text-violet-300",
+  },
+  warning: {
+    icon: TriangleAlert,
+    label: "Warning",
+    border: "border-amber-500/60",
+    text: "text-amber-800 dark:text-amber-200",
+  },
+  caution: {
+    icon: OctagonAlert,
+    label: "Caution",
+    border: "border-red-500/60",
+    text: "text-red-700 dark:text-red-200",
+  },
+};
+
+/** Renders a quote, or the alert it was written as. */
+function MarkdownQuote({
+  children,
+  "data-alert": kind,
+}: {
+  children?: ReactNode;
+  "data-alert"?: AlertKind;
+}) {
+  const alert = kind && alerts[kind];
+  if (!alert) {
+    return (
+      <blockquote className="border-cyan/25 text-mist my-3 border-l-2 pl-3">
+        {children}
+      </blockquote>
+    );
+  }
+  const Icon = alert.icon;
+  return (
+    <blockquote
+      className={cn(
+        "my-3 border-l-2 pl-3 [&>p:nth-child(2)]:mt-0",
+        alert.border,
+      )}
+    >
+      <p
+        className={cn(
+          "mb-1 flex items-center gap-1.5 font-semibold",
+          alert.text,
+        )}
+      >
+        <Icon className="size-3.5 shrink-0" aria-hidden="true" />
+        {alert.label}
+      </p>
+      {children}
+    </blockquote>
+  );
+}
+
 const providerCommentSchema = {
   ...defaultSchema,
   tagNames: [...(defaultSchema.tagNames ?? []), "details", "summary"],
   attributes: {
     ...defaultSchema.attributes,
+    blockquote: [
+      ...(defaultSchema.attributes?.blockquote ?? []),
+      ["dataAlert", ...ALERT_KINDS],
+    ],
     details: [...(defaultSchema.attributes?.details ?? []), "open"],
   },
   protocols: {
@@ -113,7 +203,7 @@ const providerCommentSchema = {
   },
 };
 
-const remarkPlugins: Options["remarkPlugins"] = [remarkGfm];
+const remarkPlugins: Options["remarkPlugins"] = [remarkGfm, remarkAlerts];
 
 const rehypePlugins: Options["rehypePlugins"] = [
   rehypeRaw,
@@ -122,11 +212,7 @@ const rehypePlugins: Options["rehypePlugins"] = [
 
 const markdownComponents: Options["components"] = {
   a: SafeProviderLink,
-  blockquote: ({ children }) => (
-    <blockquote className="border-cyan/25 text-mist my-3 border-l-2 pl-3">
-      {children}
-    </blockquote>
-  ),
+  blockquote: MarkdownQuote,
   code: ({ children, className: codeClassName }) => (
     <code
       className={cn(

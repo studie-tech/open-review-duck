@@ -12,6 +12,7 @@ import {
   type sourceBlobs,
 } from "@/drizzle/schema";
 import { env } from "~/env";
+import { type FindingSeverity, meetsSeverity } from "~/lib/finding-severity";
 import { untrustedFileSource } from "~/server/ai/untrusted-content";
 import type { db as database } from "~/server/db";
 import { sealVaultSecret } from "~/server/security/vault";
@@ -136,6 +137,13 @@ function lineRangeBytes(
   return { startByte: start, endByte: end };
 }
 
+/** Tells a reviewer how severe a finding has to be for this repository. */
+export function severityRequest(minimum: FindingSeverity) {
+  return minimum === "low"
+    ? ""
+    : ` This repository only wants findings of ${minimum} severity or above; milder ones are declined.`;
+}
+
 /**
  * Builds the read-only tool set one file scout runs with.
  *
@@ -152,6 +160,7 @@ export function deepReviewFileTools(context: DeepReviewFileToolContext) {
   const readPaths = new Set(context.readPaths ?? []);
   const consumedBytes = context.sourceBytesRead ?? 0;
   let newSourceBytes = 0;
+  const minimumSeverity = repository.repository.reviewMinimumSeverity;
   const findings = findingCapacity(maxFindings, context.reportedFindings ?? 0);
   let finished = false;
 
@@ -439,20 +448,27 @@ export function deepReviewFileTools(context: DeepReviewFileToolContext) {
     }),
     report_finding: tool({
       description:
-        "Report one or more defects in the file under review. Quote the exact existing code each defect is in; never report a line number.",
+        "Report one or more defects in the file under review. Quote the exact existing code each defect is in; never report a line number." +
+        severityRequest(minimumSeverity),
       inputSchema: deepReviewReportFindingSchema,
       execute: (input, options) =>
         context.execute({
           name: "report_finding",
           callId: options.toolCallId,
           arguments: input,
-          execute: () =>
-            findings.withReservation(input.findings.length, async (count) => {
+          execute: () => {
+            const wanted = input.findings.filter((finding) =>
+              meetsSeverity(
+                normalizeFindingSeverity(finding.severity),
+                minimumSeverity,
+              ),
+            );
+            return findings.withReservation(wanted.length, async (count) => {
               // The rows are written here, inside the tool body, because a
               // replayed durable step returns the stored tool output without
               // re-running this handler. Findings buffered for a post-turn flush
               // would silently vanish on every replay.
-              const accepted = input.findings.slice(0, count);
+              const accepted = wanted.slice(0, count);
               const guidelinePaths = new Set(
                 accepted.some((finding) => finding.guideline)
                   ? (await repository.guidelines(item.path)).map(
@@ -508,7 +524,8 @@ export function deepReviewFileTools(context: DeepReviewFileToolContext) {
                 declined: input.findings.length - rows.length,
                 findingIds: rows.map((row) => row.id),
               };
-            }),
+            });
+          },
         }),
     }),
     finish_file: tool({

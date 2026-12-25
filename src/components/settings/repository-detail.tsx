@@ -25,6 +25,7 @@ import { followActiveReviewJobs } from "~/lib/sync-progress";
 import { cn } from "~/lib/utils";
 import { api } from "~/trpc/react";
 import { AutomaticReviews } from "./automatic-reviews";
+import { FindingThresholdSetting } from "./finding-threshold";
 import { MergeCheckSettings } from "./merge-check-settings";
 import {
   type ImportedRepository,
@@ -361,6 +362,10 @@ export function RepositoryDetail({
           key={`automatic-reviews-${repository.id}`}
           onChanged={onAutomaticReviewsChanged}
           repository={repository}
+        />
+        <FindingThresholdSetting
+          key={`finding-threshold-${repository.id}`}
+          repositoryId={repository.id}
         />
       </fieldset>
 

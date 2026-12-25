@@ -181,6 +181,11 @@ export function findingsReport({
                 `- ${level}, ${path}:${line}, ${[tool, rule].filter(Boolean).join(" ")}: ${message}`,
             )
             .join("\n"),
+          ...(scan.total > scan.results.length
+            ? [
+                `${countLabel(scan.total - scan.results.length, "more result")} not listed here.`,
+              ]
+            : []),
         ]
       : []),
   ];

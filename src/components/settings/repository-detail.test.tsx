@@ -23,6 +23,10 @@ vi.mock("./automatic-reviews", () => ({
   AutomaticReviews: () => null,
 }));
 
+vi.mock("./finding-threshold", () => ({
+  FindingThresholdSetting: () => null,
+}));
+
 vi.mock("./merge-check-settings", () => ({
   MergeCheckSettings: () => null,
 }));

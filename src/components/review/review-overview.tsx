@@ -17,6 +17,7 @@ import {
 import { type ReactNode, useEffect, useState } from "react";
 import { ShortcutHint } from "~/components/command-center";
 import { Button } from "~/components/ui/button";
+import { decodeEntities, protectCodeEntities } from "~/lib/html-entities";
 import type { MergeRisk, MergeRiskLevel } from "~/lib/merge-risk";
 import { countLabel } from "~/lib/plural";
 import { providerLabel } from "~/lib/provider-labels";
@@ -195,13 +196,12 @@ function AttentionRow({
 
 /** Reads the opening line of a comment without its markup. */
 function commentExcerpt(body: string) {
-  const text = body
+  const words = protectCodeEntities(body)
     .replace(/<!--[\s\S]*?-->/g, " ")
     .replace(/<[^>]+>/g, " ")
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/[*_`#>|]+/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+    .replace(/[*_`>|]+|(?<!&)#+/g, "");
+  const text = decodeEntities(words).replace(/\s+/g, " ").trim();
   return text.length > 160 ? `${text.slice(0, 159).trimEnd()}…` : text;
 }
 

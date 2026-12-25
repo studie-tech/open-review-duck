@@ -99,7 +99,7 @@ function fakeRepository(overrides: Partial<DeepReviewContext> = {}) {
   return {
     runJobId: "run",
     snapshot: { id: "snapshot" },
-    repository: { id: "repository" },
+    repository: { id: "repository", reviewMinimumSeverity: "low" },
     listFiles: async () => ["src/a.ts", "src/secrets/token.ts"],
     readFile: async (path: string) =>
       path === "src/a.ts"
@@ -222,6 +222,27 @@ beforeEach(() => {
 });
 
 describe("report_finding persistence", () => {
+  it("declines findings milder than the repository asks for", async () => {
+    const { context, db } = fakeToolContext({
+      repository: fakeRepository({
+        repository: { id: "repository", reviewMinimumSeverity: "medium" },
+      } as never),
+    });
+    const tools = deepReviewFileTools(context);
+    expect(tools.report_finding.description).toContain(
+      "medium severity or above",
+    );
+    await expect(
+      callTool(
+        tools,
+        "report_finding",
+        { findings: [{ ...finding, severity: "low" }, finding] },
+        "call-1",
+      ),
+    ).resolves.toMatchObject({ accepted: 1, declined: 1 });
+    expect([...db.findings.values()]).toMatchObject([{ severity: "high" }]);
+  });
+
   it("writes rows inside the tool body and keeps them across a replay", async () => {
     const { context, db, executor } = fakeToolContext();
     const first = await callTool(

@@ -335,7 +335,7 @@ function fakeRepository(): DeepReviewContext {
   return {
     runJobId: parentJobId,
     snapshot: { id: "snapshot" },
-    repository: { id: "repository" },
+    repository: { id: "repository", reviewMinimumSeverity: "low" },
     listFiles: async () => ["src/auth/token.ts"],
     readFile: async () => ({
       blob: { id: "blob", digest: "digest" },

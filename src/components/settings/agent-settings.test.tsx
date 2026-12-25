@@ -19,20 +19,28 @@ vi.mock("~/trpc/react", () => ({
       },
       createToken: {
         useMutation: (options: {
-          onSuccess: (created: { token: string }) => void;
+          onSuccess: (created: { id: string; token: string }) => void;
         }) => ({
           isPending: false,
           mutate: (
             _input: unknown,
             { onSuccess }: { onSuccess: () => void },
           ) => {
-            options.onSuccess({ token: "reviewduck_new" });
+            options.onSuccess({ id: "token-2", token: "reviewduck_new" });
             onSuccess();
           },
         }),
       },
       revokeToken: {
-        useMutation: () => ({ isPending: false, mutate: revoke }),
+        useMutation: (options: {
+          onSuccess: (revoked: undefined, input: { id: string }) => void;
+        }) => ({
+          isPending: false,
+          mutate: (input: { id: string }) => {
+            revoke(input);
+            options.onSuccess(undefined, input);
+          },
+        }),
       },
     },
   },
@@ -40,7 +48,7 @@ vi.mock("~/trpc/react", () => ({
 
 afterEach(cleanup);
 
-it("puts a new token into the instructions", async () => {
+it("keeps a new token in the instructions until it is revoked", async () => {
   render(
     <AgentSettings
       address="https://review.example/api/mcp"
@@ -49,6 +57,12 @@ it("puts a new token into the instructions", async () => {
           id: "token-1",
           label: "Old laptop",
           createdAt: new Date("2026-12-01T12:00:00Z"),
+          lastUsedAt: null,
+        },
+        {
+          id: "token-2",
+          label: "Work laptop",
+          createdAt: new Date("2026-12-02T12:00:00Z"),
           lastUsedAt: null,
         },
       ]}
@@ -64,4 +78,9 @@ it("puts a new token into the instructions", async () => {
     screen.getByRole("button", { name: "Revoke Old laptop" }),
   );
   expect(revoke).toHaveBeenCalledWith({ id: "token-1" });
+  expect(screen.getAllByText(/Bearer reviewduck_new/)).toHaveLength(2);
+  await userEvent.click(
+    screen.getByRole("button", { name: "Revoke Work laptop" }),
+  );
+  expect(screen.getAllByText(/Bearer YOUR_TOKEN/)).toHaveLength(2);
 });
