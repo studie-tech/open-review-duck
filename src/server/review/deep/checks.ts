@@ -1,12 +1,8 @@
 import "server-only";
 
-import { and, eq, isNotNull } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
-import {
-  type aiJobs,
-  pullRequests,
-  reviewCheckResults,
-} from "@/drizzle/schema";
+import { aiJobs, pullRequests, reviewCheckResults } from "@/drizzle/schema";
 import { env } from "~/env";
 import { mapWithLimit } from "~/lib/concurrency";
 import { REVIEW_CHECK_OUTCOMES } from "~/lib/review-check";
@@ -21,8 +17,8 @@ import {
   recordReviewCheckResults,
 } from "~/server/review/review-checks";
 import { createDeepReviewContext, type DeepReviewContext } from "./context";
-import { lastFinishedReview } from "./earlier-findings";
 import { readFileDiff } from "./file-diff";
+import { continuedReviews, earlierReviews } from "./review-lineage";
 import { type ChecksPromptFile, checksUserPrompt } from "./review-prompts";
 import type { DeepReviewValidationModel } from "./validate";
 
@@ -106,16 +102,22 @@ function parseAnswers(text: string): Map<string, Answer> {
   );
 }
 
-/** Lists the checks whose failure was accepted in an earlier review. */
+/**
+ * Lists the checks whose failure was accepted in the reviews before one.
+ *
+ * What the review it continues says stands. From the others it takes only what
+ * was accepted there since, because their results also repeat what was accepted
+ * earlier, even if somebody has taken that back.
+ */
 async function acceptedChecks(
   db: Database,
   review: typeof aiJobs.$inferSelect,
 ) {
-  const previous = await lastFinishedReview(db, {
-    pullRequestId: review.pullRequestId,
-    userId: review.userId,
-    before: review,
-  });
+  const reviews = continuedReviews(review, await earlierReviews(db, review));
+  const previous =
+    (review.automatic
+      ? reviews.find(({ automatic }) => automatic)
+      : undefined) ?? reviews.at(-1);
   if (!previous) return [];
   return db
     .select({
@@ -125,10 +127,24 @@ async function acceptedChecks(
       outcome: reviewCheckResults.outcome,
     })
     .from(reviewCheckResults)
+    .innerJoin(aiJobs, eq(reviewCheckResults.jobId, aiJobs.id))
     .where(
-      and(
-        eq(reviewCheckResults.jobId, previous.id),
-        isNotNull(reviewCheckResults.acceptedAt),
+      or(
+        and(
+          eq(reviewCheckResults.jobId, previous.id),
+          isNotNull(reviewCheckResults.acceptedAt),
+        ),
+        and(
+          inArray(
+            reviewCheckResults.jobId,
+            reviews.map(({ id }) => id),
+          ),
+          gt(
+            reviewCheckResults.acceptedAt,
+            sql`coalesce(${aiJobs.completedAt}, ${aiJobs.createdAt})`,
+          ),
+          gt(reviewCheckResults.acceptedAt, previous.createdAt),
+        ),
       ),
     );
 }

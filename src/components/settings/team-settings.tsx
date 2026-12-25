@@ -51,7 +51,8 @@ export function TeamSettings({ initialTeam }: { initialTeam: Team }) {
       </h1>
       <p className="text-mist mt-2 max-w-2xl text-sm leading-6">
         Everyone here shares this workspace's connections, repositories, and AI
-        settings. Sign-offs, AI reviews, and AI usage stay personal.
+        settings. Automatic AI reviews are shared too. Sign-offs, the AI reviews
+        you start, and AI usage stay personal.
       </p>
       <div
         className={cn(

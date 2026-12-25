@@ -55,6 +55,7 @@ import {
   aiJobsAboutNoUnit,
   aiJobsAboutUnit,
 } from "~/server/review/snapshot-units";
+import { visibleReviews } from "~/server/review/visible-reviews";
 import { enforceRateLimit } from "~/server/security/rate-limit";
 import {
   assertSafeRemoteUrl,
@@ -455,7 +456,16 @@ export const aiRouter = createTRPCRouter({
           planTier,
         });
         const run = await scheduleAiJob(ctx.db, job.id);
-        return { ...job, workflowRunId: run.workflowRunId };
+        // The review may be an automatic one that runs as somebody else.
+        const {
+          actualMicroUsd: _cost,
+          reservedInputTokens: _heldInput,
+          reservedMicroUsd: _held,
+          reservedOutputTokens: _heldOutput,
+          workflowStartToken: _startToken,
+          ...started
+        } = job;
+        return { ...started, workflowRunId: run.workflowRunId };
       } catch (cause) {
         throw new TRPCError({
           code: "BAD_REQUEST",
@@ -690,7 +700,7 @@ export const aiRouter = createTRPCRouter({
         .where(
           and(
             inArray(aiJobs.pullRequestId, input.pullRequestIds),
-            eq(aiJobs.userId, ctx.auth.userId),
+            visibleReviews(ctx.auth.userId),
             eq(aiJobs.kind, "review"),
             eq(aiJobs.reviewScope, "pull_request"),
             isNull(aiJobs.parentJobId),
@@ -706,6 +716,7 @@ export const aiRouter = createTRPCRouter({
       return ctx.db.query.aiJobs.findMany({
         columns: {
           id: true,
+          automatic: true,
           status: true,
           createdAt: true,
           snapshotId: true,
@@ -714,7 +725,7 @@ export const aiRouter = createTRPCRouter({
         },
         where: and(
           eq(aiJobs.pullRequestId, input.pullRequestId),
-          eq(aiJobs.userId, ctx.auth.userId),
+          visibleReviews(ctx.auth.userId),
           eq(aiJobs.kind, "review"),
           eq(aiJobs.reviewScope, "pull_request"),
           aiJobsAboutNoUnit(aiJobs),
@@ -731,7 +742,7 @@ export const aiRouter = createTRPCRouter({
       const job = await ctx.db.query.aiJobs.findFirst({
         where: and(
           eq(aiJobs.id, input.jobId),
-          eq(aiJobs.userId, ctx.auth.userId),
+          visibleReviews(ctx.auth.userId),
           eq(aiJobs.kind, "review"),
           isNull(aiJobs.parentJobId),
         ),
@@ -751,6 +762,7 @@ export const aiRouter = createTRPCRouter({
       ]);
       return {
         ...payload,
+        automatic: job.automatic,
         headSha: snapshot?.headSha ?? null,
         isCurrentSnapshot: currentSnapshot?.id === job.snapshotId,
         totalTokens: job.totalTokens,
@@ -760,16 +772,24 @@ export const aiRouter = createTRPCRouter({
   reviewStatus: protectedProcedure
     .input(aiJobLookupSchema.pick({ pullRequestId: true }))
     .query(async ({ ctx, input }) => {
-      // The whole row, deliberately: `deepReviewTerminalState` and
-      // `runFailureClass` are what let the UI distinguish a complete run from
-      // a partial or failed one, and a narrowing column list is exactly how
-      // they would be dropped. Children never match — they are `review_file`
+      // The whole row but its cost and allowance, which concern only the person
+      // it runs as:
+      // `deepReviewTerminalState` and `runFailureClass` are what let the UI
+      // distinguish a complete run from a partial or failed one, and a
+      // narrowing column list is exactly how they would be dropped. Children never match — they are `review_file`
       // and `review_survey`, not `review`.
       return (
         (await ctx.db.query.aiJobs.findFirst({
+          columns: {
+            actualMicroUsd: false,
+            reservedInputTokens: false,
+            reservedMicroUsd: false,
+            reservedOutputTokens: false,
+            workflowStartToken: false,
+          },
           where: and(
             eq(aiJobs.pullRequestId, input.pullRequestId),
-            eq(aiJobs.userId, ctx.auth.userId),
+            visibleReviews(ctx.auth.userId),
             eq(aiJobs.kind, "review"),
             eq(aiJobs.reviewScope, "pull_request"),
             isNull(aiJobs.parentJobId),

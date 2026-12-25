@@ -17,6 +17,13 @@ vi.mock("~/server/review/review-checks", () => ({
   reviewCheckResultsOf: async () => [],
 }));
 
+const published = vi.hoisted(() => new Map<string, string>());
+
+vi.mock("~/server/review/deep/review-lineage", () => ({
+  /** Names the seeded comments the findings are published in. */
+  publishedComments: async () => published,
+}));
+
 const workspaceId = "00000000-0000-4000-8000-0000000000aa";
 const parentJobId = "00000000-0000-4000-8000-0000000000bb";
 const childJobId = "00000000-0000-4000-8000-0000000000cc";
@@ -132,10 +139,8 @@ function createReadDb(state: {
     startLine: number | null;
     endLine: number | null;
   }[];
-  /** The published comments of this run, already filtered as the query is. */
-  comments?: { aiFindingIndex: number | null }[];
 }) {
-  const reads = { comments: 0, findings: 0, locations: 0 };
+  const reads = { findings: 0, locations: 0 };
   const db = {
     query: {
       aiReviewItems: {
@@ -161,13 +166,6 @@ function createReadDb(state: {
           // `position` orders the read without joining the payload, so the
           // double drops it exactly as the query's `columns` does.
           return rows.map(({ position: _position, ...row }) => row);
-        },
-      },
-      reviewComments: {
-        /** Returns this run's published comments, counting the read. */
-        findMany: async () => {
-          reads.comments += 1;
-          return state.comments ?? [];
         },
       },
     },
@@ -438,9 +436,9 @@ describe("deep review read path", () => {
     const run = await deepReviewRunPayload(db, job);
 
     expect(run.findings).toEqual([]);
-    // Comments and settled findings key off the job alone, so both are read
-    // next to the coverage rather than behind findings the plan never made.
-    expect(reads).toEqual({ comments: 1, findings: 1, locations: 0 });
+    // Settled findings key off the job alone, so they are read next to the
+    // coverage rather than behind findings the plan never made.
+    expect(reads).toEqual({ findings: 1, locations: 0 });
     expect(run.terminalState).toBe("partial");
   });
 
@@ -464,29 +462,13 @@ describe("deep review read path", () => {
         await finding({ id: "f-unranked", orderIndex: null }),
       ],
       locations: [],
-      comments: [{ aiFindingIndex: 1 }],
     });
+    published.set("f-beta", "comment");
 
     const run = await deepReviewRunPayload(db, job);
 
+    published.clear();
     expect(run.publishedFindingIds).toEqual(["f-beta"]);
-  });
-
-  it("leaves an unranked finding out of the published set", async () => {
-    // `aiFindingIndex` is nullable for a hand-written comment, and `orderIndex`
-    // is null until finalize, so neither null may match the other.
-    const { db } = createReadDb({
-      items: [
-        item({ id: "item-alpha", path: "src/alpha.ts", state: "completed" }),
-      ],
-      findings: [await finding({ id: "f-unranked", orderIndex: null })],
-      locations: [],
-      comments: [{ aiFindingIndex: null }],
-    });
-
-    const run = await deepReviewRunPayload(db, job);
-
-    expect(run.publishedFindingIds).toEqual([]);
   });
 });
 

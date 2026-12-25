@@ -16,6 +16,7 @@ const state = vi.hoisted(() => ({
   },
   run: {
     jobId: "run-1",
+    automatic: false,
     status: "running",
     terminalState: null as string | null,
     createdAt: new Date(),
@@ -49,6 +50,7 @@ vi.mock("~/trpc/react", () => ({
           data: [
             {
               id: "run-1",
+              automatic: state.run.automatic,
               status: state.run.status,
               createdAt: state.run.createdAt,
             },
@@ -69,6 +71,7 @@ afterEach(() => {
   state.status.isLoading = false;
   state.status.isError = false;
   state.status.data.status = "running";
+  state.run.automatic = false;
   state.run.status = "running";
   state.run.terminalState = null;
   state.configuration = { mode: "on_demand", ready: true };
@@ -107,6 +110,21 @@ describe("persisted AI review dialog", () => {
       }),
     ).toBeVisible();
     expect(state.mutate).not.toHaveBeenCalled();
+  });
+  it("says which reviews everyone in the workspace sees", () => {
+    const shared = /shared with everyone in the workspace/;
+    const view = render(
+      <AiReviewStatusDialog pullRequestId="pr-1" onClose={() => {}} />,
+    );
+    expect(screen.queryByText(shared)).toBeNull();
+    state.run.automatic = true;
+    view.rerender(
+      <AiReviewStatusDialog pullRequestId="pr-1" onClose={() => {}} />,
+    );
+    expect(screen.getByText(shared)).toBeVisible();
+    expect(screen.getByRole("option")).toHaveTextContent(
+      /· Auto · reviewing…$/,
+    );
   });
   it("sends the reviewer to AI settings instead of starting without a model", () => {
     state.configuration = { mode: "on_demand", ready: false };

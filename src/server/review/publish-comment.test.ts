@@ -5,11 +5,16 @@ const mocks = vi.hoisted(() => ({
   holdPublishedSnapshots: vi.fn(),
   providerScopeForUnit: vi.fn(),
   deepReviewFindingForPublication: vi.fn(),
+  publishedComments: vi.fn(async () => new Map<string, string>()),
   snapshotFileSources: vi.fn(),
 }));
 
 vi.mock("~/server/review/deep/payload", () => ({
   deepReviewFindingForPublication: mocks.deepReviewFindingForPublication,
+}));
+
+vi.mock("~/server/review/deep/review-lineage", () => ({
+  publishedComments: mocks.publishedComments,
 }));
 
 vi.mock("~/server/storage/snapshot-file-sources", () => ({
@@ -183,6 +188,7 @@ describe("publishReviewComment", () => {
       provider: "github" | "azure_devops",
       options: {
         failedAttemptBody?: string;
+        failedAttemptBy?: string;
         line?: number;
         relatedRanges?: Array<{ startLine: number; endLine: number }>;
       } = {},
@@ -192,6 +198,7 @@ describe("publishReviewComment", () => {
         status: "publishing",
         publicationLeaseToken: "lease",
         publishedAs: "workspace",
+        userId: options.failedAttemptBy ?? userId,
         body: options.failedAttemptBody,
       };
       const db = {
@@ -309,11 +316,54 @@ describe("publishReviewComment", () => {
       expect(request.body).toContain("Suggested change:");
     });
 
+    it("is not posted again from another review that reports it", async () => {
+      mocks.publishedComments.mockResolvedValueOnce(
+        new Map([["finding-1", publishedComment.id]]),
+      );
+      await expect(
+        publishReviewComment(
+          {
+            query: {
+              aiJobs: { findFirst: async () => completedJob },
+              reviewComments: { findFirst: async () => publishedComment },
+            },
+          } as never,
+          "reviewer-two",
+          {
+            unitId: scope.unitId,
+            line: 2,
+            aiJobId: jobId,
+            aiFindingId: "finding-1",
+          },
+        ),
+      ).resolves.toBe(publishedComment);
+      expect(mocks.providerForReviewerWrite).not.toHaveBeenCalled();
+    });
+
     it("records the text a retry posts", async () => {
       await publishFinding("github", { failedAttemptBody: "First attempt" });
       expect(recordedChanges).toHaveBeenCalledWith({
         body: "**Title**\n\nBody\n\n```suggestion\nlet ab;\n```",
+        publishedAs: "workspace",
+        userId,
       });
+    });
+
+    it("posts and records a retry as the person who made it", async () => {
+      await publishFinding("github", {
+        failedAttemptBody: "First attempt",
+        failedAttemptBy: "reviewer-two",
+      });
+      // The identity of the first attempt belongs to somebody else.
+      expect(mocks.providerForReviewerWrite).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.anything(),
+        userId,
+        undefined,
+      );
+      expect(recordedChanges).toHaveBeenCalledWith(
+        expect.objectContaining({ userId }),
+      );
     });
 
     it("leaves the stored text alone when the first attempt posts", async () => {

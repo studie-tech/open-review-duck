@@ -15,6 +15,7 @@ import {
   type ReviewCheckOutcome,
 } from "~/lib/review-check";
 import type { db as database } from "~/server/db";
+import { visibleReviews } from "~/server/review/visible-reviews";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
 import { requireWorkspaceMembership } from "~/server/workspaces/access";
 import { queueMergeCheck, updateRepositoryMergeChecks } from "./merge-check";
@@ -273,8 +274,8 @@ export async function reviewCheckResultsOf(
 }
 
 /**
- * Accepts what a check found wrong in one of the reviewer's own reviews, or
- * takes that back. An accepted result no longer holds back the merge check.
+ * Accepts what a check found wrong in a review the person sees, or takes that
+ * back. An accepted result no longer holds back the merge check.
  */
 export async function acceptReviewCheckResult(
   db: Database,
@@ -290,7 +291,7 @@ export async function acceptReviewCheckResult(
     .where(
       and(
         eq(reviewCheckResults.id, input.resultId),
-        eq(aiJobs.userId, input.userId),
+        visibleReviews(input.userId),
       ),
     );
   if (!found) throw new TRPCError({ code: "NOT_FOUND" });

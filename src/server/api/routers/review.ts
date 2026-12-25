@@ -196,6 +196,7 @@ import {
   uploadCommentImage,
   uploadCommentImageSchema,
 } from "~/server/review/upload-comment-image";
+import { visibleReviews } from "~/server/review/visible-reviews";
 import {
   assignProviderThreadsToUnits,
   hasNewProviderActivity,
@@ -2245,7 +2246,7 @@ export const reviewRouter = createTRPCRouter({
           where: and(
             eq(aiJobs.pullRequestId, unit.pullRequestId),
             eq(aiJobs.snapshotId, unit.snapshotId),
-            eq(aiJobs.userId, ctx.auth.userId),
+            visibleReviews(ctx.auth.userId),
             eq(aiJobs.agentVersion, CURRENT_AI_AGENT_VERSION),
             eq(aiJobs.kind, "review"),
             eq(aiJobs.status, "completed"),

@@ -48,8 +48,9 @@ function answering(
 }
 
 /** Starts a review of the fixture's newest revision. */
-async function startReview() {
+async function startReview(automatic = false) {
   const { jobId } = await createAiReviewFixture({
+    automatic,
     workspaceId,
     pullRequestId,
     snapshotId,
@@ -229,6 +230,47 @@ it("keeps what a reviewer accepted while it comes out the same", async () => {
   await expect(reviewCheckResultsOf(db, second.id)).resolves.toMatchObject([
     { outcome: "failed", accepted: true },
     { outcome: "inconclusive", accepted: false },
+  ]);
+});
+
+it("follows the shared review, and what was accepted beside it", async () => {
+  generate.mockResolvedValue(
+    answering(
+      { id: "1", outcome: "failed", explanation: "No entry." },
+      { id: "2", outcome: "failed", explanation: "No tests." },
+    ),
+  );
+  /** Accepts one of a review's results, or takes that back. */
+  async function accept(jobId: string, index: number, accepted: boolean) {
+    const results = await reviewCheckResultsOf(db, jobId);
+    await acceptReviewCheckResult(db, {
+      accepted,
+      resultId: results[index]?.id ?? "",
+      userId: ownerId,
+    });
+  }
+  const shared = await startReview(true);
+  await runDeepReviewChecks(db, { review: shared, model: { generate } });
+  const personal = await startReview();
+  await accept(shared.id, 0, true);
+  await runDeepReviewChecks(db, { review: personal, model: { generate } });
+  await db
+    .update(aiJobs)
+    .set({ completedAt: new Date() })
+    .where(eq(aiJobs.id, personal.id));
+  await expect(reviewCheckResultsOf(db, personal.id)).resolves.toMatchObject([
+    { accepted: true },
+    { accepted: false },
+  ]);
+
+  // The personal review still repeats what is taken back in the shared one.
+  await accept(shared.id, 0, false);
+  await accept(personal.id, 1, true);
+  const next = await startReview(true);
+  await runDeepReviewChecks(db, { review: next, model: { generate } });
+  await expect(reviewCheckResultsOf(db, next.id)).resolves.toMatchObject([
+    { accepted: false },
+    { accepted: true },
   ]);
 });
 

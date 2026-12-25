@@ -28,6 +28,30 @@ export function aiReviewStatusLabel(
   return "AI review results";
 }
 
+/**
+ * Names one run in the list of runs, short enough for a phone.
+ *
+ * The full times are shown with the selected run, and every entry is an AI
+ * review, so neither is repeated here.
+ */
+function runOptionLabel(
+  run: Parameters<typeof aiReviewStatusLabel>[0] & {
+    createdAt: Date;
+    automatic: boolean;
+  },
+) {
+  return [
+    new Date(run.createdAt).toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    }),
+    ...(run.automatic ? ["Auto"] : []),
+    aiReviewStatusLabel(run).replace(/^AI (review )?/, ""),
+  ].join(" · ");
+}
+
 /** Opens persisted progress and previous results without starting another run. */
 export function AiReviewStatusDialog({
   pullRequestId,
@@ -159,8 +183,8 @@ export function AiReviewStatusDialog({
                   </p>
                   <p className="text-mist mt-1">
                     {active
-                      ? "You can close this dialog or leave this page. Your review will keep running, and its results will be saved here."
-                      : "Your review is saved. Open its findings below or choose an earlier run."}
+                      ? "You can close this dialog or leave this page. The review will keep running, and its results will be saved here."
+                      : "The review is saved. Open its findings below or choose an earlier run."}
                   </p>
                 </div>
                 {history.data && history.data.length > 0 && (
@@ -173,8 +197,7 @@ export function AiReviewStatusDialog({
                     >
                       {history.data.map((job) => (
                         <option key={job.id} value={job.id}>
-                          {new Date(job.createdAt).toLocaleString()} ·{" "}
-                          {aiReviewStatusLabel(job)}
+                          {runOptionLabel(job)}
                         </option>
                       ))}
                     </select>
@@ -243,6 +266,12 @@ export function AiReviewStatusDialog({
                           · {data.totalTokens?.toLocaleString() ?? 0} tokens
                           recorded
                         </p>
+                        {data.automatic && (
+                          <p>
+                            Started automatically and shared with everyone in
+                            the workspace.
+                          </p>
+                        )}
                         {!data.isCurrentSnapshot && (
                           <p>
                             This run reviewed an earlier snapshot. Its findings

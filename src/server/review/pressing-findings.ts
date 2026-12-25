@@ -3,9 +3,10 @@ import { aiJobs, aiReviewFindings, aiReviewItems } from "@/drizzle/schema";
 import type { PressingFindings } from "~/lib/next-review-action";
 import type { db as database } from "~/server/db";
 import { aiJobsAboutNoUnit } from "~/server/review/snapshot-units";
+import { visibleReviews } from "~/server/review/visible-reviews";
 
 /**
- * Counts the critical and high findings that the reviewer's latest AI review
+ * Counts the critical and high findings that the latest AI review a person sees
  * of each pull request left open, keyed by pull request. One without any is
  * absent from the result.
  */
@@ -25,7 +26,7 @@ export async function pressingFindings(
     .where(
       and(
         inArray(aiJobs.pullRequestId, [...pullRequestIds]),
-        eq(aiJobs.userId, userId),
+        visibleReviews(userId),
         eq(aiJobs.kind, "review"),
         eq(aiJobs.reviewScope, "pull_request"),
         eq(aiJobs.status, "completed"),

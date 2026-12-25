@@ -72,8 +72,9 @@ with a Slack-compatible incoming webhook, every weekday at an hour you choose.
 In the hosted app, **Settings → Team** invites teammates into your workspace
 with a link. They review with the same connections and repositories, and pull
 requests reach each inbox by the repository's intake: every open one reaches
-everyone, assigned ones reach the people they are assigned to. Sign-offs, AI
-reviews, and AI usage stay personal.
+everyone, assigned ones reach the people they are assigned to. Automatic AI
+reviews are shared. Sign-offs, the AI reviews you start, and AI usage stay
+personal.
 
 Use the hosted app at [reviewduck.ai](https://reviewduck.ai), or run the local
 appliance below.
@@ -249,7 +250,10 @@ They also set how severe a finding has to be for reviews to report it.
 Each repository can turn on automatic AI reviews in its settings. ReviewDuck
 then reviews every new revision it prepares, without waiting for someone to open
 the pull request. Drafts wait until they are ready, and after five automatic
-reviews in a row a pull request waits until you start one yourself.
+reviews in a row a pull request waits until someone starts one. Everyone in the
+workspace sees an automatic review and can post, dismiss, or restore its
+findings. A review you start yourself is yours alone, and the next automatic
+review picks up only the findings you posted from it.
 
 Two more settings decide what a finished review posts to the pull request:
 findings can be published as inline comments, and a summary comment can list

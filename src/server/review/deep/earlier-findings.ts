@@ -1,14 +1,13 @@
 import "server-only";
 
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, lt, ne } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne, type SQL, sql } from "drizzle-orm";
 import {
   aiJobs,
   aiReviewFindingLocations,
   aiReviewFindings,
   aiReviewItems,
   repositoryLearnings,
-  reviewComments,
   reviewUnitVersions,
 } from "@/drizzle/schema";
 import { mapWithLimit } from "~/lib/concurrency";
@@ -17,7 +16,6 @@ import {
   loadAiPromptBodies,
 } from "~/server/ai/prompt-store";
 import type { db as database } from "~/server/db";
-import { aiJobsAboutNoUnit } from "~/server/review/snapshot-units";
 import { openVaultSecret, sealVaultSecret } from "~/server/security/vault";
 import { type AnchorResult, resolveAnchor } from "./anchor";
 import { createDeepReviewContext, type DeepReviewContext } from "./context";
@@ -26,6 +24,11 @@ import {
   type DeepReviewFindingContent,
   openDeepReviewFindingContent,
 } from "./payload";
+import {
+  finishedReviews,
+  loadFindingsToFollow,
+  unclaimedFinding,
+} from "./review-lineage";
 import {
   deepReviewValidationModel,
   findingText,
@@ -43,9 +46,6 @@ type FindingLocation = typeof aiReviewFindingLocations.$inferSelect & {
 /** How many files are followed up at once. */
 const FILE_CONCURRENCY = 4;
 const MAX_SOURCE_BYTES = 512_000;
-
-/** The outcomes that leave a review behind whose findings can be followed. */
-const FINISHED_STATES = ["complete", "partial", "failed"] as const;
 
 /** A finding with its wording and the code it quotes. */
 interface ReadableFinding {
@@ -71,32 +71,17 @@ export interface EarlierFindingsResult {
 }
 
 /**
- * Finds a reviewer's last finished review of a pull request.
- *
- * `before` limits it to the reviews that started before another one, whichever
- * revision they read: a second review of one revision follows the first.
+ * Finds the last finished review of a pull request among `reviews`.
  */
 export async function lastFinishedReview(
   db: Database,
   scope: {
     pullRequestId: string;
-    userId: string;
-    before?: { id: string; createdAt: Date };
+    reviews: SQL | undefined;
   },
 ) {
   return db.query.aiJobs.findFirst({
-    where: and(
-      eq(aiJobs.pullRequestId, scope.pullRequestId),
-      eq(aiJobs.userId, scope.userId),
-      eq(aiJobs.kind, "review"),
-      eq(aiJobs.reviewScope, "pull_request"),
-      eq(aiJobs.status, "completed"),
-      inArray(aiJobs.deepReviewTerminalState, [...FINISHED_STATES]),
-      isNull(aiJobs.parentJobId),
-      aiJobsAboutNoUnit(aiJobs),
-      scope.before && lt(aiJobs.createdAt, scope.before.createdAt),
-      scope.before && ne(aiJobs.id, scope.before.id),
-    ),
+    where: and(finishedReviews(scope.pullRequestId), scope.reviews),
     orderBy: [desc(aiJobs.createdAt)],
   });
 }
@@ -453,6 +438,7 @@ async function carriedFinding(
       anchorAmbiguous: anchor.ambiguous,
       unitVersionId: unitId,
       reportedBefore: true,
+      earlierFindingId: finding.id,
       dismissal: finding.dismissal,
     } satisfies typeof aiReviewFindings.$inferInsert,
     locations: await carriedLocations(context, id, entry),
@@ -460,7 +446,7 @@ async function carriedFinding(
 }
 
 /**
- * Follows the findings of the previous review into this one.
+ * Follows the findings of the reviews before this one into it.
  *
  * A defect that is still there becomes a finding of this review, whether or not
  * its agents mentioned it again, and keeps the comment it was published in. One
@@ -468,6 +454,9 @@ async function carriedFinding(
  * without a verdict as outdated. It runs before the review is finalized, so
  * what it carries over is ranked, counted and published like everything else.
  * A dismissed finding is carried over as dismissed while its code is there.
+ *
+ * A review somebody started copies a shared finding that still stands, which
+ * leaves the finding itself to the next automatic review.
  */
 export async function followUpEarlierFindings(
   db: Database,
@@ -485,45 +474,38 @@ export async function followUpEarlierFindings(
   ) {
     return result;
   }
-  const previous = await lastFinishedReview(db, {
-    pullRequestId: job.pullRequestId,
-    userId: job.userId,
-    before: job,
-  });
-  if (!previous) return result;
-  const pending = (await standingFindings(db, previous.id)).filter(
-    ({ followUpJobId }) => followUpJobId === null,
-  );
-  if (pending.length === 0) return result;
+  const [pending, reports] = await Promise.all([
+    loadFindingsToFollow(db, job),
+    standingFindings(db, job.id),
+  ]);
+  // A repeated step has nothing left to do once the first one was recorded.
+  if (
+    pending.length === 0 ||
+    reports.some(({ earlierFindingId }) => earlierFindingId !== null)
+  ) {
+    return result;
+  }
 
-  const [items, comments, earlier, later, reported, prompts, context] =
-    await Promise.all([
+  const [items, earlier, later, reported, prompts, context] = await Promise.all(
+    [
       db
         .select({ item: aiReviewItems, childJob: aiJobs })
         .from(aiReviewItems)
         .innerJoin(aiJobs, eq(aiReviewItems.childJobId, aiJobs.id))
         .where(eq(aiReviewItems.parentJobId, job.id)),
-      db.query.reviewComments.findMany({
-        columns: { id: true, aiFindingIndex: true },
-        where: and(
-          eq(reviewComments.aiJobId, previous.id),
-          eq(reviewComments.status, "published"),
-        ),
-      }),
       readable(db, pending),
-      standingFindings(db, job.id).then((found) => readable(db, found)),
+      readable(db, reports),
       reportedUnits(
         db,
         pending.map(({ unitVersionId }) => unitVersionId),
       ),
       loadAiPromptBodies(db),
       createDeepReviewContext(db, { job }),
-    ]);
-  const itemByPath = new Map(items.map((row) => [row.item.path, row]));
-  const commentByIndex = new Map(
-    comments.map(({ id, aiFindingIndex }) => [aiFindingIndex, id]),
+    ],
   );
+  const itemByPath = new Map(items.map((row) => [row.item.path, row]));
   const earlierByPath = Map.groupBy(earlier, ({ finding }) => finding.path);
+  const reviewOf = new Map(pending.map(({ id, reviewId }) => [id, reviewId]));
   const outcomes = new Map<string, FollowUp>();
   const carried = new Map<string, Awaited<ReturnType<typeof carriedFinding>>>();
   await mapWithLimit(
@@ -542,21 +524,41 @@ export async function followUpEarlierFindings(
         reported,
         judge: options.judge,
       });
+      const copies: { reviewId?: string; copy: ReadableFinding }[] = [];
       for (const entry of entries) {
-        const outcome = settled.get(entry.finding.id);
+        const { id } = entry.finding;
+        const outcome = settled.get(id);
         if (!outcome) continue;
-        outcomes.set(entry.finding.id, outcome);
+        outcomes.set(id, outcome);
         if (!("anchor" in outcome)) continue;
-        carried.set(
-          entry.finding.id,
-          await carriedFinding(
-            context,
-            job,
-            { itemId: row.item.id, childJobId: row.childJob.id },
-            entry,
-            outcome,
-          ),
+        const reviewId = reviewOf.get(id);
+        // Reviews that ran apart may each have reported the defect.
+        const same = copies.find(
+          (other) =>
+            other.reviewId !== reviewId &&
+            (entry.finding.dismissal || other.copy.finding.dismissal
+              ? hasSameTitle(entry, other.copy)
+              : namesSameDefect(entry, outcome.anchor, other.copy)),
         );
+        if (same) {
+          outcomes.set(id, {
+            state: "open",
+            repeatedAs: same.copy.finding.id,
+          });
+          continue;
+        }
+        const copy = await carriedFinding(
+          context,
+          job,
+          { itemId: row.item.id, childJobId: row.childJob.id },
+          entry,
+          outcome,
+        );
+        carried.set(id, copy);
+        copies.push({
+          reviewId,
+          copy: { ...entry, finding: { ...entry.finding, ...copy.finding } },
+        });
       }
     },
   );
@@ -565,30 +567,30 @@ export async function followUpEarlierFindings(
     for (const finding of pending) {
       // Without an outcome, its file has left the pull request.
       const outcome = outcomes.get(finding.id) ?? { state: "outdated" };
-      const commentId =
-        finding.commentId ??
-        (finding.orderIndex === null
-          ? undefined
-          : commentByIndex.get(finding.orderIndex));
-      const [claimed] = await tx
-        .update(aiReviewFindings)
-        .set({ followUp: outcome.state, followUpJobId: job.id, commentId })
-        .where(
-          and(
-            eq(aiReviewFindings.id, finding.id),
-            isNull(aiReviewFindings.followUpJobId),
-          ),
-        )
-        .returning({ id: aiReviewFindings.id });
-      if (!claimed) continue;
-      if (!finding.dismissal) result[outcome.state] += 1;
+      const { commentId, dismissal } = finding;
+      if (job.automatic || !finding.shared || outcome.state !== "open") {
+        const [claimed] = await tx
+          .update(aiReviewFindings)
+          .set({
+            followUp: outcome.state,
+            followUpJobId: job.id,
+            commentId,
+            dismissal,
+          })
+          .where(and(eq(aiReviewFindings.id, finding.id), unclaimedFinding()))
+          .returning({ id: aiReviewFindings.id });
+        if (!claimed) continue;
+      }
+      if (!dismissal) result[outcome.state] += 1;
       if ("repeatedAs" in outcome) {
         await tx
           .update(aiReviewFindings)
           .set({
             reportedBefore: true,
-            commentId,
-            dismissal: finding.dismissal,
+            // What the first record of the defect brought along stays.
+            earlierFindingId: sql`coalesce(${aiReviewFindings.earlierFindingId}, ${finding.id})`,
+            commentId: sql`coalesce(${aiReviewFindings.commentId}, ${commentId}::uuid)`,
+            dismissal: sql`coalesce(${aiReviewFindings.dismissal}, ${dismissal}::finding_dismissal)`,
           })
           .where(eq(aiReviewFindings.id, outcome.repeatedAs));
       }
@@ -608,7 +610,9 @@ export async function followUpEarlierFindings(
     // Restoring a finding in this review takes back what its dismissal in an
     // earlier one taught.
     const taught = new Set<string>();
-    for (const { dismissal, id } of pending) {
+    for (const { dismissal, dismissedId, id, shared } of pending) {
+      // A shared dismissal is taken back where everybody sees it.
+      if (shared && !job.automatic && dismissedId === id) continue;
       const outcome = outcomes.get(id);
       const successor =
         outcome && "repeatedAs" in outcome
@@ -619,7 +623,7 @@ export async function followUpEarlierFindings(
       await tx
         .update(repositoryLearnings)
         .set({ findingId: successor })
-        .where(eq(repositoryLearnings.findingId, id));
+        .where(eq(repositoryLearnings.findingId, dismissedId));
     }
   });
   return result;

@@ -52,9 +52,10 @@ export function AutomaticReviews({
           <h3 className="text-sm font-medium">Automatic AI reviews</h3>
           <p className="text-mist mt-1 text-xs leading-5">
             Review each new revision ReviewDuck prepares, before anyone opens
-            it. Drafts wait until they are ready. After{" "}
-            {AUTOMATIC_REVIEW_PAUSE_AFTER} automatic reviews in a row, a pull
-            request waits until you start one yourself.
+            it, and share the findings with everyone in the workspace. Drafts
+            wait until they are ready. After {AUTOMATIC_REVIEW_PAUSE_AFTER}{" "}
+            automatic reviews in a row, a pull request waits until someone
+            starts one.
           </p>
         </div>
         <Switch
