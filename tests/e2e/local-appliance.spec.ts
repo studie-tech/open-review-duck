@@ -50,18 +50,15 @@ test("bootstraps local provider setup and preserves the session across restart",
   ).toBeVisible();
 
   await page.goto(bootstrapUrl());
-  await expect(
-    page.getByRole("heading", { name: "Choose where to focus." }),
-  ).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
 
   await page.goto("/settings/providers");
   await expect(
     page.getByRole("heading", { name: "Code providers" }),
   ).toBeVisible();
+  await page.getByRole("button", { name: "About Code providers" }).click();
   await expect(
-    page.getByText(
-      "Access tokens are encrypted before they are stored in your local data volume.",
-    ),
+    page.getByText("Access tokens are encrypted before they are stored."),
   ).toBeVisible();
   await expect(
     page.getByRole("heading", { name: "Connect your first code provider" }),
@@ -96,14 +93,12 @@ test("bootstraps local provider setup and preserves the session across restart",
   const additionalPage = await additionalBrowser.newPage();
   await additionalPage.goto(bootstrapUrl());
   await expect(
-    additionalPage.getByRole("heading", { name: "Choose where to focus." }),
+    additionalPage.getByRole("heading", { name: "Dashboard" }),
   ).toBeVisible();
   await additionalBrowser.close();
 
   await page.goto("/dashboard");
-  await expect(
-    page.getByRole("heading", { name: "Choose where to focus." }),
-  ).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
   await page.goto("/settings/providers");
   await expect(
     page.getByRole("heading", { name: "Code providers" }),

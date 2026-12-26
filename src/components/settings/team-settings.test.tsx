@@ -147,6 +147,6 @@ it("lets a member look and leave, and nothing else", () => {
   );
   expect(
     screen.getAllByRole("button").map((button) => button.ariaLabel),
-  ).toEqual(["Leave the workspace"]);
+  ).toEqual(["About Team", "Leave the workspace"]);
   expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
 });

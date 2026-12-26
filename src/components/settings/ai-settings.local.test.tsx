@@ -113,9 +113,7 @@ describe("LocalAiSettings", () => {
   it("renders the provider and preference cards with the saved connection", () => {
     render(<LocalAiSettings initialConfiguration={localConfiguration()} />);
 
-    expect(
-      screen.getByRole("heading", { name: "AI that supports your judgment" }),
-    ).toBeVisible();
+    expect(screen.getByRole("heading", { name: "AI assistant" })).toBeVisible();
     expect(
       screen.getByRole("heading", { name: "Model provider" }),
     ).toBeVisible();

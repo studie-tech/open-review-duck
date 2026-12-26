@@ -3,15 +3,14 @@ import {
   achievementStatsGridClassName,
 } from "~/components/dashboard/achievements-layout";
 import { PageContainer } from "~/components/page-container";
+import { PageHeaderSkeleton } from "~/components/page-header";
 import { Skeleton } from "~/components/ui/skeleton";
 
 /** Shows the achievements placeholder while gamification data loads. */
 export default function AchievementsLoading() {
   return (
     <PageContainer className="@container/achievements">
-      <Skeleton className="h-3 w-28" />
-      <Skeleton className="mt-4 h-9 w-72 max-w-full" />
-      <Skeleton className="mt-3 h-4 w-96 max-w-full" />
+      <PageHeaderSkeleton />
       <div className={achievementStatsGridClassName}>
         {["streak", "experience", "units"].map((stat) => (
           <Skeleton

@@ -6,6 +6,7 @@ import {
   achievementStatsGridClassName,
 } from "~/components/dashboard/achievements-layout";
 import { PageContainer } from "~/components/page-container";
+import { PageHeader } from "~/components/page-header";
 import { hydratedQueryOptions } from "~/lib/hydration-clock";
 import { api, type RouterOutputs } from "~/trpc/react";
 
@@ -208,16 +209,16 @@ export function AchievementsContent({
 
   return (
     <PageContainer className="@container/achievements">
-      <p className="text-lime text-xs font-semibold tracking-[.18em] uppercase">
-        Progress
-      </p>
-      <h1 className="font-editorial mt-3 text-4xl font-medium tracking-[-.04em]">
-        Build a review practice
-      </h1>
-      <p className="text-mist mt-2 text-sm">
-        Rewards recognize careful attention—not speed, volume, or rubber
-        stamping.
-      </p>
+      <PageHeader
+        title="Achievements"
+        about={
+          <p>
+            See your review streak, your experience points and the milestones
+            you have reached. They reward careful reading, not how fast or how
+            much you review.
+          </p>
+        }
+      />
 
       <section
         aria-label="Review statistics"

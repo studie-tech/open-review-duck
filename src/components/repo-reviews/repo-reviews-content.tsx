@@ -37,6 +37,7 @@ import {
 import { usePendingNavigation } from "~/components/navigation-progress";
 import { useRegisterPageCommands } from "~/components/page-command-center";
 import { PageContainer } from "~/components/page-container";
+import { PageHeader } from "~/components/page-header";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { ConfirmationDialog } from "~/components/ui/confirmation-dialog";
@@ -281,25 +282,27 @@ export function RepoReviewsContent({
 
   return (
     <PageContainer>
-      <header className="mb-8 flex flex-col gap-5 xl:flex-row xl:items-end xl:justify-between">
-        <div>
-          <div className="mb-3 flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.2em] text-lime">
-            <BookOpenCheck className="size-4" />
-            Living repository knowledge
-          </div>
-          <h1 className="text-3xl font-semibold tracking-tight text-cloud sm:text-4xl">
-            Repo reviews
-          </h1>
-          <p className="mt-2 max-w-2xl text-sm leading-6 text-mist">
-            Read a codebase once, keep up with what changed, and run focused
-            audits without losing your place.
-          </p>
-        </div>
-        <Button onClick={() => setAddOpen(true)}>
+      <PageHeader
+        title="Repo reviews"
+        about={
+          <>
+            <p>Add a branch of a repository, and you can:</p>
+            <ul>
+              <li>
+                Read its code part by part and sign off what you have read. When
+                the code changes, only the affected parts need reading again.
+              </li>
+              <li>Run an AI audit to look for problems in the whole branch.</li>
+              <li>Check the code against rules you choose.</li>
+            </ul>
+          </>
+        }
+      >
+        <Button className="w-full sm:w-auto" onClick={() => setAddOpen(true)}>
           <Plus className="size-4" /> Add repository
           <ShortcutHint shortcut={cockpitShortcuts.addRepository} />
         </Button>
-      </header>
+      </PageHeader>
 
       {monitors.length === 0 ? (
         <EmptyState

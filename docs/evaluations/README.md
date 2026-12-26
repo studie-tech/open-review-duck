@@ -1,6 +1,6 @@
-# Reviewer lab
+# Evaluations
 
-Reviewer lab lives at `/evaluations`. The sidebar entry and “Save to evals” links appear for everyone in a local installation and for platform administrators (`users.isAdmin`) on SaaS. Every evaluation API read and write independently enforces the same gate. Workspace membership or ownership alone does not grant SaaS access. Datasets remain workspace-scoped, including for platform administrators.
+Evaluations live at `/evaluations`. The sidebar entry and “Save to evals” links appear for everyone in a local installation and for platform administrators (`users.isAdmin`) on SaaS. Every evaluation API read and write independently enforces the same gate. Workspace membership or ownership alone does not grant SaaS access. Datasets remain workspace-scoped, including for platform administrators.
 
 ## Workflow
 

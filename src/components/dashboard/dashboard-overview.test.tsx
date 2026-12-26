@@ -131,9 +131,7 @@ describe("DashboardOverview", () => {
       />,
     );
 
-    expect(
-      screen.getByRole("heading", { name: "Choose where to focus." }),
-    ).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Dashboard" })).toBeVisible();
     expect(screen.getByText("2 items need your attention")).toBeVisible();
     expect(
       screen.getByText("1 pull request and 1 monitored repository."),

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
 import { PageContainer } from "~/components/page-container";
+import { PageHeader } from "~/components/page-header";
 import {
   AiPreferencesForm,
   useAiPreferenceDraft,
@@ -412,20 +413,21 @@ export function LocalAiSettings({
 
   return (
     <PageContainer>
-      <div className="flex flex-col justify-between gap-6 sm:flex-row sm:items-end">
-        <div className="min-w-0">
-          <p className="text-violet text-xs font-semibold tracking-[.18em] uppercase">
-            AI assistant
-          </p>
-          <h1 className="font-editorial mt-2 text-3xl font-medium tracking-[-.04em] sm:text-4xl">
-            AI that supports your judgment
-          </h1>
-          <p className="text-mist mt-2 max-w-2xl text-sm leading-6">
-            Explanations and reviews run in a scoped, isolated workspace. Source
-            files are treated as untrusted input and provider credentials are
-            only used for model requests.
-          </p>
-        </div>
+      <PageHeader
+        title="AI assistant"
+        about={
+          <>
+            <p>
+              Connect the AI model that explains and reviews code, and choose
+              when it runs.
+            </p>
+            <p>
+              It works in an isolated workspace, and your key is only used to
+              call the model.
+            </p>
+          </>
+        }
+      >
         {savedConfiguration ? (
           <Badge className="border-violet/25 bg-violet/10 text-violet w-fit max-w-full shrink-0 [overflow-wrap:anywhere] sm:max-w-sm">
             {savedProviderName} · {savedConfiguration.model}
@@ -435,9 +437,9 @@ export function LocalAiSettings({
             No provider saved
           </Badge>
         )}
-      </div>
+      </PageHeader>
 
-      <div className="@container mt-8">
+      <div className="@container">
         <div className="grid items-start gap-4 @5xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
           <section
             aria-labelledby="ai-provider-heading"

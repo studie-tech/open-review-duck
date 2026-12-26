@@ -1372,7 +1372,7 @@ describe("PullRequestsContent", () => {
     );
 
     expect(
-      screen.getByRole("heading", { name: "What needs your attention." }),
+      screen.getByRole("heading", { name: "Pull requests" }),
     ).toBeVisible();
     expect(
       screen.queryByText(/Continue an active review first/i),
