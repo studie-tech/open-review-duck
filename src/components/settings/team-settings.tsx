@@ -4,6 +4,7 @@ import { Check, Copy, Link2, LogOut, UserMinus } from "lucide-react";
 import { type FormEvent, useId, useState } from "react";
 import { toast } from "sonner";
 import { PageContainer } from "~/components/page-container";
+import { PageHeader } from "~/components/page-header";
 import { Button } from "~/components/ui/button";
 import { ConfirmationDialog } from "~/components/ui/confirmation-dialog";
 import { userFacingErrorMessage } from "~/lib/user-facing-error";
@@ -43,27 +44,26 @@ export function TeamSettings({ initialTeam }: { initialTeam: Team }) {
   const refresh = () => utils.team.current.invalidate();
   return (
     <PageContainer className="@container/team">
-      <p className="text-lime text-xs font-semibold tracking-[.18em] uppercase">
-        Settings
-      </p>
-      <h1 className="font-editorial mt-3 text-4xl font-medium tracking-[-.04em]">
-        Team
-      </h1>
-      <p className="text-mist mt-2 max-w-2xl text-sm leading-6">
-        Everyone here shares this workspace's connections, repositories, and AI
-        settings. Automatic AI reviews are shared too. Sign-offs, the AI reviews
-        you start, and AI usage stay personal.
-      </p>
+      <PageHeader
+        title="Team"
+        about={
+          <p>
+            {team.administrator
+              ? "Invite people to this workspace, choose what each of them may change, and rename the workspace."
+              : "See who works in this workspace, and leave it if you no longer need it. Its administrators invite and remove people."}
+          </p>
+        }
+      />
       <div
         className={cn(
-          "mt-9 grid items-start gap-5",
+          "grid grid-cols-1 items-start gap-5",
           team.administrator &&
             "@min-[60rem]/team:grid-cols-[minmax(0,3fr)_minmax(20rem,2fr)]",
         )}
       >
         <MemberList team={team} onChanged={refresh} />
         {team.administrator && (
-          <div className="grid gap-5">
+          <div className="grid grid-cols-1 gap-5">
             <Invitations team={team} onChanged={refresh} />
             <WorkspaceName name={team.name} onChanged={refresh} />
           </div>
@@ -104,6 +104,11 @@ function MemberList({
       <h2 id="team-members" className="text-lg font-semibold break-words">
         {team.name}
       </h2>
+      <p className="text-mist mt-1 max-w-2xl text-sm leading-6">
+        Everyone here shares this workspace's connections, repositories, and AI
+        settings. Automatic AI reviews are shared too. Sign-offs, the AI reviews
+        you start, and AI usage stay personal.
+      </p>
       <ul className="mt-4 divide-y divide-line">
         {team.members.map((member) => {
           const self = member.userId === team.viewerId;

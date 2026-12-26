@@ -1,15 +1,10 @@
 "use client";
 
-import {
-  FlaskConical,
-  Pencil,
-  Plus,
-  Trash2,
-  TriangleAlert,
-} from "lucide-react";
+import { Pencil, Plus, Trash2, TriangleAlert } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { PageContainer } from "~/components/page-container";
+import { PageHeader } from "~/components/page-header";
 import { Button } from "~/components/ui/button";
 import { ConfirmationDialog } from "~/components/ui/confirmation-dialog";
 import { plural } from "~/lib/evaluation-rules";
@@ -223,37 +218,27 @@ export function Evaluations({
 
   return (
     <PageContainer className="min-w-0 space-y-6">
-      <header className="mb-8 flex flex-col gap-5 sm:flex-row sm:items-start sm:justify-between">
-        <div className="min-w-0">
-          <div className="mb-3 flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.2em] text-lime">
-            <FlaskConical className="size-4 shrink-0" aria-hidden="true" />
-            Evaluations
-          </div>
-          <h1 className="text-3xl font-semibold tracking-tight text-cloud sm:text-4xl">
-            Reviewer lab
-          </h1>
-          <p className="mt-2 max-w-2xl text-sm leading-6 text-mist">
-            Build datasets, test prompts, compare results.
-          </p>
-        </div>
-        {!onboarding && (
-          <details className="relative shrink-0 self-start text-xs text-mist">
-            <Button asChild variant="secondary" size="sm">
-              <summary className="cursor-pointer">How it works</summary>
-            </Button>
-            <ol className="absolute left-0 z-10 mt-2 w-80 max-w-[calc(100vw-2.5rem)] space-y-2 rounded-xl border border-line bg-surface p-4 leading-5 shadow-lg sm:left-auto sm:right-0 sm:max-w-[calc(100vw-4rem)]">
-              {steps.map((step, index) => (
-                <li key={step.title}>
-                  <strong className="text-cloud">
-                    {index + 1}. {step.title}.
-                  </strong>{" "}
-                  {step.body}
-                </li>
-              ))}
-            </ol>
-          </details>
-        )}
-      </header>
+      <PageHeader
+        title="Evaluations"
+        about={
+          <>
+            <p>
+              Find out how well a review prompt tells real bugs from false
+              alarms, before you use it.
+            </p>
+            {!onboarding && (
+              <ol>
+                {steps.map((step) => (
+                  <li key={step.title}>
+                    <strong className="text-cloud">{step.title}.</strong>{" "}
+                    {step.body}
+                  </li>
+                ))}
+              </ol>
+            )}
+          </>
+        }
+      />
       {datasets.error && (
         <p role="alert" className="text-coral">
           {userFacingErrorMessage(datasets.error)}

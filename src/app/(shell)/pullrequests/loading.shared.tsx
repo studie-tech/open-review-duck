@@ -1,4 +1,5 @@
 import { PageContainer } from "~/components/page-container";
+import { PageHeaderSkeleton } from "~/components/page-header";
 import { Skeleton } from "~/components/ui/skeleton";
 
 /**
@@ -11,17 +12,11 @@ import { Skeleton } from "~/components/ui/skeleton";
 export default function PullRequestsLoading() {
   return (
     <PageContainer>
-      <div className="flex flex-col justify-between gap-6 sm:flex-row sm:items-end">
-        <div className="w-full max-w-xl">
-          <Skeleton className="h-3 w-28" />
-          <Skeleton className="mt-4 h-9 w-80 max-w-full" />
-        </div>
-        <div className="flex shrink-0 gap-2">
-          <Skeleton className="h-11 w-28" />
-          <Skeleton className="h-11 w-40" />
-        </div>
-      </div>
-      <section className="@container/inbox mt-8">
+      <PageHeaderSkeleton>
+        <Skeleton className="h-11 w-28" />
+        <Skeleton className="h-11 w-40" />
+      </PageHeaderSkeleton>
+      <section className="@container/inbox">
         <div className="grid items-start gap-4 @4xl/inbox:grid-cols-[15rem_minmax(0,1fr)]">
           <div className="bg-surface/55 grid grid-cols-[repeat(auto-fit,minmax(6.5rem,1fr))] gap-1 rounded-2xl border border-line p-1.5 @4xl/inbox:flex @4xl/inbox:flex-col @4xl/inbox:gap-2 @4xl/inbox:p-3">
             <Skeleton className="hidden h-2.5 w-16 @4xl/inbox:block" />

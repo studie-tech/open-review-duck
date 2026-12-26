@@ -2,7 +2,7 @@
 
 ## Full-width layout alignment
 
-Evaluations uses the shared `PageContainer`, including its full-width layout and responsive page padding. Its heading follows the Repo reviews hierarchy, and the guide uses the shared secondary button styling in normal header flow so it cannot overlap the title. Dataset creation, cases, the case editor, prompt composition and results all inherit the same container.
+Evaluations uses the shared `PageContainer`, including its full-width layout and responsive page padding. Its heading uses the shared `PageHeader`, which keeps the guide behind the button beside the title. Dataset creation, cases, the case editor, prompt composition and results all inherit the same container.
 
 Fixture-rendered component previews were checked at 320, 768, 1440 and 2330 pixels: all five views filled the available width without document overflow. The expanded guide also fit at 320 pixels. TypeScript and the scoped Biome checks passed. The existing end-to-end workflow now includes an ultrawide viewport and checks the main container against its available width; the provider-backed workflow was not rerun for this layout change.
 

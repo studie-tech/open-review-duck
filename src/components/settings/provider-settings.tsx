@@ -16,6 +16,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { PageContainer } from "~/components/page-container";
+import { PageHeader } from "~/components/page-header";
 import { ConnectionDetail } from "~/components/settings/connection-detail";
 import {
   type Connection,
@@ -469,22 +470,32 @@ export function ProviderSettings({
   ).length;
 
   return (
-    <PageContainer className="flex flex-col gap-6 py-6 sm:py-8 lg:h-[calc(100dvh-4rem)] lg:min-h-0">
+    <PageContainer className="flex flex-col gap-6 pb-6 sm:pb-8 lg:h-[calc(100dvh-4rem)] lg:min-h-0">
       <div
         className={cn(
           "shrink-0",
           mobileDetailOpen && connections.length > 0 && "hidden md:block",
         )}
       >
-        <p className="text-lime text-xs font-semibold tracking-[.18em] uppercase">
-          Integrations
-        </p>
-        <div className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1">
-          <h1 className="font-editorial text-3xl font-medium tracking-[-.04em]">
-            Code providers
-          </h1>
+        <PageHeader
+          title="Code providers"
+          className="mb-0 sm:mb-0"
+          about={
+            <>
+              <p>
+                Connect GitHub, GitLab, Azure DevOps, or Bitbucket, and choose
+                which repositories you review here.
+              </p>
+              <p>
+                {localMode
+                  ? "Access tokens are encrypted before they are stored."
+                  : "You sign in at the provider. If your organization requires it, you can use an access token instead, which is stored encrypted."}
+              </p>
+            </>
+          }
+        >
           {connections.length > 0 && (
-            <p className="text-fog text-xs">
+            <p className="text-mist text-xs">
               {connections.length}{" "}
               {connections.length === 1 ? "connection" : "connections"} ·{" "}
               {repositories.length}{" "}
@@ -492,14 +503,14 @@ export function ProviderSettings({
               {automaticRepositoryCount} automatic
             </p>
           )}
-        </div>
-        <p className="text-mist mt-1 text-sm">
-          {!administrator
-            ? "Only this workspace's administrators can change connections and repositories. You can connect your own account under Provider identity."
-            : localMode
-              ? "Access tokens are encrypted before they are stored in your local data volume."
-              : "Use the provider's authorization flow, or connect with an encrypted access token when organization policy requires it."}
-        </p>
+        </PageHeader>
+        {!administrator && (
+          <p className="text-mist mt-2 text-sm">
+            Only this workspace's administrators can change connections and
+            repositories. You can connect your own account under Provider
+            identity.
+          </p>
+        )}
       </div>
       {/* Outside the header, which phones hide while a connection is open. */}
       {returnTo && (

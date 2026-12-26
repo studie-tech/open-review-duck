@@ -9,6 +9,7 @@ import {
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { PageContainer } from "~/components/page-container";
+import { PageHeader } from "~/components/page-header";
 import { Button } from "~/components/ui/button";
 import {
   LinkNavigationStatus,
@@ -77,18 +78,26 @@ export function SettingsOverview({
 }) {
   return (
     <PageContainer className="@container/settings">
-      <p className="text-lime text-xs font-semibold tracking-[.18em] uppercase">
-        Workspace
-      </p>
-      <h1 className="font-editorial mt-3 text-4xl font-medium tracking-[-.04em]">
-        Settings
-      </h1>
-      <p className="text-mist mt-2 max-w-2xl text-sm leading-6">
-        {localMode
-          ? "The integrations behind your review workflow: where code comes from and which model explains it."
-          : "The integrations behind your review workflow: where code comes from and how much AI assistance your plan includes."}
-      </p>
-      <div className="mt-9 grid grid-cols-1 gap-5 @min-[52rem]/settings:grid-cols-2">
+      <PageHeader
+        title="Settings"
+        about={
+          <>
+            <p>Set up how you and your workspace use ReviewDuck:</p>
+            <ul>
+              <li>Connect the places your code comes from.</li>
+              <li>
+                {localMode
+                  ? "Choose the AI model that explains and reviews code."
+                  : "See how much AI your plan includes and when it runs."}
+              </li>
+              {team && <li>See and manage your team.</li>}
+              <li>Send a daily list of waiting reviews to your team chat.</li>
+              <li>Let your coding agent read your reviews.</li>
+            </ul>
+          </>
+        }
+      />
+      <div className="grid grid-cols-1 gap-5 @min-[52rem]/settings:grid-cols-2">
         <ProviderSection
           connections={connections}
           repositories={repositories}

@@ -18,6 +18,7 @@ import { useEffect, useMemo, useRef } from "react";
 
 import { DashboardSyncPanel } from "~/components/dashboard/dashboard-panels";
 import { PageContainer } from "~/components/page-container";
+import { PageHeader } from "~/components/page-header";
 import { useLiveRepositoryProgress } from "~/components/repo-reviews/use-live-repository-progress";
 import { Button } from "~/components/ui/button";
 import {
@@ -255,25 +256,22 @@ export function DashboardOverview({
 
   return (
     <PageContainer className="@container/dashboard">
-      <header className="grid gap-8 @min-[60rem]/dashboard:grid-cols-[minmax(0,1fr)_auto] @min-[60rem]/dashboard:items-end">
-        <div>
-          <div className="flex items-center gap-2 text-xs font-semibold tracking-[.18em] text-lime uppercase">
-            <Sparkles className="size-4" /> Workspace overview
-          </div>
-          <h1 className="font-editorial mt-3 max-w-3xl text-4xl font-medium tracking-[-.045em] text-balance sm:text-5xl">
-            Choose where to focus.
-          </h1>
-          <p className="mt-3 max-w-2xl text-sm leading-6 text-mist">
-            Review proposed changes before they merge, or keep your
-            understanding of an entire repository current over time.
+      <PageHeader
+        title="Dashboard"
+        about={
+          <p>
+            See what is waiting for you: pull requests to review, and
+            repositories with new or changed code. Pick one to carry on where
+            you left off.
           </p>
-        </div>
+        }
+      >
         {setupStep ? (
           <SetupStep step={setupStep} />
         ) : (
           <div
             className={cn(
-              "flex items-start gap-3 rounded-2xl border px-4 py-3 @min-[60rem]/dashboard:max-w-md",
+              "flex w-full items-start gap-3 rounded-2xl border px-4 py-3 sm:max-w-md",
               attentionCount > 0
                 ? "border-coral/25 bg-coral/[.06]"
                 : "border-lime/25 bg-lime/[.06]",
@@ -298,13 +296,13 @@ export function DashboardOverview({
             </div>
           </div>
         )}
-      </header>
+      </PageHeader>
 
-      <div className="mt-8">
+      <div className="mb-5 empty:hidden">
         <DashboardSyncPanel synchronizing={activeSyncs.data ?? []} />
       </div>
 
-      <div className="mt-10 grid grid-cols-1 gap-5 @min-[60rem]/dashboard:grid-cols-[minmax(0,1fr)_22rem] @min-[100rem]/dashboard:grid-cols-[minmax(0,2fr)_minmax(24rem,1fr)]">
+      <div className="grid grid-cols-1 gap-5 @min-[60rem]/dashboard:grid-cols-[minmax(0,1fr)_22rem] @min-[100rem]/dashboard:grid-cols-[minmax(0,2fr)_minmax(24rem,1fr)]">
         <section
           className="grid grid-cols-1 gap-5 @min-[46rem]/dashboard:grid-cols-2 @min-[60rem]/dashboard:col-span-2 @min-[100rem]/dashboard:col-span-1"
           aria-label="Review modes"
@@ -600,7 +598,7 @@ function ReviewModeCard({
 function SetupStep({ step }: { step: SidebarGuidanceCard }) {
   const Icon = step.kind === "provider" ? PlugZap : Sparkles;
   return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-3 rounded-2xl border border-lime/25 bg-lime/[.06] px-4 py-3 @min-[60rem]/dashboard:max-w-md">
+    <div className="flex w-full flex-wrap items-center gap-x-4 gap-y-3 rounded-2xl border border-lime/25 bg-lime/[.06] px-4 py-3 sm:max-w-md">
       <div className="flex min-w-0 flex-1 basis-56 items-start gap-3">
         <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-lg bg-lime/10 text-lime">
           <Icon className="size-4" aria-hidden="true" />

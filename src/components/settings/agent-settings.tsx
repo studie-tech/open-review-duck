@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { toast } from "sonner";
 import { PageContainer } from "~/components/page-container";
+import { PageHeader } from "~/components/page-header";
 import { userFacingErrorMessage } from "~/lib/user-facing-error";
 import { api, type RouterOutputs } from "~/trpc/react";
 import { AccessTokens, CodeToCopy } from "./access-tokens";
@@ -73,17 +74,17 @@ export function AgentSettings({
   });
   return (
     <PageContainer className="@container/agents">
-      <p className="text-lime text-xs font-semibold tracking-[.18em] uppercase">
-        Settings
-      </p>
-      <h1 className="font-editorial mt-3 text-4xl font-medium tracking-[-.04em]">
-        Coding agents
-      </h1>
-      <p className="text-mist mt-2 max-w-2xl text-sm leading-6">
-        Let the agent you code with read your reviews, so you can ask it to fix
-        what was found. It connects over the Model Context Protocol (MCP).
-      </p>
-      <div className="mt-9 grid items-start gap-5 @min-[56rem]/agents:grid-cols-2">
+      <PageHeader
+        title="Coding agents"
+        about={
+          <p>
+            Let the agent you code with, such as Claude Code or Cursor, read
+            your reviews. You can then ask it to fix what was found. It connects
+            through the Model Context Protocol (MCP).
+          </p>
+        }
+      />
+      <div className="grid items-start gap-5 @min-[56rem]/agents:grid-cols-2">
         <div className="grid gap-5">
           <section
             aria-labelledby="agent-tokens"

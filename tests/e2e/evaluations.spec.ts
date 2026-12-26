@@ -57,9 +57,7 @@ test("curates cases, runs both stages, compares snapshots and handles failure", 
   )?.[0];
   if (!url) throw new Error("Bootstrap URL not found");
   await page.goto(url);
-  await expect(
-    page.getByRole("heading", { name: "Choose where to focus." }),
-  ).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
   const cookies = await context.cookies();
   const client = createTRPCClient<AppRouter>({
     links: [
@@ -84,7 +82,7 @@ test("curates cases, runs both stages, compares snapshots and handles failure", 
   await mkdir(screenshots, { recursive: true });
   await page.goto("/evaluations");
   await expect(
-    page.getByRole("heading", { name: "Reviewer lab" }),
+    page.getByRole("heading", { name: "Evaluations" }),
   ).toBeVisible();
   const onboarding = page.getByRole("heading", {
     name: "Create your first dataset",

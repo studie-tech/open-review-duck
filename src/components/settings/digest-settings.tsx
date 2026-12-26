@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { type FormEvent, useEffect, useId, useState } from "react";
 import { toast } from "sonner";
 import { PageContainer } from "~/components/page-container";
+import { PageHeader } from "~/components/page-header";
 import { Button } from "~/components/ui/button";
 import { Switch } from "~/components/ui/switch";
 import { isHttpUrl } from "~/lib/http-url";
@@ -104,17 +105,16 @@ export function DigestSettings({
 
   return (
     <PageContainer className="@container/digest">
-      <p className="text-lime text-xs font-semibold tracking-[.18em] uppercase">
-        Settings
-      </p>
-      <h1 className="font-editorial mt-3 text-4xl font-medium tracking-[-.04em]">
-        Daily digest
-      </h1>
-      <p className="text-mist mt-2 max-w-2xl text-sm leading-6">
-        Get the pull requests that wait for you in your team chat every weekday.
-        On days when nothing waits, no message is sent.
-      </p>
-      <div className="mt-9 grid items-start gap-5 @min-[56rem]/digest:grid-cols-2">
+      <PageHeader
+        title="Daily digest"
+        about={
+          <p>
+            Get a message in your team chat every weekday that lists the pull
+            requests waiting for you.
+          </p>
+        }
+      />
+      <div className="grid items-start gap-5 @min-[56rem]/digest:grid-cols-2">
         <form
           noValidate
           onSubmit={submit}
@@ -192,6 +192,9 @@ export function DigestSettings({
                 </select>
                 <TimeZoneNote timeZone={timeZone} onChange={setTimeZone} />
               </div>
+              <p className="text-mist text-xs leading-5">
+                On days when nothing waits, no message is sent.
+              </p>
             </div>
           </div>
           {save.error && (

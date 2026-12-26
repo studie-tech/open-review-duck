@@ -12,6 +12,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
 import { PageContainer } from "~/components/page-container";
+import { PageHeader } from "~/components/page-header";
 import {
   AiPreferencesForm,
   useAiPreferenceDraft,
@@ -189,33 +190,32 @@ export function SaasAiSettings({
 
   return (
     <PageContainer>
-      <div className="flex flex-col justify-between gap-6 sm:flex-row sm:items-end">
-        <div>
-          <p className="text-violet text-xs font-semibold tracking-[.18em] uppercase">
-            AI assistant
-          </p>
-          <h1 className="font-editorial mt-2 text-3xl font-medium tracking-[-.04em] sm:text-4xl">
-            Usage, preferences, and billing
-          </h1>
-          <p className="text-mist mt-2 max-w-2xl text-sm leading-6">
-            ReviewDuck manages one privacy-protected model for every account.
-            Your plan controls how many tokens you can use each month. Work that
-            is running when the allowance runs out stops there, and the
-            allowance resets at the start of each month.
-          </p>
-        </div>
-        <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row">
-          {usage.subscribed && <ManageSubscriptionButton />}
-          <Button asChild variant="secondary" className="w-full sm:w-auto">
-            <a href="#plans">
-              {usage.subscribed ? "Change plan" : "View plans"}{" "}
-              <ArrowUpRight className="size-4" />
-            </a>
-          </Button>
-        </div>
-      </div>
+      <PageHeader
+        title="AI assistant"
+        about={
+          <>
+            <p>
+              ReviewDuck provides one privacy-protected AI model for everyone,
+              so there is no model or key to set up. Here you can:
+            </p>
+            <ul>
+              <li>See how much of this month's AI allowance is used.</li>
+              <li>Choose when AI helps with your reviews.</li>
+              <li>Change or cancel your plan.</li>
+            </ul>
+          </>
+        }
+      >
+        {usage.subscribed && <ManageSubscriptionButton />}
+        <Button asChild variant="secondary" className="w-full sm:w-auto">
+          <a href="#plans">
+            {usage.subscribed ? "Change plan" : "View plans"}{" "}
+            <ArrowUpRight className="size-4" />
+          </a>
+        </Button>
+      </PageHeader>
 
-      <div className="mt-8 grid gap-4 lg:grid-cols-2 lg:items-stretch">
+      <div className="grid gap-4 lg:grid-cols-2 lg:items-stretch">
         <section
           aria-labelledby="ai-plan-usage-heading"
           className="bg-surface/70 flex h-full min-w-0 flex-col rounded-2xl border border-line p-5 sm:p-6"
@@ -232,6 +232,9 @@ export function SaasAiSettings({
                 {currentPlan.monthlyPrice
                   ? `${planTokenLimit} managed AI tokens each month for $${currentPlan.monthlyPrice} USD.`
                   : `${planTokenLimit} managed AI tokens included each month.`}
+              </p>
+              <p className="text-fog text-xs leading-5">
+                When they run out, running AI work stops.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">

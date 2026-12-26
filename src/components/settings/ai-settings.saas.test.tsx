@@ -133,7 +133,7 @@ describe("SaasAiSettings", () => {
 
     expect(
       screen.getByRole("heading", {
-        name: "Usage, preferences, and billing",
+        name: "AI assistant",
       }),
     ).toBeVisible();
     expect(screen.getByText("12,500")).toBeVisible();

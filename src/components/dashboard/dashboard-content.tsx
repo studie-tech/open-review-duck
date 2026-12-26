@@ -23,6 +23,7 @@ import { RepositoryFilter } from "~/components/dashboard/repository-filter";
 import { ReviewPreparationList } from "~/components/dashboard/review-preparation-list";
 import { UnimportedPullRequestList } from "~/components/dashboard/unimported-pull-request-list";
 import { PageContainer } from "~/components/page-container";
+import { PageHeader } from "~/components/page-header";
 import { Button } from "~/components/ui/button";
 import {
   LinkNavigationStatus,
@@ -825,49 +826,54 @@ export function PullRequestsContent({
 
   return (
     <PageContainer>
-      <div className="flex flex-col justify-between gap-6 sm:flex-row sm:items-end">
-        <div>
-          <p className="text-lime text-xs font-semibold tracking-[.18em] uppercase">
-            Review inbox
-          </p>
-          <h1 className="font-editorial mt-2 text-3xl font-medium tracking-[-.04em] sm:text-4xl">
-            What needs your attention.
-          </h1>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button
-            variant="secondary"
-            aria-label="Refresh pull requests"
-            loading={
-              unimportedPullRequests.isFetching ||
-              pullRequests.isFetching ||
-              closedHistory.isFetching
-            }
-            onClick={() => {
-              void pullRequests.refetch();
-              void closedHistory.refetch();
-              if (workView === "closed") void closedPages.refetch();
-              void unimportedPullRequests.refetch();
-              void activeSyncs.refetch();
-              void recentSyncFailures.refetch();
-            }}
-          >
-            <RefreshCw className="size-4" />
-            Refresh
-          </Button>
-          <Button asChild>
-            <Link href="/settings/providers">
-              <LinkNavigationStatus
-                idle={<Plus className="size-4" />}
-                pending={<LinkPendingSpinner />}
-              />{" "}
-              Add repository
-            </Link>
-          </Button>
-        </div>
-      </div>
+      <PageHeader
+        title="Pull requests"
+        about={
+          <>
+            <p>
+              Find the pull requests from your connected repositories, and open
+              one to review it.
+            </p>
+            <p>
+              The views show what needs your review and what you have started.
+              “Un-imported” holds pull requests that ReviewDuck has not prepared
+              for review yet.
+            </p>
+          </>
+        }
+      >
+        <Button
+          variant="secondary"
+          aria-label="Refresh pull requests"
+          loading={
+            unimportedPullRequests.isFetching ||
+            pullRequests.isFetching ||
+            closedHistory.isFetching
+          }
+          onClick={() => {
+            void pullRequests.refetch();
+            void closedHistory.refetch();
+            if (workView === "closed") void closedPages.refetch();
+            void unimportedPullRequests.refetch();
+            void activeSyncs.refetch();
+            void recentSyncFailures.refetch();
+          }}
+        >
+          <RefreshCw className="size-4" />
+          Refresh
+        </Button>
+        <Button asChild>
+          <Link href="/settings/providers">
+            <LinkNavigationStatus
+              idle={<Plus className="size-4" />}
+              pending={<LinkPendingSpinner />}
+            />{" "}
+            Add repository
+          </Link>
+        </Button>
+      </PageHeader>
 
-      <section className="@container/inbox mt-8">
+      <section className="@container/inbox">
         <div
           className={cn(
             "grid items-start gap-4",

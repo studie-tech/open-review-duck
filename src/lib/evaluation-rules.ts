@@ -1,7 +1,7 @@
 /**
  * Evaluation rules shared by the server and the browser.
  *
- * This module must not import zod: the Reviewer lab validates cases in the
+ * This module must not import zod: the Evaluations page validates cases in the
  * browser with these rules, and the server builds its schema from them.
  */
 
