@@ -7,6 +7,7 @@
  * size. The two terms are fitted from file reviews this workspace has already
  * finished; without enough of them the defaults below stand in.
  */
+import { compareReviewOrder } from "~/server/review/deep/selection";
 
 /** A finished file review the model learns from. */
 export interface FileReviewSample {
@@ -138,14 +139,9 @@ export function estimateRepositoryRun(input: RepositoryRunEstimateInput) {
   /** Predicts one file's tokens from its source size. */
   const fileTokens = (sourceBytes: number) =>
     model.perFileTokens + model.tokensPerByte * sourceBytes;
-  // A run dispatches its widest changes first, then by path, so those are the
-  // files a time limit lets through.
+  // The first files in this order are the ones a time limit lets through.
   const inDispatchOrder = [...input.files]
-    .sort(
-      (left, right) =>
-        right.changedLineCount - left.changedLineCount ||
-        (left.path < right.path ? -1 : left.path > right.path ? 1 : 0),
-    )
+    .sort(compareReviewOrder)
     .map(({ sourceBytes }) => sourceBytes);
   const surveyTokens =
     input.survey && input.surveySamples.length > 0

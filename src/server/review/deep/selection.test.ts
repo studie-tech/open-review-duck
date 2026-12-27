@@ -175,6 +175,28 @@ describe("deep review file selection", () => {
     ]);
   });
 
+  it("puts code before tests, and both before data and deleted files", () => {
+    const { selected } = selectReviewFiles(
+      [
+        candidate({ path: "src/models.json", changedLineCount: 9_000 }),
+        candidate({
+          path: "src/old.ts",
+          changedLineCount: 800,
+          changeType: "deleted",
+        }),
+        candidate({ path: "src/app.test.ts", changedLineCount: 600 }),
+        candidate({ path: "src/app.ts", changedLineCount: 2 }),
+      ],
+      options,
+    );
+    expect(selected.map((file) => file.path)).toEqual([
+      "src/app.ts",
+      "src/app.test.ts",
+      "src/models.json",
+      "src/old.ts",
+    ]);
+  });
+
   it("waives every excluded file with its reason instead of dropping it", () => {
     const files = [
       candidate({ path: "src/app.ts" }),

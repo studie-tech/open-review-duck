@@ -114,6 +114,37 @@ export async function earlierReviews(
 }
 
 /**
+ * Loads the reuse keys of the files that a review need not read again.
+ *
+ * Only the reviews whose findings it continues count, because a file is
+ * settled together with what was found in it. An automatic review leaves out
+ * people's own reviews: it does not carry over what they kept to themselves.
+ */
+export async function reviewedFingerprints(
+  db: Database,
+  job: typeof aiJobs.$inferSelect,
+): Promise<Set<string>> {
+  if (job.reviewScope !== "pull_request") return new Set();
+  const reviews = continuedReviews(job, await earlierReviews(db, job)).filter(
+    ({ automatic }) => automatic || !job.automatic,
+  );
+  if (reviews.length === 0) return new Set();
+  const items = await db
+    .select({ fingerprint: aiReviewItems.fingerprint })
+    .from(aiReviewItems)
+    .where(
+      and(
+        inArray(
+          aiReviewItems.parentJobId,
+          reviews.map(({ id }) => id),
+        ),
+        inArray(aiReviewItems.state, ["completed", "reused"]),
+      ),
+    );
+  return new Set(items.map(({ fingerprint }) => fingerprint));
+}
+
+/**
  * Matches the findings that no review holds.
  *
  * A review that failed or was cancelled lets go of what it had followed up.

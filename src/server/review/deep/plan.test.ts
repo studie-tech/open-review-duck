@@ -192,9 +192,12 @@ function createFakeDatabase(files: FixtureFile[], parent: Row = {}) {
       };
     },
   });
-  /** Reads the parent row the seal locks before it writes anything. */
+  /** Reads the repository's settings and the parent row the seal locks. */
   const select = () => ({
     from: () => ({
+      innerJoin: () => ({
+        where: async () => [{ reviewMinimumSeverity: "low" }],
+      }),
       where: () => ({
         for: async () => {
           const parent = rowsOf(aiJobs)[0];
@@ -241,7 +244,10 @@ function createFakeDatabase(files: FixtureFile[], parent: Row = {}) {
 describe("reviewItemFingerprint", () => {
   const input = {
     workspaceId: WORKSPACE_ID,
-    headSha: "head",
+    provider: "openrouter",
+    model: "reviewer",
+    agentVersion: 14,
+    minimumSeverity: "low",
     path: "src/a.ts",
     currentBlobDigest: "current",
     previousBlobDigest: "previous",
@@ -261,8 +267,23 @@ describe("reviewItemFingerprint", () => {
 
   it("keeps adjacent fields from bleeding into each other", () => {
     expect(
-      reviewItemFingerprint({ ...input, path: "src/a.tshead", headSha: "" }),
-    ).not.toBe(reviewItemFingerprint({ ...input, path: "src/a.ts" }));
+      reviewItemFingerprint({ ...input, provider: "open", model: "ai-1" }),
+    ).not.toBe(
+      reviewItemFingerprint({ ...input, provider: "openai", model: "-1" }),
+    );
+  });
+
+  it("changes with what reviews the file and what it is told to report", () => {
+    for (const change of [
+      { model: "another" },
+      { agentVersion: 15 },
+      { minimumSeverity: "high" },
+      { ruleConfigDigest: "other" },
+    ]) {
+      expect(reviewItemFingerprint({ ...input, ...change })).not.toBe(
+        reviewItemFingerprint(input),
+      );
+    }
   });
 
   it("distinguishes a missing digest from an empty one", () => {

@@ -52,6 +52,7 @@ export async function startAutomaticReview(
       state: pullRequests.state,
       userId: repositories.automaticReviewUserId,
       enabledAt: repositories.automaticReviewEnabledAt,
+      reviewsInRow: pullRequests.automaticReviewsInRow,
     })
     .from(pullRequests)
     .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))
@@ -71,9 +72,10 @@ export async function startAutomaticReview(
   });
   if (!snapshot || snapshot.createdAt < scope.enabledAt) return "unchanged";
 
-  const recentReviews = await db.query.aiJobs.findMany({
-    columns: { id: true, automatic: true, snapshotId: true, status: true },
+  const existing = await db.query.aiJobs.findFirst({
+    columns: { id: true, automatic: true, status: true },
     where: and(
+      eq(aiJobs.snapshotId, snapshot.id),
       eq(aiJobs.pullRequestId, scope.pullRequestId),
       eq(aiJobs.kind, "review"),
       eq(aiJobs.reviewScope, "pull_request"),
@@ -81,19 +83,11 @@ export async function startAutomaticReview(
       aiJobsAboutNoUnit(aiJobs),
     ),
     orderBy: desc(aiJobs.createdAt),
-    limit: AUTOMATIC_REVIEW_PAUSE_AFTER,
   });
-  const existing = recentReviews.find(
-    (review) => review.snapshotId === snapshot.id,
-  );
   if (existing && !(existing.automatic && existing.status === "queued")) {
     return "reviewed";
   }
-  if (
-    !existing &&
-    recentReviews.length === AUTOMATIC_REVIEW_PAUSE_AFTER &&
-    recentReviews.every((review) => review.automatic)
-  ) {
+  if (!existing && scope.reviewsInRow >= AUTOMATIC_REVIEW_PAUSE_AFTER) {
     return "paused";
   }
 

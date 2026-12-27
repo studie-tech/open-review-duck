@@ -23,6 +23,13 @@ it.each([
     "Waiting for an AI review of this revision",
   ],
   [
+    "says that the review it waits for is running",
+    requiring("critical"),
+    { reviewing: true, units },
+    "pending",
+    "An AI review of this revision is running",
+  ],
+  [
     "fails on a critical finding",
     requiring("critical", true),
     { review: { ...clean, critical: 1, high: 2 }, units },

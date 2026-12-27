@@ -1,3 +1,4 @@
+import { isTestFile } from "~/lib/merge-risk";
 import {
   compileRepositoryGlob,
   normalizeRepositoryPath,
@@ -225,6 +226,37 @@ export function reviewExclusionReason(
   return null;
 }
 
+/** Extensions of files that mostly hold data rather than behavior. */
+const DATA_EXTENSIONS: ReadonlySet<string> = new Set(["json", "json5", "xml"]);
+
+/** Ranks files by how much a defect in them is likely to matter. */
+function reviewRank(file: { path: string; changeType?: string }) {
+  if (file.changeType === "deleted") return 2;
+  if (DATA_EXTENSIONS.has(pathExtension(file.path) ?? "")) return 2;
+  return isTestFile(file.path) ? 1 : 0;
+}
+
+/**
+ * Orders files the way a run reviews them.
+ *
+ * A run that reaches its limit leaves out the end of this order, so code goes
+ * before tests, and both before data and deleted files. Within each, the
+ * largest change goes first, then the path decides so that sealing the same
+ * snapshot again gives the same plan.
+ */
+export function compareReviewOrder(
+  left: { path: string; changedLineCount: number; changeType?: string },
+  right: { path: string; changedLineCount: number; changeType?: string },
+) {
+  const byRank = reviewRank(left) - reviewRank(right);
+  if (byRank !== 0) return byRank;
+  if (left.changedLineCount !== right.changedLineCount) {
+    return right.changedLineCount - left.changedLineCount;
+  }
+  if (left.path === right.path) return 0;
+  return left.path < right.path ? -1 : 1;
+}
+
 /** Partitions changed files into the reviewed set and the waived set. */
 export function selectReviewFiles(
   files: readonly ReviewCandidateFile[],
@@ -237,14 +269,6 @@ export function selectReviewFiles(
     if (reason === null) selected.push(file);
     else waived.push({ file, reason });
   }
-  // Largest change first so the widest blast radius is dispatched first, then
-  // path so a re-run of the same snapshot seals an identical plan.
-  selected.sort((left, right) => {
-    if (left.changedLineCount !== right.changedLineCount) {
-      return right.changedLineCount - left.changedLineCount;
-    }
-    if (left.path === right.path) return 0;
-    return left.path < right.path ? -1 : 1;
-  });
+  selected.sort(compareReviewOrder);
   return { selected, waived };
 }

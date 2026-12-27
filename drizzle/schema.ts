@@ -672,6 +672,11 @@ export const pullRequests = createTable(
     summaryCommentPublishedAs: varchar({ length: 24 }),
     /** The merge check status last reported to the provider. */
     mergeCheckReported: jsonb().$type<ReportedMergeCheck>(),
+    /**
+     * How many automatic reviews started since a person last started one.
+     * Counted here because retention deletes a review with its revision.
+     */
+    automaticReviewsInRow: integer().notNull().default(0),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp({ withTimezone: true })
       .notNull()
