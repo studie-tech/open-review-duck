@@ -117,6 +117,9 @@ async function closeDeepReviewTree(
           eq(aiReviewItems.parentJobId, parentJobId),
           or(
             eq(aiReviewItems.state, "selected"),
+            // Its earlier findings were not carried over, so the next review
+            // has to read the file again.
+            eq(aiReviewItems.state, "reused"),
             // A concurrent finalize may already have swept leftovers as the
             // generic unknown closer. The stated cause has to replace those
             // rows or the partition reads as if the run merely ended.

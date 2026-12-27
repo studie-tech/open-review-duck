@@ -82,6 +82,7 @@ export async function publishReviewSummary(
       reviewed: files.filter(
         ({ state }) => state === "completed" || state === "reused",
       ).length,
+      unchanged: files.filter(({ state }) => state === "reused").length,
       skipped: files.filter(({ state }) => state === "waived").length,
       failed: files.filter(({ state }) => state === "failed").length,
     },

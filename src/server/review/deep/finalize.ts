@@ -40,6 +40,8 @@ const BUDGET_SWEEP_REASON =
   "The review stopped at its token budget before this file was reviewed.";
 export const UNKNOWN_SWEEP_REASON =
   "The review ended before this file was reviewed.";
+const LOST_FINDINGS_REASON =
+  "What an earlier review found in this file could not be carried over.";
 
 /** A failure that ended the run itself, outranking every pending cause. */
 export interface DeepReviewRunFailure {
@@ -62,6 +64,11 @@ export interface FinalizeDeepReviewOptions extends DeepReviewSweepCause {
   expectedItemCount?: number;
   /** Overrides the derived summary; must be stable across a replay. */
   summary?: string;
+  /**
+   * The findings of the reviews before it could not be carried over. A reused
+   * file rests on those, so it counts as not reviewed and is read next time.
+   */
+  earlierFindingsLost?: boolean;
 }
 
 export interface DeepReviewSweep {
@@ -327,6 +334,21 @@ export async function finalizeDeepReview(
         ),
       )
       .returning({ id: aiReviewItems.id });
+    if (options.earlierFindingsLost) {
+      await tx
+        .update(aiReviewItems)
+        .set({
+          state: "failed",
+          failureClass: "unknown",
+          reason: LOST_FINDINGS_REASON,
+        })
+        .where(
+          and(
+            eq(aiReviewItems.parentJobId, parentJobId),
+            eq(aiReviewItems.state, "reused"),
+          ),
+        );
+    }
 
     const items: CoverageRow[] = await tx.query.aiReviewItems.findMany({
       columns: { id: true, path: true, state: true, failureClass: true },

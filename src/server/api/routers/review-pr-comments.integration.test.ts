@@ -106,7 +106,7 @@ describe("PR-wide conversation reads", () => {
         externalId: "issue-comment:summary",
         body: reviewSummaryComment({
           headSha: "a".repeat(40),
-          files: { reviewed: 1, skipped: 0, failed: 0 },
+          files: { reviewed: 1, unchanged: 0, skipped: 0, failed: 0 },
           findings: [],
           checks: [],
           addressed: 0,

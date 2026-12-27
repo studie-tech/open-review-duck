@@ -5,7 +5,7 @@ import {
 } from "./review-summary-comment";
 
 const headSha = "abcdef1234567890";
-const files = { reviewed: 3, skipped: 0, failed: 0 };
+const files = { reviewed: 3, unchanged: 0, skipped: 0, failed: 0 };
 
 /** Builds a finding with only what a test cares about spelled out. */
 function finding(overrides: Record<string, unknown> = {}) {
@@ -59,14 +59,14 @@ describe("reviewSummaryComment", () => {
   it("says so when nothing was found, and what was not covered", () => {
     const comment = reviewSummaryComment({
       headSha,
-      files: { reviewed: 1, skipped: 4, failed: 1 },
+      files: { reviewed: 5, unchanged: 2, skipped: 4, failed: 1 },
       checks: [],
       addressed: 2,
       findings: [],
     });
-    expect(comment).toContain("### ReviewDuck found no issues");
+    expect(comment).toContain("### ReviewDuck found no issues so far\n");
     expect(comment).toContain(
-      "Reviewed 1 file at `abcdef123`. 1 file could not be reviewed. Skipped 4 files. 2 earlier findings addressed.",
+      "Reviewed 5 files at `abcdef123`, 2 of them unchanged since an earlier review. 1 file not reviewed yet; the next review continues with it. Skipped 4 files. 2 earlier findings addressed.",
     );
     expect(comment).not.toContain("Review in ReviewDuck");
   });

@@ -109,7 +109,7 @@ interface PlannedItem {
   path: string;
   changeType: string;
   changedLineCount: number;
-  state: "selected" | "waived";
+  state: "selected" | "reused" | "waived";
   childJobId: string | null;
   fingerprint: string;
   reason: string | null;
@@ -247,6 +247,23 @@ describe("pullRequestReviewWorkflow", () => {
       parentJobId,
       { judge: false },
     );
+    expect(mocks.finalizeDeepReview).toHaveBeenCalledWith(
+      expect.anything(),
+      parentJobId,
+      expect.objectContaining({ earlierFindingsLost: true }),
+    );
+  });
+
+  it("reads no file again whose earlier review still holds", async () => {
+    const plan = sealedPlan(3);
+    if (plan.items[1]) plan.items[1].state = "reused";
+    mocks.sealReviewPlan.mockResolvedValue(plan);
+    await pullRequestReviewWorkflow(parentJobId);
+    expect(
+      mocks.executeReviewFileTurn.mock.calls.map(
+        (call) => (call[1] as { childJobId: string }).childJobId,
+      ),
+    ).toEqual(["child-0", "child-2"]);
   });
 
   it("starts nothing after a repository review", async () => {

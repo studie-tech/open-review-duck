@@ -255,6 +255,10 @@ workspace sees an automatic review and can post, dismiss, or restore its
 findings. A review you start yourself is yours alone, and the next automatic
 review picks up only the findings you posted from it.
 
+A review reads only the files that changed since the review it continues from,
+and keeps what was found in the others. A large pull request can reach the time
+limit of one review; the next one continues with the files that are left.
+
 Two more settings decide what a finished review posts to the pull request:
 findings can be published as inline comments, and a summary comment can list
 them in one place. Each later review updates that same comment. Both are off

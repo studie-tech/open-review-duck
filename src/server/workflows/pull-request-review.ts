@@ -47,6 +47,14 @@ interface SealedPlanSummary {
   surveyJobId: string | null;
 }
 
+/** How a run went, as far as closing it needs to know. */
+interface DeepReviewRunOutcome {
+  expectedItemCount: number;
+  runFailure?: string;
+  /** The findings of the reviews before it could not be carried over. */
+  earlierFindingsLost?: boolean;
+}
+
 type DeepReviewWorkflowResult = Awaited<
   ReturnType<typeof finalizeDeepReviewRun>
 >;
@@ -103,6 +111,11 @@ export async function pullRequestReviewWorkflow(
   const { workflowRunId } = getWorkflowMetadata();
   const plan = await sealDeepReviewPlan(parentJobId, workflowRunId, startToken);
   if (!plan) return { superseded: true as const };
+  try {
+    await updateReviewedMergeCheck(parentJobId);
+  } catch {
+    // The end of the review brings its merge check up to date as well.
+  }
   if (plan.files.length === 0 && !plan.surveyJobId) {
     await runReviewChecks(parentJobId);
     return await completeDeepReviewRun(parentJobId, workflowRunId, {
@@ -152,15 +165,18 @@ export async function pullRequestReviewWorkflow(
     // sweep in finalize attributes every unreached file to it.
     runFailure = cause instanceof Error ? cause.message : "Deep review failed";
   }
+  let earlierFindingsLost = false;
   try {
     await followUpEarlierDeepReviewFindings(parentJobId, runFailure);
   } catch {
     // What this review found on its own is worth closing without them.
+    earlierFindingsLost = true;
   }
 
   return await completeDeepReviewRun(parentJobId, workflowRunId, {
     expectedItemCount: plan.itemCount,
     runFailure,
+    earlierFindingsLost,
   });
 }
 
@@ -173,7 +189,7 @@ export async function pullRequestReviewWorkflow(
 async function completeDeepReviewRun(
   parentJobId: string,
   providerRunId: string,
-  options: { expectedItemCount: number; runFailure?: string },
+  options: DeepReviewRunOutcome,
 ) {
   const result = await finalizeDeepReviewRun(
     parentJobId,
@@ -239,7 +255,7 @@ async function publishCompletedReviewSummary(parentJobId: string) {
   return await publishReviewSummary(db, parentJobId);
 }
 
-/** Has the pull request's merge check take the finished review into account. */
+/** Has the pull request's merge check say where this review stands. */
 async function updateReviewedMergeCheck(parentJobId: string) {
   "use step";
 
@@ -302,7 +318,7 @@ async function sealDeepReviewPlan(
       maxTurns: DEEP_REVIEW_FILE_MAX_TURNS,
       surveyJobId: plan.surveyJobId,
       files: plan.items.flatMap((item) =>
-        item.childJobId
+        item.childJobId && item.state === "selected"
           ? [{ childJobId: item.childJobId, path: item.path }]
           : [],
       ),
@@ -421,7 +437,7 @@ async function followUpEarlierDeepReviewFindings(
 async function finalizeDeepReviewRun(
   parentJobId: string,
   providerRunId: string,
-  options: { expectedItemCount: number; runFailure?: string },
+  options: DeepReviewRunOutcome,
 ) {
   "use step";
 
@@ -436,6 +452,7 @@ async function finalizeDeepReviewRun(
       runFailure: options.runFailure
         ? { cause: options.runFailure }
         : undefined,
+      earlierFindingsLost: options.earlierFindingsLost,
     });
     await db
       .update(workflowRuns)

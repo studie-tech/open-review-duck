@@ -77,7 +77,10 @@ function severityBreakdown(findings: readonly SummaryFinding[]) {
 
 /** How many of the changed files the review read, left out, or lost. */
 interface SummaryFiles {
+  /** Includes the unchanged ones. */
   reviewed: number;
+  /** Not changed since an earlier review, whose findings still count. */
+  unchanged: number;
   skipped: number;
   failed: number;
 }
@@ -85,9 +88,9 @@ interface SummaryFiles {
 /** Says what the review covered, naming anything it did not read. */
 function coverageText(headSha: string, files: SummaryFiles) {
   return [
-    `Reviewed ${countLabel(files.reviewed, "file")} at ${inlineCode(headSha.slice(0, 9))}.`,
+    `Reviewed ${countLabel(files.reviewed, "file")} at ${inlineCode(headSha.slice(0, 9))}${files.unchanged > 0 ? `, ${files.unchanged} of them unchanged since an earlier review` : ""}.`,
     files.failed > 0
-      ? `${countLabel(files.failed, "file")} could not be reviewed.`
+      ? `${countLabel(files.failed, "file")} not reviewed yet; the next review continues with ${files.failed === 1 ? "it" : "them"}.`
       : "",
     files.skipped > 0 ? `Skipped ${countLabel(files.skipped, "file")}.` : "",
   ]
@@ -127,7 +130,7 @@ export function reviewSummaryComment(input: {
   const unlisted = findings.length - listed.length;
   return [
     findings.length === 0
-      ? "### ReviewDuck found no issues"
+      ? `### ReviewDuck found no issues${input.files.failed > 0 ? " so far" : ""}`
       : `### ReviewDuck found ${countLabel(findings.length, "issue")}: ${severityBreakdown(findings)}`,
     listed
       .map(

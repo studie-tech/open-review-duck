@@ -485,6 +485,22 @@ export async function createAiJob(
       })
       .returning();
     if (!job) throw new Error("Could not create AI job");
+    if (
+      job.kind === "review" &&
+      job.reviewScope === "pull_request" &&
+      !job.unitVersionId
+    ) {
+      await tx
+        .update(pullRequests)
+        .set({
+          automaticReviewsInRow: job.automatic
+            ? sql`${pullRequests.automaticReviewsInRow} + 1`
+            : 0,
+          // The pull request itself did not change, and lists sort by this.
+          updatedAt: sql`${pullRequests.updatedAt}`,
+        })
+        .where(eq(pullRequests.id, job.pullRequestId));
+    }
     return job;
   });
 }

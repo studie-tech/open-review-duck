@@ -5,7 +5,8 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
   aiJobs,
   aiReviewItems,
-  reviewSnapshots,
+  pullRequests,
+  repositories,
   snapshotFiles,
   sourceBlobs,
 } from "@/drizzle/schema";
@@ -15,8 +16,10 @@ import type { db as database } from "~/server/db";
 import { applicableRepositoryRules } from "~/server/repo-reviews/rules";
 import { readSourceText } from "~/server/storage/source-blobs";
 import type { DeepReviewItemState } from "./coverage";
+import { reviewedFingerprints } from "./review-lineage";
 import { rulebookCorpusDigest } from "./rulebooks";
 import {
+  compareReviewOrder,
   type ReviewCandidateFile,
   type ReviewExcludeReason,
   selectReviewFiles,
@@ -65,6 +68,8 @@ type ReviewChildJobParent = Pick<
 
 interface CreateReviewChildJobInput {
   parent: ReviewChildJobParent;
+  /** When the job ended, for a file whose earlier review still holds. */
+  completedAt?: Date;
   kind: "review_file" | "review_survey";
   ruleConfigDigest: string;
   /** Chosen by the caller, so an item row can reference the job it names. */
@@ -73,7 +78,11 @@ interface CreateReviewChildJobInput {
 
 export interface ReviewItemFingerprintInput {
   workspaceId: string;
-  headSha: string;
+  /** What reviews the file, and what it is told to report. */
+  provider: string | null;
+  model: string | null;
+  agentVersion: number;
+  minimumSeverity: string;
   path: string;
   currentBlobDigest: string | null;
   previousBlobDigest: string | null;
@@ -145,7 +154,8 @@ function reviewChildJobRow(
     reviewScope: input.parent.reviewScope,
     reviewPurpose: input.parent.reviewPurpose,
     agentVersion: input.parent.agentVersion,
-    status: "queued",
+    status: input.completedAt ? "completed" : "queued",
+    completedAt: input.completedAt,
     model: input.parent.model,
     provider: input.parent.provider,
     // The parent holds the run's only reservation. A child that reserved
@@ -158,7 +168,10 @@ function reviewChildJobRow(
 }
 
 /**
- * Derives the reuse key for one file at one revision under one rulebook.
+ * Derives the reuse key for one file's change as one reviewer would read it.
+ *
+ * It names the file's contents rather than the commit, so a file that later
+ * commits leave alone keeps its key.
  *
  * `workspaceId` is inside the hash as well as in every lookup predicate that
  * uses it: without it one workspace's findings would be reused into another
@@ -170,7 +183,10 @@ export function reviewItemFingerprint(input: ReviewItemFingerprintInput) {
   // (path, digest) pairs must never render to the same string.
   const material = [
     input.workspaceId,
-    input.headSha,
+    input.provider ?? "",
+    input.model ?? "",
+    String(input.agentVersion),
+    input.minimumSeverity,
     input.path,
     input.currentBlobDigest ?? "",
     input.previousBlobDigest ?? "",
@@ -200,18 +216,24 @@ async function readReviewParent(reader: Reader, parentJobId: string) {
   return parent;
 }
 
-/** Orders sealed items widest change first, matching the selection sort. */
+/** Loads the repository whose settings shape what a review reports. */
+async function readReviewedRepository(db: Database, pullRequestId: string) {
+  const [repository] = await db
+    .select({ reviewMinimumSeverity: repositories.reviewMinimumSeverity })
+    .from(pullRequests)
+    .innerJoin(repositories, eq(pullRequests.repositoryId, repositories.id))
+    .where(eq(pullRequests.id, pullRequestId));
+  if (!repository) throw new Error("Deep review repository not found");
+  return repository;
+}
+
+/** Orders sealed items the way the run reviews them. */
 function compareSealedItems(left: SealedReviewItem, right: SealedReviewItem) {
   // A waived item has nothing to dispatch, so it sorts behind every selected
   // one however large its change was.
   const waived =
     Number(left.childJobId === null) - Number(right.childJobId === null);
-  if (waived !== 0) return waived;
-  if (left.changedLineCount !== right.changedLineCount) {
-    return right.changedLineCount - left.changedLineCount;
-  }
-  if (left.path === right.path) return 0;
-  return left.path < right.path ? -1 : 1;
+  return waived || compareReviewOrder(left, right);
 }
 
 /** Rebuilds an already-sealed plan so a replayed step seals nothing twice. */
@@ -502,12 +524,26 @@ export async function sealReviewPlan(
   const alreadySealed = await readSealedPlan(db, parent);
   if (alreadySealed) return alreadySealed;
   const ruleConfigDigest = parent.ruleConfigDigest ?? rulebookCorpusDigest();
-  const snapshot = await db.query.reviewSnapshots.findFirst({
-    where: eq(reviewSnapshots.id, parent.snapshotId),
-  });
-  if (!snapshot) throw new Error("Deep review snapshot not found");
-  const files = await loadPlanFiles(db, parent.snapshotId);
+  const [files, repository] = await Promise.all([
+    loadPlanFiles(db, parent.snapshotId),
+    readReviewedRepository(db, parent.pullRequestId),
+  ]);
   const byPath = new Map(files.map((file) => [file.candidate.path, file]));
+  /** Derives the reuse key of one file of this plan. */
+  const fingerprintOf = ({ path }: ReviewCandidateFile) => {
+    const file = byPath.get(path);
+    return reviewItemFingerprint({
+      workspaceId: parent.workspaceId,
+      provider: parent.provider,
+      model: parent.model,
+      agentVersion: parent.agentVersion,
+      minimumSeverity: repository.reviewMinimumSeverity,
+      path,
+      currentBlobDigest: file?.currentBlob?.digest ?? null,
+      previousBlobDigest: file?.previousBlob?.digest ?? null,
+      ruleConfigDigest,
+    });
+  };
   const selection = partitionPlanCandidates(files, parent, options);
   const waived: WaivedPlanFile[] = [...selection.waived];
   const selected: ReviewCandidateFile[] = [];
@@ -528,6 +564,11 @@ export async function sealReviewPlan(
     if (reason) waived.push({ file: candidate, reason });
     else selected.push(candidate);
   }
+  const reviewed = await reviewedFingerprints(db, parent);
+  // Somebody who asks again when nothing is left to review wants a new look.
+  const startsOver =
+    !parent.automatic &&
+    selected.every((candidate) => reviewed.has(fingerprintOf(candidate)));
   const startedAt = options.now ?? new Date();
   return db.transaction(async (tx) => {
     await tx.execute(
@@ -558,24 +599,17 @@ export async function sealReviewPlan(
     /** Records one item row and the sealed view the caller receives. */
     const addItem = (
       candidate: ReviewCandidateFile,
+      state: "selected" | "reused" | "waived",
       childJobId: string | null,
       reason: ReviewExcludeReason | null,
     ) => {
-      const file = byPath.get(candidate.path);
-      const fingerprint = reviewItemFingerprint({
-        workspaceId: current.workspaceId,
-        headSha: snapshot.headSha,
-        path: candidate.path,
-        currentBlobDigest: file?.currentBlob?.digest ?? null,
-        previousBlobDigest: file?.previousBlob?.digest ?? null,
-        ruleConfigDigest,
-      });
+      const fingerprint = fingerprintOf(candidate);
       const item: SealedReviewItem = {
         itemId: randomUUID(),
         path: candidate.path,
         changeType: candidate.changeType,
         changedLineCount: candidate.changedLineCount,
-        state: childJobId === null ? "waived" : "selected",
+        state,
         childJobId,
         fingerprint,
         // The reason is stored as its own code, not as a sentence: the run
@@ -603,17 +637,23 @@ export async function sealReviewPlan(
     const childRows: (typeof aiJobs.$inferInsert)[] = [];
     for (const candidate of selected) {
       const childId = randomUUID();
+      const reused = !startsOver && reviewed.has(fingerprintOf(candidate));
+      // A reused file has a job as well: the findings that carry over from
+      // its earlier review have to name one.
       childRows.push(
         reviewChildJobRow({
           parent: current,
           kind: "review_file",
           ruleConfigDigest,
           id: childId,
+          completedAt: reused ? startedAt : undefined,
         }),
       );
-      addItem(candidate, childId, null);
+      addItem(candidate, reused ? "reused" : "selected", childId, null);
     }
-    for (const entry of waived) addItem(entry.file, null, entry.reason);
+    for (const entry of waived) {
+      addItem(entry.file, "waived", null, entry.reason);
+    }
     const needsSurvey = planNeedsSurvey(selected.length, current);
     const surveyJobId = needsSurvey ? randomUUID() : null;
     if (surveyJobId) {

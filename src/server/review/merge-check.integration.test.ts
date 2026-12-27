@@ -208,6 +208,19 @@ describe("updateMergeCheck", () => {
     expect(reported().at(-1)).toBe("c success: No critical finding is open");
   });
 
+  it("says when a review of the newest revision is running", async () => {
+    await require({ severity: "critical" });
+    const { jobId } = await review();
+    await db
+      .update(aiJobs)
+      .set({ status: "running" })
+      .where(eq(aiJobs.id, jobId));
+    await updateMergeCheck(db, pullRequestId);
+    expect(reported()).toEqual([
+      "c pending: An AI review of this revision is running",
+    ]);
+  });
+
   it("does not pass on a review that left files out", async () => {
     await require({ severity: "high" });
     await review({ terminalState: "partial" });

@@ -87,17 +87,12 @@ async function publishRevision(createdAt = new Date()) {
   return id;
 }
 
-/** Records a finished review of a revision. */
-async function finishedReview(snapshotId: string, automatic: boolean) {
-  await db.insert(aiJobs).values({
-    workspaceId,
-    pullRequestId,
-    snapshotId,
-    userId,
-    kind: "review",
-    automatic,
-    status: "completed",
-  });
+/** Ends every review of the pull request. */
+async function finishReviews() {
+  await db
+    .update(aiJobs)
+    .set({ status: "completed" })
+    .where(eq(aiJobs.pullRequestId, pullRequestId));
 }
 
 /** Lists the pull request's reviews, newest first. */
@@ -322,12 +317,24 @@ describe("startAutomaticReview", () => {
 
   it("pauses after several in a row until a person starts a review", async () => {
     for (let index = 0; index < AUTOMATIC_REVIEW_PAUSE_AFTER; index += 1) {
-      await finishedReview(await publishRevision(), true);
+      await publishRevision();
+      await expect(startAutomaticReview(db, target)).resolves.toBe("started");
+      // Retention deletes a review together with the revision it is about.
+      await db
+        .delete(reviewSnapshots)
+        .where(eq(reviewSnapshots.pullRequestId, pullRequestId));
     }
-    const paused = await publishRevision();
+    await publishRevision();
     await expect(startAutomaticReview(db, target)).resolves.toBe("paused");
 
-    await finishedReview(paused, false);
+    await createAiJob(db, {
+      pullRequestId,
+      kind: "review",
+      userId,
+      subscribed: true,
+      planTier: "pro",
+    });
+    await finishReviews();
     await publishRevision();
     await expect(startAutomaticReview(db, target)).resolves.toBe("started");
   });

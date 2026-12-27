@@ -35,6 +35,8 @@ export interface MergeCheckFacts {
     high: number;
     checks: { failed: number; undecided: number; missing: number };
   };
+  /** An AI review of the revision has started and not ended yet. */
+  reviewing?: boolean;
   units: { signed: number; total: number };
 }
 
@@ -81,7 +83,9 @@ export function mergeCheckVerdict(
   if ((severity !== null || checks) && !review) {
     return {
       state: "pending",
-      description: "Waiting for an AI review of this revision",
+      description: facts.reviewing
+        ? "An AI review of this revision is running"
+        : "Waiting for an AI review of this revision",
     };
   }
   if (severity !== null && !review?.finished) {

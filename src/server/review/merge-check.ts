@@ -7,6 +7,7 @@ import {
   inArray,
   isNotNull,
   isNull,
+  notInArray,
   or,
   sql,
 } from "drizzle-orm";
@@ -137,12 +138,13 @@ async function judgeSnapshot(
       description: "This repository no longer has merge conditions",
     };
   }
-  const [review] =
+  const reviews =
     conditions.severity === null && !conditions.checks
       ? []
       : await db
           .select({
             id: aiJobs.id,
+            status: aiJobs.status,
             terminalState: aiJobs.deepReviewTerminalState,
           })
           .from(aiJobs)
@@ -151,13 +153,13 @@ async function judgeSnapshot(
               eq(aiJobs.snapshotId, snapshotId),
               eq(aiJobs.kind, "review"),
               eq(aiJobs.reviewScope, "pull_request"),
-              eq(aiJobs.status, "completed"),
+              notInArray(aiJobs.status, ["failed", "cancelled"]),
               isNull(aiJobs.parentJobId),
               aiJobsAboutNoUnit(aiJobs),
             ),
           )
-          .orderBy(desc(aiJobs.createdAt), desc(aiJobs.id))
-          .limit(1);
+          .orderBy(desc(aiJobs.createdAt), desc(aiJobs.id));
+  const review = reviews.find(({ status }) => status === "completed");
   const [findings, checks, units] = await Promise.all([
     review ? pressingFindingsOfReviews(db, [review.id]) : undefined,
     review && conditions.checks
@@ -175,6 +177,7 @@ async function judgeSnapshot(
       checks,
       ...(findings?.get(review.id) ?? { critical: 0, high: 0 }),
     },
+    reviewing: reviews.some(({ status }) => status !== "completed"),
     units,
   });
 }
