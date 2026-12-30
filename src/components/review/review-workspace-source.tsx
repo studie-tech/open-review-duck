@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import {
   Fragment,
+  memo,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   useCallback,
@@ -497,8 +498,13 @@ function ReviewConceptFileDiff({
   );
 }
 
-/** Neighbor file card that uses the same source body as the selected card. */
-export function ReviewConceptFileCardPreview({
+/**
+ * Neighbor file card that uses the same source body as the selected card.
+ *
+ * Dozens stay mounted around the open file, so a card renders again only when
+ * its own members, source or presentation change.
+ */
+export const ReviewConceptFileCardPreview = memo(function FileCardPreview({
   members,
   deleted = false,
   index,
@@ -532,7 +538,7 @@ export function ReviewConceptFileCardPreview({
   diffVisible?: boolean;
   ignoreWhitespace?: boolean;
   movedLines?: SideBySideUnitDiffProps["movedLines"];
-  onSelect: () => void;
+  onSelect: (members: readonly ReviewUnit[]) => void;
   onCommentLine?: (unitId: string, line: number) => void;
   onOpenLineComment?: (threadExternalId: string) => void;
   commentThreads?: Parameters<typeof reviewLineCommentMarkersBySide>[0];
@@ -573,28 +579,31 @@ export function ReviewConceptFileCardPreview({
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
-  const unitMarkers = useMemo(
+  const changedLines = useMemo(
     () =>
-      reviewCardUnitMarkers(
-        members,
-        new Set(
-          [...currentChangedLineIndexes(previousFileSource, fileSource)].map(
-            (index) => index + 1,
-          ),
+      new Set(
+        [...currentChangedLineIndexes(previousFileSource, fileSource)].map(
+          (index) => index + 1,
         ),
       ),
-    [members, previousFileSource, fileSource],
+    [previousFileSource, fileSource],
+  );
+  const unitMarkers = useMemo(
+    () => reviewCardUnitMarkers(members, changedLines),
+    [members, changedLines],
   );
   const markerLines = useMemo(() => new Set(unitMarkers.keys()), [unitMarkers]);
   const lineCommentMarkers = useMemo(
     () => reviewLineCommentMarkersBySide(commentThreads ?? []),
     [commentThreads],
   );
-  const currentRanges = reviewCardRanges(members, "current");
-  const previousRanges = reviewCardRanges(
-    members,
-    "previous",
-    previousFileSource,
+  const currentRanges = useMemo(
+    () => reviewCardRanges(members, "current"),
+    [members],
+  );
+  const previousRanges = useMemo(
+    () => reviewCardRanges(members, "previous", previousFileSource),
+    [members, previousFileSource],
   );
   const startLine = currentRanges.at(0)?.startLine ?? 1;
   const endLine = currentRanges.at(-1)?.endLine ?? startLine;
@@ -656,7 +665,7 @@ export function ReviewConceptFileCardPreview({
         index={index}
         count={count}
         selected={false}
-        onSelect={onSelect}
+        onSelect={() => onSelect(members)}
         itemLabel={itemLabel}
         expanded={expanded}
         onToggleExpanded={() => setExpandedOverride(!expanded)}
@@ -833,7 +842,7 @@ export function ReviewConceptFileCardPreview({
       </div>
     </article>
   );
-}
+});
 
 /** Keeps optional file context scoped to the review unit it explains. */
 export function ReviewUnitViewOptions({

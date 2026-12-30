@@ -129,7 +129,12 @@ export class PrivateWorkspaceSourceStore<
     );
   }
 
-  /** Subscribes React or a test harness to source-state changes. */
+  /**
+   * Subscribes React or a test harness to files settling or leaving the cache.
+   *
+   * Queueing and starting a load stay silent: readers treat every unsettled
+   * file alike, and each notification makes them render the whole review.
+   */
   subscribe = (listener: () => void) => {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
@@ -196,7 +201,6 @@ export class PrivateWorkspaceSourceStore<
       if (PRIORITY_RANK[priority] < PRIORITY_RANK[existing.priority]) {
         existing.priority = priority;
         if (this.status(path) === "queued") this.#sortQueue();
-        this.#publish();
       }
       return existing.promise;
     }
@@ -231,7 +235,6 @@ export class PrivateWorkspaceSourceStore<
     this.#statuses.set(path, "queued");
     this.#queue.push(request);
     this.#sortQueue();
-    this.#publish();
     this.#pump();
     return promise;
   }
@@ -265,11 +268,13 @@ export class PrivateWorkspaceSourceStore<
       if (desired.size >= this.#maximumReadyFiles) break;
       desired.add(path);
     }
+    let released = false;
     for (const path of this.#results.keys()) {
-      if (!desired.has(path) && !this.#visiblePaths.has(path))
-        this.#dropResult(path);
+      if (desired.has(path) || this.#visiblePaths.has(path)) continue;
+      this.#dropResult(path);
+      released = true;
     }
-    this.#publish();
+    if (released) this.#publish();
     for (const path of paths.filter((path) => desired.has(path))) {
       if (
         cancelled() ||
@@ -344,7 +349,6 @@ export class PrivateWorkspaceSourceStore<
       const startedAt = performance.now();
       this.#active += 1;
       this.#statuses.set(request.path, "loading");
-      this.#publish();
       void this.#loadPath(request.path)
         .then((result) => {
           if (this.#disposed) return;

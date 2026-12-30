@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RouterOutputs } from "~/trpc/react";
 
 type ProviderConversations = RouterOutputs["review"]["providerConversations"];
@@ -113,6 +113,38 @@ export function useReviewFileAdvance<File extends { path: string }>(
   }, [files, requestedPath]);
 
   return useCallback((path: string) => setRequestedPath(path), []);
+}
+
+/**
+ * Reads each card's members from the current units, keeping the same array for
+ * a card while none of its members changed.
+ */
+export function useFileCardMembers<Unit extends { id: string }>(
+  cards: readonly { path: string; members: readonly Unit[] }[],
+  unitsById: ReadonlyMap<string, Unit>,
+) {
+  const previous = useRef<ReadonlyMap<string, readonly Unit[]>>(new Map());
+  const current = useMemo(() => {
+    const membersByPath = new Map<string, readonly Unit[]>();
+    for (const card of cards) {
+      const members = card.members.map(
+        (unit) => unitsById.get(unit.id) ?? unit,
+      );
+      const known = previous.current.get(card.path);
+      membersByPath.set(
+        card.path,
+        known?.length === members.length &&
+          known.every((unit, index) => unit === members[index])
+          ? known
+          : members,
+      );
+    }
+    return membersByPath;
+  }, [cards, unitsById]);
+  useEffect(() => {
+    previous.current = current;
+  }, [current]);
+  return current;
 }
 
 /** Conversations that belong on the file card currently in view. */
