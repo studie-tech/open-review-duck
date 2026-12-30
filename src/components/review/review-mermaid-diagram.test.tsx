@@ -45,6 +45,7 @@ describe("ReviewMermaidDiagram", () => {
   );
 
   it("draws a diagram after an explicit choice and requires consent for edited source", async () => {
+    document.body.style.fontFamily = "Verdana, sans-serif";
     const original = "flowchart LR\nA --> B";
     const replacement =
       'flowchart LR\nA@{ img: "https://tracker.example/new.png" }';
@@ -53,6 +54,12 @@ describe("ReviewMermaidDiagram", () => {
     expect(
       await screen.findByRole("img", { name: "Mermaid diagram" }),
     ).toBeVisible();
+    expect(mermaid.initialize).toHaveBeenCalledWith(
+      expect.objectContaining({
+        fontFamily: "Verdana, sans-serif",
+        securityLevel: "strict",
+      }),
+    );
     expect(mermaid.render).toHaveBeenCalledWith(expect.any(String), original);
 
     rerender(<ReviewMermaidDiagram chart={replacement} />);

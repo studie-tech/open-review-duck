@@ -27,7 +27,9 @@ function syncMermaidTheme(mermaid: typeof import("mermaid").default) {
   mermaid.initialize({
     startOnLoad: false,
     securityLevel: "strict",
-    fontFamily: "inherit",
+    // Mermaid sizes boxes by measuring text off the page, where a font that is
+    // inherited has nothing to inherit from.
+    fontFamily: window.getComputedStyle(document.body).fontFamily,
     theme,
   });
   mermaidTheme = theme;
