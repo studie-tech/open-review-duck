@@ -26,13 +26,14 @@ import { AUTOMATIC_REVIEW_PAUSE_AFTER } from "~/lib/automatic-reviews";
 import { mapWithLimit } from "~/lib/concurrency";
 import {
   hasMergeCheck,
-  type MergeCheckConditions,
   type MergeCheckVerdict,
   mergeCheckVerdict,
   type ReportedMergeCheck,
 } from "~/lib/merge-check";
 import { pullRequestImportPath } from "~/lib/pull-request-link";
 import { afterResponse } from "~/server/after-response";
+import { MONTHLY_ALLOWANCE_USED_MESSAGE } from "~/server/ai/monthly-usage";
+import { managedAiPlanTierForUser, managedAiPlanUsage } from "~/server/ai/plan";
 import type { db as database } from "~/server/db";
 import { isLocalDeployment } from "~/server/deployment";
 import { providerForStatusReports } from "~/server/providers/credentials";
@@ -74,6 +75,8 @@ const waitsForPerson = and(
 async function mergeCheckScope(db: Database, pullRequestId: string) {
   const [scope] = await db
     .select({
+      automaticReviewError: repositories.automaticReviewLastError,
+      automaticReviewUserId: repositories.automaticReviewUserId,
       connection: providerConnections,
       number: pullRequests.number,
       paused: sql<boolean>`${waitsForPerson}`,
@@ -101,6 +104,8 @@ async function mergeCheckScope(db: Database, pullRequestId: string) {
     .limit(1);
   return scope;
 }
+
+type MergeCheckScope = NonNullable<Awaited<ReturnType<typeof mergeCheckScope>>>;
 
 /** Counts the checks of a repository that one review leaves open. */
 async function openReviewChecks(
@@ -134,11 +139,32 @@ async function openReviewChecks(
   };
 }
 
+/**
+ * Tells when the spent allowance behind automatic reviews resets.
+ *
+ * The refusal stays recorded until a review starts again, which can be long
+ * after a reset or a larger plan, so the allowance itself has the last word.
+ */
+async function spentAllowanceResetsAt(
+  db: Database,
+  {
+    automaticReviewError,
+    automaticReviewUserId: userId,
+  }: Pick<MergeCheckScope, "automaticReviewError" | "automaticReviewUserId">,
+) {
+  if (!userId || automaticReviewError !== MONTHLY_ALLOWANCE_USED_MESSAGE) {
+    return undefined;
+  }
+  const tier = await managedAiPlanTierForUser(userId);
+  const usage = await managedAiPlanUsage(db, { userId, tier });
+  return usage.remainingTokens === 0 ? usage.resetsAt : undefined;
+}
+
 /** Judges the newest revision of a pull request, whoever reviewed it. */
 async function judgeSnapshot(
   db: Database,
   snapshotId: string,
-  conditions: MergeCheckConditions & { paused: boolean; repositoryId: string },
+  conditions: MergeCheckScope,
 ): Promise<MergeCheckVerdict> {
   if (!hasMergeCheck(conditions)) {
     // A provider may still require the status, so it must not stay blocked.
@@ -147,29 +173,32 @@ async function judgeSnapshot(
       description: "This repository no longer has merge conditions",
     };
   }
-  const reviews =
-    conditions.severity === null && !conditions.checks
-      ? []
-      : await db
-          .select({
-            id: aiJobs.id,
-            status: aiJobs.status,
-            terminalState: aiJobs.deepReviewTerminalState,
-          })
-          .from(aiJobs)
-          .where(
-            and(
-              eq(aiJobs.snapshotId, snapshotId),
-              eq(aiJobs.kind, "review"),
-              eq(aiJobs.reviewScope, "pull_request"),
-              notInArray(aiJobs.status, ["failed", "cancelled"]),
-              isNull(aiJobs.parentJobId),
-              aiJobsAboutNoUnit(aiJobs),
-            ),
-          )
-          .orderBy(desc(aiJobs.createdAt), desc(aiJobs.id));
+  const needsReview = conditions.severity !== null || conditions.checks;
+  const reviews = !needsReview
+    ? []
+    : await db
+        .select({
+          id: aiJobs.id,
+          status: aiJobs.status,
+          terminalState: aiJobs.deepReviewTerminalState,
+        })
+        .from(aiJobs)
+        .where(
+          and(
+            eq(aiJobs.snapshotId, snapshotId),
+            eq(aiJobs.kind, "review"),
+            eq(aiJobs.reviewScope, "pull_request"),
+            notInArray(aiJobs.status, ["failed", "cancelled"]),
+            isNull(aiJobs.parentJobId),
+            aiJobsAboutNoUnit(aiJobs),
+          ),
+        )
+        .orderBy(desc(aiJobs.createdAt), desc(aiJobs.id));
   const review = reviews.find(({ status }) => status === "completed");
-  const [findings, checks, units] = await Promise.all([
+  const [allowanceResetsAt, findings, checks, units] = await Promise.all([
+    needsReview && reviews.length === 0
+      ? spentAllowanceResetsAt(db, conditions)
+      : undefined,
     review ? pressingFindingsOfReviews(db, [review.id]) : undefined,
     review && conditions.checks
       ? openReviewChecks(db, conditions.repositoryId, review.id)
@@ -187,6 +216,7 @@ async function judgeSnapshot(
       ...(findings?.get(review.id) ?? { critical: 0, high: 0 }),
     },
     reviewing: reviews.some(({ status }) => status !== "completed"),
+    allowanceResetsAt,
     paused: conditions.paused,
     units,
   });
@@ -210,7 +240,7 @@ function refusalMessage(connection: Connection) {
 /** Reports a verdict and returns why the provider did not take it, if so. */
 async function reportVerdict(
   db: Database,
-  scope: NonNullable<Awaited<ReturnType<typeof mergeCheckScope>>>,
+  scope: MergeCheckScope,
   verdict: ReportedMergeCheck,
 ) {
   try {

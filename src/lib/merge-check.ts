@@ -37,6 +37,8 @@ export interface MergeCheckFacts {
   };
   /** An AI review of the revision has started and not ended yet. */
   reviewing?: boolean;
+  /** When the allowance automatic reviews draw on resets, once it is spent. */
+  allowanceResetsAt?: Date;
   /** No automatic review comes until a person starts a review. */
   paused?: boolean;
   units: { signed: number; total: number };
@@ -49,9 +51,22 @@ export function hasMergeCheck(conditions: MergeCheckConditions) {
   );
 }
 
+const resetDay = new Intl.DateTimeFormat("en-US", {
+  day: "numeric",
+  month: "long",
+  timeZone: "UTC",
+});
+
 /** Says what a revision without a finished AI review waits for. */
-function missingReview({ paused, reviewing }: MergeCheckFacts) {
+function missingReview({
+  allowanceResetsAt,
+  paused,
+  reviewing,
+}: MergeCheckFacts) {
   if (reviewing) return "An AI review of this revision is running";
+  if (allowanceResetsAt) {
+    return `Not reviewed: the monthly AI allowance is used up until ${resetDay.format(allowanceResetsAt)}`;
+  }
   return paused
     ? "Automatic reviews are paused; start one in ReviewDuck"
     : "Waiting for an AI review of this revision";

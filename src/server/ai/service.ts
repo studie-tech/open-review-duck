@@ -21,7 +21,10 @@ import {
   constrainAnnotationToChangedLines,
   explanationChangedLineRanges,
 } from "~/server/ai/change-scope";
-import { readMonthlyTokenUsage } from "~/server/ai/monthly-usage";
+import {
+  MONTHLY_ALLOWANCE_USED_MESSAGE,
+  readMonthlyTokenUsage,
+} from "~/server/ai/monthly-usage";
 import {
   type ManagedAiPlanTier,
   managedAiMonthlyTokenLimit,
@@ -242,7 +245,7 @@ async function reserveManagedQuota(
   const unspentAllowance =
     input.monthlyTokenLimit - monthly.settledTokens - monthly.runningTokens;
   if (unspentAllowance <= 0) {
-    throw new Error("Monthly AI token limit reached");
+    throw new Error(MONTHLY_ALLOWANCE_USED_MESSAGE);
   }
   const remainingAllowance = unspentAllowance - monthly.reservedTokens;
   if (remainingAllowance <= 0) {

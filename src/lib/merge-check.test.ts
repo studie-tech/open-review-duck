@@ -37,6 +37,13 @@ it.each([
     "Automatic reviews are paused; start one in ReviewDuck",
   ],
   [
+    "says until when the allowance for reviews is used up",
+    requiring("critical"),
+    { allowanceResetsAt: new Date("2027-01-01"), paused: true, units },
+    "pending",
+    "Not reviewed: the monthly AI allowance is used up until January 1",
+  ],
+  [
     "fails on a critical finding",
     requiring("critical", true),
     { review: { ...clean, critical: 1, high: 2 }, units },
