@@ -157,6 +157,48 @@ describe("usePrivateWorkspaceSourceHydration", () => {
     expect(result.current.units[9]?.source).toBe("verified");
   });
 
+  it("changes only the decided unit's ledger entry and leaves the ledger alone as source loads", async () => {
+    hydrate.mockImplementation(async (sources: Unit[]) => ({
+      failures: [],
+      successfulIndexes: sources.map((_source, index) => index),
+      units: sources.map((source) => ({ ...source, source: "verified" })),
+    }));
+    const data = workspace(40);
+    const { result } = renderHook(() =>
+      usePrivateWorkspaceSourceHydration(data, 0, "files"),
+    );
+    const ledger = result.current.ledgerUnits;
+    await waitFor(() =>
+      expect(result.current.sourceStatus("src/01.ts")).toBe("ready"),
+    );
+    expect(result.current.units[1]?.source).toBe("verified");
+    expect(result.current.ledgerUnits).toBe(ledger);
+
+    const units = result.current.units;
+    act(() =>
+      result.current.setUnits((current) =>
+        current.map((unit) =>
+          unit.id === "unit-0"
+            ? { ...unit, status: "signed_off" as const }
+            : unit,
+        ),
+      ),
+    );
+    expect(result.current.units[0]).toMatchObject({
+      source: "verified",
+      status: "signed_off",
+    });
+    expect(result.current.ledgerUnits[0]).toMatchObject({
+      source: "",
+      status: "signed_off",
+    });
+    expect(result.current.units[1]).toBe(units[1]);
+    expect(result.current.ledgerUnits.slice(1)).toEqual(ledger.slice(1));
+    for (const [index, unit] of result.current.ledgerUnits.entries()) {
+      if (index > 0) expect(unit).toBe(ledger[index]);
+    }
+  });
+
   it("replaces the ledger and cache when navigation changes snapshots", async () => {
     hydrate.mockImplementation(async (sources: Unit[], snapshotId: string) => ({
       failures: [],

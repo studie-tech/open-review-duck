@@ -333,6 +333,7 @@ import {
   providerThreadsByPath,
   revealInScrollPane,
   reviewCardPinTarget,
+  useFileCardMembers,
   useReviewExitPrefetch,
   useReviewFileAdvance,
   useTerminalReviewRefetch,
@@ -605,6 +606,7 @@ export function ReviewWorkspace({
   const {
     fileContexts,
     hydratedUnitIds,
+    ledgerUnits,
     prepareSourcePath,
     retainSourcePath,
     settledUnitIds,
@@ -844,9 +846,13 @@ export function ReviewWorkspace({
     () => new Map(units.map((unit) => [unit.id, unit])),
     [units],
   );
+  const ledgerUnitsById = useMemo(
+    () => new Map(ledgerUnits.map((unit) => [unit.id, unit])),
+    [ledgerUnits],
+  );
   const unitIndexById = useMemo(
-    () => new Map(units.map((unit, index) => [unit.id, index])),
-    [units],
+    () => new Map(ledgerUnits.map((unit, index) => [unit.id, index])),
+    [ledgerUnits],
   );
   const conceptByMemberId = useMemo(() => {
     const owners = new Map<string, ReviewConcept>();
@@ -874,8 +880,8 @@ export function ReviewWorkspace({
     [activeConceptProgress],
   );
   const reviewFiles = useMemo(
-    () => reviewFileEntries(initialData.files, units),
-    [initialData.files, units],
+    () => reviewFileEntries(initialData.files, ledgerUnits),
+    [initialData.files, ledgerUnits],
   );
   const pendingReviewFileIds = useMemo(
     () =>
@@ -974,6 +980,10 @@ export function ReviewWorkspace({
       ),
     [fileContexts],
   );
+  const fileContextByPath = useMemo(
+    () => new Map(fileContexts.map((context) => [context.path, context])),
+    [fileContexts],
+  );
   const activeFileIsDeleted = activeUnit
     ? deletedFilePaths.has(activeUnit.path)
     : false;
@@ -995,18 +1005,18 @@ export function ReviewWorkspace({
   const activeUnitOpenPrerequisites = useMemo(
     () =>
       activeUnit
-        ? unreviewedPrerequisites(activeUnit, unitsById, unitIndexById)
+        ? unreviewedPrerequisites(activeUnit, ledgerUnitsById, unitIndexById)
         : [],
-    [activeUnit, unitIndexById, unitsById],
+    [activeUnit, ledgerUnitsById, unitIndexById],
   );
   const activeUnitDependents = useMemo(
     () =>
       activeUnit
-        ? units.filter(({ dependencies }) =>
+        ? ledgerUnits.filter(({ dependencies }) =>
             dependencies.includes(activeUnit.id),
           )
         : [],
-    [activeUnit, units],
+    [activeUnit, ledgerUnits],
   );
   const updateSelectedCardChrome = useCallback(() => {
     const pane = codeScrollRef.current;
@@ -1189,7 +1199,7 @@ export function ReviewWorkspace({
   const conceptPathEntries = useMemo(
     () =>
       initialData.concepts.flatMap((concept) => {
-        const progress = liveConceptStatus(concept, unitsById);
+        const progress = liveConceptStatus(concept, ledgerUnitsById);
         const anchor = progress.members[0];
         if (!anchor) return [];
         return [
@@ -1218,7 +1228,7 @@ export function ReviewWorkspace({
           },
         ];
       }),
-    [initialData.concepts, unitsById],
+    [initialData.concepts, ledgerUnitsById],
   );
   const conceptPathUnits = useMemo(
     () => conceptPathEntries.map(({ unit }) => unit),
@@ -1253,7 +1263,7 @@ export function ReviewWorkspace({
     const languages = nearbyFiles
       ? [
           ...new Set(
-            units
+            ledgerUnits
               .filter(
                 (unit) => unit.kind !== "binary" && nearbyFiles.has(unit.path),
               )
@@ -1276,8 +1286,17 @@ export function ReviewWorkspace({
     }
     const timeoutId = window.setTimeout(preload, 0);
     return () => window.clearTimeout(timeoutId);
-  }, [activeUnit?.path, nextUnitToPreload, reviewFiles, reviewMode, units]);
-  const reviewHierarchy = useMemo(() => buildReviewHierarchy(units), [units]);
+  }, [
+    activeUnit?.path,
+    nextUnitToPreload,
+    reviewFiles,
+    reviewMode,
+    ledgerUnits,
+  ]);
+  const reviewHierarchy = useMemo(
+    () => (hierarchyOpen ? buildReviewHierarchy(ledgerUnits) : []),
+    [hierarchyOpen, ledgerUnits],
+  );
   const searchResults = useMemo(() => {
     if (!pathSearch.trim()) return [];
     return units
@@ -1309,9 +1328,9 @@ export function ReviewWorkspace({
     () =>
       initialData.concepts.map((concept) => ({
         concept,
-        ...liveConceptStatus(concept, unitsById),
+        ...liveConceptStatus(concept, ledgerUnitsById),
       })),
-    [initialData.concepts, unitsById],
+    [initialData.concepts, ledgerUnitsById],
   );
   const signedConceptCount = conceptProgress.filter(
     ({ status }) => status === "signed_off",
@@ -1330,8 +1349,8 @@ export function ReviewWorkspace({
   const previousReviewComplete = useRef(reviewComplete);
   const previousReviewCaughtUp = useRef(reviewCaughtUp);
   const completedFileCount = useMemo(
-    () => new Set(units.map(({ path }) => path)).size,
-    [units],
+    () => new Set(ledgerUnits.map(({ path }) => path)).size,
+    [ledgerUnits],
   );
   const reviewQueue = api.review.nextReview.useQuery(
     { pullRequestId: initialData.pullRequest.id },
@@ -2104,7 +2123,7 @@ export function ReviewWorkspace({
         });
         return;
       }
-      const index = units.findIndex(({ id }) => id === member.id);
+      const index = unitIndexById.get(member.id) ?? -1;
       if (index < 0) return;
       setCompletedBrowsing(false);
       setCompletionOpen(false);
@@ -2116,7 +2135,7 @@ export function ReviewWorkspace({
       }
       selectUnit(index, "file");
     },
-    [inspectReviewFile, selectUnit, units],
+    [inspectReviewFile, selectUnit, unitIndexById],
   );
   const openReviewFileFromTree = useCallback(
     (file: ReviewFileEntry) => selectReviewFile(file, { inspect: true }),
@@ -2134,11 +2153,11 @@ export function ReviewWorkspace({
     [selectUnit, setUnitFoldOverrides],
   );
   const activeOutline = useMemo(() => {
-    const members = units.filter(({ path }) => path === activeUnit?.path);
+    const members = ledgerUnits.filter(({ path }) => path === activeUnit?.path);
     return members.length > 1
       ? { activeUnitId, onSelect: openOutlineUnit, units: members }
       : undefined;
-  }, [activeUnit?.path, activeUnitId, openOutlineUnit, units]);
+  }, [activeUnit?.path, activeUnitId, openOutlineUnit, ledgerUnits]);
   const requestReviewFileAdvance = useReviewFileAdvance(
     reviewFiles,
     selectReviewFile,
@@ -3327,8 +3346,8 @@ export function ReviewWorkspace({
     [activeFileCardMembers, activeUnit],
   );
   const unitPathById = useMemo(
-    () => new Map(units.map((unit) => [unit.id, unit.path])),
-    [units],
+    () => new Map(ledgerUnits.map((unit) => [unit.id, unit.path])),
+    [ledgerUnits],
   );
   const {
     conversations: providerConversations,
@@ -3436,32 +3455,55 @@ export function ReviewWorkspace({
     },
     [openProviderDiscussion, providerDiscussionThreads, visibleProviderThreads],
   );
+  /** Opens a neighboring file card at its first remaining review unit. */
+  const openFileCard = (members: readonly ReviewUnit[]) => {
+    const path = members[0]?.path;
+    if (!path) return;
+    inspectReviewFile(
+      path,
+      members.map(({ id }) => id),
+    );
+    const target = actionableReviewCardMember(members);
+    selectUnit(target ? (unitIndexById.get(target.id) ?? -1) : -1);
+  };
+  const cardHandlers = useRef({
+    commentOnMemberLine,
+    openFileCard,
+    openLineCommentThread,
+  });
+  cardHandlers.current = {
+    commentOnMemberLine,
+    openFileCard,
+    openLineCommentThread,
+  };
+  // The handlers follow the selection. Cards call the current ones through
+  // these, so opening one file leaves every other card's props unchanged.
+  const [cardActions] = useState(() => ({
+    comment: (unitId: string, line: number) =>
+      cardHandlers.current.commentOnMemberLine(unitId, line),
+    open: (members: readonly ReviewUnit[]) =>
+      cardHandlers.current.openFileCard(members),
+    openThread: (threadExternalId: string) =>
+      cardHandlers.current.openLineCommentThread(threadExternalId),
+  }));
+  const viewerCardMembers = useFileCardMembers(
+    viewerCardWindow.cards,
+    unitsById,
+  );
   // File cards are re-rendered only when their members or source move, so
   // unrelated workspace state never re-reconciles hundreds of source lines.
   const conceptFileCardPreviews = useMemo(
     () =>
       viewerCardWindow.cards.map((card, windowIndex) => {
         const cardIndex = viewerCardWindow.start + windowIndex;
-        const firstActionable = actionableReviewCardMember(card.members);
-        const fileContext = fileContexts.find(({ path }) => path === card.path);
+        const members = viewerCardMembers.get(card.path) ?? card.members;
+        const fileContext = fileContextByPath.get(card.path);
         const itemLabel = reviewMode === "files" ? "File" : "Card";
         const sourceBytes = reviewSourceByteLength(fileContext);
-        /** Opens this file card at its first remaining review unit. */
-        const openCard = () => {
-          inspectReviewFile(
-            card.path,
-            card.members.map((member) => member.id),
-          );
-          selectUnit(
-            firstActionable
-              ? (unitIndexById.get(firstActionable.id) ?? -1)
-              : -1,
-          );
-        };
         return (
           <ReviewConceptFileCardPreview
             key={card.path}
-            members={card.members}
+            members={members}
             deleted={deletedFilePaths.has(card.path)}
             index={cardIndex}
             count={activeConceptFileCards.length}
@@ -3472,9 +3514,9 @@ export function ReviewWorkspace({
             ignoreWhitespace={ignoreWhitespace}
             movedLines={movedCodeByPath.get(card.path)}
             itemLabel={itemLabel}
-            onSelect={openCard}
-            onCommentLine={commentOnMemberLine}
-            onOpenLineComment={openLineCommentThread}
+            onSelect={cardActions.open}
+            onCommentLine={cardActions.comment}
+            onOpenLineComment={cardActions.openThread}
             commentThreads={commentThreadsByPath.get(card.path)}
             sourceBytes={sourceBytes}
             fileSizeBytes={fileSizes.data?.[card.path]}
@@ -3487,25 +3529,22 @@ export function ReviewWorkspace({
       }),
     [
       activeConceptFileCards.length,
+      cardActions,
       initialData.pullRequest.id,
-      commentOnMemberLine,
       commentThreadsByPath,
       deletedFilePaths,
-      fileContexts,
+      fileContextByPath,
       fileSizes.data,
-      inspectReviewFile,
       markdownView,
-      openLineCommentThread,
       prepareSourcePath,
       retainSourcePath,
       reviewMode,
-      selectUnit,
       showDiff,
-      unitIndexById,
       viewerCardWindow.cards,
       viewerCardWindow.start,
       ignoreWhitespace,
       movedCodeByPath,
+      viewerCardMembers,
     ],
   );
   const manualSyncPending = reviewSession === "synchronizing";
@@ -4514,7 +4553,7 @@ export function ReviewWorkspace({
     () =>
       assessMergeRisk({
         files: initialData.files,
-        changedLines: units.reduce(
+        changedLines: ledgerUnits.reduce(
           (sum, { changedLineCount }) => sum + changedLineCount,
           0,
         ),
@@ -4527,7 +4566,7 @@ export function ReviewWorkspace({
       deepReview.data?.outdatedHeadSha,
       initialData.files,
       openBotFindings,
-      units,
+      ledgerUnits,
     ],
   );
   const overviewAiReview = overviewAiReviewState({
@@ -5132,7 +5171,10 @@ export function ReviewWorkspace({
         ? [activeUnit.id]
         : [];
   const canStopWaiting = heldWaitUnitIds.length > 0 && !awaitPending;
-  const undoableSignOff = nextUndoableSignOff(signOffUndoHistory, units);
+  const undoableSignOff = useMemo(
+    () => nextUndoableSignOff(signOffUndoHistory, ledgerUnits),
+    [ledgerUnits, signOffUndoHistory],
+  );
   const canUndoSignOff =
     !!undoableSignOff &&
     // A concept is still one atomic mutation. Unit and card saves can be
@@ -6215,8 +6257,8 @@ export function ReviewWorkspace({
   }
 
   const unitCommands = useMemo(
-    () => buildReviewUnitCommands(units, activeIndex, selectUnit),
-    [activeIndex, selectUnit, units],
+    () => buildReviewUnitCommands(ledgerUnits, activeIndex, selectUnit),
+    [activeIndex, ledgerUnits, selectUnit],
   );
   const reviewCommands = buildReviewWorkspaceCommands(
     {
@@ -6998,7 +7040,7 @@ export function ReviewWorkspace({
             <ReviewModeSwitch mode={reviewMode} onChange={changeReviewMode} />
             <ReviewProgressSummary
               files={reviewFiles}
-              units={units}
+              units={ledgerUnits}
               mode={reviewMode}
               conceptsRemaining={
                 initialData.concepts.length - signedConceptCount

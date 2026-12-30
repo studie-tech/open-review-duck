@@ -37,7 +37,10 @@ export function ReviewProgressSummary({
   const panel = useRef<HTMLDivElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const id = useId();
-  const groups = useMemo(() => reviewProgressBreakdown(units), [units]);
+  const groups = useMemo(
+    () => (open ? reviewProgressBreakdown(units) : []),
+    [open, units],
+  );
   const signed = units.filter(({ status }) => status === "signed_off").length;
   const reviewable = files.filter(({ totalUnits }) => totalUnits > 0);
   const reviewed = reviewable.filter(

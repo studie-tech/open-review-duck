@@ -178,6 +178,42 @@ describe("PrivateWorkspaceSourceStore", () => {
     store.dispose();
   });
 
+  it("notifies readers once per settled file and stays silent while work queues", async () => {
+    const pending = deferred();
+    const store = new PrivateWorkspaceSourceStore({
+      snapshotId: "snapshot",
+      units: [source("a"), source("b")],
+      contexts: [],
+      concurrency: 1,
+      hydrate: (async (items: TestSource[]) => {
+        await pending.promise;
+        return { failures: [], successfulIndexes: [0], units: items };
+      }) as never,
+    });
+    const listener = vi.fn();
+    store.subscribe(listener);
+
+    const loads = [
+      store.request("a", "preview"),
+      store.request("b", "preview"),
+    ];
+    void store.request("b", "active");
+    expect(store.status("a")).toBe("loading");
+    expect(store.status("b")).toBe("queued");
+    expect(listener).not.toHaveBeenCalled();
+
+    pending.resolve();
+    await Promise.all(loads);
+    await vi.waitFor(() => expect(listener).toHaveBeenCalledTimes(2));
+    await store.prefetch([], () => false);
+    // Both files left the cache together, which is one change for readers.
+    expect(store.status("a")).toBe("idle");
+    expect(listener).toHaveBeenCalledTimes(3);
+    await store.prefetch([], () => false);
+    expect(listener).toHaveBeenCalledTimes(3);
+    store.dispose();
+  });
+
   it("bounds retained files with a least-recently-used policy", async () => {
     const hydrate = vi.fn(async (sources: readonly TestSource[]) => ({
       failures: [],

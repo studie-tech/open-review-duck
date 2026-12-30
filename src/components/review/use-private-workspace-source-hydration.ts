@@ -28,17 +28,26 @@ import type { RouterOutputs } from "~/trpc/react";
 type WorkspaceData = RouterOutputs["review"]["workspace"];
 type ReviewUnit = WorkspaceData["units"][number];
 
-const EMPTY_SET = new Set<string>();
-
 /** Returns a stable no-op unsubscribe function for absent stores. */
 const subscribeToNothing = () => () => undefined;
 
 /** Returns the initial revision exposed while no store exists. */
 const zeroRevision = () => 0;
 
-/** Removes source payloads from the mutable review ledger. */
+/** Ledger entries by the source-bearing view that was materialized from them. */
+const ledgerEntries = new WeakMap<ReviewUnit, ReviewUnit>();
+
+/**
+ * Removes source payloads from the mutable review ledger.
+ *
+ * A unit no decision touched keeps its ledger entry, so everything derived
+ * from it stays valid.
+ */
 function reviewUnitWithoutSource(unit: ReviewUnit): ReviewUnit {
-  return { ...unit, source: "", previousSource: null };
+  if (!unit.source && unit.previousSource === null) return unit;
+  return (
+    ledgerEntries.get(unit) ?? { ...unit, source: "", previousSource: null }
+  );
 }
 
 const REVIEW_DECISION_FIELDS = [
@@ -59,7 +68,7 @@ export function reconcileReviewLedger(
   return incoming.map((unit) => {
     const local = localById.get(unit.id);
     const baseline = baselineById.get(unit.id);
-    const merged = reviewUnitWithoutSource(unit);
+    const merged = { ...reviewUnitWithoutSource(unit) };
     if (!local || !baseline) return merged;
     for (const field of REVIEW_DECISION_FIELDS) {
       const localValue = local[field];
@@ -97,6 +106,7 @@ function mergeReviewUnitSource(current: ReviewUnit, hydrated: ReviewUnit) {
     previousSource: hydrated.previousSource,
   };
   versions.set(hydrated, merged);
+  ledgerEntries.set(merged, current);
   return merged;
 }
 
@@ -222,10 +232,13 @@ function materializeUnits(
     | undefined,
 ) {
   if (!store) return [...units];
+  const hydratedById = new Map(
+    [...new Set(units.map(({ path }) => path))].flatMap((path) =>
+      (store.result(path)?.units ?? []).map((unit) => [unit.id, unit] as const),
+    ),
+  );
   return units.map((unit) => {
-    const hydrated = store
-      .result(unit.path)
-      ?.units.find(({ id }) => id === unit.id);
+    const hydrated = hydratedById.get(unit.id);
     return hydrated ? mergeReviewUnitSource(unit, hydrated) : unit;
   });
 }
@@ -356,8 +369,8 @@ export function usePrivateWorkspaceSourceHydration(
     };
   }, [initialData.files, intentReady, plan, reviewMode, reviewUnits, store]);
 
-  // Reading the external revision makes every store transition materialize a
-  // fresh view below without coupling source ownership to React state.
+  // Reading the external revision materializes a fresh view whenever a file
+  // settles or leaves the cache, without coupling source ownership to React.
   const units = useMemo(() => {
     void sourceRevision;
     return materializeUnits(reviewUnits, store);
@@ -390,23 +403,23 @@ export function usePrivateWorkspaceSourceHydration(
       (context) => store?.result(context.path)?.context ?? context,
     );
   }, [initialData.fileContexts, store, sourceRevision]);
-  const hydratedUnitIds = store
-    ? new Set(
-        units.flatMap((unit) =>
-          store.status(unit.path) === "ready" &&
-          (unit.kind === "binary" || unit.currentBlobId || unit.previousBlobId)
-            ? [unit.id]
-            : [],
-        ),
-      )
-    : EMPTY_SET;
-  const settledUnitIds = store
-    ? new Set(
-        units.flatMap((unit) =>
-          ["ready", "error"].includes(store.status(unit.path)) ? [unit.id] : [],
-        ),
-      )
-    : EMPTY_SET;
+  const { hydratedUnitIds, settledUnitIds } = useMemo(() => {
+    void sourceRevision;
+    const hydrated = new Set<string>();
+    const settled = new Set<string>();
+    for (const unit of store ? reviewUnits : []) {
+      const status = store?.status(unit.path);
+      if (status !== "ready" && status !== "error") continue;
+      settled.add(unit.id);
+      if (
+        status === "ready" &&
+        (unit.kind === "binary" || unit.currentBlobId || unit.previousBlobId)
+      ) {
+        hydrated.add(unit.id);
+      }
+    }
+    return { hydratedUnitIds: hydrated, settledUnitIds: settled };
+  }, [reviewUnits, store, sourceRevision]);
   const sourceStatus = useCallback(
     (path: string | undefined): WorkspaceSourceStatus =>
       store?.status(path) ?? "idle",
@@ -434,6 +447,11 @@ export function usePrivateWorkspaceSourceHydration(
   return {
     fileContexts,
     hydratedUnitIds,
+    /**
+     * The same units without their source text. The list and its entries change
+     * only with a review decision, never because a file finished loading.
+     */
+    ledgerUnits: reviewUnits,
     prepareSourcePath,
     retainSourcePath,
     settledUnitIds,
