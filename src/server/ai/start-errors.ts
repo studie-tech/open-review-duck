@@ -1,4 +1,5 @@
 import { AI_PROVIDER_REQUIRED_MESSAGE } from "~/lib/ai-availability";
+import { MONTHLY_ALLOWANCE_USED_MESSAGE } from "~/server/ai/monthly-usage";
 import {
   AI_ASSISTANCE_OFF_MESSAGE,
   DEEP_REVIEW_UNENTITLED_MESSAGE,
@@ -21,7 +22,7 @@ export const SAFE_AI_START_MESSAGES = new Set([
   "No review context found",
   "Daily managed AI request limit reached",
   "Daily user AI request limit reached",
-  "Monthly AI token limit reached",
+  MONTHLY_ALLOWANCE_USED_MESSAGE,
   MONTHLY_ALLOWANCE_RESERVED_MESSAGE,
   "The managed model is missing a current tool-capable catalog entry",
   AI_PROVIDER_REQUIRED_MESSAGE,

@@ -273,7 +273,8 @@ until no critical (or high) finding is open, every check passes or is accepted,
 and every unit is signed off by someone. Require that status in your provider's
 branch rules to hold back merges until it passes. On GitHub this takes write
 access to commit statuses. The status also says when automatic reviews are
-paused and someone has to start the next one.
+paused and someone has to start the next one, and when the monthly AI allowance
+is used up.
 
 Local installations can use Ollama, a local OpenAI-compatible server, OpenAI,
 OpenRouter, OpenCode Zen, Amazon Bedrock, or Azure AI Foundry with your own key.

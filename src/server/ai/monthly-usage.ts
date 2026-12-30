@@ -7,6 +7,9 @@ import type { db as database } from "~/server/db";
 type Database = typeof database;
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
+/** The refusal of a start once the month's token allowance is spent. */
+export const MONTHLY_ALLOWANCE_USED_MESSAGE = "Monthly AI token limit reached";
+
 export interface MonthlyTokenUsage {
   /** Tokens recorded in `ai_usage` by finished, settled jobs. */
   settledTokens: number;

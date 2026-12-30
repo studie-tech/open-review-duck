@@ -10,6 +10,7 @@ import {
 } from "vitest";
 import {
   aiJobs,
+  aiUsage,
   pullRequests,
   repositories,
   signOffs,
@@ -18,6 +19,8 @@ import {
 } from "@/drizzle/schema";
 import { AUTOMATIC_REVIEW_PAUSE_AFTER } from "~/lib/automatic-reviews";
 import type { MergeCheckConditions } from "~/lib/merge-check";
+import { MONTHLY_ALLOWANCE_USED_MESSAGE } from "~/server/ai/monthly-usage";
+import { managedAiMonthlyTokenLimit } from "~/server/ai/plan";
 import { mergeCheckRouter } from "~/server/api/routers/merge-check";
 import { createCallerFactory } from "~/server/api/trpc";
 import { db } from "~/server/db";
@@ -50,6 +53,12 @@ const provider = vi.hoisted(() => ({
 vi.mock("~/server/providers/credentials", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/server/providers/credentials")>()),
   providerForStatusReports: provider.open,
+}));
+
+const plan = vi.hoisted(() => ({ tier: vi.fn() }));
+vi.mock("~/server/ai/plan", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/server/ai/plan")>()),
+  managedAiPlanTierForUser: plan.tier,
 }));
 
 const background = vi.hoisted(() => ({ work: [] as Promise<void>[] }));
@@ -86,6 +95,8 @@ async function require(conditions: Partial<MergeCheckConditions>) {
       mergeCheckSignOffs: conditions.signOffs ?? false,
       mergeCheckLastError: null,
       automaticReviewEnabledAt: null,
+      automaticReviewUserId: null,
+      automaticReviewLastError: null,
     })
     .where(eq(repositories.id, repositoryId));
 }
@@ -240,6 +251,38 @@ describe("updateMergeCheck", () => {
       "c pending: Waiting for an AI review of this revision",
       "c pending: Automatic reviews are paused; start one in ReviewDuck",
     ]);
+  });
+
+  it("says that the allowance is used up for as long as it is", async () => {
+    plan.tier.mockResolvedValue("free");
+    await require({ severity: "critical" });
+    await db
+      .update(repositories)
+      .set({
+        automaticReviewEnabledAt: new Date(),
+        automaticReviewUserId: ownerId,
+        automaticReviewLastError: MONTHLY_ALLOWANCE_USED_MESSAGE,
+      })
+      .where(eq(repositories.id, repositoryId));
+    const day = new Date();
+    day.setUTCHours(0, 0, 0, 0);
+    await db.insert(aiUsage).values({
+      workspaceId,
+      userId: ownerId,
+      day,
+      inputTokens: managedAiMonthlyTokenLimit("free"),
+    });
+    await updateMergeCheck(db, pullRequestId);
+    // The refusal is still recorded when a larger plan makes room again.
+    plan.tier.mockResolvedValue("pro");
+    await updateMergeCheck(db, pullRequestId);
+    expect(reported()).toEqual([
+      expect.stringMatching(
+        /^c pending: Not reviewed: the monthly AI allowance is used up until \w+ 1$/,
+      ),
+      "c pending: Waiting for an AI review of this revision",
+    ]);
+    await db.delete(aiUsage).where(eq(aiUsage.userId, ownerId));
   });
 
   it("does not pass on a review that left files out", async () => {
