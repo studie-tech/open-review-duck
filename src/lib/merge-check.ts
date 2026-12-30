@@ -37,6 +37,8 @@ export interface MergeCheckFacts {
   };
   /** An AI review of the revision has started and not ended yet. */
   reviewing?: boolean;
+  /** No automatic review comes until a person starts a review. */
+  paused?: boolean;
   units: { signed: number; total: number };
 }
 
@@ -45,6 +47,14 @@ export function hasMergeCheck(conditions: MergeCheckConditions) {
   return (
     conditions.severity !== null || conditions.checks || conditions.signOffs
   );
+}
+
+/** Says what a revision without a finished AI review waits for. */
+function missingReview({ paused, reviewing }: MergeCheckFacts) {
+  if (reviewing) return "An AI review of this revision is running";
+  return paused
+    ? "Automatic reviews are paused; start one in ReviewDuck"
+    : "Waiting for an AI review of this revision";
 }
 
 /**
@@ -81,12 +91,7 @@ export function mergeCheckVerdict(
     return { state: "failure", description: problems.join(". ") };
   }
   if ((severity !== null || checks) && !review) {
-    return {
-      state: "pending",
-      description: facts.reviewing
-        ? "An AI review of this revision is running"
-        : "Waiting for an AI review of this revision",
-    };
+    return { state: "pending", description: missingReview(facts) };
   }
   if (severity !== null && !review?.finished) {
     return {

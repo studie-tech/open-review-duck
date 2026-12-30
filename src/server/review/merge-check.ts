@@ -4,6 +4,7 @@ import {
   and,
   desc,
   eq,
+  gte,
   inArray,
   isNotNull,
   isNull,
@@ -21,6 +22,7 @@ import {
   signOffs,
 } from "@/drizzle/schema";
 import { env } from "~/env";
+import { AUTOMATIC_REVIEW_PAUSE_AFTER } from "~/lib/automatic-reviews";
 import { mapWithLimit } from "~/lib/concurrency";
 import {
   hasMergeCheck,
@@ -62,12 +64,19 @@ const usesMergeCheck = or(
   isNotNull(pullRequests.mergeCheckReported),
 );
 
+/** Pull requests whose next review a person has to start. */
+const waitsForPerson = and(
+  isNotNull(repositories.automaticReviewEnabledAt),
+  gte(pullRequests.automaticReviewsInRow, AUTOMATIC_REVIEW_PAUSE_AFTER),
+);
+
 /** Reads what decides the merge check of one open pull request. */
 async function mergeCheckScope(db: Database, pullRequestId: string) {
   const [scope] = await db
     .select({
       connection: providerConnections,
       number: pullRequests.number,
+      paused: sql<boolean>`${waitsForPerson}`,
       reported: pullRequests.mergeCheckReported,
       repositoryExternalId: repositories.externalId,
       repositoryId: repositories.id,
@@ -129,7 +138,7 @@ async function openReviewChecks(
 async function judgeSnapshot(
   db: Database,
   snapshotId: string,
-  conditions: MergeCheckConditions & { repositoryId: string },
+  conditions: MergeCheckConditions & { paused: boolean; repositoryId: string },
 ): Promise<MergeCheckVerdict> {
   if (!hasMergeCheck(conditions)) {
     // A provider may still require the status, so it must not stay blocked.
@@ -178,6 +187,7 @@ async function judgeSnapshot(
       ...(findings?.get(review.id) ?? { critical: 0, high: 0 }),
     },
     reviewing: reviews.some(({ status }) => status !== "completed"),
+    paused: conditions.paused,
     units,
   });
 }

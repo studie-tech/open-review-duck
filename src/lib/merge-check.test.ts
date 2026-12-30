@@ -25,9 +25,16 @@ it.each([
   [
     "says that the review it waits for is running",
     requiring("critical"),
-    { reviewing: true, units },
+    { reviewing: true, paused: true, units },
     "pending",
     "An AI review of this revision is running",
+  ],
+  [
+    "asks for a review when no automatic one will come",
+    requiring("critical"),
+    { paused: true, units },
+    "pending",
+    "Automatic reviews are paused; start one in ReviewDuck",
   ],
   [
     "fails on a critical finding",

@@ -16,6 +16,7 @@ import {
   users,
   workspaces,
 } from "@/drizzle/schema";
+import { AUTOMATIC_REVIEW_PAUSE_AFTER } from "~/lib/automatic-reviews";
 import type { MergeCheckConditions } from "~/lib/merge-check";
 import { mergeCheckRouter } from "~/server/api/routers/merge-check";
 import { createCallerFactory } from "~/server/api/trpc";
@@ -84,6 +85,7 @@ async function require(conditions: Partial<MergeCheckConditions>) {
       mergeCheckReviewChecks: conditions.checks ?? false,
       mergeCheckSignOffs: conditions.signOffs ?? false,
       mergeCheckLastError: null,
+      automaticReviewEnabledAt: null,
     })
     .where(eq(repositories.id, repositoryId));
 }
@@ -159,7 +161,7 @@ beforeEach(async () => {
   await db.delete(signOffs).where(eq(signOffs.pullRequestId, pullRequestId));
   await db
     .update(pullRequests)
-    .set({ mergeCheckReported: null, state: "open" })
+    .set({ automaticReviewsInRow: 0, mergeCheckReported: null, state: "open" })
     .where(eq(pullRequests.id, pullRequestId));
   await require({});
 });
@@ -218,6 +220,25 @@ describe("updateMergeCheck", () => {
     await updateMergeCheck(db, pullRequestId);
     expect(reported()).toEqual([
       "c pending: An AI review of this revision is running",
+    ]);
+  });
+
+  it("says when a person has to start the next review", async () => {
+    await require({ severity: "critical" });
+    await db
+      .update(pullRequests)
+      .set({ automaticReviewsInRow: AUTOMATIC_REVIEW_PAUSE_AFTER })
+      .where(eq(pullRequests.id, pullRequestId));
+    // Without automatic reviews there is nothing to pause.
+    await updateMergeCheck(db, pullRequestId);
+    await db
+      .update(repositories)
+      .set({ automaticReviewEnabledAt: new Date() })
+      .where(eq(repositories.id, repositoryId));
+    await updateMergeCheck(db, pullRequestId);
+    expect(reported()).toEqual([
+      "c pending: Waiting for an AI review of this revision",
+      "c pending: Automatic reviews are paused; start one in ReviewDuck",
     ]);
   });
 
