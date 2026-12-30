@@ -609,7 +609,7 @@ export function reviewFileTreeMovesPath(directory: string) {
   return `${directory}//moved`;
 }
 
-const REVIEW_MODE_STORAGE_KEY = "reviewduck:review-mode";
+const REVIEW_MODE_STORAGE_KEY = "reviewduck:preferred-review-mode";
 const MARKDOWN_REVIEW_VIEW_STORAGE_KEY = "reviewduck:markdown-view";
 
 /** Reads the reviewer's preferred navigation projection, defaulting to Files. */

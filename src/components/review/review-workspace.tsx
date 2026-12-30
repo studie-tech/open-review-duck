@@ -4902,10 +4902,15 @@ export function ReviewWorkspace({
     if (nextReview) navigate(`/review/${nextReview.id}`);
   }, [nextReview, navigate]);
   /** Changes only the workspace projection and preserves the review ledger. */
-  function changeReviewMode(mode: ReviewMode) {
+  function showReviewMode(mode: ReviewMode) {
     setReviewMode(mode);
-    rememberReviewMode(window.localStorage, mode);
     if (mode === "path") setCompletedBrowsing(false);
+  }
+
+  /** Shows the projection the reviewer chose and opens later reviews in it. */
+  function changeReviewMode(mode: ReviewMode) {
+    showReviewMode(mode);
+    rememberReviewMode(window.localStorage, mode);
   }
 
   /** Leaves the overview, and any end state beneath it, for the code. */
@@ -4916,9 +4921,12 @@ export function ReviewWorkspace({
     if (reviewComplete) setCompletedBrowsing(true);
   }
 
-  /** Opens one concept of the guided path from the overview. */
+  /**
+   * Opens one concept of the guided path from the overview. Concepts exist
+   * only there, so this says nothing about how the next review should open.
+   */
   function openOverviewConcept(conceptId: string) {
-    changeReviewMode("path");
+    showReviewMode("path");
     leaveOverviewForCode();
     selectConceptPath(
       conceptPathEntries.findIndex(({ concept }) => concept.id === conceptId),
